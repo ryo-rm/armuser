@@ -58,6 +58,8 @@ jobs:
         shell: bash
         env:
           PRESET: ${{ matrix.preset }}
+          # Each Vitest process sizes its worker pool for the whole runner.
+          TURBO_CONCURRENCY: '1'
         run: |
           source emsdk/emsdk_env.sh
           PATH="$(mise where node)/bin:$PATH"
@@ -90,6 +92,8 @@ jobs:
       # emsdk_env.sh puts the Node of the SDK first on the PATH: the Node of the tests is put before it, and the step fails if it is not the floor.
       - name: Test on Node 24.19.0
         shell: bash
+        env:
+          TURBO_CONCURRENCY: '1'
         run: |
           source emsdk/emsdk_env.sh
           mise install node@24.19.0

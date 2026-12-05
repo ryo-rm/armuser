@@ -1100,7 +1100,7 @@ mod proofs {
     #[kani::stub(crate::memory::mem_slow_rd, miss_rd)]
     #[kani::stub(crate::memory::mem_slow_wr, miss_wr)]
     #[kani::stub(crate::memory::mem_miss, miss_atom)]
-    #[kani::stub(crate::memory::page_at, miss_page)]
+    #[kani::stub(Mem::near, Mem::empty_page_map)]
     fn fast_access_stays_in_the_region() {
         let eng = RawEngine::model();
         let (sh, mut cx) = (CpuShared::model(), Ctx::new());
@@ -1140,6 +1140,42 @@ mod proofs {
         }
     }
 
+    // The direct and frame harnesses set only the running CPU's views; its published layout and both
+    // remembered-page tables stay empty. Check the real fallback separately so the verifier need not
+    // expand both 64-entry tables at every access.
+    impl Mem<'_> {
+        fn empty_page_map(&mut self, _a: u64, n: u32, need: u32) -> Option<*mut u8> {
+            assert!(self.pin.latest().extents().is_empty() && self.cx.hook.is_none() && !self.pin.near().used);
+            assert!(n <= 16 && (need == ARMU_PROT_R || need == ARMU_PROT_W));
+            None
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn an_empty_page_map_cannot_remember_a_page() {
+        let eng = RawEngine::model();
+        let (sh, mut cx) = (CpuShared::model(), Ctx::new());
+        let Some(mut running) = Gate::model(&sh, eng).enter() else { return };
+        let mut m = Mem::new(Pin::new(&mut running).0, &mut cx);
+        let a = kani::any();
+        let n = kani::any_where(|&n: &u32| n <= 16);
+        let need = if kani::any() { ARMU_PROT_R } else { ARMU_PROT_W };
+        // Both tables stay empty after a miss, including when the other half of a pair looks up another page.
+        let slot = kani::any_where(|&i: &usize| i < NEAR);
+        let empty = |m: &mut Mem| {
+            let kept = m.pin.near();
+            let [r, w] = [kept.rd.0[slot], kept.wr.0[slot]];
+            !kept.used && r.page == NO_PAGE && r.host.is_null() && w.page == NO_PAGE && w.host.is_null()
+        };
+        let gen = m.pin.near().gen;
+        assert!(empty(&mut m));
+        assert!(m.near(a, n, need).is_none());
+        assert!(empty(&mut m) && m.pin.near().gen == gen);
+        kani::cover!(n == 16 && need == ARMU_PROT_R && a & (PAGE - 1) == PAGE - 16);
+        kani::cover!(n == 0 && need == ARMU_PROT_W);
+    }
+
     // FrameView::at, the one place that turns a guest address into a host address through a frame table, and Mem::ld, st, ld2, st2, rdn,
     // wrn, atom, atom_rw and probe through it. Bound: a region of two pages at any page-aligned guest address below 2^55 (memory.rs, frames_layout, refuses any
     // other), with or without the clean bit, each page with a frame of its own (clean or not, where the table has the bit) or with none, and
@@ -1154,7 +1190,7 @@ mod proofs {
     #[kani::stub(crate::memory::mem_slow_rd, miss_rd)]
     #[kani::stub(crate::memory::mem_slow_wr, miss_wr)]
     #[kani::stub(crate::memory::mem_miss, miss_atom)]
-    #[kani::stub(crate::memory::page_at, miss_page)]
+    #[kani::stub(Mem::near, Mem::empty_page_map)]
     fn frame_access_stays_in_the_frame_of_its_page() {
         let eng = RawEngine::model();
         let (sh, mut cx) = (CpuShared::model(), Ctx::new());

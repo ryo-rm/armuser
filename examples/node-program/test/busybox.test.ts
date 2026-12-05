@@ -19,10 +19,15 @@ describe('busybox, statically linked', () => {
   }, 60000);
   afterAll(() => fs.rmSync(work, { recursive: true, force: true }));
 
+  test('reports a command that exceeds its deadline', async () => {
+    await expect(armuser(root, [busybox, 'sh', '-c', 'while :; do :; done'], { timeout: 100 })).rejects.toThrow('timed out after 100 ms');
+  });
+
   test.each([
     ['echo prints its arguments', ['echo', 'hello', 'world'], 'hello world\n', 0, ''],
     ['ls lists a directory of the root', ['ls', '/dir'], 'a.txt\nb.txt\nsub\n', 0, ''],
     ['sh computes in a script and exits with the status the script names', ['sh', '-c', 'echo $((6 * 7)); exit 3'], '42\n', 3, ''],
+    ['the guest shell signals itself', ['sh', '-c', 'kill -TERM $$'], '', 143, 'armuser: the program was killed by SIGTERM\n'],
     ['hostname prints the name of the layer', ['hostname'], 'armuser\n', 0, ''],
     ['false exits with 1', ['false'], '', 1, ''],
     ['cat of a missing file fails with the errno text', ['cat', '/missing'], '', 1, "cat: can't open '/missing': No such file or directory\n"],
