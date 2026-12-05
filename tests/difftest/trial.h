@@ -36,6 +36,8 @@ static_assert(offsetof(Ctx, sp) == 248 && offsetof(Ctx, v) == 272 && sizeof(Ctx)
 //  - a word whose floating-point operands are half precision (half_operands) gets half-precision edge operands and NaN patterns (half_overlay): the edges of
 //    gen_trial are singles and doubles, whose 16-bit pieces are seldom a half near a flag boundary.
 static const uint32_t kFpcrBits = 0x07c80000u;
+// A flag in the recorded trial number: FPCR.FZ16 is reserved on a host without half-precision arithmetic.
+static const int kNoFz16 = 1 << 30;
 // FPCR trials (t >= kFpcrT, corpus line kind "fpcr", gen.ts): trial k runs with FPCR = kFpcr[k % kFpcrN]: each rounding mode, FZ, DN, AHP, FZ16 and some combinations.
 // Three trials in four take their operands from the edge lists, where the denormals, the ties and the overflow thresholds are.
 static const int kFpcrT = 2000000, kFpcrN = 14;
@@ -49,7 +51,7 @@ static const uint32_t kFpcr[kFpcrN] = {
 static inline bool fpcr_trial(int t) { return t >= kFpcrT; }
 static inline bool half_operands(uint32_t w);
 static void half_overlay(Ctx *ctx);
-static inline void trial_fixup(Ctx *ctx, uint32_t w) {
+static inline void trial_fixup(Ctx *ctx, uint32_t w, uint32_t fpcr_bits) {
   const unsigned rt = w & 31, rn = (w >> 5) & 31;
   if ((w & 0x3f200000) == 0x08000000 && rn != 31) ctx->x[rn] &= ~(uint64_t) ((1u << (w >> 30)) - 1);   // load/store exclusive and ordered (single register): the size is bits 31:30
   if ((w & 0x3f200000) == 0x08200000 && rn != 31) ctx->x[rn] &= (w & 0x40000000) ? ~(uint64_t) 15 : ~(uint64_t) 7;   // ldxp, ldaxp, stxp, stlxp, casp: a pair is aligned to its whole size (bit 30: 64-bit registers); cas: at least to its size
@@ -59,7 +61,7 @@ static inline void trial_fixup(Ctx *ctx, uint32_t w) {
     uint64_t *base = rn == 31 ? &ctx->sp : &ctx->x[rn];
     *base = ((*base + off) & ~(uint64_t) ((1u << (w >> 30)) - 1)) - off;
   }
-  if ((w & 0xffffffe0) == 0xd51b4400 && rt != 31) ctx->x[rt] &= kFpcrBits;                               // msr FPCR
+  if ((w & 0xffffffe0) == 0xd51b4400 && rt != 31) ctx->x[rt] &= fpcr_bits;                               // msr FPCR
   if (half_operands(w)) half_overlay(ctx);
 }
 
@@ -243,7 +245,9 @@ static void half_overlay(Ctx *ctx) {
     for (int l = 0; l < 8; l++) { const uint16_t u = gen_half_edge(list); memcpy(ctx->v[i] + 2 * l, &u, 2); }
 }
 // registers, flags, vector registers into *ctx; the core of snap (kReg bytes, outer part already filled) for this trial
-static void gen_trial(Ctx *ctx, uint8_t *snap, uint64_t seed, const uint64_t *inputs, size_t nin, int t) {
+static void gen_trial(Ctx *ctx, uint8_t *snap, uint64_t seed, const uint64_t *inputs, size_t nin, int t, uint32_t single_word) {
+  const uint32_t fpcr_bits = (t & kNoFz16) ? (kFpcrBits & ~(1u << 19)) : kFpcrBits;
+  t &= ~kNoFz16;
   trng = seed ? seed : 1;
   g_trial_t = t;
   for (int i = 0; i < 8; i++) trnd();
@@ -260,11 +264,12 @@ static void gen_trial(Ctx *ctx, uint8_t *snap, uint64_t seed, const uint64_t *in
   const uint64_t fp = trnd();
   if (fpcr_trial(t)) {
     if ((fp & 7) < 6) gen_fp_edge_regs(ctx, fp & 1);
-    ctx->fpcr = kFpcr[(t - kFpcrT) % kFpcrN];
+    ctx->fpcr = kFpcr[(t - kFpcrT) % kFpcrN] & fpcr_bits;
   } else {
     if ((fp & 7) < 2) gen_fp_edge_regs(ctx, fp & 1);
     if ((fp & 7) == 2) gen_int_edge_regs(ctx);
   }
   if (fp & 8) ctx->fpsr = (uint32_t) (fp >> 8) & 0x0800009f;   // half of the trials start with some of the sticky bits set (QC, IDC, IXC, UFC, OFC, DZC, IOC), the others from 0
   if (t >= kNanT && !fpcr_trial(t)) nan_overlay(ctx, t - kNanT);
+  if (single_word) trial_fixup(ctx, single_word, fpcr_bits);
 }

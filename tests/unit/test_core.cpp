@@ -1687,6 +1687,12 @@ TEST_CASE("test_1000_separate_maps_keep_the_memory_bounded") {
 
 #if !defined(__EMSCRIPTEN__)
 #include <sys/resource.h>
+#if defined(__GLIBC__) && defined(__linux__)
+#include <errno.h>
+#include <malloc.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 static long page_faults(void) { struct rusage u; getrusage(RUSAGE_SELF, &u); return u.ru_minflt; }
 // The slot table of a direct region has one pointer per 4 KiB: 512 MiB for a region of 256 GiB, which the allocator hands out untouched.
 // An embedder that makes the whole address space of its process the region pays for the pages of the table that code runs in, and for
@@ -1730,6 +1736,28 @@ static uint32_t b_to(int64_t bytes) { return 0x14000000 | ((uint32_t) (bytes / 4
 // which two instructions run costs the memory those two touch, not that of 1024 words. 256 pages with two instructions each, on an
 // engine of its own.
 TEST_CASE("test_a_page_of_code_costs_what_runs_in_it") {
+#if defined(__GLIBC__) && defined(__linux__)
+  // glibc can clear a 32 KiB calloc from its arena by writing every page. Use demand-zero mmap for these allocations
+  // in a fresh process so that the faults measure the decoder's writes and the other tests retain their allocator.
+  if (strcmp(doctest::getContextOptions()->binary_name.c_str(), "armuser-sparse-page-probe") != 0) {
+    const std::string chunk = std::to_string(g_code_chunk);
+    const pid_t child = fork();
+    if (child == 0) {
+      if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) _exit(127);   // keep child diagnostics out of the parent's report
+      execl("/proc/self/exe", "armuser-sparse-page-probe", "--test-case=test_a_page_of_code_costs_what_runs_in_it", chunk.c_str(), (char *) NULL);
+      _exit(127);
+    }
+    REQUIRE_GE(child, 0);
+    int status;
+    pid_t done;
+    do { done = waitpid(child, &status, 0); } while (done < 0 && errno == EINTR);
+    REQUIRE_EQ(done, child);
+    REQUIRE(WIFEXITED(status));
+    CHECK_EQ(WEXITSTATUS(status), 0);
+    return;
+  }
+  REQUIRE_NE(mallopt(M_MMAP_THRESHOLD, 8192), 0);
+#endif
   const uint64_t size = 256 * 4096;
   uint32_t *code = (uint32_t *) aligned_alloc(4096, size);
   memset(code, 0, size);

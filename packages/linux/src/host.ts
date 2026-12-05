@@ -63,9 +63,9 @@ export interface Host {
   chown(path: Uint8Array, flags: number, uid: number, gid: number): number;
   /** armu_host.fchown. */
   fchown(fd: number, uid: number, gid: number): number;
-  /** armu_host.symlink: makes the link `path` with the target `target`, kept as given. */
+  /** armu_host.symlink: makes the link `path` with the target `target`, kept as given. The guest layer rejects an empty target with ENOENT before calling the host. */
   symlink(target: Uint8Array, path: Uint8Array): number;
-  /** armu_host.link: a second name `to` for the file `from`. Optional: without it a link of the guest stops the run by name. */
+  /** armu_host.link: a second name `to` for `from`, including a symbolic link itself. A host that would link its target returns -ENOSYS. An absent hook or -ENOSYS stops the run by name. */
   link?(from: Uint8Array, to: Uint8Array): number;
   /** armu_host.ftruncate. */
   ftruncate(fd: number, size: bigint): number;

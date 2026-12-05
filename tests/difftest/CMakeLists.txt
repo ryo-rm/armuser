@@ -1,8 +1,8 @@
 # The hardware differential smoke (label difftest-smoke, native preset): the CPU of the host is the oracle, so it is added on an AArch64 host under macOS
 # or Linux only. difftest runs smoke.tsv (18 corpus lines: integer, load, FP NaN, FP under the FPCR values, exclusive, ctl, branch, vector, and a store aimed
 # at the memory of the harness, which the oracle must not run) on the CPU and on the core and records the oracle vectors; replay replays them through the
-# core natively and as wasm32 under node. The smoke runs base instructions only, so it needs no optional feature of the CPU but FEAT_DIT, which the stub of
-# every trial uses: a host without it stops by that name. The full gate (run.sh) is run by hand.
+# core natively and as wasm32 under node. The smoke uses base AArch64 integer, FP and SIMD instructions. The full gate (run.sh) also checks optional
+# instructions against its baseline; a host missing a required feature can replay vectors recorded on a capable host.
 if(EMSCRIPTEN OR NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" OR NOT CMAKE_HOST_SYSTEM_NAME MATCHES "^(Darwin|Linux)$")
   return()
 endif()

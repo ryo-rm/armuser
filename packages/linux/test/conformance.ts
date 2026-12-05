@@ -715,15 +715,17 @@ export function conformance(makeArea: () => MakeHost, { linkOfLink }: { linkOfLi
       ['a source below a file', 'ENOTDIR', () => h.link('/f/x', '/h')],
       ['a name below a file', 'ENOTDIR', () => h.link('/f', '/f/h')],
     ] as const)('link of %s is %s', (_, name, call) => { expect(call()).toBe(-E[name]); });
-    // host.h: a host that cannot name a link itself answers ENOSYS; each kind of host says which it does.
-    test(`a second name for a link is answered ${linkOfLink}`, () => {
-      h.symlink('f', '/sl');
+    test('a second name for a symbolic link names the same inode where supported', () => {
+      expect(h.symlink('f', '/sl')).toBe(0);
       expect(h.link('/sl', '/sl2')).toBe(linkOfLink);
-    });
-    test.runIf(linkOfLink === 0)('the new name of a link is of the link, not of its target', () => {
-      h.symlink('f', '/sl');
-      expect(h.link('/sl', '/sl2')).toBe(0);
-      expect(h.info('/sl2', NOFOLLOW).mode).toBe(LNK | 0o777);
+      if (linkOfLink === 0) {
+        expect(h.info('/sl2', NOFOLLOW).ino).toBe(h.info('/sl', NOFOLLOW).ino);
+        expect(h.info('/sl2', NOFOLLOW).nlink).toBe(2);
+        expect(h.readlink('/sl2')).toBe('f');
+      } else {
+        expect(h.stat('/sl2', NOFOLLOW)).toBe(-E.ENOENT);
+      }
+      expect(h.info('/f').nlink).toBe(1);
     });
   });
 

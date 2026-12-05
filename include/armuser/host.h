@@ -252,7 +252,8 @@ typedef struct armu_host {
      the handle that created a file, by path for the others. */
   int32_t (*chown)(void *user, const char *path, size_t path_len, uint32_t flags, uint32_t uid, uint32_t gid);
   int32_t (*fchown)(void *user, int32_t fd, uint32_t uid, uint32_t gid);
-  /* Make a symbolic link at path whose target is the target_len bytes of target, kept as given (it need not be a normalized path, or exist). ARMU_ERRNO_EEXIST if the
+  /* Make a symbolic link at path whose target is the target_len bytes of target, kept as given (it need not be a normalized path, or exist). The layer rejects an empty
+     target with ARMU_ERRNO_ENOENT before calling this function. ARMU_ERRNO_EEXIST if the
      path exists, ARMU_ERRNO_ENOENT if its parent does not, ARMU_ERRNO_ENOTDIR if a component of the parent is not a directory. */
   int32_t (*symlink)(void *user, const char *target, size_t target_len, const char *path, size_t path_len);
   /* Optional. Make a second name, to, for the file from, which is not a directory (ARMU_ERRNO_EPERM). The file has one more name; ARMU_ERRNO_EEXIST if to exists, ARMU_ERRNO_ENOENT if from or

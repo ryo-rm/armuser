@@ -173,8 +173,11 @@ function by_bucket(leaves: Leaf[]): BucketCube[][] {
 }
 const FEATURE_LEAVES = LEAVES.filter((L) => a64spec.optional_features(L, FEATURES).length);
 const feature_cubes = by_bucket(FEATURE_LEAVES);
-// The words that the JSON marks with no feature although they need one (dc cvap and dc cvadp are aliases of SYS): [mask, value, feature], the rows of EXTRA in crates/core/src/features.rs.
-const UNMARKED: [number, number, string][] = [[0xffffffe0, 0xd50b7c20, 'FEAT_DPB'], [0xffffffe0, 0xd50b7d20, 'FEAT_DPB2']];
+// System instructions whose generic encoding lacks the feature of the selected register or operation (EXTRA in crates/core/src/features.rs).
+const UNMARKED: [number, number, string][] = [
+  [0xffffffe0, 0xd50b7c20, 'FEAT_DPB'], [0xffffffe0, 0xd50b7d20, 'FEAT_DPB2'],
+  [0xfffff0ff, 0xd503405f, 'FEAT_DIT'], [0xffdfffe0, 0xd51b42a0, 'FEAT_DIT'],
+];
 const matches = (w: number, m: number, v: number): boolean => u(w & m) === v;
 // The optional features of the list that the words belong to, sorted.
 function features_of(words: number[]): string[] {

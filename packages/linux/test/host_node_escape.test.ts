@@ -380,7 +380,15 @@ describe('a guest that tries to leave its root', () => {
   describe('a hard link', () => {
     beforeEach(() => { h.symlink(box.b.secret, '/l'); h.symlink(box.b.outside, '/d'); });
 
-    test('to a link that leads out is ENOSYS: the Node host cannot name a link itself', () => { expect(h.link('/l', '/hard')).toBe(-E.ENOSYS); });
+    test('a second name for a symbolic link preserves its target text where supported', () => {
+      if (process.platform === 'linux') {
+        expect(h.link('/l', '/hard')).toBe(0);
+        expect(h.readlink('/hard')).toBe(box.b.secret);
+      } else {
+        expect(h.link('/l', '/hard')).toBe(-E.ENOSYS);
+        expect(h.stat('/hard', NOFOLLOW)).toBe(-E.ENOENT);
+      }
+    });
     test('leaves nothing to read or change at the new name', () => {
       h.link('/l', '/hard');
       expect(h.slurp('/hard')).toBeLessThan(0);
@@ -454,9 +462,16 @@ describe('a guest that tries to leave its root', () => {
       expect(h.stat('/chain0')).toBe(-E.ELOOP);
       expect(h.open('/chain0', O.WRONLY | O.CREAT)).toBe(-E.ELOOP);
     });
-    test('a link with an empty target is made and leads nowhere', () => {
-      expect(h.symlink('', '/empty')).toBe(0);
-      h.attack('/empty');
+    test('a direct host call with an empty symlink target follows the local file system', () => {
+      if (process.platform === 'linux') {
+        expect(h.symlink('', '/empty')).toBe(-E.ENOENT);
+        expect(h.stat('/empty', NOFOLLOW)).toBe(-E.ENOENT);
+      } else {
+        expect(h.symlink('', '/empty')).toBe(0);
+        expect(h.readlink('/empty')).toBe('');
+        expect(h.stat('/empty')).toBe(-E.ENOENT);
+        h.attack('/empty');
+      }
     });
     test('a chain of 30 links that ends in a file of the root resolves', () => {
       h.make('/end', 'end');

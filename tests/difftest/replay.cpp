@@ -69,8 +69,7 @@ int main(int argc, char **argv) {
       uint64_t seed; Ctx res; rd(f, &seed, 8); rd(f, &res, sizeof res);
       if (w4[1] >= cases.size()) fail_run("RED: vector refers to a case that was not recorded\n");
       Case &c = cases[w4[1]]; Agg &A = agg[c.form];
-      Ctx in; gen_trial(&in, snap, seed, c.inputs.data(), c.inputs.size(), (int) w4[2]);
-      if (c.words.size() == 1) trial_fixup(&in, (uint32_t) c.words[0]);
+      Ctx in; gen_trial(&in, snap, seed, c.inputs.data(), c.inputs.size(), (int) w4[2], c.words.size() == 1 ? (uint32_t) c.words[0] : 0);
       memcpy(scr, snap, kReg); memcpy(exp, snap, kReg);
       std::vector<uint8_t> tmp;
       for (uint32_t r = 0; r < w4[3]; r++) { uint32_t ol[2]; rd(f, ol, 8); tmp.resize(ol[1]); rd(f, tmp.data(), ol[1]); if (ol[0] + (uint64_t) ol[1] > kReg) fail_run("RED: bad memory run\n"); memcpy(exp + ol[0], tmp.data(), ol[1]); }

@@ -53,6 +53,8 @@ armu_stub_begin:
   mov x26, sp
   ldr x1, [x27, #256]
   msr nzcv, x1
+.globl armu_stub_write_dit
+armu_stub_write_dit:
   msr s3_3_c4_c2_5, x1
   ldr w1, [x27, #264]
   ldr w2, [x27, #268]
@@ -84,6 +86,8 @@ R"(
   mov x0, sp
   str x0, [x27, #248]
   mrs x0, nzcv
+.globl armu_stub_read_dit
+armu_stub_read_dit:
   mrs x1, s3_3_c4_c2_5
   orr x0, x0, x1
   str x0, [x27, #256]
@@ -119,6 +123,7 @@ armu_stub_end:
 // The labels are named here as the assembly spells them, so the stub is one text for Mach-O (which would prefix a C name with an underscore) and ELF.
 // The stub names DIT by its encoding (S3_3_C4_C2_5): an assembler that targets ARMv8.0, the default on Linux, does not know the name.
 extern "C" char armu_stub_begin[] asm("armu_stub_begin"), armu_stub_slot[] asm("armu_stub_slot"), armu_stub_end[] asm("armu_stub_end");
+extern "C" char armu_stub_write_dit[] asm("armu_stub_write_dit"), armu_stub_read_dit[] asm("armu_stub_read_dit");
 
 static uint64_t rng = 0x9e3779b97f4a7c15ULL;  // master stream: corpus sweep and per-trial seeds
 static inline uint64_t rnd() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
@@ -233,8 +238,10 @@ int main(int argc, char **argv) {
   }
   if (argc < 4) { fprintf(stderr, "usage: difftest corpus.tsv results.tsv fail.txt [trials_single trials_seq seed [vectors.bin cases_per_form [vectors_per_case]]]\n"); return 2; }
   int tsingle = argc > 4 ? atoi(argv[4]) : 32, tseq = argc > 5 ? atoi(argv[5]) : 200;
-  // the stub reads and writes PSTATE.DIT in every trial: on a CPU without it every trial would fault and no form would have an oracle
-  if (!host_has_feature("FEAT_DIT")) { fprintf(stderr, "RED: the oracle host (" ORACLE_HOST ") does not report FEAT_DIT, which the stub of every trial uses\n"); return 2; }
+  const bool has_dit = host_has_feature("FEAT_DIT");
+  const int trial_flags = host_has_feature("FEAT_FP16") ? 0 : kNoFz16;
+  if (!has_dit) fprintf(stderr, "Oracle: FEAT_DIT unavailable; DIT forms are not comparable on this host.\n");
+  if (trial_flags & kNoFz16) fprintf(stderr, "Oracle: FEAT_FP16 unavailable; FPCR inputs use the reserved value 0 for FZ16.\n");
   if (argc > 6) rng ^= strtoull(argv[6], nullptr, 0) * 0x2545F4914F6CDD1DULL;
   for (int i = 0; i < 8; i++) rnd();
 
@@ -248,13 +255,23 @@ int main(int argc, char **argv) {
     fill_outer(g_snap);
   }
   static uint8_t altstack[65536];
-  stack_t ss = {altstack, sizeof altstack, 0}; sigaltstack(&ss, nullptr);
+  stack_t ss = {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack;
+  if (sigaltstack(&ss, nullptr)) { perror("sigaltstack"); return 2; }
   struct sigaction sa = {}; sa.sa_handler = on_sig; sa.sa_flags = SA_ONSTACK | SA_NODEFER; sigemptyset(&sa.sa_mask);
   for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) sigaction(s, &sa, nullptr);
   g_guard = 1;
 
   asm volatile("mrs %0, tpidr_el0" : "=r"(g_tp));
   const size_t stub_len = armu_stub_end - armu_stub_begin, slot_off = armu_stub_slot - armu_stub_begin;
+  std::vector<uint8_t> stub(armu_stub_begin, armu_stub_end);
+  if (!has_dit) {
+    // Keep the guest PC and literal-load offsets identical. NZCV is already in x0 on return.
+    // Replace the harness's MSR DIT and MRS DIT + ORR with the slot's NOP.
+    memcpy(stub.data() + (armu_stub_write_dit - armu_stub_begin), armu_stub_slot, 4);
+    auto *read_dit = stub.data() + (armu_stub_read_dit - armu_stub_begin);
+    memcpy(read_dit, armu_stub_slot, 4);
+    memcpy(read_dit + 4, armu_stub_slot, 4);
+  }
   uint8_t *jit = (uint8_t *) mmap((void *) kJit, kJitSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
   if (jit != (uint8_t *) kJit) { perror("mmap stub at kJit"); return 2; }
   alignas(16) static uint8_t buf[2048];
@@ -268,7 +285,7 @@ int main(int argc, char **argv) {
     if (!vf) { perror(argv[7]); return 2; }
     uint32_t hd[4] = {0x31434556u, (uint32_t) slot_off, (uint32_t) stub_len, (uint32_t) kReg};   // "VEC1"
     uint64_t ad[3] = {kScr, kJit, g_tp};
-    fwrite(hd, 4, 4, vf); fwrite(ad, 8, 3, vf); fwrite(armu_stub_begin, 1, stub_len, vf);
+    fwrite(hd, 4, 4, vf); fwrite(ad, 8, 3, vf); fwrite(stub.data(), 1, stub_len, vf);
   }
   FILE *cf = fopen(argv[1], "r");
   if (!cf) { perror(argv[1]); return 2; }
@@ -290,8 +307,12 @@ int main(int argc, char **argv) {
     if (!agg.count(form)) order.push_back(form);
     Agg &A = agg[form]; A.kind = kind; A.cases++;
     if (c.size() > 6) A.features = c[6];
-    // a feature the host does not report: the CPU lacks it (the words are UNDEFINED natively) or the kernel hides it, so there is no oracle for this line
+    // A feature the host does not report has no native oracle on this host.
     A.missing = missing_feature(A.features);
+    // Older corpora leave the feature column empty for the generic MRS/MSR encodings of DIT.
+    if (!has_dit) for (uint32_t w : wv) {
+      if ((w & 0xfffff0ff) == 0xd503405f || (w & 0xffdfffe0) == 0xd51b42a0) { A.missing = "FEAT_DIT"; break; }
+    }
     if (!A.missing.empty()) continue;
     // decoder gate: a rejected word is REJECT, not a failure
     bool rej = false; Insn probe;
@@ -304,9 +325,9 @@ int main(int argc, char **argv) {
     if (slot_off + 4 * n + (stub_len - slot_off) > 65536) continue;
     mprotect(jit, 65536, PROT_READ | PROT_WRITE);
     memset(jit, 0, kJitSize);   // literal loads past the stub read zeros, not a previous case
-    memcpy(jit, armu_stub_begin, slot_off);
+    memcpy(jit, stub.data(), slot_off);
     for (size_t i = 0; i < n; i++) { uint32_t w = (uint32_t) wv[i]; memcpy(jit + slot_off + 4 * i, &w, 4); }
-    memcpy(jit + slot_off + 4 * n, armu_stub_slot + 4, stub_len - slot_off - 4);
+    memcpy(jit + slot_off + 4 * n, stub.data() + slot_off + 4, stub_len - slot_off - 4);
     __builtin___clear_cache((char *) jit, (char *) jit + 65536);
     if (mprotect(jit, 65536, PROT_READ | PROT_EXEC)) { perror("mprotect rx"); return 2; }
     const uint64_t pc0 = kJit + slot_off;
@@ -326,11 +347,10 @@ int main(int argc, char **argv) {
     int T = isnan_case ? ncomb * (ncomb >= 150 ? 1 : (150 + ncomb - 1) / ncomb) : isfpcr_case ? 4 * kFpcrN : kind == "single" ? tsingle : tseq;
     int nrec = 0; bool case_written = false;
     for (int tt = 0; tt < T; tt++) {
-      const int t = isnan_case ? kNanT + tt % ncomb : isfpcr_case ? kFpcrT + tt + A.cases : tt;
+      const int t = trial_flags | (isnan_case ? kNanT + tt % ncomb : isfpcr_case ? kFpcrT + tt + A.cases : tt);
       memset(buf, 0, sizeof buf);
       const uint64_t tseed = rnd();
-      gen_trial(ctx, g_snap, tseed, inputs.data(), inputs.size(), t);
-      if (n == 1) trial_fixup(ctx, (uint32_t) wv[0]);
+      gen_trial(ctx, g_snap, tseed, inputs.data(), inputs.size(), t, n == 1 ? (uint32_t) wv[0] : 0);
       memcpy(g_scr, g_snap, kReg);
       Ctx in = *ctx;
       if (oracle_would_write_outside(S, in, pc0, body_end)) { A.skipped++; outside[form]++; continue; }   // not run natively: no oracle

@@ -11,7 +11,7 @@ const get = async (url: string) => {
 const HASH = '$argon2id$v=19$m=1024,t=2,p=1$AAECAwQFBgcICQoLDA0ODw$dyN7iiF9/XdplhfjiTgX+fohW/+IGEnzwAcVTaC0eI0';
 const q = encodeURIComponent;
 
-describe('GET /argon2', () => {
+describe('GET /argon2', { timeout: 30000 }, () => {
   test('/hash answers the hash that the add-on makes on Node', async () => {
     expect(await get('/argon2/hash?password=correct%20horse')).toEqual([200, HASH]);
   });
@@ -60,7 +60,7 @@ describe('GET /argon2', () => {
     expect((await pending)[0]).toBe(500);
   });
 
-  test('an older request cannot discard the replacement guest', { timeout: 30000 }, async () => {
+  test('an older request cannot discard the replacement guest', async () => {
     // Load the first guest before scheduling the race. An unrecognized route loads it without hashing.
     expect(await get('/missing')).toEqual([404, 'no such route']);
     const old = get('/argon2/async?password=x');

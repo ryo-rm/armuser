@@ -391,9 +391,9 @@ const char *armu_linux_message(const armu_linux *p);
    What the snapshot does not hold is what the host holds. The layer keeps, for every open file that is not a standard stream, its absolute path, its
    open flags without O_CREAT, O_EXCL and O_TRUNC, and its position (for a directory, the number of host entries returned): the host handle is a cache.
    The host that serves the restored run owns no handle but 0, 1 and 2, and the layer opens the file again at the first use of it, at the position it
-   kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. A file whose path no longer
-   names the file it did (it was removed or renamed, or another file has its name now) stops the run by name at its first use, where a kernel would
-   have let the process go on with the file it held (host.h, "File descriptors"); the contents of a file, and a directory that changed, are the host's: a directory
+   kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. If the saved path cannot be
+   reopened or fstat reports a different inode, its first use stops the run by name (host.h, "File descriptors"). A replacement that the host reports
+   with the original inode is indistinguishable from the original file. The contents of a file, and a directory that changed, are the host's: a directory
    listed again may repeat or skip an entry as a real one does. The monotonic clock the guest sees goes on from where the last
    armu_linux_step left it, whatever the clock of the new host reads, so the time the snapshot spent stored is not counted and no timeout fires early;
    the realtime clock is the host's, which to the guest is a set of that clock: a timerfd, a timer, a sleep or a futex wait for an absolute time of real time ends at that time on the new clock (an hour later if the snapshot was stored for an hour), and a timerfd set with TFD_TIMER_CANCEL_ON_SET fails its next read with ECANCELED. A thread that waits for the host waits inside the snapshot, at its system call: the restored run asks the

@@ -149,7 +149,7 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
     });
 
     // What a restore does with the files the snapshot held open when their names changed between the snapshot and the restore (host.h, "A description follows
-    // its file"): the layer has only the path, so a truncation is seen as a kernel shows it, and a name that is gone or names another file stops the run by name.
+    // its file"): the layer checks the host inode when it reopens the path. The file's contents may have changed.
     describe('restored after a change of the file it held open', () => {
       // Takes the snapshot, frees the session, changes the files through the host of the restore, and restores.
       async function restoredAfter(change: (host: ReturnType<typeof hosts>) => void) {
@@ -179,14 +179,46 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
         expect(r).toEqual({ kind: 'stop', reason: 'unimplemented', message: STALE, pid: 100 });
       });
 
-      test('a file replaced by another of its name in between stops the run by name', async () => {
+      function inode(host: ReturnType<typeof hosts>, path: string): bigint {
+        const stat = new Uint8Array(96);
+        expect(host.stat(bytes(path), 0, stat)).toBe(0);
+        return new DataView(stat.buffer).getBigUint64(0, true);
+      }
+
+      function createFile(host: ReturnType<typeof hosts>, path: string): void {
+        const fd = host.open(bytes(path), O_WRONLY | O_CREAT | O_EXCL, 0o644);
+        expect(fd).toBeGreaterThanOrEqual(3);
+        expect(host.write(fd, bytes(FILE))).toBe(FILE.length);
+        expect(host.close(fd)).toBe(0);
+      }
+
+      test('renaming a different file over the saved path stops the run by name', async () => {
         const { r } = await restoredAfter((host) => {
-          expect(host.unlink(bytes('/file.txt'), 0)).toBe(0);
-          const fd = host.open(bytes('/file.txt'), O_WRONLY | O_CREAT | O_EXCL, 0o644);
-          host.write(fd, bytes(FILE));
-          host.close(fd);
+          const original = inode(host, '/file.txt');
+          createFile(host, '/replacement');
+          const replacement = inode(host, '/replacement');
+          expect(replacement).not.toBe(original);
+          expect(host.rename(bytes('/replacement'), bytes('/file.txt'))).toBe(0);
+          expect(inode(host, '/file.txt')).toBe(replacement);
         });
         expect(r).toEqual({ kind: 'stop', reason: 'unimplemented', message: STALE, pid: 100 });
+      });
+
+      test('an unlink and create after the original handle closes checks the host identity', async () => {
+        let reused = false;
+        const { r, output } = await restoredAfter((host) => {
+          const original = inode(host, '/file.txt');
+          expect(host.unlink(bytes('/file.txt'), 0)).toBe(0);
+          createFile(host, '/file.txt');
+          reused = inode(host, '/file.txt') === original;
+        });
+        if (reused && r.kind === 'exit') {
+          // A host that reports the same inode can leave the replacement indistinguishable. Its contents are identical here.
+          expect(r.code).toBe(0);
+          expect(output).toBe(EXPECTED);
+        } else {
+          expect(r).toEqual({ kind: 'stop', reason: 'unimplemented', message: STALE, pid: 100 });
+        }
       });
     });
   });
