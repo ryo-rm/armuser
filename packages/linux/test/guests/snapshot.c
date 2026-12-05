@@ -1,10 +1,11 @@
-// The guest of the snapshot tests: C against raw system calls, in three programs that argv[1] chooses. It is built by packages/linux/test/snapshot_run.ts.
+// The guest of the snapshot tests: C against raw system calls, in programs that argv[1] chooses. It is built by packages/linux/test/snapshot_run.ts.
 //   lines (the default): stores a byte in each page of a 2 MiB array and reads them all again before each line, so that more than 1 MiB is resident;
 //     prints "start", reads /file.txt one line at a time through a descriptor it keeps open, and for each line prints "got LINE", forks a
 //     child that counts to 20000 and writes the count to a pipe, prints the count the parent read, sleeps for 10 ms and prints "end".
 //   store: prints "start", sleeps for 10 ms, stores a byte in each of 768 pages of a 3 MiB mapping, reads them back and prints the sum, then "end".
 //   turns: a child and its parent each write a letter after each of 8 rounds of a counting loop, of different lengths (rounds longer than the time slice of a
 //     process, so that the letters of the two interleave).
+//   write: opens /file.txt, announces it and waits long enough for a snapshot before writing two bytes.
 #include "../../../../tests/e2e/linux/sys.h"
 
 enum { PROT_RW = 3, MAP_PRIVATE_ANONYMOUS = 0x22, PAGES = 768, PAGE = 4096 };
@@ -83,5 +84,12 @@ int main(int argc, char **argv, char **envp) {
   (void)envp;
   if (argc > 1 && same(argv[1], "store")) return store();
   if (argc > 1 && same(argv[1], "turns")) return turns();
+  if (argc > 1 && same(argv[1], "write")) {
+    long fd = sys(NR_openat, AT_FDCWD, "/file.txt", 1, 0);
+    if (fd < 0) return 1;
+    out("opened\n");
+    count(20000);
+    return sys(NR_write, fd, "OK", 2) == 2 ? 0 : 1;
+  }
   return lines();
 }

@@ -155,14 +155,19 @@ enum { ARMU_HOST_SHUT_RD = 0, ARMU_HOST_SHUT_WR = 1, ARMU_HOST_SHUT_RDWR = 2, AR
    host stores it (0 for a file nobody changed the owner of, in a host that keeps none). rdev is the device number of a character device in the encoding
    of the stat structure of AArch64 Linux, (major << 8) | (minor & 0xff) | ((minor & ~0xff) << 12), and 0 for any other file. A symbolic link has size
    the length of its target, a file or a device its size in bytes (0 for a device), and nlink the number of names the file has (0 after the last was
-   removed and a handle still holds it). reserved is zero when the host is called, and a host leaves it alone: a member defined there later reads 0 as what this version does. */
+   removed and a handle still holds it). On fstat of an open regular file or directory, file_identity is for snapshot restore. Zero means that the host cannot prove
+   the file's identity after its handle closes. UINT64_MAX means the host guarantees that this inode is never reused for another file in the file system
+   supplied at restore. Otherwise it is a persistent generation of this open file: the same through all its hard links and changes of contents and metadata,
+   and different for another file that can have the same inode. Use the same identity provider across hosts and process restarts. file_identity and reserved
+   are zero when the host is called. A host can leave file_identity alone. The guest's stat and directory entries report ino as before. */
 typedef struct {
   uint64_t ino, size;
   int64_t atime_ns, mtime_ns, ctime_ns;
   uint32_t mode, nlink;
   uint32_t uid, gid;
   uint64_t rdev;
-  uint64_t reserved[4];
+  uint64_t file_identity;
+  uint64_t reserved[3];
 } armu_host_stat;
 
 /* 96 bytes, little-endian: the facts of the file system a path is on, in the fields of the Linux statfs structure. type is a file-system magic number of

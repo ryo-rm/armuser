@@ -49,6 +49,15 @@ export function makeRoot(): string {
   return root;
 }
 
+/** Identify the one regular file this test keeps open across its snapshots. Holding it prevents reuse of its device/inode pair. */
+export function pinnedIdentity(anchor: number, id: bigint): (fd: number) => bigint | undefined {
+  const original = fs.fstatSync(anchor, { bigint: true });
+  return (fd) => {
+    const current = fs.fstatSync(fd, { bigint: true });
+    return current.dev === original.dev && current.ino === original.ino ? id : undefined;
+  };
+}
+
 export interface Sinks {
   out: Buffer[];
   err: Buffer[];

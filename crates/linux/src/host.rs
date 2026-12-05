@@ -138,8 +138,10 @@ pub struct ArmuHostStat {
     pub gid: u32,
     /// The device number of a character device in the encoding of AArch64 Linux, else 0.
     pub rdev: u64,
+    /// Persistent identity of an open regular file or directory: zero if unknown, u64::MAX when its inode is never reused, or a generation supplied by the host.
+    pub file_identity: u64,
     /// Zero; the place of later members.
-    pub reserved: [u64; 4],
+    pub reserved: [u64; 3],
 }
 const _: () = assert!(core::mem::size_of::<ArmuHostStat>() == 96);
 
@@ -342,9 +344,9 @@ pub(crate) struct HostState {
     pub(crate) queues: std::cell::RefCell<crate::syscall::calls::queues_state::Global>,
     // The names of the sockets (calls/sockets_state.rs).
     pub(crate) sockets: std::cell::RefCell<crate::syscall::calls::sockets_state::Global>,
-    pub(crate) charged: Cell<u64>,  // the bytes charged to the budget of host memory (calls/hooks.rs)
-    pub(crate) timerfds: Cell<u64>, // the timerfds that are open, in all processes (calls/timers_state.rs, armed)
-    pub stale: Cell<bool>, // a file opened again after a restore is not the file it was: the run stops at the end of the system call (syscall.rs, dispatch)
+    pub(crate) charged: Cell<u64>,         // the bytes charged to the budget of host memory (calls/hooks.rs)
+    pub(crate) timerfds: Cell<u64>,        // the timerfds that are open, in all processes (calls/timers_state.rs, armed)
+    pub stale: Cell<Option<&'static str>>, // a file opened again after a restore is not the file it was: the run stops at the end of the system call (syscall.rs, dispatch)
     pub host_wait: Cell<bool>, // the system call in progress asked the host for bytes, room or events and got none: a wait it starts is one the host can end
     // The ends of the connections from outside the run that the embedder holds (calls/inbound_state.rs).
     pub(crate) inbound: std::cell::RefCell<crate::syscall::calls::sockets_state::inbound_state::Inbound>,
@@ -506,7 +508,8 @@ impl Host {
         }
     }
     pub fn stat(&self, path: &[u8], flags: u32, out: &mut ArmuHostStat) -> i32 {
-        out.reserved = [0; 4];
+        out.file_identity = 0;
+        out.reserved = [0; 3];
         let t = self.t();
         match t.stat {
             Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), flags, out) }),
@@ -514,7 +517,8 @@ impl Host {
         }
     }
     pub fn fstat(&self, fd: i32, out: &mut ArmuHostStat) -> i32 {
-        out.reserved = [0; 4];
+        out.file_identity = 0;
+        out.reserved = [0; 3];
         let t = self.t();
         match t.fstat {
             Some(f) => Self::bounded(unsafe { f(t.user, fd, out) }),

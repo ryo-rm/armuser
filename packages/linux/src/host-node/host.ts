@@ -20,6 +20,13 @@ export interface NodeHostOptions {
    */
   root?: string;
   /**
+   * Persistent identity of a regular file or directory, obtained from its open OS descriptor. Return a bigint from 1 through 2^64 - 2, or undefined when
+   * the identity is unknown. Keep it stable through writes, truncation, metadata changes and hard links. A different file with the same inode
+   * must have a different value across every host and process restoring this root. The descriptor belongs to the host and must remain open.
+   * After restore, an operation requiring a saved regular file or directory handle stops the guest without this proof. Standard streams use the restoring host.
+   */
+  fileIdentity?: (fd: number) => bigint | undefined;
+  /**
    * The file of this machine that keeps the owners, the set-user-id, set-group-id and sticky bits and the times the file system cannot hold as
    * given (their nanoseconds, a time before 1970) that the guest gave its files, for a host made
    * later over the same root. Default: the path of the root with ".armuser-owners" added, a file beside the root, written when a guest first
@@ -260,7 +267,7 @@ const REALTIME_ORIGIN_NS = BigInt(Math.round(performance.timeOrigin)) * 1000000n
  * the root to a file outside it, which only the embedder can make, is that file.
  */
 export function nodeHost(options: NodeHostOptions = {}): NodeHost {
-  const { root, ownersFile, stdin = 0, stdout = 1, stderr = 2, tcp = [], udp = [], unixSockets = {} } = options;
+  const { root, ownersFile, fileIdentity, stdin = 0, stdout = 1, stderr = 2, tcp = [], udp = [], unixSockets = {} } = options;
   // A port Node refuses would throw from inside a call of the guest: a route is checked when it is given.
   for (const [option, list] of [['tcp', tcp], ['udp', udp]] as const) {
     for (const { port, to = {} } of list) {
@@ -804,6 +811,13 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
       }
       if (f.osfd === undefined) return putStat(out, STREAM_STAT);
       const st = fs.fstatSync(f.osfd, { bigint: true });
+      if (!f.inherited && (st.isFile() || st.isDirectory()) && out.byteLength >= 72) {
+        const identity = fileIdentity?.(f.osfd);
+        if (identity !== undefined && (typeof identity !== 'bigint' || identity <= 0n || identity >= 0xffff_ffff_ffff_ffffn)) {
+          throw new HostError('fileIdentity must return a bigint from 1 through 2^64 - 2, or undefined');
+        }
+        new DataView(out.buffer, out.byteOffset).setBigUint64(64, identity ?? 0n, true);
+      }
       // A socket of this process given as a standard stream is a pipe to the guest. The guest holds no socket of this host: a program that finds a socket and asks
       // its name (libuv in a Node guest does) gets no answer, and that Node then writes its console output nowhere. A FIFO it writes to.
       return putStat(out, st.isSocket() ? { ...st, mode: (st.mode & ~BigInt(S_IFMT)) | BigInt(S_IFIFO) } : st);

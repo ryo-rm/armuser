@@ -273,6 +273,11 @@ pub(crate) enum Special {
 // A host file keeps what it takes to open it again: its path, its open flags and its position, so that the host fd is only a cache. A restore bumps
 // the epoch of the host state (host.rs), and a file whose epoch is older opens again at its first use (handle). The standard streams are the host's
 // own and are never opened again.
+pub(crate) const RESTORE_FILE_CHANGED: &str =
+    "unimplemented restore of a file that was removed, renamed or replaced since the snapshot (the host cannot reopen it by its path)";
+const RESTORE_DIR_UNIDENTIFIED: &str = "unimplemented restore of a directory without a persistent host file identity";
+const RESTORE_FILE_UNIDENTIFIED: &str = "unimplemented restore of a regular file without a persistent host file identity";
+
 pub(crate) struct File {
     pub host: Host,
     pub hfd: Cell<i32>, // the host fd, valid while epoch is the epoch of the host state; -1 for a pipe end
@@ -285,9 +290,11 @@ pub(crate) struct File {
     pub held: RefCell<Vec<u8>>, // records the host gave a directory that getdents64 has not returned yet: a buffer too small for them leaves them here
     pub status: Cell<u32>,      // the O_* status flags F_GETFL reports. The access mode tells the ends of a pipe apart.
     pub dir: bool,
-    pub chr: bool,     // a character device, which the host serves: its position never moves and a read or a write leaves it where it was
-    pub rdev: u64,     // the device number of a character device, in the encoding of struct stat (host.h)
-    pub ino: u64,      // the inode number the host reported at the first open: a restore opens the path again and the file must be the same one
+    pub chr: bool, // a character device, which the host serves: its position never moves and a read or a write leaves it where it was
+    pub rdev: u64, // the device number of a character device, in the encoding of struct stat (host.h)
+    pub file_identity: Option<u64>, // the first fstat of a regular file or directory, zero if unknown
+    reopened: Cell<bool>, // a path-based operation must confirm the path still names the file reopened after restore
+    pub ino: u64,  // the inode number the host reported at the first open: a restore opens the path again and the file must be the same one
     pub path: Vec<u8>, // the normalized guest path of a host file; for a directory it is the base of openat
     pub dots: Cell<u32>, // how many of "." and ".." getdents64 has returned
     pub cookie: Cell<u64>, // d_off of the last entry returned
@@ -313,6 +320,8 @@ impl File {
             chr: false,
             rdev: 0,
             ino: 0,
+            file_identity: None,
+            reopened: Cell::new(false),
             path: Vec::new(),
             dots: Cell::new(0),
             cookie: Cell::new(0),
@@ -368,14 +377,13 @@ impl File {
         }
         let fd = self.host.open(&self.path, self.hflags, 0);
         if fd < 0 {
-            self.host.state().stale.set(true);
+            self.host.state().stale.set(Some(RESTORE_FILE_CHANGED));
             return -ARMU_ERRNO_EIO;
         }
         // The path must name the file it named: a handle of another file would read and write what the process never opened.
-        let mut s = ArmuHostStat::default();
-        if self.host.fstat(fd, &mut s) < 0 || s.ino != self.ino {
+        if let Some(reason) = self.identity_failure(fd) {
             self.host.close(fd);
-            self.host.state().stale.set(true);
+            self.host.state().stale.set(Some(reason));
             return -ARMU_ERRNO_EIO;
         }
         if self.dir {
@@ -384,12 +392,49 @@ impl File {
         } else if self.pos.get() != 0 && self.host.seek(fd, self.pos.get(), ARMU_HOST_SEEK_SET) < 0 {
             // A file that cannot be put back where the process left it is no more the file it had than one that cannot be opened.
             self.host.close(fd);
-            self.host.state().stale.set(true);
+            self.host.state().stale.set(Some(RESTORE_FILE_CHANGED));
             return -ARMU_ERRNO_EIO;
         }
         self.hfd.set(fd);
+        self.reopened.set(true);
         self.epoch.set(self.host.state().epoch.get());
         fd
+    }
+    fn identity_failure(&self, fd: i32) -> Option<&'static str> {
+        let mut s = ArmuHostStat::default();
+        if self.host.fstat(fd, &mut s) < 0 || s.ino != self.ino {
+            return Some(RESTORE_FILE_CHANGED);
+        }
+        let identity = self.file_identity?;
+        let kind = if self.dir { 0o040000 } else { 0o100000 };
+        if s.mode & 0o170000 != kind {
+            Some(RESTORE_FILE_CHANGED)
+        } else if identity == 0 || s.file_identity == 0 {
+            Some(if self.dir { RESTORE_DIR_UNIDENTIFIED } else { RESTORE_FILE_UNIDENTIFIED })
+        } else {
+            (identity != s.file_identity).then_some(RESTORE_FILE_CHANGED)
+        }
+    }
+    // A host operation by the saved name (relative to a dirfd, or setting times by fd). A guest can rename or replace the path after a successful reopen.
+    fn named_handle(&self) -> i32 {
+        let current = self.current();
+        let handle = self.handle();
+        if handle < 0 || !current || !self.reopened.get() {
+            return handle;
+        }
+        let candidate = self.host.open(&self.path, self.hflags, 0);
+        let failure = if candidate < 0 {
+            Some(RESTORE_FILE_CHANGED)
+        } else {
+            let failure = self.identity_failure(candidate);
+            self.host.close(candidate);
+            failure
+        };
+        if let Some(reason) = failure {
+            self.host.state().stale.set(Some(reason));
+            return -ARMU_ERRNO_EIO;
+        }
+        handle
     }
     // The host moved the position of the file by n bytes (a negative n is a failed call and moves nothing).
     pub fn read_done(&self, n: i32) {
@@ -2063,7 +2108,7 @@ unsafe fn after_restore_held(p: *mut ArmuLinux) -> i32 {
         })
     });
     if !standing {
-        state.stale.set(true);
+        state.stale.set(Some(RESTORE_FILE_CHANGED));
     }
     // The clients of the connections from outside are not restored with the run.
     sockets_state::inbound_state::after_restore(state);

@@ -205,6 +205,7 @@ class Entries extends Map<string, FsNode> {
 function malformedFs(): never {
   throw new ArmuserError('ERR_ARMUSER_FORMAT', 'the memory file system snapshot is malformed');
 }
+const MAX_INO = (1n << 64n) - 1n;
 function fsInteger(text: unknown): bigint {
   if (typeof text !== 'string' || !/^-?\d+$/.test(text)) malformedFs();
   return BigInt(text);
@@ -233,7 +234,9 @@ export class MemoryFs {
    * Saves the directory tree, inode numbers, links, owners, modes and times as a string for MemoryFs.restore. Take it between guest steps.
    * For each regular file whose contents need storing, storeFile receives a copy and returns the key the new host's fetchFile will be given.
    * Files still waiting for their contents and clean files in the fetch cache keep their original fetch keys. Keep the data for those keys too.
-   * Leave the file system alone until this call returns. On first use of an open file other than a standard stream, the restored guest reopens it at its saved position.
+   * Pair a guest snapshot with the same file system or its snapshot from the same point in time. Independently created file systems and
+   * changes made separately to two restored copies have independent inode histories. The restored guest reopens regular files and directories
+   * on first use. Regular files retain their saved position. Leave the file system alone until this call returns.
    * If the saved path no longer names the same file after a rename, unlink or replacement, that use stops the run.
    */
   snapshot(storeFile: (bytes: Uint8Array) => string): string {
@@ -286,7 +289,7 @@ export class MemoryFs {
         if (row.length !== 3 || n.kind === 'dir') malformedFs();
         n.nlink++;
       } else {
-        if (ino < 1n || !uint(mode, 0xffffffff) || !uint(uid, 0xffffffff) || !uint(gid, 0xffffffff)) malformedFs();
+        if (ino < 1n || ino > MAX_INO || !uint(mode, 0xffffffff) || !uint(uid, 0xffffffff) || !uint(gid, 0xffffffff)) malformedFs();
         if (kind !== 'file' && kind !== 'link' && kind !== 'dir') malformedFs();
         fs.nextIno = ino;
         n = first ? fs.root : fs.node(kind, mode, 0n);
@@ -305,18 +308,20 @@ export class MemoryFs {
     }
     for (const number of image.retired) {
       const ino = fsInteger(number);
-      if (ino < 1n || fs.taken.has(ino)) malformedFs();
+      if (ino < 1n || ino > MAX_INO || fs.taken.has(ino)) malformedFs();
       fs.taken.add(ino);
     }
-    if (next < 1n) malformedFs();
+    if (next < 1n || next > MAX_INO + 1n) malformedFs();
     fs.nextIno = next;
     return fs;
   }
   /** @internal */
   node(kind: FileKind, mode: number, nowNs: bigint): FsNode {
-    while (this.taken.has(this.nextIno)) this.nextIno++;
-    this.taken.add(this.nextIno);
-    const n = { kind, mode, ino: this.nextIno++, atime: nowNs, mtime: nowNs, ctime: nowNs, uid: 0, gid: 0, nlink: 1 } as FsNode;
+    let ino = this.nextIno;
+    while (ino > MAX_INO || this.taken.has(ino)) ino = ino >= MAX_INO ? 1n : ino + 1n;
+    this.taken.add(ino);
+    this.nextIno = ino + 1n;
+    const n = { kind, mode, ino, atime: nowNs, mtime: nowNs, ctime: nowNs, uid: 0, gid: 0, nlink: 1 } as FsNode;
     if (kind === 'dir') n.entries = new Entries();
     else if (kind === 'file') { n.data = EMPTY; n.size = 0; } else n.target = EMPTY;
     return n;
@@ -373,7 +378,7 @@ export class MemoryFs {
     return { parent, name, node: cur };
   }
   /**
-   * Adds a file, a directory (its parent must exist) or a symbolic link. Throws an ArmuserError (ERR_ARMUSER_STATE) if the path exists or its parent is no directory, and a RangeError for an `ino` that a file has had. `ino` is its inode number, one no file of this
+   * Adds a file, a directory (its parent must exist) or a symbolic link. Throws an ArmuserError (ERR_ARMUSER_STATE) if the path exists or its parent is no directory, and a RangeError for an `ino` outside 1 through 2^64-1 or that a file has had. `ino` is its inode number, one no file of this
    * file system has had: for files made again for a restored run, which finds the files it held by their numbers. Default: the next free one.
    * The file system keeps the `bytes` array and does not copy it until the first write or growth of the file, which copies it: a guest's writes
    * never reach the embedder's array, and an array that the embedder changes while no guest has written to the file shows through.
@@ -392,7 +397,7 @@ export class MemoryFs {
     if (node) throw new ArmuserError('ERR_ARMUSER_STATE', `${path} exists`);
     if (!parent || parent.kind !== 'dir') throw new ArmuserError('ERR_ARMUSER_STATE', `the parent of ${path} is not a directory`);
     if (ino !== undefined) {
-      if (typeof ino !== 'bigint' || ino < 1n || this.taken.has(ino)) throw new RangeError(`the inode number ${ino} of ${path} is not a number that no file has`);
+      if (typeof ino !== 'bigint' || ino < 1n || ino > MAX_INO || this.taken.has(ino)) throw new RangeError(`the inode number ${ino} of ${path} must be an unused positive 64-bit number`);
       this.nextIno = ino;
     }
     const n = this.node(kind, mode ?? (kind === 'dir' ? 0o755 : 0o644), this.nowNs);
@@ -823,6 +828,10 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
     fstat: (fd, out) => guarded(() => {
       const h = handles.get(fd);
       if (!h) fail('EBADF');
+      if (out.byteLength >= 72) {
+        const persistent = h.node?.kind === 'file' || h.node?.kind === 'dir';
+        new DataView(out.buffer, out.byteOffset, out.byteLength).setBigUint64(64, persistent ? MAX_INO : 0n, true);
+      }
       if (h.device) return dev.putStat(out, { device: h.device });
       if (h.vdir) return dev.putStat(out, { vdir: true });
       return putStat(out, h.node ?? { kind: 'fifo', ino: 0n, atime: 0n, mtime: 0n, ctime: 0n, mode: 0o600, uid: 0, gid: 0, nlink: 1 } as FsNode);

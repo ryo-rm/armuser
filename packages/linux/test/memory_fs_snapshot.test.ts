@@ -11,6 +11,67 @@ function stat(host: Host, name: string) {
   return out;
 }
 
+test('regular descriptors certify non-reuse through unlink, inode wraparound and matching file system restore', () => {
+  const max = (1n << 64n) - 1n;
+  const fs = new MemoryFs();
+  fs.add('/file', 'file', { ino: 2n, later: 0 });
+  const host = memoryHost({ fs });
+  const fd = host.open(path('/file'), 0, 0);
+  const record = new Uint8Array(72);
+  const words = new DataView(record.buffer);
+  expect(host.unlink(path('/file'), 0)).toBe(0);
+  expect(host.fstat(fd, record)).toBe(0);
+  expect([words.getBigUint64(0, true), words.getBigUint64(64, true)]).toEqual([2n, max]);
+  record.fill(0xaa);
+  expect(host.fstat(fd, record.subarray(0, 64))).toBe(0);
+  expect(record.slice(64)).toEqual(new Uint8Array(8).fill(0xaa));
+  fs.add('/last', 'file', { ino: max, later: 0 });
+  const copy = MemoryFs.restore(fs.snapshot(noStore));
+  for (const tree of [fs, copy]) {
+    expect(() => tree.add('/file', 'file', { ino: 2n })).toThrow(RangeError);
+    tree.add('/file', 'file');
+    const reopened = memoryHost({ fs: tree });
+    expect(reopened.fstat(reopened.open(path('/file'), 0, 0), record)).toBe(0);
+    expect([words.getBigUint64(0, true), words.getBigUint64(64, true)]).toEqual([3n, max]);
+  }
+});
+
+test('directory identity survives restore and a removed directory keeps its original inode', () => {
+  const fs = new MemoryFs();
+  fs.add('/dir', 'dir', { ino: 79n });
+  const image = fs.snapshot(noStore);
+  for (const tree of [fs, MemoryFs.restore(image)]) {
+    const host = memoryHost({ fs: tree });
+    const dir = host.open(path('/dir'), 0, 0);
+    expect(host.unlink(path('/dir'), 0x200)).toBe(0);
+    expect(() => tree.add('/dir', 'dir', { ino: 79n })).toThrow(RangeError);
+    tree.add('/dir', 'dir');
+    const bytes = new Uint8Array(98).fill(0xaa), record = bytes.subarray(1, 97);
+    const words = new DataView(record.buffer, record.byteOffset, record.byteLength);
+    expect(host.fstat(dir, record)).toBe(0);
+    expect([words.getBigUint64(0, true), words.getBigUint64(64, true)]).toEqual([79n, (1n << 64n) - 1n]);
+    expect(bytes[0]).toBe(0xaa);
+    expect(bytes.slice(73)).toEqual(new Uint8Array(25).fill(0xaa));
+    expect(host.fstat(host.open(path('/dir'), 0, 0), record)).toBe(0);
+    expect(words.getBigUint64(0, true)).not.toBe(79n);
+    for (const special of ['/dev', '/dev/null']) {
+      expect(host.fstat(host.open(path(special), 0, 0), record)).toBe(0);
+      expect(words.getBigUint64(64, true)).toBe(0n);
+    }
+  }
+});
+
+test('file system metadata refuses inode numbers that do not fit the host record', () => {
+  const fs = new MemoryFs(), outside = 1n << 64n;
+  expect(() => fs.add('/file', 'file', { ino: outside + 1n })).toThrow(RangeError);
+  fs.add('/file', 'file', { later: 0 });
+  const image = JSON.parse(fs.snapshot(noStore));
+  for (const malformed of [{ ...image, next: String(outside + 1n) }, { ...image, retired: [String(outside)] },
+    { ...image, rows: [image.rows[0], [0, 'file', String(outside + 1n), ...image.rows[1].slice(3)]] }]) {
+    expect(() => MemoryFs.restore(JSON.stringify(malformed))).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_FORMAT' }));
+  }
+});
+
 test('a restored file system keeps inode metadata, links, changed bytes and original lazy fetch keys', async () => {
   const fs = new MemoryFs(123n);
   fs.add('/tmp', 'dir');

@@ -419,6 +419,10 @@ impl Proc {
                 if !f.dir {
                     return Err(err(ARMU_ERRNO_ENOTDIR));
                 }
+                let handle = f.named_handle();
+                if handle < 0 {
+                    return Err(i64::from(handle));
+                }
                 base.extend_from_slice(&f.path);
                 at_fd = true;
             }
@@ -767,6 +771,7 @@ impl Proc {
         f.chr = s.mode & 0o170000 == S_IFCHR;
         f.rdev = s.rdev;
         f.ino = s.ino;
+        f.file_identity = (f.dir || s.mode & 0o170000 == 0o100000).then_some(s.file_identity);
         // The path an open file keeps to open again, and for a directory the records of the host that getdents64 has not returned yet, are host memory the
         // guest holds for as long as the file is open: they count against the budget of the run, and a run that has no more is out of files in the system.
         if !f.dir {
@@ -1634,6 +1639,10 @@ impl Proc {
             true
         };
         let ret = |pos: usize, e: i64| Ok(if pos > 0 { pos as i64 } else { e });
+        let hfd = f.named_handle();
+        if hfd < 0 {
+            return ret(*pos, i64::from(hfd));
+        }
         // The host does not list "." and "..": the layer adds them, with the inode numbers the host reports for the directory and its parent.
         while f.dots.get() < 2 {
             let mut dir = f.path.clone();
@@ -1652,10 +1661,6 @@ impl Proc {
                 return ret(*pos, err(ARMU_ERRNO_EINVAL));
             }
             f.dots.set(f.dots.get() + 1);
-        }
-        let hfd = f.handle();
-        if hfd < 0 {
-            return ret(*pos, hfd as i64);
         }
         // The host's records come in a buffer of their own, and the ones that do not fit what the guest gave stay in `held` for the next call, so that a buffer of
         // one record is enough, as for a kernel. A directory opened again passes over the records it had returned: a chunk may hold nothing else, so it reads on.
@@ -2228,6 +2233,10 @@ impl Proc {
         if !f.dir {
             return err(ARMU_ERRNO_ENOTDIR);
         }
+        let handle = f.named_handle();
+        if handle < 0 {
+            return i64::from(handle);
+        }
         // A descriptor of a directory that was opened without search permission (O_PATH) does not make it the working directory.
         if self.stat_of(&f.path, true).is_some_and(|s| !self.permits_fs(&s, 1)) {
             return err(ARMU_ERRNO_EACCES);
@@ -2596,6 +2605,12 @@ impl Proc {
             let s = ArmuHostStatfs { bsize: PAGE, namelen: 255, frsize: PAGE as u32, ..ArmuHostStatfs::default() };
             return self.put_statfs(buf, special.kind().map_or(ANON_INODE_FS_MAGIC, |k| k.fs_magic()), &s);
         }
+        if f.reopen {
+            let handle = f.named_handle();
+            if handle < 0 {
+                return i64::from(handle);
+            }
+        }
         let mut path = if f.reopen { f.path.clone() } else { vec![b'/'] };
         let mut out = ArmuHostStatfs::default();
         loop {
@@ -2889,26 +2904,40 @@ impl Proc {
         // A time that is given is for the owner of the file; the time now (or no times) is for whoever may write it.
         let given = (0..2).any(|i| t[2 * i + 1] != UTIME_NOW && t[2 * i + 1] != UTIME_OMIT);
         let allowed = |this: &Proc, s: &ArmuHostStat| if given { this.owns(s) } else { this.owns(s) || this.permits_fs(s, 2) };
+        if path_addr == 0 {
+            let Some(f) = self.data_file(dirfd as u64) else { return err(ARMU_ERRNO_EBADF) };
+            if f.socket().is_some() || f.pipe.is_some() {
+                return 0;
+            }
+            if !f.reopen {
+                return self.limit("utimensat", "of a descriptor that is a standard stream", "");
+            }
+            let fd = f.named_handle();
+            if fd < 0 {
+                return fd as i64;
+            }
+            // The host sets times by path. Keep the verified descriptor open and check that its name still refers to it.
+            let mut named = ArmuHostStat::default();
+            let r = self.h.stat(&f.path, 0, &mut named);
+            if r < 0 {
+                return r as i64;
+            }
+            if named.ino != f.ino {
+                return self.limit("utimensat", "of a descriptor whose path names another file", "");
+            }
+            if !self.fs_privileged() && !allowed(self, &named) {
+                return err(if given { ARMU_ERRNO_EPERM } else { ARMU_ERRNO_EACCES });
+            }
+            return self.h.utimens(&f.path, 0, ns[0], ns[1]) as i64;
+        }
         if !self.fs_privileged() {
-            let found = if path_addr == 0 {
-                self.data_file(dirfd as u64).filter(|f| f.reopen).and_then(|f| self.stat_of(&f.path, true))
-            } else {
-                self.resolve_following(dirfd, path_addr, flags & AT_SYMLINK_NOFOLLOW == 0)
-                    .ok()
-                    .and_then(|p| self.stat_of(&p, flags & AT_SYMLINK_NOFOLLOW == 0))
-            };
+            let found = self
+                .resolve_following(dirfd, path_addr, flags & AT_SYMLINK_NOFOLLOW == 0)
+                .ok()
+                .and_then(|p| self.stat_of(&p, flags & AT_SYMLINK_NOFOLLOW == 0));
             if found.is_some_and(|s| !allowed(self, &s)) {
                 return err(if given { ARMU_ERRNO_EPERM } else { ARMU_ERRNO_EACCES });
             }
-        }
-        if path_addr == 0 {
-            let Some(f) = self.data_file(dirfd as u64) else { return err(ARMU_ERRNO_EBADF) };
-            return match (&f.pipe, f.reopen) {
-                _ if f.socket().is_some() => 0,
-                (Some(_), _) => 0,
-                (None, true) => self.h.utimens(&f.path, 0, ns[0], ns[1]) as i64,
-                (None, false) => self.limit("utimensat", "of a descriptor that is a standard stream", ""),
-            };
         }
         match self.resolve_following(dirfd, path_addr, flags & AT_SYMLINK_NOFOLLOW == 0) {
             Ok(path) => self.h.utimens(&path, if flags & AT_SYMLINK_NOFOLLOW != 0 { ARMU_HOST_AT_SYMLINK_NOFOLLOW } else { 0 }, ns[0], ns[1]) as i64,
@@ -3455,8 +3484,8 @@ impl Proc {
                         self.record_touches(crate::touch::KIND_CALL, call_kind);
                     }
                     // A file that a restore opened again is not the one the guest had: what the call returned is not an answer.
-                    if self.h.state().stale.replace(false) {
-                        return self.stop(ARMU_STOP_UNIMPLEMENTED, "unimplemented restore of a file that was removed, renamed or replaced since the snapshot (the host cannot reopen it by its path)");
+                    if let Some(reason) = self.h.state().stale.take() {
+                        return self.stop(ARMU_STOP_UNIMPLEMENTED, reason);
                     }
                     r
                 }

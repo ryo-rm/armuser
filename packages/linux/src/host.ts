@@ -31,7 +31,7 @@ export interface Host {
   open(path: Uint8Array, flags: number, mode: number): number;
   /** armu_host.stat: `out` is the 96 bytes of armu_host_stat: a host writes the first 64 and leaves the rest alone. `flags`: 0x100 is ARMU_HOST_AT_SYMLINK_NOFOLLOW. */
   stat(path: Uint8Array, flags: number, out: Uint8Array): number;
-  /** armu_host.fstat: `out` is the 96 bytes of armu_host_stat: a host writes the first 64 and leaves the rest alone. */
+  /** armu_host.fstat: the first 64 bytes match stat. An open regular file or directory may also supply its persistent identity as a little-endian uint64 at offset 64 (host.h). */
   fstat(fd: number, out: Uint8Array): number;
   /** armu_host.readdir: copies whole directory records into `buf` and returns the bytes used; 0 is the end. */
   readdir(fd: number, buf: Uint8Array): number;

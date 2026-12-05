@@ -378,10 +378,10 @@ export function conformance(makeArea: () => MakeHost, { linkOfLink }: { linkOfLi
       ['stat', (b: Uint8Array) => h.host.stat(enc('/f'), 0, b)],
       ['fstat', (b: Uint8Array) => h.host.fstat(h.open('/f', O.RDONLY), b)],
       ['statfs', (b: Uint8Array) => h.host.statfs(enc('/'), b)],
-    ])('%s writes 64 bytes of a 96-byte out and leaves the rest alone', (_, call) => {
+    ])('%s leaves the reserved bytes of a 96-byte out alone', (name, call) => {
       const b = new Uint8Array(96).fill(0xaa);
       expect(call(b)).toBe(0);
-      expect(b.subarray(64).every((x) => x === 0xaa)).toBe(true);
+      expect(b.subarray(name === 'fstat' ? 72 : 64).every((x) => x === 0xaa)).toBe(true);
     });
   });
 

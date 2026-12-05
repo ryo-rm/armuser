@@ -303,7 +303,8 @@ impl Kind for MemFd {
                 uid: a.uid,
                 gid: a.gid,
                 rdev: 0,
-                reserved: [0; 4],
+                file_identity: 0,
+                reserved: [0; 3],
             });
         }
         Some(ArmuHostStat {
@@ -317,7 +318,8 @@ impl Kind for MemFd {
             uid: p.uid,
             gid: p.gid,
             rdev: 0,
-            reserved: [0; 4],
+            file_identity: 0,
+            reserved: [0; 3],
         })
     }
     fn fs_magic(&self) -> u64 {

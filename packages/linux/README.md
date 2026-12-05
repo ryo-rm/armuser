@@ -38,7 +38,7 @@ Each size and count is an upper bound that the tests of the repository assert; t
 - `@armuser/linux`: `run`, and `start` with `step` and `drive` for a run in steps; snapshots (`session.snapshot()`, `restore`), compact snapshots whose pages come from a page source, swap, the memory report and connections from outside to a server of the guest.
 - `@armuser/linux/snapshot`: the stored forms of a snapshot and their page supply (`compactPageSource`, `writeSnapshotParts`, `readSnapshotParts`).
 - `@armuser/linux/diagnostics`: the memory report and the record of first touches as text (smaps layout, folded stacks, symbol names).
-- `@armuser/linux/host-node`: `nodeHost`, `moduleOptions` (the module this package ships) and `coreOptions` (the module of `@armuser/core`, a dependency of this package).
+- `@armuser/linux/host-node`: `nodeHost`, `moduleOptions` (the module this package ships) and `coreOptions` (the module of `@armuser/core`, a dependency of this package). To resume a regular file or directory kept open across a snapshot, supply `nodeHost({ root, fileIdentity })` on both runs. The callback receives the open OS descriptor and returns the file's persistent generation or `undefined`. Without that identity, the first operation that needs the restored handle stops the guest. A run can resume with fresh standard streams, and files opened after resume use the current root.
 - `@armuser/linux/host-memory`: `memoryHost` and `MemoryFs`, files in memory and virtual time, so that a run is reproducible.
 - `@armuser/linux/ffi`: functions of an arm64 Linux shared library called from JavaScript, through the stand-in program `@armuser/linux/armuser_ffi_musl.elf`.
 - `@armuser/linux/armuser_linux.wasm`: the module, for a bundler or a worker that imports it.

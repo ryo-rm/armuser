@@ -267,9 +267,9 @@ pub(crate) const ROWS: &[Call] = &[
     ),
     call(
         "utimensat",
-        "utimens clock",
+        "stat utimens clock",
         &[bits("flags", 16, AT_NOFOLLOW, &[("AT_EMPTY_PATH", AT_EMPTY_PATH)])],
-        &["of a descriptor that is a standard stream", "of a time outside the years 1678 to 2262"],
+        &["of a descriptor that is a standard stream", "of a descriptor whose path names another file", "of a time outside the years 1678 to 2262"],
         |p, a| p.utimensat(sign(a[0]), a[1], a[2], a[3]),
     ),
     call("readlinkat", "readlink", &[], &[], |p, a| p.readlinkat(sign(a[0]), a[1], a[2], a[3])),

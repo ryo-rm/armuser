@@ -420,8 +420,137 @@ TEST_CASE("test_a_host_that_answers_fetch_first_for_no_file_stops_the_run_by_nam
 TEST_CASE("test_the_stat_structures_are_96_bytes_with_a_reserved_tail") {
   CHECK_EQ(sizeof(armu_host_stat), 96);
   CHECK_EQ(sizeof(armu_host_statfs), 96);
-  CHECK_EQ(offsetof(armu_host_stat, reserved), 64);
+  CHECK_EQ(offsetof(armu_host_stat, file_identity), 64);
+  CHECK_EQ(offsetof(armu_host_stat, reserved), 72);
   CHECK_EQ(offsetof(armu_host_statfs, reserved), 64);
+}
+
+TEST_CASE("a_restored_regular_file_requires_the_same_inode_and_a_persistent_identity_before_modification") {
+  const char *unknown = "unimplemented restore of a regular file without a persistent host file identity";
+  const char *replaced = "unimplemented restore of a file that was removed, renamed or replaced since the snapshot (the host cannot reopen it by its path)";
+  uint64_t before = 7, after = 7;
+  bool same_inode = true;
+  bool change_times = false;
+  const char *failure = nullptr;
+  SUBCASE("the host reports the same generation") {}
+  SUBCASE("the host guarantees its inode cannot be reused") { before = after = UINT64_MAX; }
+  SUBCASE("the replacement has the same inode and another generation") { after = 8; failure = replaced; }
+  SUBCASE("a descriptor time change also checks the generation") { change_times = true; after = 8; failure = replaced; }
+  SUBCASE("the replacement has another inode and the same generation") { same_inode = false; failure = replaced; }
+  SUBCASE("the old host writes only the original stat fields") { before = 0; failure = unknown; }
+  SUBCASE("the new host writes only the original stat fields") { after = 0; failure = unknown; }
+  SUBCASE("both hosts write only the original stat fields") { before = after = 0; failure = unknown; }
+
+  Proc g;
+  g.host.add("/file", false, "A");
+  Node &file = g.host.files.at("/file");
+  file.file_identity = before;
+  g.table.fstat = [](void *u, int32_t fd, armu_host_stat *out) -> int32_t {
+    armu_host_stat st = {};
+    const int32_t r = kTable.fstat(u, fd, &st);
+    if (r == 0) {
+      // A callback compiled against the old ABI writes only bytes 0 through 63.
+      memcpy(out, &st, offsetof(armu_host_stat, file_identity));
+      if (st.file_identity != 0) out->file_identity = st.file_identity;
+    }
+    return r;
+  };
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
+      .sys(NR_read, {3, kBuf, 1}, 20)
+      .sys(NR_write, {3, kBuf, 1}, 21);
+  const uint64_t spin = c.here();
+  c.spin();
+  if (change_times) c.sys(NR_utimensat, {3, 0, 0, 0}, 22);
+  else c.sys(NR_write, {3, kBuf, 1}, 22);
+  c.sys(NR_close, {3}, 23).finish();
+  g.start(c);
+  g.put_str(kPath, "/file");
+  stop_at_spin(g);
+  REQUIRE_EQ(g.x(19), 3);
+  REQUIRE_EQ(g.x(20), 1);
+  REQUIRE_EQ(g.x(21), 1);
+  REQUIRE_EQ(file.data, "AA");
+
+  forget_handles(g);
+  file.file_identity = after;
+  if (!same_inode) file.ino++;
+  file.data = "current";
+  const int32_t candidate = g.host.next_fd;
+  const uint64_t seeks = g.host.seeks;
+  REQUIRE_EQ(armu_linux_after_restore(g.p), ARMU_OK);
+  REQUIRE_EQ(g.host.next_fd, candidate);
+  leave_spin(g, spin);
+  g.run();
+  if (failure) {
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    CHECK_EQ(g.out.reason, ARMU_STOP_UNIMPLEMENTED);
+    CHECK_EQ(std::string(armu_linux_message(g.p)), failure);
+    CHECK_EQ(file.data, "current");
+    CHECK_EQ(g.host.seeks, seeks);
+    CHECK_EQ(g.host.atime_ns, -1);
+    CHECK_EQ(g.host.mtime_ns, -1);
+  } else {
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(22), 1);
+    CHECK_EQ(g.x(23), 0);
+    CHECK_EQ(file.data, "currentA");
+    CHECK_EQ(g.host.seeks, seeks + 1);
+  }
+  REQUIRE_EQ(g.host.closed.size(), 1);
+  CHECK_EQ(g.host.closed.front(), candidate);
+  CHECK(g.host.opens.empty());
+}
+
+TEST_CASE("a_restored_directory_is_checked_before_openat_can_truncate_its_child") {
+  Proc g;
+  g.host.add("/dir", true);
+  g.host.add("/dir/file", false, "contents");
+  Node &dir = g.host.files.at("/dir");
+  dir.file_identity = 12;
+  uint64_t after = 12;
+  const char *failure = nullptr;
+  SUBCASE("the directory has the same generation") {}
+  SUBCASE("the directory has another generation") {
+    after = 13;
+    failure = "unimplemented restore of a file that was removed, renamed or replaced since the snapshot (the host cannot reopen it by its path)";
+  }
+  SUBCASE("the new host cannot identify the directory") {
+    after = 0;
+    failure = "unimplemented restore of a directory without a persistent host file identity";
+  }
+  g.table.open = [](void *u, const char *path, size_t len, uint32_t flags, uint32_t mode) -> int32_t {
+    const int32_t fd = kTable.open(u, path, len, flags, mode);
+    if (fd >= 0 && (flags & ARMU_HOST_O_TRUNC)) fk(u).files.at(std::string(path, len)).data.clear();
+    return fd;
+  };
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, kODirectory, 0}, 19);
+  const uint64_t spin = c.here();
+  c.spin().sys(NR_openat, {3, kPath2, kOWronly | 01000, 0}, 20).finish();   // O_TRUNC
+  g.start(c);
+  g.put_str(kPath, "/dir");
+  g.put_str(kPath2, "file");
+  stop_at_spin(g);
+  REQUIRE_EQ(g.x(19), 3);
+  forget_handles(g);
+  dir.file_identity = after;
+  REQUIRE_EQ(armu_linux_after_restore(g.p), ARMU_OK);
+  leave_spin(g, spin);
+  g.run();
+  if (failure) {
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    CHECK_EQ(g.out.reason, ARMU_STOP_UNIMPLEMENTED);
+    CHECK_EQ(std::string(armu_linux_message(g.p)), failure);
+    CHECK_EQ(g.host.files.at("/dir/file").data, "contents");
+    REQUIRE_EQ(g.host.closed.size(), 1);
+    CHECK_EQ(g.host.closed.front(), 3);
+    CHECK_EQ(g.host.next_fd, 4);   // the candidate directory was the only open
+  } else {
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(20), 4);
+    CHECK(g.host.files.at("/dir/file").data.empty());
+  }
 }
 
 namespace {
@@ -439,12 +568,16 @@ TEST_CASE("test_the_layer_zeroes_the_reserved_tail_before_every_stat_fstat_and_s
   g.host.add("/d", true);
   g.host.add("/d/a", false, "xyz");
   g.table.stat = [](void *u, const char *path, size_t len, uint32_t flags, armu_host_stat *out) -> int32_t {
+    CHECK_EQ(out->file_identity, 0);
     const int32_t r = kTable.stat(u, path, len, flags, out);
+    out->file_identity = 99;
     leave_dirt(out);
     return r;
   };
   g.table.fstat = [](void *u, int32_t fd, armu_host_stat *out) -> int32_t {
+    CHECK_EQ(out->file_identity, 0);
     const int32_t r = kTable.fstat(u, fd, out);
+    out->file_identity = 99;
     leave_dirt(out);
     return r;
   };

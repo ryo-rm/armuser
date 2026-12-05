@@ -24,6 +24,40 @@ describe('the Node host', () => {
   const track = (h: ReturnType<typeof nodeHost>) => { made.push(h); return h; };
   afterEach(() => { for (const h of made.splice(0)) h.dispose(); });
 
+  test('fileIdentity receives the open OS descriptor and leaves the native inode unchanged', () => {
+    const file = path.join(scratch.dir, 'f');
+    fs.writeFileSync(file, 'contents');
+    const inode = fs.statSync(file, { bigint: true }).ino;
+    const fileIdentity = vi.fn((osfd: number) => {
+      expect(fs.fstatSync(osfd, { bigint: true }).ino).toBe(inode);
+      return 37n;
+    });
+    const h = track(nodeHost({ root: scratch.dir, fileIdentity }));
+    const fd = h.open(buf('/f'), O_RDONLY, 0);
+    fs.renameSync(file, path.join(scratch.dir, 'moved'));
+    const stat = new Uint8Array(96).fill(0xaa);
+    expect(h.fstat(fd, stat)).toBe(0);
+    const view = new DataView(stat.buffer);
+    expect(view.getBigUint64(0, true)).toBe(inode);
+    expect(view.getBigUint64(64, true)).toBe(37n);
+    expect(stat.subarray(72).every(b => b === 0xaa)).toBe(true);
+    expect(fileIdentity).toHaveBeenCalledTimes(1);
+  });
+
+  test('an absent or unknown identity is zero and reserved provider values are refused', () => {
+    fs.writeFileSync(path.join(scratch.dir, 'f'), 'contents');
+    for (const value of [undefined, 0n, -1n, 0xffff_ffff_ffff_ffffn, 1n << 64n]) {
+      const h = track(nodeHost({ root: scratch.dir, fileIdentity: () => value }));
+      const fd = h.open(buf('/f'), O_RDONLY, 0), stat = new Uint8Array(96).fill(0xaa);
+      if (value === undefined) {
+        expect(h.fstat(fd, stat)).toBe(0);
+        expect(new DataView(stat.buffer).getBigUint64(64, true)).toBe(0n);
+      } else {
+        expect(() => h.fstat(fd, stat)).toThrow(/fileIdentity/);
+      }
+    }
+  });
+
   test('a write at a position Node cannot take is refused, not made at the start of the file', () => {
     fs.writeFileSync(path.join(scratch.dir, 'f'), 'abcdef');
     const h = track(nodeHost({ root: scratch.dir }));

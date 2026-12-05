@@ -37,7 +37,7 @@ constexpr int64_t kEnoent = 2, kEperm = 1, kEfault = 14, kEexist = 17, kEnotdir 
 constexpr uint64_t kOWronly = 1, kOCreat = 0100, kOExcl = 0200, kODirectory = 040000, kOCloexec = 02000000;
 
 // An in-memory host: stdin, captured output, and a flat map of absolute paths to files and directories.
-struct Node { bool dir; std::string data; uint64_t ino; bool link = false, exec = false, socket = false; uint32_t uid = 0, gid = 0; int32_t perm = -1; uint64_t huge = 0; int64_t time_ns = 0; uint64_t rdev = 0; uint32_t links = 1; };   // huge: the size the host reports when it is not 0; time_ns: its three times   // perm: the permission bits a chmod gave (-1: none yet)   // a link keeps its target in data
+struct Node { bool dir; std::string data; uint64_t ino; bool link = false, exec = false, socket = false; uint32_t uid = 0, gid = 0; int32_t perm = -1; uint64_t huge = 0; int64_t time_ns = 0; uint64_t rdev = 0; uint32_t links = 1; uint64_t file_identity = UINT64_MAX; };   // huge: the size the host reports when it is not 0; time_ns: its three times   // perm: the permission bits a chmod gave (-1: none yet)   // a link keeps its target in data
 struct Open { std::string path; size_t pos = 0, next_entry = 0; };
 struct Fake {
   std::string in, out;
@@ -47,6 +47,7 @@ struct Fake {
   uint32_t last_open_flags = 0;
   uint64_t polls = 0;            // the times the layer asked what a stream is ready for
   uint64_t stats = 0, readlinks = 0;   // the times the layer asked for what a path is, and for where a link leads
+  uint64_t seeks = 0;
   std::vector<int32_t> closed;   // the host fds the layer closed, in order
   uint64_t inos = 1;
   int64_t step_ns = 0;   // how far each read of the clock moves it, so that a thread that runs is seen to run
@@ -90,6 +91,7 @@ struct Fake {
   static void fill(const Node &n, armu_host_stat *s) {
     *s = {};
     s->ino = n.ino;
+    s->file_identity = n.file_identity;   // by default this host allocates inode numbers in increasing order
     s->size = n.huge ? n.huge : n.data.size();
     s->atime_ns = s->mtime_ns = s->ctime_ns = n.time_ns;
     s->mode = n.link ? 0120777 : n.socket ? 0140755 : n.dir ? 040755 : n.exec ? 0100755 : 0100644;
@@ -150,6 +152,7 @@ const armu_host kTable = {
   },
   [](void *u, int32_t fd, int64_t offset, int32_t whence) -> int64_t {
     Fake &f = fk(u);
+    f.seeks++;
     if (f.seek_fails) return -ARMU_ERRNO_EIO;
     if (f.seek_broken) return -5000;
     Open &o = f.opens.at(fd);
