@@ -62,6 +62,14 @@ describe('a file that arrives later', () => {
     expect(f.host.write(fd, bytesOf('x'))).toBe(FETCH_FIRST);
   });
 
+  test('an empty read or write needs no contents and leaves the file waiting for them', () => {
+    const empty = new Uint8Array();
+    expect(f.host.read(fd, empty)).toBe(0);
+    expect(f.host.write(fd, empty)).toBe(0);
+    expect(f.host.seek(fd, 0n, SEEK_CUR)).toBe(0n);
+    expect(f.probe('/f')).toBe(FETCH_FIRST);
+  });
+
   test('a truncation to another size answers FETCH_FIRST', () => {
     expect(f.host.ftruncate(fd, 3n)).toBe(FETCH_FIRST);
   });

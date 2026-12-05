@@ -985,6 +985,7 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
       const f = open.get(fd);
       if (!f) return -ERRNO.EBADF;
       if (f.osfd === undefined || f.inherited || f.dir) return -ERRNO.EINVAL;   // a directory, a device, or a stream
+      if (size < 0n) return -ERRNO.EINVAL;
       if (size > BigInt(Number.MAX_SAFE_INTEGER)) return -ERRNO.EFBIG;
       fs.ftruncateSync(f.osfd, Number(size));
       return 0;

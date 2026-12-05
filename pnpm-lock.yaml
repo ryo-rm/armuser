@@ -231,7 +231,7 @@ importers:
   examples/node-program:
     dependencies:
       '@armuser/linux':
-        specifier: ^1.0.0
+        specifier: ^1.0.1
         version: link:../../packages/linux
     devDependencies:
       '@types/node':
@@ -247,7 +247,7 @@ importers:
   examples/worker-addon:
     dependencies:
       '@armuser/node-api':
-        specifier: ^1.0.0
+        specifier: ^1.0.1
         version: link:../../packages/node-api
     devDependencies:
       '@cloudflare/vitest-plugin':
@@ -269,7 +269,7 @@ importers:
   examples/worker-command:
     dependencies:
       '@armuser/linux':
-        specifier: ^1.0.0
+        specifier: ^1.0.1
         version: link:../../packages/linux
     devDependencies:
       '@cloudflare/vitest-plugin':
@@ -291,7 +291,7 @@ importers:
   examples/worker-server:
     dependencies:
       '@armuser/linux':
-        specifier: ^1.0.0
+        specifier: ^1.0.1
         version: link:../../packages/linux
     devDependencies:
       '@cloudflare/vitest-plugin':

@@ -94,7 +94,11 @@ let elf;
 try {
   elf = fs.readFileSync(args[0]);
 } catch (e) {
-  missing(args[0], e, (e as NodeJS.ErrnoException).code === 'ENOENT' || (e as NodeJS.ErrnoException).code === 'ENOTDIR' ? STATUS_NOT_FOUND : STATUS_OWN_FAILURE);
+  const code = (e as NodeJS.ErrnoException).code;
+  let status = STATUS_OWN_FAILURE;
+  if (code === 'ENOENT' || code === 'ENOTDIR') status = STATUS_NOT_FOUND;
+  else if (code === 'EACCES' || code === 'EISDIR') status = STATUS_CANNOT_RUN;
+  missing(args[0], e, status);
 }
 let realRoot;
 try {
@@ -146,11 +150,10 @@ let outcome;
 try {
   outcome = await run({ ...loaded, elf, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env, memoryBytes: memorySize, host, firstTouchFrames: wanted ? frames : 0, ended: report || wanted ? ended : undefined });
 } catch (e) {
-  // A program the layer cannot load or a host that failed: the message says why.
-  if (!(e instanceof ArmuserError)) throw e;
+  // The guest loader and the host, including the output files written at the end of a run.
   host.dispose();
-  process.stderr.write(`armuser: ${e.message}\n`);
-  process.exit(cannotRun(e) ? STATUS_CANNOT_RUN : STATUS_OWN_FAILURE);
+  process.stderr.write(`armuser: ${e instanceof Error ? e.message : String(e)}\n`);
+  process.exit(e instanceof ArmuserError && cannotRun(e) ? STATUS_CANNOT_RUN : STATUS_OWN_FAILURE);
 }
 host.dispose();   // what a run that a host failure ended left open would keep this process alive
 // Built from the fields of the outcome: the layer's text is for people and nothing parses it.

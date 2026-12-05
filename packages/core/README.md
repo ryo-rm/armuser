@@ -1,8 +1,8 @@
 # @armuser/core
 
-The AArch64 CPU core of [armuser](https://github.com/ryo-rm/armuser) alone, as WebAssembly: decode and run arm64 instructions in guest memory you map, with no operating system. An engine holds the guest memory and its decoded code; a cpu runs in it until an event (a system call, a host call, a fault, a breakpoint, the end of its budget) returns control to you. To run Linux programs, use `@armuser/linux`.
+The AArch64 CPU core of [armuser](https://github.com/ryo-rm/armuser) alone, as WebAssembly: decode and run arm64 instructions in guest memory you map, with no operating system. An engine holds the guest memory and its decoded code; a cpu runs in it until an event (a system call, a host call, a fault, a breakpoint, the end of its budget) returns control to you. To run Linux programs, use [@armuser/linux](https://www.npmjs.com/package/@armuser/linux).
 
-Tested in Node 24.19 and 26.
+Install [@armuser/core from npm](https://www.npmjs.com/package/@armuser/core) with `npm install @armuser/core`. Tested in Node 24.19 and 26.
 
 ## Code
 

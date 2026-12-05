@@ -621,19 +621,20 @@ async function compile(module: ModuleSource, given: string | undefined): Promise
   if (given !== undefined && !(typeof given === 'string' && /^[0-9a-f]{64}$/.test(given))) throw new TypeError('the fingerprint option is 64 lowercase hex digits (the result of fingerprint(bytes))');
   if (module instanceof WebAssembly.Module) return { compiled: module, fingerprint: given ?? null };
   let bytes: Uint8Array;
-  if (typeof module === 'string' || (typeof URL === 'function' && module instanceof URL)) {
-    const response = await fetch(module);
-    if (!response.ok) throw new ArmuserError('ERR_ARMUSER_MODULE', `could not fetch the module: ${response.status}`);
-    bytes = new Uint8Array(await response.arrayBuffer());
-  } else if (typeof (module as Response)?.arrayBuffer === 'function') {   // a Response
-    if ((module as Response).ok === false) throw new ArmuserError('ERR_ARMUSER_MODULE', `could not read the module: ${(module as Response).status}`);
-    bytes = new Uint8Array(await (module as Response).arrayBuffer());
-  } else if (module instanceof ArrayBuffer) {
+  if (module instanceof ArrayBuffer) {
     bytes = new Uint8Array(module);
   } else if (ArrayBuffer.isView(module)) {
     bytes = new Uint8Array(module.buffer, module.byteOffset, module.byteLength);
   } else {
-    throw new TypeError('module is bytes, a URL, a Response or a WebAssembly.Module');
+    let response: Response;
+    if (typeof module === 'string' || (typeof URL === 'function' && module instanceof URL)) {
+      try { response = await fetch(module); }
+      catch (cause) { throw new ArmuserError('ERR_ARMUSER_MODULE', 'could not fetch the module', { cause }); }
+    } else if (typeof (module as Response)?.arrayBuffer === 'function') response = module as Response;
+    else throw new TypeError('module is bytes, a URL, a Response or a WebAssembly.Module');
+    if (response.ok === false) throw new ArmuserError('ERR_ARMUSER_MODULE', `could not read the module: ${response.status}`);
+    try { bytes = new Uint8Array(await response.arrayBuffer()); }
+    catch (cause) { throw new ArmuserError('ERR_ARMUSER_MODULE', 'could not read the module', { cause }); }
   }
   const compiled = await WebAssembly.compile(bytes as BufferSource);
   // The bytes are held, so they are the authority: a given fingerprint is only checked against them. A runtime without crypto.subtle cannot check, and
@@ -1611,6 +1612,7 @@ class SessionImpl implements Session {
  *
  * Starts a run from a plain module or from the URL of armuser's Emscripten ES module (`glue`). Snapshots require a plain module.
  * Rejects with an ArmuserError whose `code` says why a program could not be loaded (ERR_ARMUSER_FORMAT, _UNIMPL, _NOMEM, _HOST); the session is freed then. Before any other call, a module that does not export `armu_version`, or is of another major version than this loader or older than it, is refused with an ArmuserError whose code is ERR_ARMUSER_MODULE.
+ * A module that cannot be fetched or read is refused with the same code.
  */
 export function start(options: Starting<StartOptions>): Promise<Session>;
 export async function start({ module, glue, fingerprint: given, elf, argv, env = [], host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0 }: Starting<StartOptions>): Promise<Session> {
@@ -1668,6 +1670,7 @@ export async function start({ module, glue, fingerprint: given, elf, argv, env =
  * A new instance of the plain module, with the memory of `snapshot` (whole, or without its zero pages: those are written page by page) written back and `host` as its host. Throws an ArmuserError (ERR_ARMUSER_FINGERPRINT or ERR_ARMUSER_FORMAT) if the snapshot is not of the
  * build of `module`. The result is a running session: pass it to `drive`.
  * Before any other call, a module that does not export `armu_version`, or is of another major version than this loader or older than it, is refused with an ArmuserError whose code is ERR_ARMUSER_MODULE.
+ * A module that cannot be fetched or read is refused with the same code.
  */
 // A new instance of the plain module with the memory of a snapshot (whole or without its zero pages) written back: the layer carries on, with host as its host, from where the snapshot was
 // taken. The snapshot must be of the same build: a restore into another one is refused by name (an ArmuserError, ERR_ARMUSER_FINGERPRINT or ERR_ARMUSER_FORMAT), whatever the two have in common. The

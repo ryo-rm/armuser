@@ -37,9 +37,24 @@ describe('loadCore', () => {
     await expect(loadCore({ module: new Response('not found', { status: 404 }) })).rejects.toThrow(/404/);
   });
 
+  test('reports a failed fetch or an unreadable response as a module error', async () => {
+    const consumed = new Response(bytes);
+    await consumed.arrayBuffer();
+    for (const module of [new URL('unsupported-scheme://core/module'), consumed]) {
+      await expect(loadCore({ module })).rejects.toMatchObject({ code: 'ERR_ARMUSER_MODULE', cause: expect.any(TypeError) });
+    }
+  });
+
+  test('preserves the reason supplied by a failing response stream', async () => {
+    const reason = Symbol('reader stopped');
+    const module = new Response(new ReadableStream({ start(controller) { controller.error(reason); } }));
+    await expect(loadCore({ module })).rejects.toMatchObject({ code: 'ERR_ARMUSER_MODULE', cause: reason });
+  });
+
   // Bytes that are no module at all stay the error of the WebAssembly engine.
   test('rejects bytes that are no WebAssembly module with the error of the engine, not an ArmuserError', async () => {
     await expect(loadCore({ module: new Uint8Array([1, 2, 3]) })).rejects.not.toBeInstanceOf(ArmuserError);
+    await expect(loadCore({ module: new Response('invalid Wasm') })).rejects.toBeInstanceOf(WebAssembly.CompileError);
   });
 });
 
