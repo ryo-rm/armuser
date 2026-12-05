@@ -10,6 +10,9 @@ packages:
   - examples/worker-command
   - examples/worker-addon
   - examples/node-program
+# cf pins a Miniflare release that depends on ws 8.21.0 (GHSA-37g9-w4hg-h9qr).
+overrides:
+  'miniflare@5.20261127.1-beta>ws': 8.23.1
 # The test of @armuser/node-api loads the arm64 musl build of @node-rs/argon2 into a guest, whatever machine the tests run on: its package for that platform is
 # installed beside the one of this machine.
 supportedArchitectures:

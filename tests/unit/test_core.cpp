@@ -5,6 +5,7 @@
 #include <string.h>
 #include <atomic>
 #include <chrono>
+#include <string>
 #include <thread>
 #include "core_fixture.h"
 #include "run_tests.h"
@@ -1451,30 +1452,32 @@ TEST_CASE("test_a_page_mapped_again_runs_its_own_code_while_another_cpu_fetches_
   free(one); free(two);
 }
 
-// The other cpu decodes the page once per round, when go names the round, and answers with the negated round.
-static void decode_on_go(armu_cpu *c, std::atomic<int> *go, int rounds) {
+// Each round begins when the writer sets go and ends when the other cpu clears it.
+static void decode_on_go(armu_cpu *c, std::atomic<bool> *go, int rounds) {
   armu_event ev;
   for (int i = 1; i <= rounds; i++) {
-    while (go->load() != i) {}
+    go->wait(false);
     armu_cpu_state_ptr(c)->pc = kCodePg;
     armu_cpu_run(c, 0, 0, &ev);
-    go->store(-i);
+    go->store(false);
+    go->notify_one();
   }
 }
 
 // Each round: the page holds "movz x0, #1" and no decoded page exists; the other cpu decodes it while this cpu stores "movz x0, #2"
 // into it; a later run of the page must execute the stored instruction. The delay sweeps the store across the decode.
-static int stale_runs_after_guest_write(Fx *f, armu_cpu *other, std::atomic<int> *go, int rounds) {
+static int stale_runs_after_guest_write(Fx *f, armu_cpu *other, std::atomic<bool> *go, int rounds) {
   int stale = 0;
   armu_cpu_state *ost = armu_cpu_state_ptr(other);
   armu_event ev;
   for (int i = 1; i <= rounds; i++) {
     put(f, kCodePg, 0xd2800020);        // movz x0, #1 (armu_mem_write forgets the decoded page)
     f->st->pc = kBase;
-    go->store(i);
+    go->store(true);
+    go->notify_one();
     for (volatile int d = 0; d < (i % 128) * 16;) { d = d + 1; }
     armu_cpu_run(f->c, 0, 0, &f->ev);     // str w1, [x2] ; svc #0
-    while (go->load() != -i) {}
+    go->wait(true);
     ost->pc = kCodePg; ost->x[0] = 0;
     armu_cpu_run(other, 0, 0, &ev);       // a new run, after the store returned
     stale += ost->x[0] != 2;
@@ -1493,7 +1496,7 @@ TEST_CASE("test_a_guest_write_to_a_page_another_cpu_is_decoding_invalidates_it")
   f.st->x[1] = 0xd2800040;              // movz x0, #2
   f.st->x[2] = kCodePg;
   const int rounds = 3000;              // each round decodes the page at least twice
-  std::atomic<int> go{0};
+  std::atomic<bool> go{false};
   std::thread t(decode_on_go, other, &go, rounds);
   const int stale = stale_runs_after_guest_write(&f, other, &go, rounds);
   t.join();

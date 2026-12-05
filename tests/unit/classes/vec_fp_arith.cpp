@@ -1,6 +1,7 @@
 // Vector floating-point arithmetic: FABD, FADDP, FDIV, FMLA and FMLS by element, FMLS, FMULX, FRECPS, FRSQRTS, FNMUL, in the vector, scalar and by-element forms.
 // v1 and v2 are the operands, v0 the destination (and the accumulator of FMLS and FMLA).
 #include <string.h>
+#include <string>
 #include "../core_fixture.h"
 
 static uint32_t fb(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }

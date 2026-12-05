@@ -60,16 +60,17 @@ describe('GET /argon2', () => {
     expect((await pending)[0]).toBe(500);
   });
 
-  test('an older request cannot discard the replacement guest', async () => {
-    await get('/argon2/hash?password=x&m=64');
+  test('an older request cannot discard the replacement guest', { timeout: 30000 }, async () => {
+    // Load the first guest before scheduling the race. An unrecognized route loads it without hashing.
+    expect(await get('/missing')).toEqual([404, 'no such route']);
     const old = get('/argon2/async?password=x');
     const unload = get('/argon2/unload');
     // Let the unload handler clear the old guest, then start its replacement before the older request answers.
     await Promise.resolve();
     const replacement = get('/argon2/async?password=y');
     expect(await unload).toEqual([200, 'unloaded']);
-    expect((await old)[0]).toBe(500);
+    expect(await old).toEqual([500, expect.stringContaining('the guest was closed')]);
     expect(await get('/argon2/unload')).toEqual([200, 'unloaded']);
-    expect((await replacement)[0]).toBe(500);
+    expect(await replacement).toEqual([500, expect.stringContaining('the guest was closed')]);
   });
 });

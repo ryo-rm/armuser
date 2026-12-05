@@ -1,4 +1,5 @@
 // FEAT_LSE: compare and swap, swap and the atomic load-and-operate instructions. x1 points at the memory word in every test.
+#include <string>
 #include <thread>
 #include "../core_fixture.h"
 

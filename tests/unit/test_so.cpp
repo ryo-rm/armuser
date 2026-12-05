@@ -6,9 +6,11 @@
 #include <string.h>
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #include "armuser/mem.h"
 #include "armuser/so.h"

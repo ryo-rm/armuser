@@ -1,5 +1,6 @@
 // FEAT_RDM, FEAT_DotProd and FEAT_I8MM: rounding doubling multiply-accumulate, dot products, 8-bit matrix multiply, and the scalar doubling multiplies.
 // v0 is the accumulator and v1, v2 the operands in every test.
+#include <string>
 #include "../core_fixture.h"
 
 // Fill a register with one byte, or with 16-bit or 32-bit lanes (lane 0 first; the remaining lanes repeat `rest`).

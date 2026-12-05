@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <initializer_list>
+#include <string>
 #include "armuser/compat/unicorn.h"
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>

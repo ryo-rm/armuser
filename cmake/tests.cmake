@@ -124,8 +124,12 @@ if(ARMUSER_BUILD_PROOFS)
   set(ARMU_UNIT_LABELS LABELS proofs proofs-core)
   set(ARMU_LINUX_UNIT_LABELS LABELS proofs proofs-sched)
 endif()
-armu_unit_tests(unit armuser_unit TIMEOUT 300 ${ARMU_UNIT_LABELS})
-armu_unit_tests(unit_chunked armuser_unit TIMEOUT 300 ARGS 32)
+if(EMSCRIPTEN)
+  # Each of these entries runs the whole program. Record the current case even if its worker stalls.
+  set(ARMU_CORE_REPORT --reporters=xml --duration)
+endif()
+armu_unit_tests(unit armuser_unit TIMEOUT 300 ${ARMU_UNIT_LABELS} ARGS ${ARMU_CORE_REPORT})
+armu_unit_tests(unit_chunked armuser_unit TIMEOUT 300 ARGS ${ARMU_CORE_REPORT} 32)
 
 # The Linux layer on its own: hand-assembled guests against an in-memory host table, one file of tests per group of system calls in tests/unit/linux/.
 file(GLOB ARMU_LINUX_TESTS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/unit/linux/*.cpp)
