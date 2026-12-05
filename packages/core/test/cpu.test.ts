@@ -1,5 +1,5 @@
 // A cpu through the loader: a run to each kind of event, and its state.
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { loadCore, type Core, type Cpu, type Engine } from '@armuser/core';
 import { B_SELF } from '../../../tests/support/guest.ts';
 import { ADD_X0_X1_3, CODE, LDR_X0_X1, RWX, SVC_123, UDF, moduleBytes, words } from './module.ts';
@@ -172,5 +172,14 @@ describe('the state of a freed cpu', () => {
     const other = core.newEngine(), state = other.newCpu().state;
     other.free();
     expect(() => state.sp).toThrow(expect.objectContaining(dead));
+  });
+
+  test('the engine releases only CPUs that are still live', () => {
+    cpu.free();
+    const repeatedFree = vi.spyOn(cpu, 'free');
+    const live = engine.newCpu();
+    engine.free();
+    expect(repeatedFree).not.toHaveBeenCalled();
+    expect(() => live.state.save()).toThrow(expect.objectContaining(dead));
   });
 });

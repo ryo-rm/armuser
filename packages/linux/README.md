@@ -2,7 +2,7 @@
 
 Run unmodified arm64 Linux programs, static or dynamically linked, from JavaScript. This is the Linux user-mode layer of [armuser](https://github.com/ryo-rm/armuser), an AArch64 user-mode emulator, as one WebAssembly module (32-bit memory). The guest reaches files, time and randomness only through a host object: the package has a Node host (one directory of this machine is the guest's `/`) and an in-memory host (no Node API, virtual time).
 
-Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The module interprets the instructions. It is not a whole Linux system: there is no kernel, and a system call it does not implement stops the run and names itself.
+Install [@armuser/linux from npm](https://www.npmjs.com/package/@armuser/linux) with `npm install @armuser/linux`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The module interprets the instructions. It is not a whole Linux system: there is no kernel, and a system call it does not implement stops the run and names itself.
 
 ## Command
 

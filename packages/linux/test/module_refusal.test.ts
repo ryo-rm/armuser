@@ -16,6 +16,20 @@ describe('start', () => {
   ])('refuses %s with ERR_ARMUSER_MODULE', async (_, module) => {
     await expect(start({ ...program(), module: module() })).rejects.toMatchObject(refused);
   });
+
+  test('reports a failed fetch or an unreadable response with the original cause', async () => {
+    const consumed = new Response('module');
+    await consumed.text();
+    for (const module of [consumed, new URL('unsupported:module')]) {
+      await expect(start({ ...program(), module })).rejects.toMatchObject({ ...refused, cause: expect.any(TypeError) });
+    }
+  });
+
+  test('preserves a response stream failure whose reason is a symbol', async () => {
+    const cause = Symbol('reader stopped');
+    const module = new Response(new ReadableStream({ start(controller) { controller.error(cause); } }));
+    await expect(start({ ...program(), module })).rejects.toMatchObject({ ...refused, cause });
+  });
 });
 
 describe('restore', () => {

@@ -709,6 +709,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
       if (h.node?.kind === 'dir' || h.vdir) fail('EISDIR');
       if (h.device) return dev.read(h as dev.DeviceHandle, bytes, fillRandom) ?? fail('EBADF');
       if (h.node && (h.flags! & O_ACCMODE) === O_WRONLY) fail('EBADF');
+      if (h.node && bytes.length === 0) return 0;
       if (h.reader) {
         if (h.inbox!.length) return readFrom(h as Input, bytes);
         asking(h as Input);
@@ -733,6 +734,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
       if (h.device) return dev.write(h as dev.DeviceHandle, bytes) ?? fail('EBADF');
       if (h.sink) { h.sink(bytes); return bytes.length; }
       if ((h.flags! & O_ACCMODE) === O_RDONLY) fail('EBADF');
+      if (bytes.length === 0) return 0;
       const n = h.node!;
       if (n.later) {
         failedOnce(n);
@@ -785,7 +787,8 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
       return 0;
     }),
     open: (guestPath, flags, mode) => guarded(() => {
-      const w = walked(guestPath, !(flags & O_NOFOLLOW));
+      const exclusive = Boolean(flags & O_CREAT && flags & O_EXCL);
+      const w = walked(guestPath, !(flags & O_NOFOLLOW) && !exclusive);
       const c = w.claimed;
       if (c?.below) fail('ENOTDIR');
       if (c?.device) {
@@ -795,7 +798,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
         return nextFd++;
       }
       if (c?.vdir) {
-        if (flags & O_CREAT && flags & O_EXCL) fail('EEXIST');
+        if (exclusive) fail('EEXIST');
         if ((flags & O_ACCMODE) !== O_RDONLY || flags & (O_CREAT | O_TRUNC)) fail('EISDIR');
         handles.set(nextFd, { vdir: true, index: 0 });
         return nextFd++;
@@ -810,7 +813,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
         parent.entries.set(name, n);
         touch(parent);
       } else {
-        if (flags & O_CREAT && flags & O_EXCL) fail('EEXIST');
+        if (exclusive) fail('EEXIST');
         if (n.kind === 'link') fail('ELOOP');   // only reached with O_NOFOLLOW
         if (n.kind === 'dir') {
           if ((flags & O_ACCMODE) !== O_RDONLY || flags & (O_CREAT | O_TRUNC)) fail('EISDIR');
@@ -976,6 +979,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
       const h = handles.get(fd);
       if (!h) fail('EBADF');
       if (h.node?.kind !== 'file' || (h.flags! & O_ACCMODE) === O_RDONLY) fail('EINVAL');   // a directory, a device, a stream, or a file not open for writing
+      if (size < 0n) fail('EINVAL');
       if (size > MAX_SIZE) fail('EFBIG');
       const n = h.node, to = Number(size);
       if (n.later) {

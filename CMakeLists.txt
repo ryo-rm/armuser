@@ -199,7 +199,7 @@ add_custom_target(armuser_rust ALL
 include(GNUInstallDirs)
 configure_file(include/armuser/version.h.in ${PROJECT_BINARY_DIR}/include/armuser/version.h @ONLY)
 set(ARMU_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
-if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" OR IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+if(ARMUSER_INSTALL AND (IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" OR IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}"))
   message(FATAL_ERROR "armuser installs a tree that can be moved: CMAKE_INSTALL_LIBDIR and CMAKE_INSTALL_INCLUDEDIR must be relative")
 endif()
 foreach(short IN LISTS ARMU_LIBRARIES)

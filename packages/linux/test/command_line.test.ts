@@ -187,7 +187,9 @@ describe('the command line', () => {
       ['a root that is not there with 125', 125, () => ['--root', file('no-such-root'), file('hello')]],
       ['a root that is a file with 125', 125, () => ['--root', file('hello'), file('hello')]],
       ['a program that is not there with 127', 127, () => [file('no-such-program')]],
+      ['a directory given as the program with 126', 126, () => [root]],
       ['a program that is no ELF file with 126', 126, () => [file('not-an-elf')]],
+      ['a first-touch report that cannot be written with 125', 125, () => ['--first-touch', file('missing/report'), file('hello')]],
     ])('%s', (_, status, args) => {
       const result = armuser(args());
       expect(result.status).toBe(status);
