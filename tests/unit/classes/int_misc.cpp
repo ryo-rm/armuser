@@ -1,5 +1,6 @@
 // CRC32, the flag-manipulation instructions (FEAT_FlagM, FEAT_FlagM2), DIT and SB.
 #include "../core_fixture.h"
+#include <string>
 
 // One instruction at kBase with the flags nzcv (N is bit 3) and x1, x2 as given; the flags after it.
 static unsigned flags_after(Fx *f, uint32_t word, unsigned nzcv, uint64_t x1 = 0) {

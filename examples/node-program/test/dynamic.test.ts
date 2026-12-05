@@ -16,7 +16,7 @@ describe('busybox and xz, dynamically linked against musl', () => {
     root = path.join(work, 'root');
     busybox = path.join(root, 'bin', 'busybox');
     writeFixtures(root);
-    for (const name of ['alpine-busybox-1.37.0-r31.apk', MUSL, 'alpine-xz-5.8.4-r0.apk', 'alpine-xz-libs-5.8.4-r0.apk']) unpackApk(name, root);
+    for (const name of ['alpine-busybox-1.37.0-r32.apk', MUSL, 'alpine-xz-5.8.5-r0.apk', 'alpine-xz-libs-5.8.5-r0.apk']) unpackApk(name, root);
     linkApplets(root, ['sh', 'seq', 'sort', 'head', 'hexdump', 'sha256sum']);
   }, 60000);
   afterAll(() => fs.rmSync(work, { recursive: true, force: true }));

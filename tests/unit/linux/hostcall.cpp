@@ -601,7 +601,8 @@ TEST_CASE("the_functions_of_host_calls_refuse_a_thread_or_a_process_that_is_not_
   c.finish();
   g.start(c);
   CHECK_EQ(g.step(), ARMU_LINUX_HOSTCALL);
-  for (const int64_t tid : {(int64_t) 0, (int64_t) -1, (int64_t) 101, INT64_MIN, INT64_MAX, (int64_t) 100 + (1ll << 32)}) {
+  constexpr int64_t invalid_tids[] = {0, -1, 101, INT64_MIN, INT64_MAX, (1ll << 32) + 100};
+  for (const int64_t tid : invalid_tids) {
     CHECK_EQ(armu_linux_hostcall_state_ptr(g.p, tid) == nullptr, 1);
     CHECK_EQ(armu_linux_hostcall_hold(g.p, tid), ARMU_ERR_ARG);
     CHECK_EQ(armu_linux_hostcall_resume(g.p, tid), ARMU_ERR_ARG);

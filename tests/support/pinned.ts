@@ -15,7 +15,7 @@ export function pinned(name: string): string {
   return file;
 }
 
-export const BUSYBOX_STATIC = 'busybox-static-1.37.0-r31.apk';
+export const BUSYBOX_STATIC = 'busybox-static-1.37.0-r32.apk';
 export const NODE_SOURCE = 'node-v26.14.0.tar.gz';
 export const NODE_SOURCE_DIR: string = NODE_SOURCE.replace(/\.tar\.gz$/, '');   // the directory every file of the archive is under
 export const FEATURES_JSON = 'aarchmrs-Features.json';

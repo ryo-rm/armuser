@@ -11,12 +11,12 @@ import { linkApplets, unpackApk, workDir } from './roots.ts';
 
 // The packages of the runtimes and of the libraries they link.
 const PACKAGES = [
-  'alpine-busybox-1.37.0-r31.apk', MUSL, 'alpine-xz-5.8.4-r0.apk', 'alpine-xz-libs-5.8.4-r0.apk', LIBGCC,
+  'alpine-busybox-1.37.0-r32.apk', MUSL, 'alpine-xz-5.8.5-r0.apk', 'alpine-xz-libs-5.8.5-r0.apk', LIBGCC,
   LIBSTDCXX, 'alpine-perl-5.42.3-r0.apk', 'alpine-libbz2-1.0.8-r6.apk', 'alpine-zlib-1.4-r0.apk', 'alpine-python3-3.14.10-r2.apk',
-  'alpine-libssl3-3.5.9-r1.apk', 'alpine-libcrypto3-3.5.9-r1.apk', 'alpine-libexpat-2.11.0-r0.apk', 'alpine-libffi-3.8.2-r0.apk',
+  'alpine-libssl3-3.5.10-r0.apk', 'alpine-libcrypto3-3.5.10-r0.apk', 'alpine-libexpat-2.11.0-r0.apk', 'alpine-libffi-3.8.2-r0.apk',
   'alpine-mpdecimal-4.0.1-r0.apk', 'alpine-libncursesw-6.6_p20260516-r0.apk', 'alpine-ncurses-terminfo-base-6.6_p20260516-r0.apk',
   'alpine-libpanelw-6.6_p20260516-r0.apk', 'alpine-readline-8.3.3-r1.apk', 'alpine-sqlite-libs-3.53.4-r0.apk', 'alpine-ruby-3.4.13-r0.apk',
-  'alpine-busybox-binsh-1.37.0-r31.apk', 'alpine-gmp-6.3.0-r4.apk', 'alpine-ruby-libs-3.4.13-r0.apk', 'alpine-yaml-0.2.5-r2.apk',
+  'alpine-busybox-binsh-1.37.0-r32.apk', 'alpine-gmp-6.3.0-r4.apk', 'alpine-ruby-libs-3.4.13-r0.apk', 'alpine-yaml-0.2.5-r2.apk',
   'alpine-libucontext-1.5.1-r0.apk', 'alpine-lua5.4-5.4.8-r0.apk', 'alpine-lua5.4-libs-5.4.8-r0.apk', 'alpine-nodejs-24.22.3-r0.apk',
   'alpine-ada-libs-4.0.0-r0.apk', 'alpine-brotli-libs-1.2.1-r0.apk', 'alpine-c-ares-1.34.9-r0.apk', 'alpine-icu-libs-78.1-r0.apk',
   'alpine-icu-data-en-78.1-r0.apk', 'alpine-nghttp2-libs-1.70.0-r0.apk', 'alpine-simdjson-4.2.4-r0.apk', 'alpine-simdutf-9.0.0-r0.apk',

@@ -32,7 +32,7 @@ export default function setup() {
   for (const dir of ['bin', 'usr/bin', 'lib', 'srv', 'www', 'tmp']) fs.mkdirSync(path.join(root, dir), { recursive: true });
   execFileSync('tar', ['-xzf', pinned(BUSYBOX_STATIC), '-C', work, 'bin/busybox.static'], { stdio: 'ignore' });
   fs.copyFileSync(path.join(work, 'bin', 'busybox.static'), path.join(root, 'bin', 'busybox'));
-  execFileSync('tar', ['-xzf', pinned('alpine-busybox-1.37.0-r31.apk'), '-C', work, 'bin/busybox'], { stdio: 'ignore' });
+  execFileSync('tar', ['-xzf', pinned('alpine-busybox-1.37.0-r32.apk'), '-C', work, 'bin/busybox'], { stdio: 'ignore' });
   fs.copyFileSync(path.join(work, 'bin', 'busybox'), path.join(root, 'usr', 'bin', 'busybox'));
   execFileSync('tar', ['-xzf', pinned(MUSL), '-C', root, 'lib/ld-musl-aarch64.so.1'], { stdio: 'ignore' });
   // Exercise an interpreter reached through a guest symlink, as in a root whose libraries are in /usr.

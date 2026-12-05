@@ -3,6 +3,9 @@
 amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
 import "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Builtins.pkl"
 
+// Use the system Git for both SHA-256 and SHA-1 repositories.
+env { ["HK_LIBGIT2"] = "false" }
+
 local rustfmt = (Builtins.cargo_fmt) {
   // tests/compile_fail is a workspace of its own.
   workspace_indicator = null

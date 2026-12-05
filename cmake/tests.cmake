@@ -191,9 +191,9 @@ else()
 endif()
 
 # The static busybox of Alpine (GPL-2.0-only: a test input), for example_run_static, the e2e tests and the workerd tests.
-set(ARMU_BUSYBOX busybox-static-1.37.0-r31.apk)
+set(ARMU_BUSYBOX busybox-static-1.37.0-r32.apk)
 armu_fetch(busybox_fetched ${ARMU_BUSYBOX} https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/${ARMU_BUSYBOX}
-  965777e06b94bf11981d5f4ecdfcd577879f4b0dda544294d1dd3f72b217bc75)
+  677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834)
 
 # The loader of shared objects is tested on libraries built for AArch64 Linux by tests/so/build.cmake against Alpine's musl, libgcc and libstdc++.
 # A native build without Emscripten has no such tests (the test `so` then fails). The libraries are built when the tests run, after the packages are fetched.
@@ -265,7 +265,8 @@ if(NOT EMSCRIPTEN)
   set(ARMU_UC_FUNCTIONS "")
   set(ARMU_UC_MACROS "")
   if(ARMU_UC_CLANG)
-    set(ARMU_UC_CLANG_COMMAND ${ARMU_UC_CLANG} -x c -I${PROJECT_SOURCE_DIR}/include -I${PROJECT_BINARY_DIR}/include)
+    # The SDK clang has no default target. Read the declarations for the host that builds the native tests.
+    set(ARMU_UC_CLANG_COMMAND ${ARMU_UC_CLANG} --target=${ARMU_RUST_TARGET} -x c -I${PROJECT_SOURCE_DIR}/include -I${PROJECT_BINARY_DIR}/include)
     execute_process(COMMAND ${ARMU_UC_CLANG_COMMAND} -E -dM ${ARMU_UC_HEADER} OUTPUT_VARIABLE ARMU_UC_DEFINES RESULT_VARIABLE ARMU_UC_RC ERROR_VARIABLE ARMU_UC_ERR)
     if(NOT ARMU_UC_RC EQUAL 0)
       message(FATAL_ERROR "${ARMU_UC_CLANG} -E -dM ${ARMU_UC_HEADER} failed:\n${ARMU_UC_ERR}")

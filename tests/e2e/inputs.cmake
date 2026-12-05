@@ -5,12 +5,12 @@
 # (examples/node-program/test/runtimes.test.ts and ruby_network.test.ts). A release branch drops a build when a rebuild replaces it: a 404 means the line
 # takes the new build and its hash.
 set(alpine https://dl-cdn.alpinelinux.org/alpine/v3.24)
-armu_fetch(e2e_fetched alpine-busybox-1.37.0-r31.apk ${alpine}/main/aarch64/busybox-1.37.0-r31.apk
-  18e3490a6f024004b2b13dd4b54bd50ccd82894938023b2d4eab389a4edcba70)  # GPL-2.0-only
-armu_fetch(e2e_fetched alpine-xz-5.8.4-r0.apk ${alpine}/main/aarch64/xz-5.8.4-r0.apk
-  05e4e19bc47caf6d2dcf22c493ae5a44a6d7c395b4cedead2328698e52dc6bad)  # GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later
-armu_fetch(e2e_fetched alpine-xz-libs-5.8.4-r0.apk ${alpine}/main/aarch64/xz-libs-5.8.4-r0.apk
-  9be375832e747afe14f98e400e8b55d8f6fde25e41663090c81600628daab093)  # GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later
+armu_fetch(e2e_fetched alpine-busybox-1.37.0-r32.apk ${alpine}/main/aarch64/busybox-1.37.0-r32.apk
+  eaeb4010d202044699cf0d58dcf4359bc05091d30cc32f1697daa984a7ec1d00)  # GPL-2.0-only
+armu_fetch(e2e_fetched alpine-xz-5.8.5-r0.apk ${alpine}/main/aarch64/xz-5.8.5-r0.apk
+  44909d61f10af3eaae8ca70cce2ffe88e97d5abdfe7288bd6767fb46b51c781d)  # GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later
+armu_fetch(e2e_fetched alpine-xz-libs-5.8.5-r0.apk ${alpine}/main/aarch64/xz-libs-5.8.5-r0.apk
+  1aeb4822fb375c07d32d35170993a31a1c533b270ee6f408eb0c117b65782476)  # GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later
 armu_fetch(e2e_fetched alpine-perl-5.42.3-r0.apk ${alpine}/main/aarch64/perl-5.42.3-r0.apk
   2e0de796c7ec30c2711816c03bc0af6dc4eee141039387c6530ab21375460f7d)  # Artistic-1.0-Perl OR GPL-1.0-or-later
 armu_fetch(e2e_fetched alpine-libbz2-1.0.8-r6.apk ${alpine}/main/aarch64/libbz2-1.0.8-r6.apk
@@ -19,10 +19,10 @@ armu_fetch(e2e_fetched alpine-zlib-1.4-r0.apk ${alpine}/main/aarch64/zlib-1.4-r0
   d3e30d012a3445222b0b4a28f1d4d97ce67387f8b48561921111696da174f0de)  # Zlib
 armu_fetch(e2e_fetched alpine-python3-3.14.10-r2.apk ${alpine}/main/aarch64/python3-3.14.10-r2.apk
   5b3b31cb75a51d0b4956d128f3d737be654740590c0262c4fbd6aae2dfb2afb4)  # PSF-2.0
-armu_fetch(e2e_fetched alpine-libssl3-3.5.9-r1.apk ${alpine}/main/aarch64/libssl3-3.5.9-r1.apk
-  4aff30f84e7ac922b026f8b2dd574d91bb3bb01d22767a8a9a0a10c5ef64a44b)  # Apache-2.0
-armu_fetch(e2e_fetched alpine-libcrypto3-3.5.9-r1.apk ${alpine}/main/aarch64/libcrypto3-3.5.9-r1.apk
-  58ea027d8bd64fffac7d2106a9034341d6735387298a5e01b551429c73a13c71)  # Apache-2.0
+armu_fetch(e2e_fetched alpine-libssl3-3.5.10-r0.apk ${alpine}/main/aarch64/libssl3-3.5.10-r0.apk
+  48f49e5943321632c10d331fe6b27e4e5340df1573f5ee3a42fbe37b63311dc4)  # Apache-2.0
+armu_fetch(e2e_fetched alpine-libcrypto3-3.5.10-r0.apk ${alpine}/main/aarch64/libcrypto3-3.5.10-r0.apk
+  98038bb712e8e3e9c89e892760c509c4ae2f48a8052d5a5d10973b69c0379ee2)  # Apache-2.0
 armu_fetch(e2e_fetched alpine-libexpat-2.11.0-r0.apk ${alpine}/main/aarch64/libexpat-2.11.0-r0.apk
   cf19455af9c5c9dcd3915294d299f743553855519431bba38577b8c4a23c4373)
 armu_fetch(e2e_fetched alpine-libffi-3.8.2-r0.apk ${alpine}/main/aarch64/libffi-3.8.2-r0.apk
@@ -41,8 +41,8 @@ armu_fetch(e2e_fetched alpine-sqlite-libs-3.53.4-r0.apk ${alpine}/main/aarch64/s
   b39d8d73c1208838a436f2d481ba605b52a095f8d6ff781556eafc81cd1a13e9)  # blessing
 armu_fetch(e2e_fetched alpine-ruby-3.4.13-r0.apk ${alpine}/main/aarch64/ruby-3.4.13-r0.apk
   7c14b09a4464924c70094099f9b537deba87f3dbd2fcb3557ee991462be4fd1b)  # Ruby AND BSD-2-Clause AND MIT
-armu_fetch(e2e_fetched alpine-busybox-binsh-1.37.0-r31.apk ${alpine}/main/aarch64/busybox-binsh-1.37.0-r31.apk
-  f3a1b2257cfa114ff20de05c665f380695385d589908bfc9af5768f39fef9ef5)  # GPL-2.0-only
+armu_fetch(e2e_fetched alpine-busybox-binsh-1.37.0-r32.apk ${alpine}/main/aarch64/busybox-binsh-1.37.0-r32.apk
+  532756e34e7416f67a49a95823a37930657edb122b59c43f4c30488558ad52c5)  # GPL-2.0-only
 armu_fetch(e2e_fetched alpine-gmp-6.3.0-r4.apk ${alpine}/main/aarch64/gmp-6.3.0-r4.apk
   4dab6e86b850fe1b5bc0cf2fac17efa4d7f648bea44f3d9019694cc1e1cb12b7)  # LGPL-3.0-or-later OR GPL-2.0-or-later
 armu_fetch(e2e_fetched alpine-ruby-libs-3.4.13-r0.apk ${alpine}/main/aarch64/ruby-libs-3.4.13-r0.apk
