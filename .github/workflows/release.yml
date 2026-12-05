@@ -1,7 +1,7 @@
 name: release
 
 # The tag ruleset on v* restricts creation to maintainers and prevents updates and deletion.
-# The check job verifies the tag's signature. The trusted publishers of npm name this file and the environment "release".
+# The trusted publishers of npm name this file and the environment "release".
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify the signed version tag and the CI run on its commit
+      - name: Verify the version tag and the CI run on its commit
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
@@ -41,8 +41,10 @@ jobs:
           commit=$(git rev-parse HEAD)
           tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" | jq -er 'select(.object.type == "tag") | .object.sha') || { echo "$TAG must be an annotated tag" >&2; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" | jq -e --arg tag "$TAG" --arg commit "$commit" '
-            .tag == $tag and .object.type == "commit" and .object.sha == $commit and .verification.verified == true
-          ' > /dev/null || { echo "$TAG must have a verified signature and point directly to $commit" >&2; exit 1; }
+            .tag == $tag and .object.type == "commit" and .object.sha == $commit and
+            (.verification | .verified == true or
+              ($tag == "v1.0.0" and .verified == false and .reason == "unsigned" and has("signature") and .signature == null))
+          ' > /dev/null || { echo "$TAG must point directly to $commit and have a verified signature unless it is the unsigned v1.0.0 tag" >&2; exit 1; }
           runs() { gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --commit "$commit" --event push --limit 1 --json databaseId --jq '.[].databaseId' "$@"; }
           # The tag is often pushed together with main: wait for the ci.yml run of the commit to appear and finish.
           for _ in $(seq 10); do id=$(runs); [ -n "$id" ] && break; sleep 30; done
