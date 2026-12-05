@@ -2,7 +2,7 @@
 // waits for a connection, takes a compact snapshot of it, and adds to ./assets what src/index.ts restores besides the root:
 //   snapshot-*/  the guest pages in parts, the booted file system and the files the guest wrote
 //   guest.json   PORT and the directory of the completed snapshot
-// PROGRAM is a regular file of the root (not a symbolic link) and runs in the foreground: for busybox, `/bin/busybox httpd -f -p 8080 -h /www`.
+// PROGRAM must be a regular file in the guest root and run in the foreground. The example README starts a BusyBox nc listener on port 8080.
 import fs from 'node:fs';
 import path from 'node:path';
 import { drive, restore, start } from '@armuser/linux';
