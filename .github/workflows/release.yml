@@ -257,9 +257,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -eo pipefail
           notes=()
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             runs="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs"
+            releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -c --arg tag "$TAG" 'add | map(select(.tag_name == $tag))')
+            if [[ "$releases" != '[]' ]]; then
+              jq -e 'length == 1 and (.[0] | .draft == false and .prerelease == false and .published_at != null and
+                (.assets | length == 5 and all(.[]; .state == "uploaded")))' <<< "$releases" > /dev/null ||
+                { echo "Expected one published $TAG release with five uploaded assets" >&2; exit 1; }
+              expected=$(cd release && sha256sum -- * | sed 's/^/sha256:/' | LC_ALL=C sort)
+              actual=$(jq -r '.[0].assets[] | "\(.digest)  \(.name)"' <<< "$releases" | LC_ALL=C sort)
+              [[ "$expected" == "$actual" ]] || { echo "$TAG release assets differ from the attested files" >&2; exit 1; }
+              pending='npm publication is pending.'
+              if jq -e --arg pending "$pending" '.[0].body | strings | split("\n") | index($pending) != null' <<< "$releases" > /dev/null; then
+                jq -j --arg pending "$pending" --arg published "npm packages were published in [the recovery workflow]($runs/$GITHUB_RUN_ID)." '
+                  .[0].body | split("\n") | map(if . == $pending then $published else . end) | join("\n")' \
+                  <<< "$releases" > "$RUNNER_TEMP/release-notes.md"
+                gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/release-notes.md"
+              fi
+              echo "$TAG is already published with the five attested assets"
+              exit 0
+            fi
             notes=(--notes "Built and attested in [the tag workflow]($runs/$SOURCE_RUN). Published in [the recovery workflow]($runs/$GITHUB_RUN_ID).")
           fi
           gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG" "${notes[@]}"
