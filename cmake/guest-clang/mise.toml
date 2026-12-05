@@ -1,0 +1,4 @@
+# The Linux x86-64 Emscripten SDK builds WebAssembly but its clang cannot build AArch64 guests.
+# The adjacent mise.lock pins the compiler, including the LLVM code generator it loads.
+[tools]
+"conda:clang-23" = { version = "23.1.6", os = ["linux/x64"] }

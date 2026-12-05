@@ -1,0 +1,45 @@
+name: proofs
+
+# The TLA+ models run only when a pull request or a push to main changes proofs/. Do not make
+# this a required check: a pull request that leaves proofs/ alone never starts it.
+on:
+  push:
+    branches: [main]
+    paths: ['proofs/**', '.github/workflows/proofs.yml']
+  pull_request:
+    paths: ['proofs/**', '.github/workflows/proofs.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proofs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tlc:
+    name: TLC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache the downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ext
+          key: tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('proofs/CMakeLists.txt') }}
+
+      # The Java and CMake of mise.toml, which the TLC runs use.
+      - uses: ./.github/actions/toolchain
+        with:
+          tools: java cmake
+
+      - name: Models
+        shell: bash
+        run: |
+          cmake --preset proofs
+          ctest --preset proofs -L tlc --no-tests=error

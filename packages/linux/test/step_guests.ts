@@ -1,0 +1,138 @@
+// Small AArch64 programs, assembled here, for the tests of the stepped entry: each does one thing with the host (writes, sleeps, polls, reads standard input,
+// serves a socket, forks) and the test asserts what the API shows of it. The assembler has labels for branches and for the text that follows the code.
+import type { Session } from '@armuser/linux';
+import { SVC, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
+
+type Item = number | string | readonly ['b', string] | readonly ['b.ne', string] | readonly ['b.le', string] | readonly ['cbz', number, string] | readonly ['cbnz', number, string] | readonly ['adr', number, number];
+
+// A string is a label if it ends in a colon; `adr` loads the address of the text after the code, at the offset in it.
+function assemble(items: Item[]): number[] {
+  const at = new Map<string, number>();
+  let n = 0;
+  for (const item of items) {
+    if (typeof item === 'string') at.set(item.slice(0, -1), n);
+    else n++;
+  }
+  const target = (label: string, from: number): number => {
+    const to = at.get(label);
+    if (to === undefined) throw new Error(`no label ${label}`);
+    return to - from;
+  };
+  const count = n, words: number[] = [];
+  for (const item of items) {
+    if (typeof item === 'string') continue;
+    const here = words.length;
+    if (typeof item === 'number') words.push(item);
+    else if (item[0] === 'b') words.push((0x14000000 | (target(item[1], here) & 0x3ffffff)) >>> 0);
+    else if (item[0] === 'b.ne' || item[0] === 'b.le') words.push((0x54000000 | ((target(item[1], here) & 0x7ffff) << 5) | (item[0] === 'b.ne' ? 1 : 0xd)) >>> 0);
+    else if (item[0] === 'cbz' || item[0] === 'cbnz') words.push(((item[0] === 'cbz' ? 0xb4000000 : 0xb5000000) | ((target(item[2], here) & 0x7ffff) << 5) | item[1]) >>> 0);
+    else {
+      const [, register, offset] = item;
+      const bytes = (count - here) * 4 + offset;
+      words.push((0x10000000 | ((bytes & 3) << 29) | (((bytes >> 2) & 0x7ffff) << 5) | register) >>> 0);
+    }
+  }
+  return words;
+}
+
+const movn = (reg: number, imm: number): number => (0x92800000 | (imm << 5) | reg) >>> 0;   // movn: the register is -1 - imm
+const mov = (to: number, from: number): number => (0xaa0003e0 | (from << 16) | to) >>> 0;
+const movSp = (to: number): number => (0x910003e0 | to) >>> 0;   // mov xN, sp
+const SUB_SP_16 = 0xd10043ff;
+const CMP_X0_0 = 0xf100001f;
+const sys = (number: number): number[] => [movz(8, number), SVC];
+const EXIT = [movz(0, 0), ...sys(94)];
+const STR_SP = (reg: number): number => (0xf90003e0 | reg) >>> 0;   // str xN, [sp]
+
+// write(1, sp, 1)
+const WRITE_ONE = [movz(0, 1), movSp(1), movz(2, 1), ...sys(64)];
+// A loop of read(in) then write(out) of what was read, until the read returns 0 or fails, with the buffer at sp (16 bytes).
+const pump = (name: string, from: number, to: number): Item[] => [`${name}:`, mov(0, from), movSp(1), movz(2, 16), ...sys(63), CMP_X0_0, ['b.le', `${name}_end`], mov(2, 0), mov(0, to), movSp(1), ...sys(64), ['b', name], `${name}_end:`];
+const FORK = [movz(0, 17), movz(1, 0), movz(2, 0), movz(3, 0), movz(4, 0), ...sys(220)];   // clone(SIGCHLD)
+const WAIT_CHILD = [movn(0, 0), movz(1, 0), movz(2, 0), movz(3, 0), ...sys(260)];   // wait4(-1, 0, 0, 0)
+// Listens at port 8080 (an address of 0.0.0.0), accepts one connection and echoes what it reads until the client ends it.
+const ECHO_SERVER: Item[] = [
+  movz(0, 2), movz(1, 1), movz(2, 0), ...sys(198), mov(19, 0),   // socket(AF_INET, SOCK_STREAM, 0)
+  SUB_SP_16, movz(9, 2), movk(9, 0x901f, 1), STR_SP(9), 0xf90007ff,   // sockaddr_in { AF_INET, port 8080 in network order, 0.0.0.0 } at sp
+  mov(0, 19), movSp(1), movz(2, 16), ...sys(200),   // bind
+  mov(0, 19), movz(1, 1), ...sys(201),   // listen
+  mov(0, 19), movz(1, 0), movz(2, 0), ...sys(202), mov(20, 0),   // accept
+  ...pump('echo', 20, 20), ...EXIT,
+];
+const nanoseconds = (reg: number, ns: number): number[] => [movz(reg, ns & 0xffff), movk(reg, ns >>> 16, 1)];
+
+/** Writes one byte to standard output in a loop that never ends. */
+export const WRITE_LOOP = tinyElf(assemble(['loop:', movz(8, 64), movz(0, 1), movSp(1), movz(2, 1), SVC, ['b', 'loop']]));
+/** Adds 1 to 100 and exits with the sum modulo 256, which is 186. */
+export const SUM_TO_100 = tinyElf(assemble([movz(0, 0), movz(1, 100), 'sum:', 0x8b010000, 0xf1000421, ['b.ne', 'sum'], ...sys(94)]));
+/** Sleeps for a whole number of seconds and a number of milliseconds below 1000, then exits with 0. */
+export const sleeper = (seconds: number, milliseconds = 0): Buffer =>
+  tinyElf(assemble([SUB_SP_16, movz(9, seconds), ...nanoseconds(10, milliseconds * 1000000), 0xa9002be9, movSp(0), movz(1, 0), ...sys(101), ...EXIT]));
+/** Copies standard input to standard output until its end, 16 bytes at a time. */
+export const CAT = tinyElf(assemble([SUB_SP_16, movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT]));
+/** Writes "ready" and a newline, then copies standard input to standard output. */
+export const READY_THEN_CAT = tinyElf(assemble([SUB_SP_16, movz(0, 1), ['adr', 1, 0], movz(2, 6), ...sys(64), movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT]), 'ready\n');
+/** Opens "/later" and writes the 6 bytes it reads from it. */
+export const READ_LATER = tinyElf(assemble([
+  SUB_SP_16, movn(0, 99), ['adr', 1, 0], movz(2, 0), ...sys(56), mov(19, 0),   // openat(AT_FDCWD, "/later", O_RDONLY)
+  mov(0, 19), movSp(1), movz(2, 6), ...sys(63), mov(2, 0), movz(0, 1), movSp(1), ...sys(64), ...EXIT,
+]), '/later\0');
+/**
+ * Polls standard input for 50 milliseconds, writes "a", polls it for 600 seconds, and exits with 2 * (the first result) + (the second): 1 when the first
+ * poll ran out of time and the second found a byte.
+ */
+export const POLL_TWICE = tinyElf(assemble([
+  SUB_SP_16, 0xd10083ff, (0xd2800000 | (2 << 21) | (1 << 5) | 9) >>> 0, STR_SP(9),   // sp: struct pollfd { fd 0, POLLIN }
+  movz(10, 0xf080), movk(10, 0x02fa, 1), 0xa9012bff,   // sp + 16: struct timespec { 0 s, 50 ms }
+  movSp(0), movz(1, 1), 0x910043e2, movz(3, 0), movz(4, 0), ...sys(73), mov(19, 0),
+  movz(0, 1), ['adr', 1, 0], movz(2, 1), ...sys(64),
+  movz(11, 600), 0xa9017feb, STR_SP(9),   // sp + 16: { 600 s, 0 }, and the pollfd again
+  movSp(0), movz(1, 1), 0x910043e2, movz(3, 0), movz(4, 0), ...sys(73), mov(20, 0),
+  0x8b130680, ...sys(94),   // add x0, x20, x19, lsl 1
+]), 'a');
+/** The process of the fork writes "high" and a newline from standard input: the second of three processes is above 2 GiB of a module that gives each 1100 MiB. */
+export const FORKED_CAT = tinyElf(assemble([
+  ...FORK, ['cbnz', 0, 'first'], ...FORK, ['cbnz', 0, 'second'],
+  SUB_SP_16, movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT,
+  'second:', ...WAIT_CHILD, ...EXIT, 'first:', ...WAIT_CHILD, ...EXIT,
+]));
+/** Writes one byte, twice, and exits with 0. */
+export const WRITE_TWICE = tinyElf(assemble([SUB_SP_16, ...WRITE_ONE, ...WRITE_ONE, ...EXIT]));
+/** Exits with 0. */
+export const EXIT_ZERO = tinyElf(assemble(EXIT));
+/** Creates "/a" and links "/b" to it. */
+export const LINK = tinyElf(assemble([
+  movn(0, 99), ['adr', 1, 0], movz(2, 0x41), movz(3, 0o644), ...sys(56),   // openat(AT_FDCWD, "/a", O_WRONLY | O_CREAT, 0644)
+  movn(0, 99), ['adr', 1, 0], movn(2, 99), ['adr', 3, 3], movz(4, 0), ...sys(37), ...EXIT,   // linkat(AT_FDCWD, "/a", AT_FDCWD, "/b", 0)
+]), '/a\0/b\0');
+/** A process that serves the echo at port 8080 and one that computes for ever. */
+export const SERVER_AND_SPIN = tinyElf(assemble([...FORK, ['cbnz', 0, 'spin'], ...ECHO_SERVER, 'spin:', ['b', 'spin']]));
+/** The echo server at port 8080, and a process that reads a line of standard input, writes "go", and waits for the server to end. */
+export const SERVER_AND_STDIN = tinyElf(assemble([
+  SUB_SP_16, ...FORK, ['cbnz', 0, 'reader'], ...ECHO_SERVER,
+  'reader:', movz(0, 0), movSp(1), movz(2, 16), ...sys(63), movz(0, 1), ['adr', 1, 0], movz(2, 2), ...sys(64), ...WAIT_CHILD, ...EXIT,
+]), 'go');
+/** A program with an interpreter and no code: the layer reads the interpreter through the host while it loads the program. */
+export function elfWithInterpreter(interpreter: string): Uint8Array {
+  const text = new TextEncoder().encode(`${interpreter}\0`), headers = 64 + 2 * 56, b = new Uint8Array(headers + text.length), v = new DataView(b.buffer);
+  b.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  v.setUint16(16, 2, true); v.setUint16(18, 183, true); v.setUint32(20, 1, true); v.setBigUint64(24, 0x400000n + BigInt(headers), true); v.setBigUint64(32, 64n, true);
+  v.setUint16(52, 64, true); v.setUint16(54, 56, true); v.setUint16(56, 2, true);
+  const header = (at: number, type: number, flags: number, offset: number, vaddr: number, size: number, align: number): void => {
+    v.setUint32(at, type, true); v.setUint32(at + 4, flags, true); v.setBigUint64(at + 8, BigInt(offset), true); v.setBigUint64(at + 16, BigInt(vaddr), true);
+    v.setBigUint64(at + 24, BigInt(vaddr), true); v.setBigUint64(at + 32, BigInt(size), true); v.setBigUint64(at + 40, BigInt(size), true); v.setBigUint64(at + 48, BigInt(align), true);
+  };
+  header(64, 3, 4, headers, 0x400000 + headers, text.length, 1);   // PT_INTERP
+  header(120, 1, 5, 0, 0x400000, b.length, 0x1000);               // PT_LOAD, read and execute
+  b.set(text, headers);
+  return b;
+}
+
+/** Steps until the outcome is not "the budget ran out". Every step must return: that is what is tested. */
+export function stepPastYields(session: Session): ReturnType<Session['step']> {
+  for (let steps = 0; steps < 1000; steps++) {
+    const outcome = session.step(1 << 22);
+    if (outcome.kind !== 'yield') return outcome;
+  }
+  throw new Error('the guest did not stop computing');
+}

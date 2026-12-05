@@ -1,0 +1,58 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "environment": { "CARGO_BUILD_JOBS": "2" }
+    },
+    {
+      "name": "emscripten",
+      "hidden": true,
+      "inherits": "base",
+      "environment": { "EMCC_CORES": "2" }
+    },
+    {
+      "name": "native",
+      "inherits": "base"
+    },
+    {
+      "name": "wasm32",
+      "description": "Configure through the Emscripten wrapper: emcmake cmake --preset wasm32",
+      "inherits": "emscripten"
+    },
+    {
+      "name": "wasm64",
+      "description": "Memory64 build; configure through the Emscripten wrapper: emcmake cmake --preset wasm64. ARMU_NIGHTLY is the nightly toolchain of the standard library that this build compiles",
+      "inherits": "emscripten",
+      "cacheVariables": {
+        "CMAKE_C_FLAGS": "-sMEMORY64=1",
+        "CMAKE_CXX_FLAGS": "-sMEMORY64=1",
+        "CMAKE_EXE_LINKER_FLAGS": "-sMEMORY64=1",
+        "ARMU_NIGHTLY": "nightly-2026-12-05"
+      }
+    },
+    {
+      "name": "proofs",
+      "description": "The machine-checked models of proofs/ (TLC; needs Java) and the unit tests of the core and of the Linux layer built with debug assertions",
+      "inherits": "base",
+      "cacheVariables": { "ARMUSER_BUILD_PROOFS": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "base", "hidden": true, "jobs": 2 },
+    { "name": "emscripten", "hidden": true, "inherits": "base", "jobs": 1 },
+    { "name": "native", "inherits": "base", "configurePreset": "native" },
+    { "name": "wasm32", "inherits": "emscripten", "configurePreset": "wasm32" },
+    { "name": "wasm64", "inherits": "emscripten", "configurePreset": "wasm64" },
+    { "name": "proofs", "inherits": "base", "configurePreset": "proofs" }
+  ],
+  "testPresets": [
+    { "name": "base", "hidden": true, "output": { "outputOnFailure": true } },
+    { "name": "native", "inherits": "base", "configurePreset": "native" },
+    { "name": "wasm32", "inherits": "base", "configurePreset": "wasm32" },
+    { "name": "wasm64", "inherits": "base", "configurePreset": "wasm64" },
+    { "name": "proofs", "inherits": "base", "configurePreset": "proofs", "filter": { "include": { "label": "proofs" } }, "execution": { "jobs": 8 } }
+  ]
+}

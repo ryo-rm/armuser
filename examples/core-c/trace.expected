@@ -1,0 +1,8 @@
+blocks of count(3):
+  pc = +0x00, 16 bytes
+  pc = +0x04, 12 bytes
+  pc = +0x04, 12 bytes
+  pc = +0x10, 8 bytes
+  result x0 = 3
+budget 11: yield, pc = +0x8, x1 = 4
+retired by count(1000): 3003 and 3003, equal

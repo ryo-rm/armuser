@@ -1,0 +1,54 @@
+a constructor attribute runs before main
+construct static 1
+construct static 2
+main
+construct thread_local
+thread_local in main: 100, object thread_local
+construct frame
+construct frame
+construct frame
+destroy frame
+destroy frame
+destroy frame
+caught as logic_error: the bottom
+rethrowing
+caught the rethrown: inner
+caught the saved exception: 7
+vector::at threw out_of_range
+string::substr threw out_of_range
+caught a Circle as a Shape
+Circle, dynamic_cast to Circle works
+typeid: 6Circle
+typeid of int: i
+sorted: first 0 last 999 median 503
+k0=139853
+k1=139823
+k2=142889
+k3=142742
+k4=156544
+k5=159119
+k6=114256
+42 shared 1
+3.142857 1.000000e+300 0.1
+construct thread_local
+thread_local object thread_local
+thread sees counter 105
+destroy thread_local
+main sees counter 101, thread added 105
+dlopen of a missing library: fails
+plug: constructor
+dlopen of the library: opened
+dlsym of a missing symbol: not found
+plug_add(40, 2) = 42
+plug_calls twice: 11 12
+plug_calls in a thread: 11
+plug_catch = 42
+caught across the library: from the library: a std::runtime_error
+main returns
+plug: destructor
+destroy thread_local
+atexit registered second
+atexit registered first
+destroy static 2
+destroy static 1
+exit 0

@@ -1,0 +1,18 @@
+single	add x, x, x	lib	add x10, x0, x10	8b0a000a	
+single	add x, x, x	lib	add x10, x9, x22	8b16012a	
+single	ldr x, [x, #i]	lib	ldr x4, [x20, #32]	f9401284	
+single	ldr x, [x, #i]	lib	ldr x4, [x20, #32]	f9401284	
+nan	fmadd d, d, d, d [nan]	nan	fmadd d0, d1, d2, d3	1f420c20	3
+seq	excl:ldxr+stxr x ok	excl	add x2, sp, #0; ldxr x1, [x2]; add x1, x1, #1; stxr w3, x1, [x2]	910003e2 c85f7c41 91000421 c8037c41	
+seq	excl:ldxr+stxr x clrex	excl	add x2, sp, #0; ldxr x1, [x2]; clrex; stxr w3, x1, [x2]	910003e2 c85f7c41 d5033f5f c8037c41	
+seq	ctl:ret xN	ctl	adr x0, 1f; movz x28, #0; ret x0; movz x28, #1; 1: movz x28, #2	10000080 d280001c d65f0000 d280003c d280005c	
+seq	ctl:ret xN	ctl	adr x1, 1f; movz x28, #0; ret x1; movz x28, #1; 1: movz x28, #2	10000081 d280001c d65f0020 d280003c d280005c	
+seq	b.eq #i	lib	b.eq #244	d280001c 54000040 d280003c d503201f	
+seq	b.eq #i	lib	b.eq #-276	d280001c 54000040 d280003c d503201f	
+single	sub w, w, #i	lib	sub w10, w19, #1	5100066a	
+single	sub w, w, #i	lib	sub w8, w0, #97	51018408	
+single	add v.4s, v.4s, v.4s	lib	add v1.4s, v2.4s, v1.4s	4ea18441	
+single	add v.4s, v.4s, v.4s	lib	add v1.4s, v3.4s, v1.4s	4ea18461	
+fpcr	fmadd d, d, d, d [fpcr]	fpcr	fmadd d0, d1, d2, d3	1f420c20	
+fpcr	fcvt h, s [fpcr]	fpcr	fcvt h0, s1	1e23c020	
+seq	guard:str x, [x] outside the windows	guard	str x2, [x0]	f9000002	400010118100 0 1234 40000fff0100 0 1234

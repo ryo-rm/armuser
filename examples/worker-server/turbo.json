@@ -1,0 +1,9 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "extends": ["//"],
+  // The tasks of this project need the packages built, not its own `build`: `cf build` is the build of a deployment and wants the assets of a root.
+  "tasks": {
+    "test": { "dependsOn": ["^build"] },
+    "lint": { "dependsOn": ["^build"] }
+  }
+}

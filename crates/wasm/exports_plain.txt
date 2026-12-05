@@ -1,0 +1,7 @@
+_armu_wasm_compact_reserve
+_armu_wasm_kept_end
+_armu_wasm_linux_block_read
+_armu_wasm_linux_set_page_source
+_armu_wasm_linux_set_resident_limit
+_armu_wasm_linux_set_swap_out
+_armu_wasm_linux_page_source_totals

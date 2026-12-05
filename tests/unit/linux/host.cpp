@@ -1,0 +1,476 @@
+// Tests of what gives the embedder the run back: the budget of a step, a host that does not sleep, and a thread that waits for the host. The tests
+// use the host table, assembler and process fixture of linux_fixture.h.
+#include <stdlib.h>
+#include "../linux_fixture.h"
+#include "threads.h"
+
+namespace {
+
+constexpr int64_t kEagain = 11;
+constexpr uint64_t kHour = 3600ull * 1000000000ull;
+
+TEST_CASE("test_a_step_returns_within_its_budget_from_a_loop_of_system_calls") {
+  Proc g;
+  Guest c;
+  const size_t top = c.code.size();
+  c.sys(NR_write, {1, kPath, 1});
+  back(c, top);
+  g.start(c);
+  g.put_str(kPath, "w");
+  const uint64_t budget = 100000;
+  CHECK_EQ(g.step(budget), ARMU_LINUX_YIELD);
+  const size_t first = g.host.out.size();
+  CHECK_LE(1, first);
+  CHECK_LE(first, budget / ARMU_LINUX_CALL_COST + 1);   // the bound of linux.h on the system calls of one step
+  CHECK_EQ(g.step(budget), ARMU_LINUX_YIELD);
+  CHECK_LE(first + 1, g.host.out.size());
+  CHECK_LE(g.host.out.size(), 2 * (budget / ARMU_LINUX_CALL_COST + 1));
+}
+
+TEST_CASE("test_a_step_returns_within_its_budget_from_a_loop_of_sleeps_and_from_threads_that_all_wait") {
+  Proc g;
+  Guest c;
+  thread(c, 0, kStacks);
+  const size_t child = c.code.size();
+  c.sys(NR_nanosleep, {kBuf, 0});
+  back(c, child);
+  c.parent();
+  const size_t top = c.code.size();
+  c.sys(NR_nanosleep, {kBuf, 0});
+  back(c, top);
+  g.start(c);
+  const uint64_t t[2] = {0, 1000};
+  g.put(kBuf, t, 16);
+  CHECK_EQ(g.step(100000), ARMU_LINUX_YIELD);   // the host sleeps each time and the clock of the test stands still
+  CHECK_LE(1000, g.host.slept_ns);
+  CHECK_LE(g.host.slept_ns, 1000 * 100);
+}
+
+TEST_CASE("test_a_guest_that_sleeps_returns_the_step_with_the_time_when_the_host_does_not_sleep") {
+  Proc g;
+  Guest c;
+  c.sys(NR_nanosleep, {kBuf, 0}, 19).finish();
+  g.start(c);
+  g.host.sleep_again = true;
+  const uint64_t t[2] = {3600, 0};
+  g.put(kBuf, t, 16);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.out.timeout_ns, kHour);
+  g.host.now_ns += kHour / 2;
+  CHECK_EQ(g.step(100000), ARMU_LINUX_WAIT);    // called again too early: the deadline is judged by the clock
+  CHECK_EQ(g.out.timeout_ns, kHour / 2);
+  g.host.now_ns += kHour / 2;
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.host.slept_ns, 0);
+}
+
+TEST_CASE("test_a_read_of_standard_input_waits_until_the_host_has_bytes_and_sees_the_end") {
+  Proc g;
+  Guest c;
+  c.sys(NR_read, {0, kBuf, 16}, 19).sys(NR_read, {0, kBuf + 16, 16}, 20).finish();
+  g.start(c);
+  g.host.in_open = true;
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.out.timeout_ns, -1);                               // no deadline: only the host can end the wait
+  CHECK_EQ(g.step(100000), ARMU_LINUX_WAIT);    // nothing new: the same answer, within the budget
+  g.host.in = "hi";
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);         // the second read waits
+  CHECK_EQ(g.x(19), 2);
+  CHECK_EQ(memcmp(g.get(kBuf, 2).data(), "hi", 2), 0);
+  g.host.in_open = false;
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 0);
+}
+
+TEST_CASE("test_a_nonblocking_read_of_standard_input_returns_eagain") {
+  Proc g;
+  Guest c;
+  c.sys(NR_fcntl, {0, 4, 04000}, 19).sys(NR_read, {0, kBuf, 16}, 20).finish();   // F_SETFL, O_NONBLOCK
+  g.start(c);
+  g.host.in_open = true;
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), -kEagain);
+}
+
+TEST_CASE("test_a_write_that_the_host_cannot_take_waits_for_room") {
+  Proc g;
+  Guest c;
+  c.sys(NR_write, {1, kPath, 2}, 19).finish();
+  g.start(c);
+  g.put_str(kPath, "ab");
+  g.host.out_full = true;
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(std::string(g.host.out.c_str()), "");
+  g.host.out_full = false;
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 2);
+  CHECK_EQ(std::string(g.host.out.c_str()), "ab");
+}
+
+TEST_CASE("test_ppoll_pselect6_and_epoll_see_standard_input_not_ready_and_then_ready") {
+  Proc g;
+  Guest c;
+  c.sys(NR_ppoll, {kIov, 1, kBuf, 0}, 19)                              // a timeout of zero: nothing
+      .sys(NR_pselect6, {1, kIov + 0x40, 0, 0, kBuf, 0}, 20)
+      .sys(NR_epoll_create1, {0}, 21)                                  // fd 3
+      .sys(NR_epoll_ctl, {3, 1, 0, kIov + 0x80}, 22)                   // EPOLL_CTL_ADD
+      .sys(NR_epoll_pwait, {3, kIov + 0xc0, 1, 0, 0, 8}, 23)
+      .sys(NR_ppoll, {kIov, 1, 0, 0}, 24)                              // no timeout: waits for the host
+      .sys(NR_pselect6, {1, kIov + 0x40, 0, 0, 0, 0}, 25)
+      .sys(NR_epoll_pwait, {3, kIov + 0xc0, 1, ~0ull, 0, 8}, 26)
+      .finish();
+  g.start(c);
+  const uint32_t fds[] = {0, 1}, event[] = {1, 0, 7, 0};               // POLLIN on fd 0; EPOLLIN with the data 7
+  const uint64_t zero[2] = {0, 0}, set = 1;
+  g.put(kIov, fds, sizeof fds);
+  g.put(kIov + 0x40, &set, 8);
+  g.put(kIov + 0x80, event, sizeof event);
+  g.put(kBuf, zero, 16);
+  g.host.in_open = true;
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.out.timeout_ns, -1);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.get64(kIov + 0x40), 0);                                   // select left the set empty
+  CHECK_EQ(g.x(22), 0);
+  CHECK_EQ(g.x(23), 0);
+  g.put(kIov + 0x40, &set, 8);
+  g.host.in = "x";
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(24), 1);
+  CHECK_EQ(g.get32(kIov + 4), 1 | 1 << 16);                            // revents POLLIN
+  CHECK_EQ(g.x(25), 1);
+  CHECK_EQ(g.get64(kIov + 0x40), 1);
+  CHECK_EQ(g.x(26), 1);
+  CHECK_EQ(g.get32(kIov + 0xc0), 1);
+  CHECK_EQ(g.get64(kIov + 0xc8), 7);
+}
+
+// The first thread reads standard input and waits; the second writes to standard error, which is full, and during that write the host gets the
+// bytes the first one waits for. Both threads have then waited in a row, and only the notify tells the layer that the first one was asked too early.
+Guest reader_and_writer() {
+  Guest c;
+  thread(c, 0, kStacks).sys(NR_write, {2, kPath, 1}).sys(NR_exit, {0}).parent()
+      .sys(NR_read, {0, kBuf, 16}, 19)
+      .sys(NR_write, {1, kBuf, 2})
+      .finish();
+  return c;
+}
+
+TEST_CASE("test_a_notify_inside_a_step_makes_a_thread_that_already_waited_ask_again") {
+  Proc g;
+  g.start(reader_and_writer());
+  g.put_str(kPath, "e");
+  g.host.in_open = g.host.err_full = true;
+  g.host.arriving = "hi";
+  g.host.notify = g.p;
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(std::string(g.host.out.c_str()), "hi");
+}
+
+TEST_CASE("test_without_a_notify_the_step_returns_and_the_next_one_asks_again") {
+  Proc g;
+  g.start(reader_and_writer());
+  g.put_str(kPath, "e");
+  g.host.in_open = g.host.err_full = true;
+  g.host.arriving = "hi";
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(std::string(g.host.out.c_str()), "");
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(std::string(g.host.out.c_str()), "hi");
+}
+
+TEST_CASE("test_after_restore_asks_the_host_of_the_restored_run_again") {
+  Proc g;
+  Guest c;
+  thread(c, 0, kStacks).sys(NR_futex, {kBuf + 0x80, kFutexWait, 0, 0}).sys(NR_exit, {0}).parent()
+      .sys(NR_read, {0, kBuf, 16}, 19)
+      .finish();
+  g.start(c, kMemSize, kWords);
+  g.host.in_open = true;
+  // The budget ends the step after the reader has waited and before the other thread has had its turn: half a round of waiting turns is counted.
+  CHECK_EQ(g.step(2 * (ARMU_LINUX_CALL_COST + 128)), ARMU_LINUX_YIELD);   // two system calls, each after a first stretch of 128
+  CHECK_EQ(armu_linux_after_restore(g.p), ARMU_OK);
+  g.host.in = "new";                                                   // the host of the restored run has the bytes
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+}
+
+}  // namespace
+
+// The embedder drops the decoded code between two steps (linux.h, armu_linux_drop_code_cache): what runs on is decoded again and gives the same results.
+TEST_CASE("test_dropping_the_decoded_code_between_steps_does_not_change_the_run") {
+  Proc g;
+  Guest c;
+  c.sys(NR_write, {1, kPath, 1}).sys(NR_write, {1, kPath, 1}).sys(NR_write, {1, kPath, 1}).finish();
+  g.start(c);
+  g.put_str(kPath, "w");
+  CHECK_EQ(armu_linux_drop_code_cache(nullptr), ARMU_ERR_ARG);
+  CHECK_EQ(g.step(1), ARMU_LINUX_YIELD);
+  for (int i = 0; i < 4; i++) {
+    CHECK_EQ(armu_linux_drop_code_cache(g.p), ARMU_OK);
+    const int32_t r = g.step(1);
+    CHECK_EQ(r == ARMU_LINUX_YIELD || r == ARMU_LINUX_EXIT, true);
+    if (r == ARMU_LINUX_EXIT) break;
+  }
+  CHECK_EQ(armu_linux_drop_code_cache(g.p), ARMU_OK);
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.status, 0);
+  CHECK_EQ(std::string(g.host.out.c_str()), "www");
+}
+
+// An edge-triggered watch of a stream of the host. The host tells what the stream is ready for and nothing of what arrives, so the edges are the
+// ones the layer can see: the stream became ready after an epoll_pwait saw that it was not, and the guest read from it since the last report.
+TEST_CASE("test_an_edge_triggered_watch_of_standard_input_reports_when_it_becomes_ready_and_again_after_a_read") {
+  Proc g;
+  Guest c;
+  c.sys(NR_epoll_create1, {0})                                  // 3
+      .sys(NR_epoll_ctl, {3, 1, 0, kIov}, 19)                   // EPOLL_CTL_ADD of standard input, EPOLLIN | EPOLLET
+      .sys(NR_epoll_pwait, {3, kIov + 0x100, 1, 0, 0, 8}, 20)   // nothing yet
+      .sys(NR_write, {2, kPath, 1})                             // bytes arrive during this write
+      .sys(NR_epoll_pwait, {3, kIov + 0x100, 1, 0, 0, 8}, 21)
+      .sys(NR_epoll_pwait, {3, kIov + 0x100, 1, 0, 0, 8}, 22)   // still readable, and nothing happened
+      .sys(NR_read, {0, kBuf, 1}, 23)                           // one of the two bytes
+      .sys(NR_epoll_pwait, {3, kIov + 0x100, 1, 0, 0, 8}, 24)   // the guest read: reported again while a byte is left
+      .sys(NR_epoll_pwait, {3, kIov + 0x100, 1, 0, 0, 8}, 25)
+      .sys(NR_read, {0, kBuf, 1}, 26)
+      .sys(NR_epoll_pwait, {3, kIov + 0x100, 1, 0, 0, 8}, 27)   // empty
+      .finish();
+  g.start(c);
+  const uint32_t event[] = {1u | 1u << 31, 0, 7, 0};
+  g.put(kIov, event, sizeof event);
+  g.host.in_open = true;
+  g.host.arriving = "ab";
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), 1);
+  CHECK_EQ(g.x(22), 0);
+  CHECK_EQ(g.x(23), 1);
+  CHECK_EQ(g.x(24), 1);
+  CHECK_EQ(g.x(25), 0);
+  CHECK_EQ(g.x(26), 1);
+  CHECK_EQ(g.x(27), 0);
+}
+
+// With armu_linux_config.exact_budget the threads of a run take turns at the same instructions whatever the steps of the embedder are: a step that cuts a
+// stretch short does not change where the turn of the thread ends. Two processes write a letter each after a long stretch of computing, the amounts
+// differing from round to round, so that the order of the letters tells where every turn ended. The output of a run in one step, in steps of 777
+// instructions and in steps of 12345 is the same. Without the option every process still writes its nine letters, and linux.h promises no more.
+namespace {
+
+// n rounds of an amount of computing and a write of the byte at letter (kBuf).
+void rounds_of_computing(Guest &c, uint64_t seed, uint64_t letter) {
+  for (int i = 0; i < 9; i++) {
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    const uint64_t iterations = 400000 + (seed >> 33) % 1600000;   // 0.8 to 4 million instructions
+    // Faults the thread goes on after come in the middle of stretches, where a step's budget may have cut them: each is charged to the turn as
+    // the whole stretch, or the turn would end at another instruction for another step. Many of them, so that a drift shows in the order of the letters.
+    for (int k = 0; k < 40; k++) {
+      c.mov(9, iterations / 40);
+      c.raw({0xf1000529u, 0x54ffffe1u});   // subs x9, x9, #1; b.ne .-4
+      c.raw({0xd53be040u});                // mrs x0, cntvct_el0
+    }
+    c.sys(NR_write, {1, letter, 1});
+  }
+}
+
+std::string output_of_two_writers(uint64_t budget, uint32_t exact_budget) {
+  Proc g;
+  g.exact_budget = exact_budget;
+  Guest c;
+  c.fork(19);
+  rounds_of_computing(c, 1, kBuf + 1);   // the child writes 'b'
+  c.finish();
+  c.parent();
+  rounds_of_computing(c, 7, kBuf);       // the parent writes 'a'
+  c.sys(NR_wait4, {~0ull, 0, 0, 0}).finish();
+  g.start(c);
+  g.put(kBuf, "ab", 2);
+  int32_t result = 0;
+  do {
+    result = g.step(budget);
+  } while (result == ARMU_LINUX_YIELD);
+  CHECK_EQ(result, ARMU_LINUX_EXIT);
+  return g.host.out;
+}
+
+}  // namespace
+
+TEST_CASE("test_with_exact_budget_the_turns_of_the_threads_are_the_same_whatever_the_steps_of_the_embedder_are") {
+  const std::string whole = output_of_two_writers(0, 1);
+  CHECK_EQ(whole.size(), 18);
+  // Named, so that each lives as long as the check that reads it.
+  const std::string small = output_of_two_writers(777, 1), odd = output_of_two_writers(12345, 1);
+  CHECK_EQ(std::string(small.c_str()), whole.c_str());
+  CHECK_EQ(std::string(odd.c_str()), whole.c_str());
+  // Both processes got turns before either was done, or the test would not see where a turn ends.
+  CHECK_EQ(whole.find("ab") != std::string::npos && whole.find("ba") != std::string::npos, true);
+}
+
+TEST_CASE("test_without_exact_budget_every_process_writes_what_it_writes_whatever_the_steps_are") {
+  for (uint64_t budget : {0ull, 777ull, 12345ull}) {
+    std::string out = output_of_two_writers(budget, 0);
+    CHECK_EQ(out.size(), 18);
+    std::sort(out.begin(), out.end());
+    CHECK_EQ(std::string(out.c_str()), "aaaaaaaaabbbbbbbbb");   // the interleaving may differ between step sizes (linux.h, "The turns")
+  }
+}
+
+TEST_CASE("test_exact_budget_other_than_0_and_1_is_refused") {
+  Fake host;
+  armu_host table = kTable;
+  table.user = &host;
+  armu_linux *p = nullptr;
+  armu_linux_config cfg = config_for(&table);
+  cfg.exact_budget = 2;
+  CHECK_EQ(armu_linux_new(&cfg, &p), ARMU_ERR_ARG);
+  CHECK_EQ(p == nullptr, true);
+}
+
+// The layer reads the clock of the host twice around each piece of a thread that runs (the time it ran) and for nothing else when no timer is armed:
+// the end of a step does not read it again to remember where it stood, since the guest's clock remembers the last value it gave out. A host whose clock
+// moves at each reading (the memory host of @armuser/linux) would show the number of steps in the times a guest sees.
+TEST_CASE("test_a_step_reads_the_clock_around_what_it_ran_and_not_once_more_when_it_ends") {
+  Proc g;
+  g.host.step_ns = 1000;
+  Guest c;
+  c.spin();
+  g.start(c);
+  const int64_t start = g.host.now_ns;
+  CHECK_EQ(g.step(100), ARMU_LINUX_YIELD);
+  CHECK_EQ(g.host.now_ns - start, 2 * 1000);
+}
+
+// A timerfd that is open and not armed gives the scheduler nothing to look at: it does not read the clock between two stretches either.
+TEST_CASE("test_a_disarmed_timerfd_does_not_make_the_scheduler_read_the_clock") {
+  Proc g;
+  Guest c;
+  c.sys(NR_timerfd_create, {1, 0}, 19);
+  c.spin();
+  g.start(c);
+  CHECK_EQ(g.step(100000), ARMU_LINUX_YIELD);
+  CHECK_EQ(g.x(19), 3);
+  g.host.step_ns = 1000;
+  const int64_t start = g.host.now_ns;
+  CHECK_EQ(g.step(100), ARMU_LINUX_YIELD);
+  CHECK_EQ(g.host.now_ns - start, 2 * 1000);
+}
+
+// A host that answers ARMU_HOST_FETCH_FIRST (host.h, "Fetch first") for a file opened by its path ends the step with ARMU_LINUX_FETCH; the list
+// names the host fd, the path and the range of the call; the call has done nothing, and when the embedder has the contents the call is made
+// again, once, from its start.
+TEST_CASE("test_a_host_that_answers_fetch_first_for_a_file_has_the_call_made_again") {
+  Proc g;
+  g.host.add("/f", false, "abc");
+  g.host.fetch_first = 1;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19).sys(NR_read, {3, kBuf, 3}, 20).sys(NR_write, {1, kBuf, 3}, 21).finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_FETCH);
+  armu_fetch_request r[ARMU_FETCH_REQUESTS_MAX] = {};
+  size_t total = 0;
+  CHECK_EQ(armu_linux_fetch_requests(g.p, 0, r, ARMU_FETCH_REQUESTS_MAX, &total), ARMU_OK);
+  CHECK_EQ(total, (size_t) 1);
+  CHECK_EQ(r[0].kind, ARMU_FETCH_FILE);
+  CHECK_EQ(r[0].offset, 0u);
+  CHECK_EQ(r[0].size_bytes, 3u);
+  CHECK_EQ(r[0].path_bytes, 2u);
+  char path[8] = {};
+  size_t len = 0;
+  CHECK_EQ(armu_linux_fetch_path(g.p, 0, path, sizeof path, &len), ARMU_OK);
+  CHECK_EQ(len, (size_t) 2);
+  CHECK_EQ(std::string(path), "/f");
+  CHECK_EQ(std::string(g.host.out.c_str()), "");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(std::string(g.host.out.c_str()), "abc");
+  CHECK_EQ(g.host.fetch_asked, 1u);
+}
+
+// A host that answers ARMU_HOST_FETCH_FIRST for anything but a file opened by its path breaks host.h: the run stops by name, and the layer asks
+// the host nothing more about the descriptor (no seek of a standard stream).
+TEST_CASE("test_a_host_that_answers_fetch_first_for_no_file_stops_the_run_by_name") {
+  for (const int which : {0, 1}) {
+    Proc g;
+    if (which == 0) g.table.read = [](void *, int32_t, void *, size_t) -> int32_t { return ARMU_HOST_FETCH_FIRST; };
+    else g.table.write = [](void *, int32_t, const void *, size_t) -> int32_t { return ARMU_HOST_FETCH_FIRST; };
+    g.table.seek = [](void *, int32_t, int64_t, int32_t) -> int64_t { abort(); };
+    Guest c;
+    if (which == 0) c.sys(NR_read, {0, kBuf, 16}, 19);
+    else c.sys(NR_write, {1, 0x400001, 3}, 19);
+    c.finish();
+    g.start(c);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    const std::string want = std::string("host ") + (which == 0 ? "read" : "write") +
+      " answered ARMU_HOST_FETCH_FIRST for host fd " + (which == 0 ? "0" : "1") + ", which is no file opened by its path (host.h, \"Fetch first\")";
+    CHECK_EQ(std::string(armu_linux_message(g.p)), want.c_str());
+  }
+}
+
+// The structures the layer passes to stat, fstat and statfs end in room for later members, which it leaves at 0 when it calls (host.h).
+TEST_CASE("test_the_stat_structures_are_96_bytes_with_a_reserved_tail") {
+  CHECK_EQ(sizeof(armu_host_stat), 96);
+  CHECK_EQ(sizeof(armu_host_statfs), 96);
+  CHECK_EQ(offsetof(armu_host_stat, reserved), 64);
+  CHECK_EQ(offsetof(armu_host_statfs, reserved), 64);
+}
+
+namespace {
+int dirty_tails = 0;   // calls that found a non-zero word in the reserved tail
+int tail_calls = 0;    // calls the three hooks took
+template <class S> void leave_dirt(S *out) {
+  tail_calls++;
+  for (uint64_t w : out->reserved) if (w) dirty_tails++;
+  for (uint64_t &w : out->reserved) w = ~0ull;
+}
+}  // namespace
+
+TEST_CASE("test_the_layer_zeroes_the_reserved_tail_before_every_stat_fstat_and_statfs") {
+  Proc g;
+  g.host.add("/d", true);
+  g.host.add("/d/a", false, "xyz");
+  g.table.stat = [](void *u, const char *path, size_t len, uint32_t flags, armu_host_stat *out) -> int32_t {
+    const int32_t r = kTable.stat(u, path, len, flags, out);
+    leave_dirt(out);
+    return r;
+  };
+  g.table.fstat = [](void *u, int32_t fd, armu_host_stat *out) -> int32_t {
+    const int32_t r = kTable.fstat(u, fd, out);
+    leave_dirt(out);
+    return r;
+  };
+  g.table.statfs = [](void *u, const char *path, size_t len, armu_host_statfs *out) -> int32_t {
+    const int32_t r = kTable.statfs(u, path, len, out);
+    leave_dirt(out);
+    return r;
+  };
+  dirty_tails = 0;
+  tail_calls = 0;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath + 64, 0x41, 0644}, 23)   // O_CREAT of "/d/": two stats on one structure
+      .sys(NR_newfstatat, {kAtFdcwd, kPath, kBuf, 0}, 19)
+      .sys(NR_newfstatat, {kAtFdcwd, kPath, kBuf, 0}, 20)
+      .sys(80, {1, kBuf + 256}, 21)                // fstat of standard output
+      .sys(43, {kPath, kBuf + 512}, 22)            // statfs
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/d/a");
+  g.put_str(kPath + 64, "/d/");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(23), -ARMU_ERRNO_EISDIR);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(g.x(22), 0);
+  CHECK_GE(tail_calls, 6);
+  CHECK_EQ(dirty_tails, 0);
+}

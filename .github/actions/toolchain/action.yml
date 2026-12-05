@@ -1,0 +1,99 @@
+name: toolchain
+description: The tools of mise.toml (the one mise-action of the repository), the Rust toolchains, pnpm with the packages of the workspace and, for the Emscripten presets, the pinned Emscripten SDK. Run it after the checkout.
+
+inputs:
+  preset:
+    description: "native, wasm32 or wasm64; 'none' installs the tools of mise.toml only (and the nightly Rust toolchain if `nightly` says so)."
+    default: 'none'
+  tools:
+    description: "The tools of mise.toml to install, separated by spaces; empty installs every tool of the file."
+    default: ''
+  nightly:
+    description: "'true' installs the nightly Rust toolchain that the wasm64 preset names, with rust-src (the preset wasm64 always does), and sets RUST_NIGHTLY to its name."
+    default: 'false'
+  emscripten:
+    description: "'true' installs Emscripten and the AArch64 guest tools for the native preset too (the wasm presets always have them)."
+    default: 'false'
+  cache:
+    description: "'true' restores and saves the downloads and the SDK in the cache. A release build passes 'false': it installs everything itself."
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Name the Emscripten version
+      shell: bash
+      run: |
+        {
+          echo "EMSCRIPTEN_VERSION=7.0.3"
+          # Commit of the tag 7.0.3 of github.com/emscripten-core/emsdk.
+          echo "EMSCRIPTEN_SDK_COMMIT=6f5f24bb9f054458008a460357f4c012f5808513"
+        } >> "$GITHUB_ENV"
+
+    # The tools of mise.toml, installed once and put on the PATH of the later steps of the job.
+    - name: Tools of mise.toml
+      uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      with:
+        install_args: ${{ inputs.tools }}
+        version: 2026.12.3
+
+    - name: AArch64 guest compiler for the x86-64 Linux SDK
+      if: runner.os == 'Linux' && runner.arch == 'X64' && (inputs.preset == 'wasm32' || inputs.preset == 'wasm64' || (inputs.preset == 'native' && inputs.emscripten == 'true'))
+      shell: bash
+      working-directory: cmake/guest-clang
+      run: mise install --locked conda:clang-23
+
+    # rust-toolchain.toml pins the stable toolchain; the nightly of the wasm64 preset is the cache variable ARMU_NIGHTLY of that preset in CMakePresets.json.
+    - name: Rust toolchains
+      if: inputs.preset != 'none' || inputs.nightly == 'true'
+      shell: bash
+      env:
+        PRESET: ${{ inputs.preset }}
+        NIGHTLY: ${{ inputs.nightly }}
+      run: |
+        set -euo pipefail
+        if [ "$PRESET" != none ]; then rustup toolchain install --profile minimal; fi
+        if [ "$PRESET" = wasm64 ] || [ "$NIGHTLY" = true ]; then
+          nightly=$(jq -er '.configurePresets[] | select(.name == "wasm64") | .cacheVariables.ARMU_NIGHTLY' CMakePresets.json)
+          rustup toolchain install "$nightly" --profile minimal --component rust-src
+          echo "RUST_NIGHTLY=$nightly" >> "$GITHUB_ENV"
+        fi
+
+    # The downloads of the fixtures (cmake/fetch.cmake); the key changes with the files that name them.
+    - name: Cache the downloads
+      if: inputs.preset != 'none' && (inputs.preset != 'native' || inputs.emscripten == 'true') && inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/ext
+        # The preset is in the key: the presets fetch different files, and a key is saved once, so one shared key would freeze on whatever the first job to finish fetched.
+        key: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'tests/e2e/inputs.cmake') }}
+        # An older cache is safe to restore: cmake/fetch.cmake checks every file by its hash and fetches the rest.
+        restore-keys: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Cache Emscripten
+      if: inputs.preset != 'none' && (inputs.preset != 'native' || inputs.emscripten == 'true') && inputs.cache == 'true'
+      id: emsdk-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: emsdk
+        key: emsdk-${{ runner.os }}-${{ runner.arch }}-${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSCRIPTEN_SDK_COMMIT }}
+
+    # emsdk at the pinned commit installs the SDK and its Node.
+    - name: Install Emscripten
+      if: inputs.preset != 'none' && (inputs.preset != 'native' || inputs.emscripten == 'true') && steps.emsdk-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        git init -q emsdk
+        git -C emsdk fetch -q --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSCRIPTEN_SDK_COMMIT"
+        git -C emsdk checkout -q FETCH_HEAD
+        emsdk/emsdk install "$EMSCRIPTEN_VERSION"
+        emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
+
+    # pnpm (mise.toml, the version of packageManager in package.json, which pnpm checks) installs the devDependencies of
+    # pnpm-lock.yaml (TypeScript, workerd) and links packages/core, packages/linux and packages/node-api, which the tests and the examples import by name.
+    - name: pnpm, and the packages of the workspace
+      if: inputs.preset != 'none'
+      shell: bash
+      run: |
+        set -euo pipefail
+        pnpm install --frozen-lockfile

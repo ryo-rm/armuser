@@ -1,0 +1,4 @@
+node_modules/
+src/argon2.bin
+.cloudflare/
+.wrangler/

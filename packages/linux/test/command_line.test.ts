@@ -1,0 +1,197 @@
+// The command of the package, `armuser [options] ELF args...`: the file that "bin" of the package names, started by the Node that runs the tests, on the
+// module the package ships. The guests are a few hand-assembled instructions, written to files of a directory of this machine.
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { SVC, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
+
+const manifestUrl = new URL(import.meta.resolve('@armuser/linux/package.json'));
+const manifest = JSON.parse(fs.readFileSync(manifestUrl, 'utf8')) as { bin: { armuser: string } };
+const command: string = fileURLToPath(new URL(manifest.bin.armuser, manifestUrl));
+const shippedModuleFile: string = fileURLToPath(import.meta.resolve('@armuser/linux/armuser_linux.wasm'));
+
+const USAGE = /^(armuser: [^\n]*\n)?usage: /;
+
+// write(1, "hi\n", 3); exit_group(7). The adr at word 1 points 28 bytes ahead, at the text after word 7.
+const HELLO_EXIT_7 = tinyElf([movz(0, 1), 0x100000e1, movz(2, 3), movz(8, 64), SVC, movz(0, 7), movz(8, 94), SVC], 'hi\n');
+const PTRACE = tinyElf([movz(8, 117), SVC]);
+const KILL_SELF_WITH_SIGTERM = tinyElf([movz(8, 172), SVC, movz(1, 15), movz(8, 129), SVC]);   // kill(getpid(), SIGTERM)
+const EXIT_GROUP_0 = [movz(0, 0), movz(8, 94), SVC];
+// Writes each string of the argument list, or of the environment, to descriptor 1, with its end: x9 walks the pointers that begin at the stack pointer.
+const strings = (environment: boolean): Buffer => tinyElf([
+  0x910003e9,                                                          // mov x9, sp
+  ...(environment ? [0xf940012a, 0x9100094a, 0x8b0a0d29] : [0x91002129]),   // x9 = &envp[0] (sp + 8 * (argc + 2)), or &argv[0] (sp + 8)
+  0xf8408521,                                                          // loop: ldr x1, [x9], #8
+  0xb4000121,                                                          // cbz x1, end
+  movz(2, 0),
+  0x38626823,                                                          // length: ldrb w3, [x1, x2]
+  0x91000442,                                                          // add x2, x2, #1
+  0x35ffffc3,                                                          // cbnz w3, length: the length includes the end
+  movz(0, 1), movz(8, 64), SVC,                                        // write(1, x1, x2)
+  0x17fffff7,                                                          // b loop
+  ...EXIT_GROUP_0,                                                     // end
+]);
+// open("/file.txt"), read up to 16 bytes, write them to descriptor 1, exit_group(0). The path is the text after the last word.
+const CAT_FILE = tinyElf([
+  0x92800c60, 0x10000201, movz(2, 0), movz(8, 56), SVC,                // openat(AT_FDCWD, "/file.txt", O_RDONLY)
+  0xd10083ff, 0x910003e1, movz(2, 16), movz(8, 63), SVC,               // sub sp, sp, #32; read(fd, sp, 16)
+  0xaa0003e2, movz(0, 1), movz(8, 64), SVC,                            // write(1, sp, n)
+  ...EXIT_GROUP_0,
+], '/file.txt\0');
+// mmap of 100 MiB, anonymous and private, and a store to each of its pages; exit_group(0).
+const TOUCH_100_MIB = tinyElf([movz(0, 0), movz(1, 0), movk(1, 0x640, 1), movz(2, 3), movz(3, 0x22), 0x92800004, movz(5, 0), movz(8, 222), SVC,
+  0xaa0003e2, 0x8b010003,                                              // x2 = the mapping; x3 = its end
+  0x3900005f, 0x91400442, 0xeb03005f, 0x54ffffa3,                      // loop: strb wzr, [x2]; add x2, x2, #4096; cmp x2, x3; b.lo loop
+  ...EXIT_GROUP_0]);
+
+describe('the command line', () => {
+  let work: string, root: string;
+  const file = (name: string) => path.join(work, name);
+
+  beforeAll(() => {
+    work = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-command-line-'));
+    root = file('root');
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, 'file.txt'), 'one\ntwo\n');
+    const guests: Record<string, Uint8Array> = { hello: HELLO_EXIT_7, ptrace: PTRACE, kill: KILL_SELF_WITH_SIGTERM, argv: strings(false), env: strings(true), cat: CAT_FILE, touch: TOUCH_100_MIB };
+    for (const [name, elf] of Object.entries(guests)) fs.writeFileSync(file(name), elf);
+    fs.writeFileSync(file('not-an-elf'), 'hello\n');
+  });
+  afterAll(() => fs.rmSync(work, { recursive: true, force: true }));
+
+  // The child inherits the environment of the runner except ARMUSER_MODULE, so that it runs the shipped module unless a test names another.
+  const { ARMUSER_MODULE: _inherited, ...base } = process.env;
+  const armuser = (args: string[], env: Record<string, string> = {}) => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [command, ...args], { env: { ...base, ...env }, input: '', encoding: 'utf8', timeout: 60000 });
+    return { status, stdout, stderr };
+  };
+
+  describe('runs a guest', () => {
+    test('whose files are the directory of --root', () => {
+      expect(armuser(['--root', root, file('cat')])).toEqual({ status: 0, stdout: 'one\ntwo\n', stderr: '' });
+    });
+
+    test('and ends with the exit status of the guest', () => {
+      expect(armuser([file('hello')])).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
+    });
+
+    test('that a stop ended with status 125 and the reason on stderr', () => {
+      expect(armuser([file('ptrace')])).toEqual({ status: 125, stdout: '', stderr: 'armuser: unimplemented system call ptrace (117)\n' });
+    });
+
+    test('that a signal killed with 128 plus the number of the signal', () => {
+      expect(armuser([file('kill')])).toEqual({ status: 143, stdout: '', stderr: 'armuser: the program was killed by SIGTERM\n' });
+    });
+  });
+
+  describe('gives the guest', () => {
+    test('the variables of --env, in order', () => {
+      expect(armuser(['--env', 'A=1', '--env', 'PATH=/bin:/usr/bin', file('env')])).toEqual({ status: 0, stdout: 'A=1\0PATH=/bin:/usr/bin\0', stderr: '' });
+    });
+
+    test('no environment without --env', () => {
+      expect(armuser([file('env')])).toEqual({ status: 0, stdout: '', stderr: '' });
+    });
+
+    test('the path of the file as its name without --argv0', () => {
+      expect(armuser([file('argv')])).toEqual({ status: 0, stdout: `${file('argv')}\0`, stderr: '' });
+    });
+
+    test('the name of --argv0', () => {
+      expect(armuser(['--argv0', 'env', file('argv')])).toEqual({ status: 0, stdout: 'env\0', stderr: '' });
+    });
+
+    test('the words after the file, flags included', () => {
+      expect(armuser([file('argv'), '-n', 'x'])).toEqual({ status: 0, stdout: `${file('argv')}\0-n\0x\0`, stderr: '' });
+    });
+
+    // A value that begins with a dash is the value of the option before it ("-sh" is the name of a login shell).
+    test.each([[['--argv0', '-sh'], '-sh\0', 'argv'], [['--argv0=-sh'], '-sh\0', 'argv'], [['--env', '-A=1'], '-A=1\0', 'env']])('%j: a value that begins with a dash', (options, stdout, guest) => {
+      expect(armuser([...options, file(guest)])).toEqual({ status: 0, stdout, stderr: '' });
+    });
+
+    test('an option written as --option=value', () => {
+      expect(armuser([`--root=${root}`, '--env=A=1', file('env')])).toEqual({ status: 0, stdout: 'A=1\0', stderr: '' });
+    });
+  });
+
+  describe('--memory', () => {
+    // The default memory, 64 MiB, does not hold 100 MiB that a guest uses: the out-of-memory kill.
+    test('without it is 64 MiB', () => {
+      expect(armuser([file('touch')])).toEqual({ status: 137, stdout: '', stderr: 'armuser: the program was killed by SIGKILL\n' });
+    });
+
+    test.each(['256M', '256m', '268435456', '262144K', '1G'])('%s holds 100 MiB that a guest uses', (size) => {
+      expect(armuser(['--memory', size, file('touch')])).toEqual({ status: 0, stdout: '', stderr: '' });
+    });
+
+    // The size is bytes, or a number with K, M or G of 1024; 1 MiB to 1 TiB, in whole MiB.
+    test.each([['--memory', '0'], ['--memory', 'x'], ['--memory', '1048577M'], ['--memory', '4294967360M'], ['--memory', '1.5'], ['--memory', '-1M'], ['--memory', '64X'],
+      ['--memory-mib', '256'], ['--env', 'NOEQUALS'], ['--env', '=v']])('%s %s is refused with the usage', (option, value) => {
+      const result = armuser([option, value, file('hello')]);
+      expect(result.status).toBe(125);
+      expect(result.stderr).toMatch(USAGE);
+    });
+  });
+
+  describe('--first-touch-frames', () => {
+    test.each(['abc', '0', '129', '1.5'])('%s is refused with the usage instead of recording nothing', (frames) => {
+      const result = armuser(['--first-touch', file('touch.folded'), '--first-touch-frames', frames, file('hello')]);
+      expect(result.status).toBe(125);
+      expect(result.stderr).toMatch(/^usage: /);
+    });
+  });
+
+  describe('prints', () => {
+    test('its usage for --help', () => {
+      const result = armuser(['--help']);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] ELF args\.\.\.\n$/);
+    });
+
+    test('what was wrong and then the usage for an unknown option', () => {
+      const result = armuser(['--no-such-option', file('hello')]);
+      expect(result.status).toBe(125);
+      expect(result.stderr).toMatch(/^armuser: [^\n]*'--no-such-option'[^\n]*\nusage: /);
+    });
+  });
+
+  describe('--module', () => {
+    const missing = '/no/such/module.wasm';
+
+    test('runs a plain module from a path or a file URL containing escaped characters', () => {
+      const module = file('linux %20 #1.wasm');
+      fs.copyFileSync(shippedModuleFile, module);
+      for (const name of [module, pathToFileURL(module).href]) {
+        expect(armuser(['--module', name, file('hello')])).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
+      }
+    });
+
+    test('wins over the variable ARMUSER_MODULE', () => {
+      expect(armuser(['--module', shippedModuleFile, file('hello')], { ARMUSER_MODULE: missing })).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
+    });
+
+    test('names a module that is not there, and so does ARMUSER_MODULE', () => {
+      const result = armuser([file('hello')], { ARMUSER_MODULE: missing });
+      expect(result.status).toBe(125);
+      expect(result.stderr).toMatch(/^armuser: the module \/no\/such\/module.wasm: no such file or directory\n/);
+    });
+  });
+
+  // A file or a directory that the command line names and that is not there is the user's mistake: one line and a status, never a stack trace.
+  describe('names in one line', () => {
+    test.each([
+      ['a root that is not there with 125', 125, () => ['--root', file('no-such-root'), file('hello')]],
+      ['a root that is a file with 125', 125, () => ['--root', file('hello'), file('hello')]],
+      ['a program that is not there with 127', 127, () => [file('no-such-program')]],
+      ['a program that is no ELF file with 126', 126, () => [file('not-an-elf')]],
+    ])('%s', (_, status, args) => {
+      const result = armuser(args());
+      expect(result.status).toBe(status);
+      expect(result.stderr).toMatch(/^armuser: [^\n]+\n$/);
+    });
+  });
+});

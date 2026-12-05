@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.test.json",
+  "include": [".", "../../../tests/support"],
+  // packed/ is the project of a consumer outside the workspace: packed.test.ts compiles it where only the packed tarballs are installed.
+  "exclude": ["packed"]
+}

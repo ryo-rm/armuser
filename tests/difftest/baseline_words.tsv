@@ -1,0 +1,184 @@
+0b1603ff	add wzr, wzr, w22
+5400000a	b.ge #0
+5400000d	b.le #0
+54000003	b.lo #0
+54000005	b.pl #0
+c8b97fff	cas x25, xzr, [sp]
+88e87fff	casa w8, wzr, [sp]
+88ff7ff9	casa wzr, w25, [sp]
+c8f8ffff	casal x24, xzr, [sp]
+c8ffffe9	casal xzr, x9, [sp]
+c8fffedf	casal xzr, xzr, [x22]
+48e4ffff	casalh w4, wzr, [sp]
+48fffff4	casalh wzr, w20, [sp]
+48fffc7f	casalh wzr, wzr, [x3]
+08bf7ff7	casb wzr, w23, [sp]
+08bf7ebf	casb wzr, wzr, [x21]
+48bf7fe9	cash wzr, w9, [sp]
+48bf7f3f	cash wzr, wzr, [x25]
+c8bfffe4	casl xzr, x4, [sp]
+c8bffd1f	casl xzr, xzr, [x8]
+3500001f	cbnz wzr, #0
+1adf57ec	crc32ch w12, wzr, wzr
+1adf56ff	crc32ch wzr, w23, wzr
+1aca5bff	crc32cw wzr, wzr, w10
+9adf5feb	crc32cx w11, wzr, xzr
+1adf45a8	crc32h w8, w13, wzr
+1adf47fd	crc32h w29, wzr, wzr
+1adf46bf	crc32h wzr, w21, wzr
+1adf4bf6	crc32w w22, wzr, wzr
+1adf499f	crc32w wzr, w12, wzr
+1ac74bff	crc32w wzr, wzr, w7
+1ee8501f	fmov h31, #0.14062500
+1ee8901f	fmov h31, #0.15625000
+1ee9d012	fmov h18, #0.23437500
+1eeb101f	fmov h31, #0.37500000
+1eebf002	fmov h2, #0.48437500
+1eec7001	fmov h1, #0.59375000
+1eed1002	fmov h2, #0.75000000
+6f02f50c	fmov v12.2d, #0.18750000
+6f02f557	fmov v23.2d, #0.20312500
+6f02f5bf	fmov v31.2d, #0.22656250
+6f02f7de	fmov v30.2d, #0.46875000
+6f03f4e8	fmov v8.2d, #0.71875000
+6f03f504	fmov v4.2d, #0.75000000
+6f03f5e3	fmov v3.2d, #0.96875000
+0f02f4b3	fmov v19.2s, #0.16406250
+0f02f71f	fmov v31.2s, #0.37500000
+0f03f4f9	fmov v25.2s, #0.71875000
+0f03f594	fmov v20.2s, #0.87500000
+0f03f5bc	fmov v28.2s, #0.90625000
+0f03f5c9	fmov v9.2s, #0.93750000
+0f02fc64	fmov v4.4h, #0.14843750
+0f02fc84	fmov v4.4h, #0.15625000
+0f02fce3	fmov v3.4h, #0.17968750
+0f02fd23	fmov v3.4h, #0.19531250
+0f02fd9f	fmov v31.4h, #0.21875000
+0f02ff3f	fmov v31.4h, #0.39062500
+4f02f63a	fmov v26.4s, #0.26562500
+4f02f740	fmov v0.4s, #0.40625000
+4f02fd6e	fmov v14.8h, #0.21093750
+4f02fe0f	fmov v15.8h, #0.25000000
+4f02fe7f	fmov v31.8h, #0.29687500
+4f02ff7d	fmov v29.8h, #0.42187500
+4f03fc04	fmov v4.8h, #0.50000000
+4f03fcaf	fmov v15.8h, #0.65625000
+4f03fce4	fmov v4.8h, #0.71875000
+4f03fd0b	fmov v11.8h, #0.75000000
+b8bf03e0	ldadda wzr, w0, [sp]
+38bf03e5	ldaddab wzr, w5, [sp]
+38bf03bf	ldaddab wzr, wzr, [x29]
+78a303ff	ldaddah w3, wzr, [sp]
+f8e203ff	ldaddal x2, xzr, [sp]
+78ff03ec	ldaddalh wzr, w12, [sp]
+783f010d	ldaddh wzr, w13, [x8]
+88dfffff	ldar wzr, [sp]
+485fffff	ldaxrh wzr, [sp]
+b8b313ff	ldclra w19, wzr, [sp]
+78bf107f	ldclrah wzr, wzr, [x3]
+f8ed13ff	ldclral x13, xzr, [sp]
+38ec13ff	ldclralb w12, wzr, [sp]
+387f13e9	ldclrlb wzr, w9, [sp]
+b83f20ac	ldeor wzr, w12, [x5]
+f8bf21bf	ldeora xzr, xzr, [x13]
+78bf23e4	ldeorah wzr, w4, [sp]
+b8ff23e8	ldeoral wzr, w8, [sp]
+b8ff229f	ldeoral wzr, wzr, [x20]
+f8ff23fc	ldeoral xzr, x28, [sp]
+f8ff211f	ldeoral xzr, xzr, [x8]
+783f2050	ldeorh wzr, w16, [x2]
+b87f23e3	ldeorl wzr, w3, [sp]
+b87f2222	ldeorl wzr, w2, [x17]
+787f23f0	ldeorlh wzr, w16, [sp]
+f8686bff	ldr xzr, [sp, x8]
+78757bff	ldrh wzr, [sp, x21, lsl #1]
+78e97bff	ldrsh wzr, [sp, x9, lsl #1]
+f83f33ea	ldset xzr, x10, [sp]
+b8a533ff	ldseta w5, wzr, [sp]
+38bf330a	ldsetab wzr, w10, [x24]
+b8ff33f9	ldsetal wzr, w25, [sp]
+b8ff31bf	ldsetal wzr, wzr, [x13]
+f8ff33e2	ldsetal xzr, x2, [sp]
+f8ff31bf	ldsetal xzr, xzr, [x13]
+38f533ff	ldsetalb w21, wzr, [sp]
+787f33f6	ldsetlh wzr, w22, [sp]
+78bf421f	ldsmaxah wzr, wzr, [x16]
+b8ff43e8	ldsmaxal wzr, w8, [sp]
+b8ff42df	ldsmaxal wzr, wzr, [x22]
+38ff43ed	ldsmaxalb wzr, w13, [sp]
+38ff421f	ldsmaxalb wzr, wzr, [x16]
+f87f43e7	ldsmaxl xzr, x7, [sp]
+f83f53e8	ldsmin xzr, x8, [sp]
+b8bf53e5	ldsmina wzr, w5, [sp]
+b8bf52bf	ldsmina wzr, wzr, [x21]
+f8bf53f1	ldsmina xzr, x17, [sp]
+38bf53e4	ldsminab wzr, w4, [sp]
+f8ff53e5	ldsminal xzr, x5, [sp]
+f8ff51ff	ldsminal xzr, xzr, [x15]
+78ed53ff	ldsminalh w13, wzr, [sp]
+383f53fc	ldsminb wzr, w28, [sp]
+b8bf63fc	ldumaxa wzr, w28, [sp]
+b8bf621f	ldumaxa wzr, wzr, [x16]
+38ff604b	ldumaxalb wzr, w11, [x2]
+38ff62df	ldumaxalb wzr, wzr, [x22]
+78ff63fc	ldumaxalh wzr, w28, [sp]
+78ff61ff	ldumaxalh wzr, wzr, [x15]
+387f63f7	ldumaxlb wzr, w23, [sp]
+b83f73e3	ldumin wzr, w3, [sp]
+78bf73f1	lduminah wzr, w17, [sp]
+78bf72df	lduminah wzr, wzr, [x22]
+f8ff73ee	lduminal xzr, x14, [sp]
+f8ff72ff	lduminal xzr, xzr, [x23]
+38f473ff	lduminalb w20, wzr, [sp]
+38ff71df	lduminalb wzr, wzr, [x14]
+78ff70ff	lduminalh wzr, wzr, [x7]
+787f73f5	lduminlh wzr, w21, [sp]
+0ea31c65	mov v5.8b, v3.8b
+2a1f01ff	orr wzr, w15, wzr
+b83f031f	stadd wzr, [x24]
+787f011f	staddlh wzr, [x8]
+b83f139f	stclr wzr, [x28]
+383013ff	stclrb w16, [sp]
+f87613ff	stclrl x22, [sp]
+387713ff	stclrlb w23, [sp]
+387f113f	stclrlb wzr, [x9]
+783f20bf	steorh wzr, [x5]
+f87f221f	steorl xzr, [x16]
+787f22ff	steorlh wzr, [x23]
+288003ff	stp wzr, w0, [sp], #0
+b82333ff	stset w3, [sp]
+782933ff	stseth w9, [sp]
+f82343ff	stsmax x3, [sp]
+f86243ff	stsmaxl x2, [sp]
+f87f417f	stsmaxl xzr, [x11]
+b83f501f	stsmin wzr, [x0]
+f83f509f	stsmin xzr, [x4]
+383f519f	stsminb wzr, [x12]
+b87453ff	stsminl w20, [sp]
+387f60bf	stumaxlb wzr, [x5]
+782173ff	stuminh w1, [sp]
+786a73ff	stuminlh w10, [sp]
+787f72df	stuminlh wzr, [x22]
+b82e83ff	swp w14, wzr, [sp]
+f83f83f0	swp xzr, x16, [sp]
+f83f809f	swp xzr, xzr, [x4]
+38bf83e5	swpab wzr, w5, [sp]
+38ff83f7	swpalb wzr, w23, [sp]
+38ff833f	swpalb wzr, wzr, [x25]
+78ff83e8	swpalh wzr, w8, [sp]
+78ff80df	swpalh wzr, wzr, [x6]
+383383ff	swpb w19, wzr, [sp]
+783983ff	swph w25, wzr, [sp]
+783f83e3	swph wzr, w3, [sp]
+783f839f	swph wzr, wzr, [x28]
+b86383ff	swpl w3, wzr, [sp]
+387f83f4	swplb wzr, w20, [sp]
+387f82df	swplb wzr, wzr, [x22]
+786383ff	swplh w3, wzr, [sp]
+787f817f	swplh wzr, wzr, [x11]
+13001fff	sxtb wzr, wzr
+93401fff	sxtb xzr, wzr
+13003fff	sxth wzr, wzr
+93403fff	sxth xzr, wzr
+36a8001f	tbz wzr, #21, #0
+9ba0ffff	umnegl xzr, wzr, w0

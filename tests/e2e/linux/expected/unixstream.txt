@@ -1,0 +1,26 @@
+connect to a path nobody serves = ENOENT
+connect to a path in a directory that is missing = ENOENT
+getpeername of a socket that is not connected = ENOTCONN
+connect = 0
+getpeername = 0
+the length of the peer name = 12
+its family = 1
+its path = /work/svc\00
+getsockname = 0
+the length of its own name = 2
+write = 4
+read = pong
+shutdown of the writing = 0
+write after it = EPIPE
+read after it = bye
+read at the end = 0
+close = 0
+connect to a peer that resets = 0
+write = 1
+read meets the reset = ECONNRESET
+read after it = 0
+write after it = EPIPE
+connect without waiting = 0
+write = 1
+close = 0
+exit 0

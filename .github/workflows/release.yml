@@ -1,0 +1,169 @@
+name: release
+
+# The tag ruleset on v* restricts creation to maintainers and prevents updates and deletion.
+# The check job verifies the tag's signature. The trusted publishers of npm name this file and the environment "release".
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+# A started release is never cancelled: a half-published one is finished by hand.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    # Long enough to wait for the ci.yml run that the push of main started together with the tag.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the signed version tag and the CI run on its commit
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "armuser-core") | .version')
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG is not v$version, the version of Cargo.toml" >&2; exit 1; }
+          # npm provenance and artifact attestations need a public repository: fail before anything is built.
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false ] || { echo "the repository is private: provenance and attestations need a public one" >&2; exit 1; }
+          commit=$(git rev-parse HEAD)
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" | jq -er 'select(.object.type == "tag") | .object.sha') || { echo "$TAG must be an annotated tag" >&2; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" | jq -e --arg tag "$TAG" --arg commit "$commit" '
+            .tag == $tag and .object.type == "commit" and .object.sha == $commit and .verification.verified == true
+          ' > /dev/null || { echo "$TAG must have a verified signature and point directly to $commit" >&2; exit 1; }
+          runs() { gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --commit "$commit" --event push --limit 1 --json databaseId --jq '.[].databaseId' "$@"; }
+          # The tag is often pushed together with main: wait for the ci.yml run of the commit to appear and finish.
+          for _ in $(seq 10); do id=$(runs); [ -n "$id" ] && break; sleep 30; done
+          [ -n "$id" ] || { echo "ci.yml has no push run on $commit: push the commit to main, then re-run this workflow" >&2; exit 1; }
+          gh run watch "$id" --repo "$GITHUB_REPOSITORY" --interval 60 > /dev/null || true
+          [ -n "$(runs --status success)" ] || { echo "ci.yml has no successful push run on $commit: re-run the failed jobs of this workflow once it has" >&2; exit 1; }
+
+  prebuilt:
+    needs: [check]
+    name: prebuilt on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: native
+
+      # The times in the archive are those of the tagged commit, so that the same tree gives the same bytes.
+      - name: Build, test and pack the native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          cmake --preset native
+          cmake --build --preset native
+          ctest --preset native -L consume --no-tests=error
+          mkdir prebuilt
+          cp build/native/armuser-*-unknown-linux-gnu.tar.gz prebuilt/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prebuilt-${{ matrix.os }}
+          path: prebuilt/
+          if-no-files-found: error
+
+  build:
+    needs: [check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: wasm32
+          cache: 'false'
+
+      - name: Build the WebAssembly modules, test and pack the npm packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          source emsdk/emsdk_env.sh
+          emcmake cmake --preset wasm32
+          cmake --build --preset wasm32
+          ctest --preset wasm32 -L release --no-tests=error
+          pnpm --filter @armuser/node-api exec vitest run test/packed.test.ts
+          mkdir -p release
+          cp build/wasm32/packed-tarballs/armuser-*.tgz release/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    needs: [prebuilt, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      # Node (and its npm) of mise.toml, as in every job. The checkout comes first: it cleans the workspace.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          tools: node
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release
+          merge-multiple: true
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'release/*'
+
+      # @armuser/core first: @armuser/linux depends on it, and @armuser/node-api on @armuser/linux. The tarballs are those of pnpm pack, with the versions in their dependencies. Trusted publishing (OIDC, the id-token right above) is the standard form: each package
+      # names this workflow and the environment "release" as its trusted publisher. A name that does not exist yet cannot have one, so its first version is
+      # published with the repository secret NPM_TOKEN, when it is set; with provenance either way.
+      - name: Publish the npm packages
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The token of the secret is read from the environment (empty when the secret is not set: OIDC then publishes).
+          # shellcheck disable=SC2016  # npm expands ${NODE_AUTH_TOKEN} itself
+          npm config set '//registry.npmjs.org/:_authToken' '${NODE_AUTH_TOKEN}'
+          for name in core linux node-api; do npm publish "release/armuser-$name-${TAG#v}.tgz" --provenance --access public; done
+
+      - name: Create the GitHub Release
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG"

@@ -1,0 +1,18 @@
+{
+  "name": "armuser-node-program",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "program": "armuser",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && vitest run"
+  },
+  "dependencies": {
+    "@armuser/linux": "^1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

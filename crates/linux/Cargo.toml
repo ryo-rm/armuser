@@ -1,0 +1,24 @@
+[package]
+name = "armuser-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+publish = false
+categories = ["emulators", "os::linux-apis"]
+description = "A Linux user-mode layer for the armuser AArch64 core: system calls, threads, signals and a host table for files, time and randomness"
+# Only the sources: the tests, the C inputs of the repository and anything in a build directory stay out of the package.
+include = ["src/**/*.rs", "examples/*.rs", "Cargo.toml", "LICENSE"]
+
+[lib]
+name = "armuser_linux"
+
+[dependencies]
+armuser-core.workspace = true
+armuser-elf.workspace = true
+
+[lints]
+workspace = true

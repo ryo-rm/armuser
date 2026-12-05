@@ -1,0 +1,15 @@
+/build/
+/dist/
+/packages/*/dist/
+/packages/*/LICENSE
+
+node_modules/
+*.tsbuildinfo
+/.fallow/
+.turbo/
+.vitest/
+
+# Local agent instructions and settings.
+AGENTS.override.md
+CLAUDE.local.md
+**/.claude/settings.local.json

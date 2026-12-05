@@ -1,0 +1,26 @@
+wait while the page stays = 0
+the word after the exit = 0
+wait while the page is unmapped = ETIMEDOUT
+clone3 of a thread = yes
+the thread ran = 7
+a size of 63 = EINVAL
+a size of 0 = EINVAL
+a bad address = EFAULT
+a stack without a size = EINVAL
+clone3 as a fork = yes
+its status = 0x700
+the child has no handler = yes
+an ignored signal stays ignored = yes
+clone3 with CLONE_CLEAR_SIGHAND = yes
+the parent keeps its handler = yes
+CLONE_CLEAR_SIGHAND with CLONE_SIGHAND = EINVAL
+clone ignores bit 32: the child keeps the handler = yes
+clone with bit 32 = yes
+an exit signal that is no signal = EINVAL
+a thread with an exit signal = EINVAL
+requeue of one waiter, none woken = 1
+wake of one waiter of the other word = 1
+the thread that woke: the one that waited there before = 2
+wake of the waiter that moved = 1
+the process goes on = 1
+exit 0

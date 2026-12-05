@@ -1,0 +1,31 @@
+# The three npm packages: each directory is the package. A package names another by "workspace:^", which the workspace links here and `pnpm pack` replaces with
+# the version of that package; the build writes dist/ and LICENSE (targets armuser_js and armuser_package). The examples that are members are for copying, so they name
+# @armuser/linux by a range of its version, which an install outside this repository takes from the registry; linkWorkspacePackages links the package of the workspace for it here.
+linkWorkspacePackages: true
+packages:
+  - packages/core
+  - packages/linux
+  - packages/node-api
+  - examples/worker-server
+  - examples/worker-command
+  - examples/worker-addon
+  - examples/node-program
+# The test of @armuser/node-api loads the arm64 musl build of @node-rs/argon2 into a guest, whatever machine the tests run on: its package for that platform is
+# installed beside the one of this machine.
+supportedArchitectures:
+  os: [current, linux]
+  cpu: [current, arm64]
+  libc: [current, musl]
+# workerd 1.20261203.1 is younger than pnpm's minimum release age (pnpm wrote these lines).
+minimumReleaseAgeExclude:
+  - '@cloudflare/workerd-darwin-64@1.20261203.1'
+  - '@cloudflare/workerd-darwin-arm64@1.20261203.1'
+  - '@cloudflare/workerd-linux-64@1.20261203.1'
+  - '@cloudflare/workerd-linux-arm64@1.20261203.1'
+  - '@cloudflare/workerd-windows-64@1.20261203.1'
+  - workerd@1.20261203.1
+# The tests run the platform binary of @cloudflare/workerd-* directly: the install script of workerd has nothing to do for them.
+allowBuilds:
+  workerd: false
+  # esbuild comes with the tools of the Worker examples (cf, wrangler), which nothing here runs.
+  esbuild: false

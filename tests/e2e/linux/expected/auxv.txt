@@ -1,0 +1,29 @@
+AT_PHDR = 64 bytes after the ELF header
+AT_PHENT = 56
+AT_PHNUM = 5
+AT_PAGESZ = 4096
+AT_BASE = 0
+AT_FLAGS = 0
+AT_ENTRY = _start
+AT_UID = 0
+AT_EUID = 0
+AT_GID = 0
+AT_EGID = 0
+AT_PLATFORM = aarch64
+AT_HWCAP = basic bits = 0x903
+AT_HWCAP2 = present
+AT_CLKTCK = 100
+AT_SECURE = 0
+AT_RANDOM = 16 bytes, not all zero
+AT_EXECFN = /bin/auxv
+the program has loadable segments = yes
+the ELF header is readable = yes
+the program headers are readable = yes
+the stack pointer at the entry is 16-byte aligned = yes
+the strings of argv come after the vector = yes
+the break starts at or above the end of the image = yes
+the heap grows by 1 MiB = yes
+a fresh mapping is above the break = yes
+a fresh mapping is below the stack = yes
+the program lies below the break = yes
+exit 0

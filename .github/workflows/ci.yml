@@ -1,0 +1,260 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A pull request is replaced by its next push; a push to main is never cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  presets:
+    name: ${{ matrix.preset }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        preset: [native, wasm32, wasm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: ${{ matrix.preset }}
+          emscripten: 'true'
+
+      # Every job has the SDK on its PATH: the native preset takes Emscripten's clang and lld too.
+      - name: Configure
+        shell: bash
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          source emsdk/emsdk_env.sh
+          if [ "$PRESET" = native ]; then cmake --preset native; else emcmake cmake --preset "$PRESET"; fi
+
+      # The build presets wasm32 and wasm64 run one job (CMakePresets.json): two emcc processes that build the same system library at once can fail on the lock of the cache.
+      - name: Build
+        shell: bash
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          source emsdk/emsdk_env.sh
+          cmake --build --preset "$PRESET"
+
+      # The tests run on the Node of mise.toml: emsdk_env.sh puts the Node of the SDK first on the PATH, so the Node of mise is put before it and the step fails if it is not the
+      # one that mise.toml names. In the native preset on an arm runner this includes the hardware differential smoke (label difftest-smoke): the runner's CPU is the oracle.
+      - name: Test
+        shell: bash
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
+          test "$(node --version)" = "v$(mise current node)"
+          ctest --preset "$PRESET" --no-tests=error
+
+  # The packages say "engines": ">=24.19.0" and the tools run on the Node of mise.toml, so the tests of the label javascript (every test that starts Node, set in cmake/tests.cmake) of the wasm32
+  # preset run once more on the lowest Node the packages accept. The build is the one of the wasm32 job; only the Node of the test step differs. The C++ tests are not repeated.
+  node-floor:
+    name: wasm32 JavaScript tests on Node 24.19.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: wasm32
+          emscripten: 'true'
+
+      - name: Configure and build
+        shell: bash
+        run: |
+          source emsdk/emsdk_env.sh
+          emcmake cmake --preset wasm32
+          cmake --build --preset wasm32
+
+      # emsdk_env.sh puts the Node of the SDK first on the PATH: the Node of the tests is put before it, and the step fails if it is not the floor.
+      - name: Test on Node 24.19.0
+        shell: bash
+        run: |
+          source emsdk/emsdk_env.sh
+          mise install node@24.19.0
+          PATH="$(mise where node@24.19.0)/bin:$PATH"
+          test "$(node --version)" = v24.19.0
+          ctest --preset wasm32 -L javascript --no-tests=error
+
+  # Formatting and lints: the steps of hk.pkl (actionlint on the workflows among them), on the whole tree.
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The toolchain action installs the tools of mise.toml (hk and actionlint among them) and puts them on the PATH.
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: native
+
+      - name: hk check
+        shell: bash
+        run: hk check --all
+
+  # The unit tests of the core and of the Linux layer built with debug assertions, which state invariants of the models in the code. The TLC models run in
+  # proofs.yml, when proofs/ changes.
+  proofs:
+    name: debug assertions on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # CMake and Java of mise.toml (the proofs preset needs no Node and no pnpm) and the stable toolchain of rust-toolchain.toml.
+      - uses: ./.github/actions/toolchain
+        with:
+          tools: cmake java
+
+      - name: Rust toolchain
+        shell: bash
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache the downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ext
+          key: proofs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'tests/e2e/inputs.cmake', 'proofs/CMakeLists.txt') }}
+
+      - name: Unit tests with debug assertions
+        shell: bash
+        run: |
+          cmake --preset proofs
+          cmake --build --preset proofs
+          ctest --preset proofs -LE tlc --no-tests=error
+
+  # The Kani harnesses (the `mod proofs` behind cfg(kani)), the core's safe API and the notify test under Miri, and every instruction word through the
+  # decoder: cargo commands, judged by their exit status. Long: run by hand (Actions, Run workflow).
+  rust-proofs:
+    name: ${{ matrix.check }} on ${{ matrix.os }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        check: [kani, miri, decoder]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tools of mise.toml that the steps use (CMake: the download of the Kani bundle) and, for Miri, the nightly of the wasm64 preset.
+      - uses: ./.github/actions/toolchain
+        with:
+          tools: cmake
+          nightly: ${{ matrix.check == 'miri' && 'true' || 'false' }}
+
+      # Kani installs the nightly toolchain it was built with; -Z stubbing: some harnesses replace a callee by a stand-in that checks its precondition.
+      # An unsatisfied cover property does not fail cargo kani, and means a harness proves less than it says, so the step fails on one.
+      - name: Kani
+        if: matrix.check == 'kani'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The bundle is downloaded and checked by hash with cmake/fetch.cmake, not by cargo kani setup.
+          case "$(uname -m)" in
+            x86_64) sha=32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3 ;;
+            aarch64) sha=0042d2688bf1550270def4a79c96aaeea138631818cb4ab5480120f2d51a942c ;;
+            *) echo "no Kani bundle is pinned for $(uname -m)" >&2; exit 1 ;;
+          esac
+          bundle=kani-0.68.0-$(uname -m)-unknown-linux-gnu.tar.gz
+          cmake -DFILE="build/ext/$bundle" -DSHA256="$sha" -DURL="https://github.com/model-checking/kani/releases/download/kani-0.68.0/$bundle" -P cmake/fetch.cmake
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup --use-local-bundle "build/ext/$bundle"
+          for crate in core linux; do
+            cargo kani -p "armuser-$crate" -Z stubbing -j 2 --output-format terse | tee kani.log
+            # Every harness is verified: the count of the source is the count of the log.
+            n=$(grep -rh 'kani::proof' "crates/$crate/src" | grep -vc '^ *//')
+            test "$n" -gt 0
+            grep -qx "Complete - $n successfully verified harnesses, 0 failures, $n total." kani.log
+            # Every harness has a cover property: one line of the log for each.
+            if [ "$(grep -cE '[0-9]+ of [0-9]+ cover properties satisfied' kani.log)" != "$n" ]; then
+              echo "armuser-$crate: a harness has no cover property"; exit 1
+            fi
+            if grep -oE '[0-9]+ of [0-9]+ cover properties satisfied' kani.log | awk '$1 != $3' | grep -q .; then
+              echo "armuser-$crate: a cover property was not satisfied"; exit 1
+            fi
+          done
+
+      # Miri of the nightly that the wasm64 preset builds with (ARMU_NIGHTLY of CMakePresets.json, installed by the toolchain action as RUST_NIGHTLY).
+      - name: Miri
+        if: matrix.check == 'miri'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup component add miri --toolchain "$RUST_NIGHTLY"
+          cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-core --test safe_api
+          cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-linux --test notify
+
+      # crates/core/src/decode_exhaustive.rs, with overflow checks and debug assertions in the release build.
+      - name: Every instruction word through the decoder
+        if: matrix.check == 'decoder'
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
+        run: |
+          set -euo pipefail
+          rustup toolchain install --profile minimal
+          cargo test --release -j 2 -p armuser-core -- --ignored --nocapture exhaustive | tee decoder.log
+          # A filter that matches no test passes too.
+          grep -q '^test result: ok. 1 passed' decoder.log
+
+  # The generated tables are what their generators derive from the pinned inputs (cmake/generated.cmake): regenerate them in the tree, then nothing may differ.
+  generated:
+    name: generated
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Node for the generators; CMake and Java for the preset proofs, which fetches their inputs.
+      - uses: ./.github/actions/toolchain
+        with:
+          tools: node cmake java
+
+      - name: Regenerate and compare
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset proofs
+          ctest --test-dir build/proofs -L generated --no-tests=error
+          node tools/gen_syscalls.ts build/ext/linux-unistd.h crates/linux/src/generated/syscalls.rs
+          node tools/gen_syscalls.ts build/ext/linux-unistd.h tests/include/linux/generated/syscalls.inc
+          node tools/gen_a64_encodings.ts build/ext/aarchmrs-Instructions.json crates/core/src/generated/a64_encodings.rs
+          node tools/gen_node_api.ts build/ext/node-js_native_api.h build/ext/node-node_api.h packages/node-api/src/node-api/node_api.S
+          git diff --exit-code

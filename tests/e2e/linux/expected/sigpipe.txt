@@ -1,0 +1,24 @@
+handle SIGPIPE = 0
+a set size of 9 = EINVAL
+a bad address = EFAULT
+the blocking thread writes without a reader = EPIPE
+handler runs = 0
+SIGPIPE is pending = yes
+a set size of 4 = 0
+the bytes of the set past the size are untouched = 0xffffffff00001000
+the unblocking thread writes without a reader = EPIPE
+handler runs = 1
+it ran in the writing thread = yes
+the pending signal of this thread = no
+handler runs after the other thread = 1
+the signal of the blocking thread is still pending = yes
+handler runs after unblocking = 2
+it ran in the blocking thread = yes
+nothing is pending = yes
+ignore SIGPIPE = 0
+write without a reader, SIGPIPE ignored = EPIPE
+write without a reader, SIGPIPE ignored and blocked = EPIPE
+SIGPIPE is pending = yes
+handle SIGPIPE again = 0
+handler runs = 3
+exit 0

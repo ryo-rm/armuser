@@ -1,0 +1,27 @@
+version: 2
+updates:
+  # The pinned actions (SHA and version comment): Dependabot proposes a new SHA.
+  # The inputs fetched by URL and SHA-256 (cmake/fetch.cmake) and the toolchains are not seen by Dependabot: they change by hand, with their hash.
+  # Cargo.toml has no dependencies; add its ecosystem here when it gets one.
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+      - "/.github/actions/toolchain"
+    schedule:
+      interval: "weekly"
+    # A new release waits a week, so that a hijacked one is yanked before it is pinned here.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+  # The devDependencies of the workspace root (pnpm-lock.yaml).
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      npm:
+        patterns: ["*"]

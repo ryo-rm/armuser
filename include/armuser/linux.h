@@ -1,0 +1,666 @@
+/* armuser linux: runs an AArch64 Linux program, and the processes and threads it makes, in user mode.
+
+   One armu_linux is one run: the initial process and its descendants. Each process owns a core engine, its guest memory (one block), its stack,
+   the brk and mmap bookkeeping, its fd table and its signal handlers; each of its threads is one cpu of that engine. The threads of all processes take
+   turns on the calling thread inside armu_linux_step (no host thread is made): one runs until it waits, until its slice of instructions ends, or until it
+   exits. A thread that loses its turn to another thread of its process loses its exclusive monitor, as at a thread switch of a kernel: its next
+   store-exclusive fails. The layer reaches the outside only through the armu_host table (host.h).
+
+   A run never reports a made-up success. A system call, a flag or an instruction that the layer or the core does not implement stops the run, and
+   armu_linux_message names it. (The one exception is the vfork of a process with several threads, below.)
+   Processes. clone makes a process for fork (SIGCHLD alone) and for vfork (CLONE_VM | CLONE_VFORK | SIGCHLD), each also with CLONE_CHILD_SETTID and
+   CLONE_CHILD_CLEARTID; a thread is described below, and every other flag stops the run. The child gets a copy of the registers of the calling thread
+   and of the mapped memory, has that one thread, and shares the open files with their positions. The child of a vfork runs on the memory of its parent, and the calling thread waits until the child execs or exits: it then finds what the child stored. A signal for the
+   waiting thread is acted on after that. The child may not make a thread, and a shared mapping it made stops the run when it gives the memory back. A parent with several
+   threads waits the same, but its child gets a copy: what that child stores does not reach the parent, so glibc's posix_spawn reports success there for a program that cannot be
+   executed, and the child exits with status 127. At most 64 processes exist at a time, children not waited for included (EAGAIN).
+   execve loads an ELF file into the calling process, read through the host, and leaves the calling thread as its only thread. A script (a file that begins with #!) runs its interpreter: the
+   interpreter and the one optional argument of the first line come first, then the script as execve was given it, then the arguments after the first; AT_EXECFN and the name
+   of the thread stay the script's. The interpreter may be a script itself, up to 5 levels (ELOOP after that), and a first line that cannot be parsed is ENOEXEC. A program with PT_INTERP is not linked by the layer, as a kernel does not link it: the layer loads the interpreter too (a missing one
+   fails the call with its errno before the old program goes) and starts it at its entry with the program's AT_PHDR, AT_PHENT, AT_PHNUM and AT_ENTRY and
+   its own base in AT_BASE, so that the guest's dynamic linker opens, maps and relocates the libraries as guest code. A file that is no ELF file for this layer (another
+   machine, an object file, a header table that is not usable) fails the call with ENOEXEC, and an image that has no room in the memory with ENOMEM, before the
+   old program goes; the file needs the execute permission of the class of the caller (any execute bit for root). A file with the set-user-id or set-group-id
+   bit that would give ids the process does not have stops the run, unless the process may not gain privileges (PR_SET_NO_NEW_PRIVS). An ET_DYN program goes to one
+   sixteenth of the memory, above the guest base, with the heap after it; the interpreter goes at the top of the mmap range, below the stack: the
+   same addresses every run. The vector holds AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_FLAGS, AT_ENTRY, AT_UID, AT_EUID, AT_GID, AT_EGID,
+   AT_PLATFORM, AT_HWCAP, AT_CLKTCK, AT_SECURE, AT_RANDOM, AT_HWCAP2 and AT_EXECFN; it has no vDSO (AT_SYSINFO_EHDR). wait4 and waitid report children that exited; process groups, stopped children and resource usage stop the run. The run ends when the
+   initial process exits, and the processes alive then are dropped.
+   Threads. clone with CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD makes a thread: a cpu with a copy of the caller's registers,
+   the stack given, and the caller's signal mask. CLONE_SYSVSEM, CLONE_SETTLS, CLONE_PARENT_SETTID, CLONE_CHILD_SETTID, CLONE_CHILD_CLEARTID and
+   CLONE_DETACHED are honoured; a thread that would not share one of the five stops the run. Processes and threads draw their pids and tids from one
+   sequence, and at most 256 threads exist at a time (EAGAIN). exit ends the calling thread, and the process when it is the last one; exit_group ends
+   the process. The exit of a thread walks its robust list (set_robust_list), then zeroes the word of set_tid_address or CLONE_CHILD_CLEARTID and
+   wakes one waiter on it. sched_yield gives the turn away. membarrier and rseq answer ENOSYS, as a kernel built without them does.
+   Kernel release. uname reports Linux 5.10.0. It is the baseline of the system-call table: a call added to Linux after 5.10 answers ENOSYS whatever its
+   arguments, as a 5.10 kernel does, so that a program that probes for it goes on without it (epoll_pwait2, fchmodat2, the Landlock calls). 5.10 is
+   an LTS release in wide use and newer than what the supported C libraries need (glibc 3.2, musl and the runtimes of the tests 4.18 at most).
+   The auxiliary vector likewise shows no AT_HWCAP or AT_HWCAP2 bit that Linux defined after 5.10 (crates/linux/src/table.rs lists each bit with its
+   release), while the ID registers show what the engine's features say.
+   The answers the tests compare with a kernel's are those of a newer kernel (tests/e2e/linux/expected/KERNEL): where an older call answers
+   otherwise since 5.10, the layer gives the newer answer.
+   A call the layer implements that is newer than 5.10 stays implemented (a kernel may carry backports), and so does a flag it accepts (PR_SET_VMA,
+   MADV_POPULATE_READ and MADV_POPULATE_WRITE, RWF_NOAPPEND); none of the calls is. The calls of 5.10 or older that the layer lacks stop the run by name, split in the coverage report
+   (cargo run -p armuser-linux --example syscalls) into out of scope (administration and privilege) and todo.
+   Futexes. FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAIT_BITSET, FUTEX_WAKE_BITSET, FUTEX_REQUEUE and FUTEX_CMP_REQUEUE, with and without FUTEX_PRIVATE_FLAG:
+   processes share no memory, so both name the same futex of the process. Waiters wake in the order they began to wait. A timeout runs on the clock of
+   the host: relative for FUTEX_WAIT, a point of the monotonic clock for FUTEX_WAIT_BITSET, or of the realtime clock with FUTEX_CLOCK_REALTIME.
+   FUTEX_WAKE_OP and the priority-inheritance operations stop the run.
+   Waiting. A thread waits for a futex, for a sleep (nanosleep, clock_nanosleep), for a pipe, for a child or for the host (a read or a write of a
+   standard stream or of a connection outside the run that the host answers with ARMU_ERRNO_EAGAIN, a connect it has not made yet, a wait for events on one), and the others run meanwhile. When every thread of every
+   process waits, armu_linux_step asks the host to sleep until the earliest deadline (armu_host.sleep), or returns ARMU_LINUX_WAIT: when the host
+   does not sleep, and when no wait has a deadline and a thread waits for the host. When no wait has a deadline and none is for the host, the run
+   stops as a deadlock.
+   Paths. The layer resolves relative paths, directory fds and "..", and hands the host absolute paths. The parent of a directory reached through a
+   symbolic link is the parent of the directory the link leads to, and the working directory is the directory itself: for both the layer follows
+   the links with the host's stat and readlink.
+   Events. epoll watches are level-triggered or edge-triggered (EPOLLET), with EPOLLONESHOT; EPOLLEXCLUSIVE is taken and every set that watches
+   the file is told. An edge is a wake-up of the file as a kernel counts them: bytes or a connection that arrive, room that appears where there
+   was none, an expiry of a timerfd, a signal for a signalfd, a shutdown or a close of the other end. Of a stream of the host and of a
+   connection or a datagram socket the host carries, the layer knows only what armu_host.poll says: such a file is reported again when it becomes
+   ready after an epoll_pwait saw that it was not, and after the guest read from it or wrote to it, not when more arrives at a stream that was
+   ready already. Sets nest five deep at most (ELOOP), and a call looks at each set once however many sets watch it.
+   Pipes. A pipe holds 65536 bytes and a write of at most 4096 bytes goes in whole. O_NONBLOCK and O_CLOEXEC are honoured. ppoll answers for pipes,
+   reports a file of the host opened by its path as ready and a standard stream as the host says (armu_host.poll); it waits for the timeout it is given, without a limit or not at all, and a wait with a signal mask that differs from the process's stops the run.
+   Sockets. Stream sockets of the local family (a path name or an abstract name) and of the two internet families connect the processes of one run:
+   one listens and the others connect. A connect of a local stream socket to a path where the run has no socket and the file system has no file, or has a socket
+   file of the host, is a stream of the host (armu_host.connect with ARMU_HOST_STREAM_UNIX; host.h, "Streams"), like a connect outside to an internet address. The internet addresses of the run are the loopback addresses (127.0.0.0/8 and ::1) and the wildcard address,
+   which means them. A connect to any other address is a connection outside the run, which the host makes (armu_host.connect; host.h, "Streams"):
+   the layer keeps the socket and the host the bytes, a read or a write that the host answers with ARMU_ERRNO_EAGAIN waits or reports EAGAIN as one
+   of a standard stream does, a connect that does not wait answers EINPROGRESS and SO_ERROR or the next connect tells how it ended, shutdown
+   passes the half-close on, and a close that lingers for 0 seconds resets. A destination the host does not serve fails the connect with the
+   host's errno, ENETUNREACH for a host without a network; a host table without connect stops the run by name there, as a bind to such an
+   address always does. What the host reports as failed (refused, reset, timed out) the guest is told as a connection of the run tells a
+   reset: the errno once, then the end, EPIPE and SIGPIPE for a write. An outside connection is not in the snapshot: after a restore its
+   descriptor is a connection the peer reset (ECONNRESET), and a listening socket or a connection of the run is as it was. The address an
+   outside connection leaves from is the host's, and the layer does not ask for it: getsockname reports the unspecified address of the family
+   and the port the socket was bound to or one the layer chooses, the same on every host. A connect outside from a socket bound to a loopback address, and sendfile and
+   FIONREAD on an outside connection stop the run by name. TCP_NODELAY, TCP_CORK, SO_KEEPALIVE, the keep-alive times and the buffer sizes are kept and read back for every
+   socket and are not passed to the host (host.h says why: nothing is held back). TCP_INFO (read only) tells tcpi_state, which a program tests to find a peer that
+   went away (TCP_CLOSE for a socket that is not connected or whose two directions are done, TCP_LISTEN, TCP_ESTABLISHED, TCP_FIN_WAIT2 after the guest shut its
+   writing, TCP_CLOSE_WAIT after the peer did), and a listener's queue and backlog; the layer models nothing else, so the timers, sizes, windows and counters that a kernel fills (rto, mss, pmtu,
+   rtt, cwnd and the rest) are zero, and the length is the least of the one asked and 280, the structure of the pinned kernel. A connection of the run
+   holds 65536 bytes each way, and a port the layer chooses is the next free one from 32768, so that two runs name the same ports. A path name is
+   an empty regular file that bind creates through the host table (armu_host.open): the layer shows it to the guest as a socket, refuses to open
+   it, and finds its listener by the inode number the host reports for it. A host that did not make the name (a second host, or the host's own
+   programs) sees an empty file, and a connect to it is refused, as a kernel refuses the name of a socket nobody listens at. The connections of the run, the
+   bytes in them and the names are in the snapshot; a path name is found again after a restore if its path still has the inode number it had; after a restore onto a host where it has another one (or none) the run stops by name at the next call, since that file would otherwise be taken for the socket. Ancillary data
+   (a descriptor sent over a socket) and the options that give a call a timeout stop the run by name.
+   Datagram sockets of the two internet families send to addresses outside the run through the host (armu_host.open_datagram, sendto, recvfrom; host.h,
+   "Datagrams"), which is how the resolver of a guest's C library reaches the name server of /etc/resolv.conf: a datagram goes whole with its
+   destination, the answer comes whole with its source, and one longer than the buffer of the receive is cut (MSG_TRUNC). bind takes the
+   wildcard address, connect keeps a destination and asks the host nothing, and FIONREAD tells the length of the next datagram. A datagram
+   socket is in the snapshot with its name and its destination, and goes on after a restore with an endpoint of the new host; the datagrams
+   that were on their way are lost. No process of the run receives datagrams: one sent to a loopback address, a bind to one, a receive that
+   waits on a socket that has sent nothing outside, and a bind of a datagram socket of the local family, which would give it a name, stop the run by name. A datagram
+   socket of the local family (the C library's syslog makes one and connects it to /dev/log) has no peer to find: a connect or a send to a path that does not
+   exist answers ENOENT, to a file that is no socket or a socket nobody holds ECONNREFUSED, to the path of a stream socket of the run EPROTOTYPE, and a send
+   with no destination ENOTCONN, as a kernel answers them. A stream that its first
+   send opens (TCP_FASTOPEN_CONNECT, sendmsg with MSG_FASTOPEN, as a resolver sends a query whose answer did not fit a datagram) connects as
+   a connect that does not wait: EINPROGRESS, and no byte goes with it.
+   A connection the embedder makes to a listening socket of an internet family is described at armu_linux_conn_open.
+   Netlink. A socket of AF_NETLINK, type SOCK_RAW or SOCK_DGRAM, protocol NETLINK_ROUTE answers the dumps of RTM_GETLINK and RTM_GETADDR (every family, and
+   the one of AF_INET or AF_INET6) with the one interface a guest has, the loopback interface "lo" with 127.0.0.1/8 and ::1/128, in the messages of the pinned
+   kernel (RTM_NEWLINK or RTM_NEWADDR, each answer a datagram of its own, then NLMSG_DONE; a second request while a dump is not read is told EBUSY; the
+   counters and the time stamps are zero): getifaddrs of the C libraries and the address sorting of getaddrinfo ask no more. Outside destinations are
+   reached through the host, which names no interface. bind keeps the port and the groups (no group ever sends), getsockname and getpeername tell them. Every
+   other netlink protocol, every other request, a message to a port of the run or to groups, and the options of SOL_NETLINK stop the run by name.
+   Files the layer answers. openat, stat, newfstatat and statx answer these paths themselves, whatever the host has (access and readlink go to the host): /proc/self/status
+   and /proc/PID/status of the process itself (Name, Umask, State, Tgid, Pid, PPid, TracerPid, Uid, Gid, VmSize, VmHWM, VmRSS and Threads, in a kernel's order; VmPeak, Groups and FDSize
+   are not given), /proc/stat (the lines cpu and cpu0, whose user ticks are the instructions run counted as 10 ms ticks and whose idle ticks make up the monotonic time, and btime),
+   and /sys/devices/system/cpu/possible, present and online ("0") and kernel_max ("511"), as sched_getaffinity's one CPU says. They are read-only files held in memory and
+   charged to the memory budget as a memfd is: they stat as 0100444, a write open of a /proc file succeeds and its write fails, a write open of a /sys file is EACCES, and a
+   process without file privilege is refused every write open. Other pids and /proc/thread-self are not answered.
+   Interfaces by ioctl. On a socket of any family SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFMETRIC, SIOCGIFTXQLEN, SIOCGIFMAP and
+   SIOCGIFCONF answer for that same interface, and on an AF_INET socket SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR and SIOCGIFNETMASK do (ENOTTY on the other families);
+   any other name or index is ENODEV. The requests that change an interface stop the run by name.
+   Signals. The handlers belong to the process; the mask, the alternate stack (sigaltstack) and the signals of tkill and tgkill belong to a thread.
+   kill of one process, a write to a pipe without a reader (SIGPIPE) and the exit of a child (SIGCHLD) send a signal to a process: the first of its
+   threads that does not block it takes it. A signal is ignored, ends the process, or runs its handler on a signal frame (struct rt_sigframe of AArch64
+   Linux: siginfo, then a ucontext with the registers, the fpsimd record and after a memory fault the esr record), which returns through rt_sigreturn
+   with whatever the handler changed in the frame; a blocked signal waits until it is unblocked. A system call that waits fails with EINTR when a
+   handler interrupts it, or runs again with SA_RESTART (a sleep and a futex wait with a timeout do not). SA_ONSTACK, SA_RESETHAND and SA_NODEFER are
+   honoured. A handler without SA_RESTORER returns through two instructions (mov x8, #139; svc #0) that the layer writes in the tail of the siginfo, where the kernel's vDSO has its trampoline; the signals that stop a process, and SS_AUTODISARM stop the run. The siginfo of a signal the kernel sends (an interval timer) has no sender (si_pid and si_uid 0), and that of a child has the child's pid and real user. A signal that ends the
+   initial process stops the run, and the message names the signal. A signal below SIGRTMIN that is sent while one of its number waits is not
+   sent again, and the siginfo that waits stays; a real-time signal waits behind the others of its number, whoever sends it, up to 1024 for a
+   process (EAGAIN to all senders but kill, whose signal is dropped). Setting an action that ignores a signal discards the ones that wait.
+   What a guest makes the layer keep is charged to the memory budget of the run (the size of guest memory): an epoll watch costs 128 bytes, and EPOLL_CTL_ADD fails with ENOSPC, the answer of a kernel at max_user_watches, when the budget has no room.
+   F_SETLKW fails with EDEADLK when its wait would close a circle of processes that wait for each other's record locks.
+   Faults. A fault of guest code is the signal Linux sends, delivered at once to the thread that faulted with si_code and si_addr set: SIGSEGV for
+   a read, a write or a fetch outside guest memory (SEGV_MAPERR, or SEGV_ACCERR where a mapping holds the address), SIGBUS for an alignment fault (BUS_ADRALN), SIGILL for every undefined instruction (ILL_ILLOPC):
+   an encoding the architecture leaves unallocated, UDF, an instruction of a feature the engine does not report (AT_HWCAP and the ID registers say it is absent,
+   so a library may probe for it by executing one under a handler), and a form the core has not implemented: both are SIGILL, and the message of a stop names a reserved encoding as reserved and a form the core lacks by its form (cpu.h). SIGTRAP is
+   for BRK (TRAP_BRKPT). pc in the frame is the faulting instruction, and a handler that moves it on continues. A thread that blocks or ignores the signal, or has
+   the default action, ends its process by it, as the kernel does (killed by that signal); for the initial process the message then names the fault too: the
+   instruction word, pc, and the feature when the core knows it. An mrs of an ID register the kernel does not answer is SIGILL too. A system register the layer
+   does not know stops the run by name.
+   Memory. memory_bytes (armu_linux_config) is the memory of a process, one block: the direct region of the core, [65536, 65536 + memory_bytes), is that block, and holds the
+   program, the heap, the stack and the mappings that are used whole, on the fast path of every access. memory_bytes is also the limit of what the
+   process holds, counted in 4 KiB pages, as the memory limit of a control group is: a mapping is granted whatever its size, as a kernel that
+   overcommits grants it, and a page counts once it holds something. So no process makes the layer keep more than memory_bytes, and a snapshot never
+   holds more than that for it. The memory budget of the run is a second limit of the same size, shared by the whole run: what the layer keeps outside guest
+   memory for the guest (65536 bytes for each pipe, taken when it is made, the bytes of a socket, a queue, a file in memory, open host files, record locks, timers,
+   queued signals, the System V objects and each direction of a connection from outside) may not sum to more than memory_bytes, and the call that
+   would pass it fails with the errno of the kernel limit it stands for (ENOMEM, ENOBUFS, ENFILE, ENOSPC, EAGAIN or ENOLCK, by call) where a kernel would fail much later. It is not the budget of armu_linux_step, which counts instructions. A lazy area is a mapping whose pages get memory at their first touch: an anonymous mapping of 1 MiB or
+   more, and a mapping that the direct region has no room or no free pages for. Lazy areas lie above the direct region, from 2^47 down,
+   and their pages are on the page map of the core, which is slower to reach. The memory of such a page is a free page of the block: of the gap
+   below the program first, then the lowest, and when the heap or a mapping of the direct region needs that page the contents move to another one.
+   The stack is in the direct region and held whole from the start (one eighth of memory_bytes, at most 8 MiB), because no page of the direct region
+   faults: the layer cannot see a first touch there. (With first_touch_frames set it can: see diagnostics.h, "First touch".) Nothing writes a page before it is handed out: a page is read then and zeroed only if it
+   holds something, so memory that was never used is memory the host does not have to hold, and a new mapping reads as zeros.
+   The touch that needs a page when none is free kills the process with SIGKILL, as a kernel kills a process over its limit: its parent sees the
+   signal, and for the initial process the run stops and the message says so. A system call that writes to such a page does the same. mmap fails
+   with ENOMEM only where the address space or RLIMIT_AS has no room, where the process has as many areas or mappings as a kernel allows (65530; mprotect and
+   mremap answer ENOMEM too where they would pass it), or where a file has to be copied into pages that are not free. MAP_FIXED at an address that lies neither wholly in the direct region nor wholly in the
+   range of the lazy areas (from the next 1 GiB above the direct region, 2^40 at least, to 2^47) stops the run by name: a kernel has that address
+   space and the layer has not.
+   MAP_FIXED_NOREPLACE maps at the address as MAP_FIXED does and answers EEXIST where a page of the range is mapped (Ruby's YJIT reserves its code region so,
+   with PROT_NONE and mprotect later). The protection is taken and not enforced.
+   MAP_HUGETLB answers as a kernel with no huge page reserved: ENOMEM, or EINVAL for a size, length or address no huge page could have (PHP's opcache then maps
+   ordinary pages); with MAP_NORESERVE it stops by name. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (CLOCK_PROCESS_CPUTIME_ID, on the
+   host's monotonic clock), both the same, and send SIGVTALRM and SIGPROF when it has passed; a process that waits is not signalled.
+   Files. A file, a directory or a symbolic link a process creates belongs to its file-system ids (setfsuid, setfsgid, setuid), or to the group of the directory
+   it is in when that has the set-group-id bit, which a new directory then has too; the layer gives the owner through the host table (host.h, chown) and the
+   permission bits are the mode asked less the umask. O_NOATIME is for the owner of the file and for a process whose file-system user is 0, and EPERM for the
+   others (the layer keeps no access times). lseek SEEK_DATA and SEEK_HOLE of a regular file answer as a kernel does for a file system without holes: data to
+   the end of the file, one hole there, ENXIO from the end on and for a negative offset, EINVAL for a directory.
+   MADV_DONTNEED, munmap of a part and a mapping with MAP_FIXED over a part give the pages of a lazy area back to the block, and what stays
+   mapped there reads as zeros. mremap moves a lazy area by giving its pages new addresses, without a copy, and an area of the direct region that
+   grows to 1 MiB moves to a lazy area. fork copies the pages that hold something, of both kinds, and the child has the same lazy areas. mincore
+   reports a page of a lazy area as in memory once it was touched and every page of the direct region that a mapping holds as in memory (a
+   reservation that mprotect has not opened holds none: see diagnostics.h, "Memory report"); sysinfo reports
+   memory_bytes as the total and the pages nothing holds as free; ru_maxrss of getrusage is the most the process held at a time. The lazy areas and
+   the pages they hold are state of the process, inside the snapshot like the rest of it.
+   Guest memory is readable, writable and executable wherever it is mapped: mmap accepts private mappings, anonymous or of a file, anonymous MAP_SHARED
+   mappings (the process's own memory) and MAP_SHARED mappings of a file, and does not
+   enforce their protection: memory stays accessible when mprotect takes the access away.
+   Where the guest has no memory in the direct region, at an address that no mapping holds or in a reservation that mprotect has not opened (a
+   private anonymous PROT_NONE mapping: see diagnostics.h, "Memory report"), a system call fails with EFAULT, for a buffer it would read as for one it would
+   write, and no byte moves; a read or a write whose buffer begins in memory and runs out of it moves the bytes that fit (a buffer whose end is not below 2^48 is EFAULT first, as a kernel
+   checks it); the count of a read or a write of a file is the whole of it, up to the end of the file and the end of the buffer's memory, whether the buffer is in the block or in a lazy area. An instruction of the
+   guest is not stopped there, where a kernel sends SIGSEGV: the direct region is one range of the core with one protection. What it reaches is a
+   page of the block of its own process, and nothing else: a free page, which holds zeros or what this program left there, or a page that holds
+   a page of one of the lazy areas of the process, the same bytes the process has at another address. execve makes every page zero that a
+   mapping, a lazy area or the loader had since the last execve, so its cost follows the memory the program used and not memory_bytes. Not covered:
+   bytes that a program stored by an instruction at an address it never had a mapping for stay readable by the next program of the same process,
+   by an instruction at such an address, until a mapping takes the page (a new mapping reads as zeros); no other process ever sees them (the
+   block of a process that ends is made zero: in the plain WebAssembly module by a pass that reads the whole block, so the end of a process costs
+   host time in proportion to memory_bytes there). No memory of another process and none of the layer is in the block. With first_touch_frames set the instruction faults (see
+   diagnostics.h, "First touch"). A file is read into a mapping when mmap is called (through the host's seek and read, the
+   position of the file restored), so a change of the file later does not show in the mapping, and pages past the end of the file read as zeros
+   instead of raising SIGBUS. A MAP_SHARED mapping of a file that cannot be written is a copy like a private one. These stop the run by name: a writable MAP_SHARED mapping of a file, mprotect adding
+   PROT_WRITE to a shared mapping of a file, a write to a file while a shared mapping of it lives, O_TRUNC of such a file, an mremap that moves a
+   shared mapping of a file, and fork of a process that holds a writable shared mapping or an attached System V segment. Guest addresses below 65536 are unmapped, so address 0 faults.
+
+   Host calls. With armu_linux_config.hostcall_region_size set, every process of the run has a hostcall region (cpu.h) and a thread that enters
+   it ends the step with ARMU_LINUX_HOSTCALL: see "Host calls" below.
+
+   Host threads. The layer runs on one host thread, and two places are kept so that a build on host threads changes only them. All state of a run
+   is in armu_linux, and guest code enters it at one function per system call (ArmuLinux::syscall, crates/linux/src/lib.rs): one lock would be taken
+   there. Every wait starts in one function (Proc::wait_for, crates/linux/src/thread.rs): the lock would be released and the host thread blocked there. */
+#ifndef ARMUSER_LINUX_H
+#define ARMUSER_LINUX_H
+#include <stddef.h>
+#include <stdint.h>
+#include "armuser/cpu.h"   /* armu_cpu_state, the registers of a thread in a host call */
+#include "armuser/host.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct armu_linux armu_linux;
+
+/* armu_linux_config.memory_bytes of 0, and its least and greatest value. The greatest leaves the addresses above it, up to 2^47, to the lazy areas. */
+#define ARMU_LINUX_MEMORY_BYTES_DEFAULT (UINT64_C(64) << 20)
+#define ARMU_LINUX_MEMORY_BYTES_MIN (UINT64_C(1) << 20)
+#define ARMU_LINUX_MEMORY_BYTES_MAX (UINT64_C(1) << 40)
+/* armu_linux_config.code_chunk_insns of 0. It is not armu_config.code_chunk_insns of 0, which is ARMU_CODE_CHUNK_INSNS_WHOLE_PAGE (cpu.h): in each
+   structure 0 is the default of the one who reads it, and the two defaults differ because the guests do. */
+#define ARMU_LINUX_CODE_CHUNK_INSNS_DEFAULT 32
+
+/* The configuration of a run. Start from ARMU_LINUX_CONFIG_INIT, which sets size, then set host and what the program needs; every member left alone is 0,
+   which is its default.
+   Sizes. armu_linux_new reads size, the first member, and of the structure only its first size bytes. Unlike the structures of cpu.h, these two may gain a
+   member in a later release. They grow at their end and nowhere else: a member keeps its place and its meaning, and a new one has 0 (in the table:
+   NULL) for "as before". So a shorter structure is that of a caller built with older headers, and the members it does not have take their
+   defaults; a longer one is that of a newer caller, and is taken if every byte this library does not know is 0 (ARMU_ERR_SIZE otherwise: the
+   caller asks for what this library cannot do). A configuration whose size is below 4, ends inside a member or is above 65536 is ARMU_ERR_SIZE.
+   Every other structure of this header and of host.h, which one side fills for the other without a size (armu_page_source_totals,
+   armu_fetch_request, armu_memory_run, armu_memory_process, armu_memory_mapping, armu_first_touch_totals, armu_first_touch_chain,
+   armu_host_stat, armu_host_statfs), keeps its size and its members in every release, as the structures of cpu.h do. */
+typedef struct {
+  uint32_t size;        /* sizeof(armu_linux_config) as the caller compiled it: the first member in every version */
+  uint32_t code_chunk_insns;  /* armu_config.code_chunk_insns of the engine of every process (cpu.h): 32, 64, 128, 256 or 512, or
+                           ARMU_CODE_CHUNK_INSNS_WHOLE_PAGE (1024). 0 = ARMU_LINUX_CODE_CHUNK_INSNS_DEFAULT (32), this layer's default and not the
+                           core's: a program under the layer brings an interpreter and libraries of which little runs, and whole pages hold about
+                           twice the memory for them. An embedder whose guest spends its time in calls between functions of the same pages passes
+                           ARMU_CODE_CHUNK_INSNS_WHOLE_PAGE. Any other number is ARMU_ERR_ARG. */
+  const armu_host *host;  /* armu_linux_new copies the table (host.h says how far it reads it): it need not stay valid, only what its user points to. NULL is ARMU_ERR_ARG. */
+  uint64_t memory_bytes;    /* bytes of guest memory each process may hold: a multiple of 65536 from ARMU_LINUX_MEMORY_BYTES_MIN to ARMU_LINUX_MEMORY_BYTES_MAX that
+                           fits the size_t of the build, or 0 for ARMU_LINUX_MEMORY_BYTES_DEFAULT. Any other value is ARMU_ERR_ARG; one the allocator cannot
+                           give is ARMU_ERR_NOMEM. See "Memory" above. */
+  uint32_t uid, gid;    /* reported by getuid, getgid, the auxiliary vector and stat */
+  uint32_t first_touch_frames;  /* 0 = off, the default and the fast path. Otherwise the run records its first touches (see diagnostics.h, "First touch") with call chains
+                           of at most this many frames, the program counter included: 1 to 128 (ARMU_ERR_ARG above). The run is slower. */
+  uint32_t exact_budget;  /* 0 = off, the default: the cost of nothing. 1 = the schedule of the threads is a function of the instructions executed alone,
+                           independent of the budgets the embedder passes to armu_linux_step (see "The turns" there for the guarantee and the cost). The
+                           setting is state of the run: a snapshot restores it with the run. Any other value is ARMU_ERR_ARG. */
+  uint64_t hostcall_region_size;  /* 0 = none, the default. Otherwise the bytes of the hostcall region of every process of the run, which begins at
+                           ARMU_LINUX_HOSTCALL_REGION_LO: at most 2^47 (ARMU_ERR_ARG above). See "Host calls" below. */
+} armu_linux_config;
+/* The layout is checked where the language can, as in cpu.h. */
+#if defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(armu_linux_config) == 48 && offsetof(armu_linux_config, hostcall_region_size) == 40, "armu_linux_config is 48 bytes with no padding at its end");
+#elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(armu_linux_config) == 48 && offsetof(armu_linux_config, hostcall_region_size) == 40, "armu_linux_config is 48 bytes with no padding at its end");
+#endif
+#ifdef __cplusplus
+/* C++ has no designated members before C++20, and the braces `{ sizeof(armu_linux_config) }` draw -Wmissing-field-initializers. */
+static inline armu_linux_config armu_linux_config_init_(void) { armu_linux_config c = {}; c.size = sizeof c; return c; }
+#define ARMU_LINUX_CONFIG_INIT armu_linux_config_init_()
+#else
+#define ARMU_LINUX_CONFIG_INIT { .size = sizeof(armu_linux_config) }
+#endif
+
+/* What a step ended with: armu_linux_outcome.kind. The kinds are an open set: a later release adds members, and a program handles the kind it does not know
+   (a new kind comes only to a caller that asked for it, as ARMU_LINUX_HOSTCALL does, and ARMU_LINUX_ENDED tells an ended run whatever the kind). */
+enum {
+  ARMU_LINUX_EXIT = 1,   /* the initial process called exit or exit_group. code is its status, 0 to 255. */
+  ARMU_LINUX_SIGNAL = 2, /* a signal ended the initial process, as wait(2) reports a child killed by one. signal is its number, pid the process; flags has
+                           ARMU_LINUX_CORE_DUMPED when the bit of wait(2) is set (the layer dumps no core, so it is not). armu_linux_message tells where a
+                           fault happened, when a fault was the cause. */
+  ARMU_LINUX_STOP = 3,   /* the run cannot continue. reason is one of ARMU_STOP_*, pid the process that was running, and armu_linux_message names what
+                           stopped it. */
+  ARMU_LINUX_YIELD = 4,  /* the budget ran out. Step again to continue. */
+  ARMU_LINUX_WAIT = 5,   /* every thread waits, for the host or for a deadline that the host did not sleep for. timeout_ns says for how long; step again
+                           when that time has passed or the host has something new. */
+  ARMU_LINUX_FETCH = 6,  /* the run needs contents the embedder holds elsewhere: the page source or the host answered ARMU_HOST_FETCH_FIRST (host.h).
+                           armu_linux_fetch_requests lists the requests, fetches counts them, and pid is the process that asked; step again once they are at
+                           hand. See "Fetch" below. It is not ARMU_LINUX_WAIT: no guest thread waits, no time of the guest passes, and nothing but the
+                           contents lets the run go on. */
+  ARMU_LINUX_HOSTCALL = 7 /* a thread entered the hostcall region; only a run whose armu_linux_config.hostcall_region_size is not 0 ever returns it. pid is the
+                           process; armu_linux_hostcall tells the thread and the address, and the next step returns the thread to the guest. See "Host calls"
+                           below. */
+};
+/* armu_linux_outcome.reason of ARMU_LINUX_STOP, an open set. The run is stopped by name: a guest never gets a made-up success. A program meets a reason it
+   does not know as a stop still. */
+enum {
+  ARMU_STOP_UNIMPLEMENTED = 1, /* the guest used a system call, a flag, an instruction or a signal action that the layer or the core does not implement */
+  ARMU_STOP_DEADLOCK = 2,      /* every thread waits for what nothing in the run can end */
+  ARMU_STOP_HOST = 3,          /* a function of the host table or the page source answered what the layer cannot go on with */
+  ARMU_STOP_MEMORY = 4,        /* the memory of the module ran out where the layer has no errno to answer with */
+  ARMU_STOP_INTERNAL = 5       /* the core or the layer met a state that its own rules rule out: never the embedder's misuse */
+};
+/* armu_linux_outcome.flags */
+#define ARMU_LINUX_CORE_DUMPED 1   /* ARMU_LINUX_SIGNAL: the bit of wait(2) */
+#define ARMU_LINUX_ENDED 2         /* ARMU_LINUX_EXIT, _SIGNAL and _STOP: the run has ended, and every later step fills the same outcome */
+/* What armu_linux_step fills. The size is fixed at 64 bytes for good: a member that a later version adds takes the place of reserved, which the library writes
+   as 0. A member that does not belong to kind is 0, except timeout_ns of ARMU_LINUX_WAIT, which is -1 when no wait has a deadline. */
+typedef struct {
+  uint32_t kind;       /* ARMU_LINUX_EXIT, _SIGNAL, _STOP, _YIELD, _WAIT, _FETCH or _HOSTCALL */
+  uint32_t reason;     /* ARMU_LINUX_STOP: ARMU_STOP_* */
+  int32_t code;        /* ARMU_LINUX_EXIT: the exit status */
+  int32_t signal;      /* ARMU_LINUX_SIGNAL: the number of the signal, as Linux numbers it for AArch64 */
+  int64_t timeout_ns;  /* ARMU_LINUX_WAIT: the nanoseconds until the earliest deadline of a waiting thread, as the host's monotonic clock read when the step returned,
+                          or -1 when no wait has a deadline and only the host can end one (a deadline further away than the clock can count, a sleep of 2^63 ns, is
+                          none). The deadline is judged by the host's clock at the next step. */
+  int64_t pid;         /* ARMU_LINUX_SIGNAL, _STOP, _FETCH and _HOSTCALL: the process they concern */
+  uint32_t fetches;    /* ARMU_LINUX_FETCH: the number of requests armu_linux_fetch_requests lists */
+  uint32_t flags;      /* ARMU_LINUX_CORE_DUMPED and ARMU_LINUX_ENDED */
+  uint64_t reserved[3];
+} armu_linux_outcome;
+#if defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(armu_linux_outcome) == 64, "armu_linux_outcome is 64 bytes for good");
+#elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(armu_linux_outcome) == 64, "armu_linux_outcome is 64 bytes for good");
+#endif
+/* What a step with a budget is charged, beside instructions, for each system call, fault, signal acted on and turn of a waiting thread. */
+#define ARMU_LINUX_CALL_COST 1024
+
+/* Return values. The int32_t functions below return ARMU_OK or a negative ARMU_ERR_* code of armuser/cpu.h, and give a count through an out
+   parameter. The exception is the functions of "Connections from outside", which return a count or a negated ARMU_ERRNO_E* number and never an
+   ARMU_ERR_* code. A NULL handle or out pointer is ARMU_ERR_ARG where the function returns such codes. */
+/* Makes a run with no program yet. ARMU_ERR_SIZE and ARMU_ERR_ARG as armu_linux_config says, ARMU_ERR_ARG also for a host table that lacks a
+   required function (host.h), ARMU_ERR_NOMEM when the memory of the first process cannot be had. *out is NULL after an error. */
+int32_t armu_linux_new(const armu_linux_config *cfg, armu_linux **out);
+/* A call from a function of the host table, on the run that called it, is ignored, and so is one from the close that armu_linux_free itself calls
+   for each open file: the run is not freed twice, and the other entry points answer as from inside armu_linux_step. */
+void armu_linux_free(armu_linux *p);
+/* Load the ELF file of n bytes, and its interpreter if it names one (read through the host), and build the initial stack: argc, argv, envp and the auxiliary vector. argv and envp are NULL-terminated arrays.
+   argv[0] is also AT_EXECFN. Call it once, before armu_linux_step. On an error armu_linux_message names the reason. The codes: ARMU_ERR_FORMAT for a
+   malformed ELF file (or interpreter), ARMU_ERR_UNIMPL for a well-formed one of a machine, class, byte order or type this build does not run,
+   ARMU_ERR_NOMEM when the image, the arguments or the environment have no room, ARMU_ERR_HOST when the host failed or has not the interpreter (the message
+   names the file and the errno), ARMU_ERR_STATE for a second exec and for one after the run has ended (ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL or
+   ARMU_LINUX_STOP), ARMU_ERR_ARG for a NULL file or handle, and ARMU_ERR_BUSY from a function of the host table, as for armu_linux_after_restore and
+   armu_linux_drop_code_cache. */
+int32_t armu_linux_exec(armu_linux *p, const void *elf, size_t n, const char *const *argv, const char *const *envp);
+/* Step the guest, all processes together, and fill *out with what ended the step (armu_linux_outcome): ARMU_OK, or ARMU_ERR_ARG for a NULL handle or out,
+   ARMU_ERR_BUSY for a call from a function of the host table on the run that called it, and ARMU_ERR_STATE for a run that has no program yet (call
+   armu_linux_exec first), with *out untouched. After an outcome of kind ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL or ARMU_LINUX_STOP every later call fills the
+   same outcome.
+   The turns. A thread runs for a stretch of instructions, then the next thread does. By default the core stops a stretch at the first check point
+   past its budget (armu_cpu_run), so where a turn ends can depend on how the embedder splits a budget into steps: a guest run in steps of different
+   sizes makes the same system calls in the same results, but threads and processes may interleave differently, and so may what they write.
+   With armu_linux_config.exact_budget every stretch ends after exactly the instructions it was given, and a stretch that a step cut short goes on
+   in the next step, so the schedule is a function of the instructions the guest ran alone: the same system calls in the same order whatever the
+   steps are. It costs CPU time: the core runs with ARMU_RUN_EXACT, which counts every instruction and looks for a stop request at each. Measured on
+   the plain WebAssembly module under Node: +10 to +13 percent for a shell fork and exec loop and for SQLite inserts, +34 for dd of 1-byte blocks, +40 for
+   the boot of a Rails server, +46 for a pipe ping-pong between two processes and +51 for a compute loop of Ruby. Without it nothing is paid. What depends on the steps either way is the clock: the layer reads the host's monotonic
+   clock around each piece of a thread that runs (for the CPU-time clocks and timers), so a host whose clock moves at each reading (the memory host of @armuser/linux)
+   shows a different time for another split, and so does a timer that fires by that clock.
+   The budget. With budget > 0 the call returns ARMU_LINUX_YIELD, if nothing ends it sooner, once its charges reach budget, whatever the guest does:
+   a guest that makes a system call in every turn of a loop, one whose threads all sleep and one that computes are bounded alike. The charges are
+   the instructions each thread was given to run, and ARMU_LINUX_CALL_COST for each system call, fault, signal acted on and turn of a waiting
+   thread. The core does not count the instructions before an event, so a thread is charged what it was given: 128 instructions after a system
+   call, then twice as many each time it used them up; that is at most twice what it ran, plus 128. So one call runs at most budget instructions
+   (and the 1024 of armu_cpu_run more for each entry into the core, unless exact_budget is set) and handles at most budget / ARMU_LINUX_CALL_COST + 1
+   system calls. It
+   returns as soon as the host functions it calls return: armu_host.sleep is the one that may take long, and a host that wants the call back
+   answers it with ARMU_ERRNO_EAGAIN. budget = 0 is no limit: the call returns when the run ends, waits (ARMU_LINUX_WAIT) or needs contents (ARMU_LINUX_FETCH). */
+int32_t armu_linux_step(armu_linux *p, uint64_t budget, armu_linux_outcome *out);
+/* What the last armu_linux_step was charged, as its budget counts (above), with ARMU_LINUX_CALL_COST for the host call that ended it
+   (ARMU_LINUX_HOSTCALL). A step that returns before its budget (ARMU_LINUX_HOSTCALL, ARMU_LINUX_WAIT, ARMU_LINUX_FETCH) may have run the guest for
+   most of it: an embedder that limits what a guest uses over many steps adds this. 0 before the first call, for NULL and while the run is in
+   progress (from a host function). */
+uint64_t armu_linux_charged(const armu_linux *p);
+/* The host has something new for a thread that waits for it: bytes or the end of a stream it answered ARMU_ERRNO_EAGAIN for, room for a write, an event
+   of armu_host.poll. Every waiting thread asks the host again before armu_linux_step returns ARMU_LINUX_WAIT. Call it from a host function, or from
+   whatever runs between two host functions of one armu_linux_step; not from another thread. Between two calls of armu_linux_step it is not needed:
+   a call that follows ARMU_LINUX_WAIT asks again by itself. It names no descriptor: a thread asks again for what it waits for. It is the one
+   function of this header that may be called while armu_linux_step is in progress: it leaves a mark and touches nothing else of the run. */
+void armu_linux_notify(armu_linux *p);
+/* The text of the last ARMU_LINUX_STOP or ARMU_LINUX_SIGNAL outcome or failed armu_linux_exec, else "": a NUL-terminated string, never NULL (also from a function
+   of the host table, while the run is in progress), valid until the next call on the handle or its free. It is for people and may change in any release: a
+   program decides by the codes, the kind and the reason. */
+const char *armu_linux_message(const armu_linux *p);
+
+/* Snapshot and restore.
+   (A snapshot that leaves the guest pages out, for a restore that brings in only the pages the run touches, is paging.h, "Compact snapshot and the page source".)
+   A snapshot may be taken whenever armu_linux_step has returned, whatever it returned: between two calls nothing of the run is on the stack of the
+   embedder or in a host call. It is the copy of every byte of memory the layer allocates from, and nothing else: the layer holds no state outside
+   that memory, and the host table, the guest memories, the engines, the pipes and the queues of waiting threads are all inside it. A build in which the
+   embedder can copy that memory has the property: the plain WebAssembly module of crates/wasm, whose snapshot is its linear memory, the handle
+   armu_wasm_linux_new returned, and the values of its exported mutable globals. The module exports none: its one mutable global is the stack pointer of the
+   code, which is not exported and stands at its initial value whenever a call has returned, and its function table is filled when it is instantiated and
+   never written. A snapshot may leave out the 4096-byte pages that are all zero if the restore zeroes the memory first. A native build cannot copy its address space, and its host table holds pointers: it has no snapshot.
+   The restore is into an instance of the same module build: the memory is written back at the same addresses, and armu_linux_after_restore is the
+   first call that follows, before armu_linux_step. The module cannot tell builds apart, so the embedder records the build with the snapshot: the JavaScript
+   loader of @armuser/linux stores the SHA-256 of the module bytes in it and refuses, by name, a restore into a module with another one. Two builds of
+   one source differ in code and layout, so the fingerprint is of bytes, not of a version.
+   What the snapshot does not hold is what the host holds. The layer keeps, for every open file that is not a standard stream, its absolute path, its
+   open flags without O_CREAT, O_EXCL and O_TRUNC, and its position (for a directory, the number of host entries returned): the host handle is a cache.
+   The host that serves the restored run owns no handle but 0, 1 and 2, and the layer opens the file again at the first use of it, at the position it
+   kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. A file whose path no longer
+   names the file it did (it was removed or renamed, or another file has its name now) stops the run by name at its first use, where a kernel would
+   have let the process go on with the file it held (host.h, "File descriptors"); the contents of a file, and a directory that changed, are the host's: a directory
+   listed again may repeat or skip an entry as a real one does. The monotonic clock the guest sees goes on from where the last
+   armu_linux_step left it, whatever the clock of the new host reads, so the time the snapshot spent stored is not counted and no timeout fires early;
+   the realtime clock is the host's, which to the guest is a set of that clock: a timerfd, a timer, a sleep or a futex wait for an absolute time of real time ends at that time on the new clock (an hour later if the snapshot was stored for an hour), and a timerfd set with TFD_TIMER_CANCEL_ON_SET fails its next read with ECANCELED. A thread that waits for the host waits inside the snapshot, at its system call: the restored run asks the
+   new host again (host.h, "Not now").
+   A run keeps its armu_linux_config.exact_budget across a snapshot: the setting and the part of a stretch that a step cut short are in the memory, so a
+   restored run schedules as the snapshotted one did, whatever the instance was made with. The turns are a function of the instructions only with
+   exact_budget; without it a restored run may interleave differently from the run that went on without a snapshot, as one run does under other steps.
+   Randomness is in the snapshot too: what the guest already drew from the host (AT_RANDOM, a hash seed or a stack canary a program made at start-up) is
+   in its memory, so every restore of one snapshot has the same values there, and a program that must not share them across restores has to draw new ones
+   after the restore (getrandom reads the host's random, which the restored run asks again). */
+int32_t armu_linux_after_restore(armu_linux *p);  /* ARMU_OK, ARMU_ERR_ARG for NULL or a host that has no monotonic clock, or ARMU_ERR_BUSY from a host function */
+/* Drops the decoded code of every process of the run (armu_code_invalidate of mem.h over its guest memory), for an embedder that takes a snapshot of a
+   run that has decoded much and wants it smaller: the core decodes a page again when it runs it, so the run goes on to the same results, and its first
+   steps after the call cost the decoding. Call it between two calls of armu_linux_step, as for a snapshot. The memory of the code is given back to the
+   allocator of the layer; whether a snapshot is smaller for it depends on the embedder's allocator zeroing what it frees (the plain module of crates/wasm
+   does, during armu_wasm_linux_drop_code_cache). ARMU_OK, ARMU_ERR_ARG for NULL, or ARMU_ERR_BUSY from a host function. */
+int32_t armu_linux_drop_code_cache(armu_linux *p);
+
+/* Fetch.
+   Nothing of this section is active unless a function of the embedder answers ARMU_HOST_FETCH_FIRST (host.h): the page source, or read, write or
+   ftruncate of the host table for a file. A run whose embedder never does never returns ARMU_LINUX_FETCH.
+   A run that has a page source pays for the naming below: before a system call that has pages in the source, the layer brings in the pages
+   the call names at its arguments (at most what the call itself touches), whether or not the source ever answers ARMU_HOST_FETCH_FIRST.
+   It is for an embedder whose contents, the pages of a compact snapshot and the bytes of files, lie where only an operation that cannot finish
+   inside a call reaches them (the static assets of a worker, a network store), while a page is needed in the middle of a step. The layer
+   fetches nothing and keeps no store: it says what is wanted, and runs the step again when the embedder has it.
+   One mechanism serves pages and files, with one result and one list, because the embedder's part is the same for both (end the step, fetch,
+   step again) and one step can want both (a read of a file that is not at hand into pages that are not).
+   The round. A function of the embedder answers ARMU_HOST_FETCH_FIRST; the layer undoes or has not begun the step that needed the contents (the
+   rules below), and armu_linux_step returns ARMU_LINUX_FETCH at once: no other thread runs in between, so the turns of the threads are those of
+   the run whose source answered at once. armu_linux_fetch_requests then lists what is wanted. The embedder brings it to where its functions
+   find it (the store its page source reads, the files of its host) and calls armu_linux_step again: the thread that asked goes first and repeats
+   its step, and the layer calls the same functions for the same contents, which now answer. Nothing is handed to the layer: it holds contents
+   only as frames and as guest memory, which it fills through the page source and the host as always. Contents the embedder brought stay at
+   hand until the layer has asked for them at that next call; then the embedder may let them go.
+   A round asks for at most ARMU_FETCH_REQUESTS_MAX ranges, each of at most ARMU_PAGE_SOURCE_COUNT_MAX pages or of one range of one file. A step
+   that needs more asks in several rounds: what a round brought stays resident until the step has run (no eviction takes it), so every round
+   gets further and a step ends after finitely many. A range of pages names only pages the step needs, joined with the neighbours that the
+   step needs too: the layer reads nothing ahead. Reading ahead is the embedder's, which knows its store: it may bring more than was asked
+   and answer the later calls of the source at once.
+   What cannot be had. A page source that returns any other value for pages that were wanted stops the run by name, as before. A host answers
+   an errno for a file it cannot get (host.h). An embedder that calls armu_linux_step again without the contents is asked again, the same list:
+   the layer counts no attempts and stops nothing, the loop is the embedder's.
+   What is repeated, so that no step runs by halves:
+   An instruction. The core reports the page before the instruction has changed a register (cpu.h, ARMU_EV_NO_FRAME), and the instruction runs
+   again from its start. An access in two pages that both lack a frame is two rounds at most, or one when the layer sees both.
+   A system call. A call is made again from its start, with the registers it was entered with, and must not have had an effect before: no
+   byte moved through the host, no state of the run changed, no byte of guest memory written. The layer makes sure of it by having the
+   contents before the call begins:
+     - buffers named by the arguments (an address with a length that is an argument, a constant or the size of a structure; a futex word; the
+       words clone and set_tid_address name): the row of the call (crates/linux/src/calls) says which arguments they are, and the layer brings
+       their pages in before it runs the handler;
+     - buffers found only by reading guest memory (the buffers a vector of iovec points at, for readv, writev, preadv, pwritev, sendmsg and
+       recvmsg with their msghdr; a string of unknown length, which is brought page by page up to its NUL or the limit of the call; the
+       pointer arrays and strings of execve; a structure of ioctl or fcntl that holds a pointer): the handler reads what tells it where they
+       are and names them to the layer before its first effect; reading is no effect, so the call is made again, in as many rounds as the
+       levels it has to read through;
+     - bytes of a file (read, pread64, readv, sendfile, copy_file_range, mmap of a file, execve and the interpreter it names; truncate, ftruncate and
+       fallocate, which move none): a call that has
+       moved no byte is made again; a read that has moved some answers the guest with those, a short count, as a kernel may, and so does a write (write, pwrite64, writev). A call that
+       must have the whole of a range (mmap, execve) asks for the whole range in its request and leaves nothing behind when it is made again:
+       no mapping, no change of the position of the file, the old program still in place;
+     - a page that a handler touches after its first effect without having named it, where the page source answers ARMU_HOST_FETCH_FIRST, stops
+       the run by name (the call, the block and the page): the layer does not repeat a call that has had an effect and does not make up the
+       page. A source that answers such a page at once lets the call go on, as in a run that never fetches.
+   A call that waits (a futex wait, a read of a pipe) has its pages before it begins to wait; when it is resumed and writes its result, the
+   pages are those it named then, which stay resident while it waits.
+   What the layer does outside a system call is a step of the same kind, whose pages follow from the state of the thread:
+     - the delivery of a signal needs the pages of the signal frame on the stack it will use (the thread's, or the alternate one); the
+       signal stays pending until they are resident, and nothing of the delivery is done before;
+     - the exit of a thread that is not the last of its process needs the word of set_tid_address and what the walk of its robust list
+       reads and writes; the walk is read first (reading is no effect), and the exit begins when all of it is resident. The end of a whole
+       process (exit of its last thread, exit_group, a signal) neither walks the robust lists nor clears the words of set_tid_address of its
+       threads, so it needs none of their pages;
+     - a write the layer makes for another thread or process (the status of a wait4 that waited, the word of CLONE_PARENT_SETTID or
+       CLONE_CHILD_SETTID) goes to pages that the waiting call or clone named before it began.
+   fork touches no page of the source: the child reads the block of its parent. execve needs its strings and its files as above, and gives
+   the pages of the old program back without reading them.
+   armu_linux_exec, which is no step of a run, does not fetch: a host that answers ARMU_HOST_FETCH_FIRST while it reads the interpreter of the
+   program fails the call, and armu_linux_message names the file. The embedder has the program it passes, and has its interpreter too.
+   Eviction. With a resident limit, a return of ARMU_LINUX_FETCH evicts too, and keeps the pages of the source that the step that asks has
+   named or touched so far and those brought in during that call, so that the step gets further at every round. An eviction asks the
+   embedder for nothing. An evicted page is in the source again and is asked for when it is next touched, like any other.
+   Snapshot. Between a return of ARMU_LINUX_FETCH and the next armu_linux_step the run is at rest like after any return: a snapshot may be
+   taken, and its restore asks again, the embedder that serves it.
+   Connections from outside and armu_linux_notify are as after ARMU_LINUX_YIELD. */
+#define ARMU_FETCH_REQUESTS_MAX 16
+enum { ARMU_FETCH_PAGES = 1, ARMU_FETCH_FILE = 2 };  /* armu_fetch_request.kind */
+/* One thing wanted (48 bytes, the same layout in every build). */
+typedef struct {
+  uint32_t kind;        /* ARMU_FETCH_PAGES: the pages [page, page + count) of block, as the page source is asked for them.
+                           ARMU_FETCH_FILE: size_bytes bytes at offset of the file of the host fd. */
+  uint32_t block;       /* pages: the block (see "Blocks and pages"); 0 for a file */
+  uint32_t page, count; /* pages: the first page and the number of pages, 1 to ARMU_PAGE_SOURCE_COUNT_MAX; 0 for a file */
+  int32_t fd;           /* file: the host fd whose function answered ARMU_HOST_FETCH_FIRST; -1 for pages */
+  uint32_t path_bytes;  /* file: the length of the path the layer opened it by, which armu_linux_fetch_path copies; 0 for pages */
+  uint64_t offset;      /* file: where in the file the first byte wanted is; 0 for pages */
+  uint64_t size_bytes;  /* file: how many bytes from there the call needs before it can run, at least 1: what one read asked for, or the
+                           whole range for a call that needs it whole (mmap, execve). It may reach past the end of the file. 0 for pages */
+  int64_t pid;          /* the process whose step wants it (a process of the memory report), for a log */
+} armu_fetch_request;
+/* After ARMU_LINUX_FETCH: fills out[0 .. n) with the requests from the index `first` on, n being the smaller of cap and what is left, and stores
+   the number of requests in *total (1 to ARMU_FETCH_REQUESTS_MAX), so that a caller that passes cap = 0 learns how many there are. Never writes
+   past out[cap - 1]. The list is that of the last return of armu_linux_step and stays until the next call of it; after any other result
+   *total is 0. Call it between two calls of armu_linux_step. ARMU_OK; ARMU_ERR_ARG for a NULL handle or total, and for a NULL out with cap > 0;
+   ARMU_ERR_BUSY from a function of the host table or of the page source. */
+int32_t armu_linux_fetch_requests(const armu_linux *p, size_t first, armu_fetch_request *out, size_t cap, size_t *total);
+/* Copies at most n bytes of the path of request `index`, a request of ARMU_FETCH_FILE, to buf, without a NUL, and stores the length of the path in *len,
+   which may be larger than n (the answer of readlink): the absolute path the layer handed to armu_host.open for the fd. ARMU_OK; ARMU_ERR_ARG
+   for a NULL len, for no such request and for a request of pages, and the other codes of armu_linux_fetch_requests; *len is written on ARMU_OK only. */
+int32_t armu_linux_fetch_path(const armu_linux *p, size_t index, void *buf, size_t n, size_t *len);
+
+/* Host calls.
+   The core lets an embedder that uses no Linux layer answer calls of its guest itself: a hostcall region (cpu.h, armu_engine_set_hostcall_region) is a
+   range of addresses where no code is, and a thread whose pc enters it ends armu_cpu_run with ARMU_EV_HOSTCALL. This is the same thing for a process of
+   the Linux layer, with the same words: the guest calls a function of the embedder as it calls any function, and the embedder calls a function of
+   the guest. With it a program of the guest reaches what the embedder has and the host table does not name, a library of the guest is called
+   from outside, and the two call each other to any depth.
+   The region. With armu_linux_config.hostcall_region_size = N, [ARMU_LINUX_HOSTCALL_REGION_LO, + N) is the hostcall region of every process of
+   the run: the initial process, the child of a fork and the program of an execve alike, since it belongs to the run and not to a program. It begins
+   at 2^47, where the lazy areas end (see "Memory"): no mapping of a process can lie there, whatever its mmap asks, and the guest loads the
+   address with two instructions. The embedder gives the addresses of the region their meaning (a function per address, 4 or 16 bytes apart, is the
+   usual one); the layer reads nothing there. Without a region (N = 0) a branch to these addresses is the fault it always was (SIGSEGV).
+   The event. A thread that branches into the region ends the step: armu_linux_step returns ARMU_LINUX_HOSTCALL, and armu_linux_hostcall tells the
+   process, the thread and the address entered. The thread is then parked in the host call: it does not run, and its registers are the embedder's to
+   read and write, in place, through armu_linux_hostcall_state_ptr (the armu_cpu_state of cpu.h: nothing is copied). The core has already put the
+   return address there (pc = x30, as cpu.h says), so for a call made with bl or blr, or by a tail call of a function that was so called, the
+   registers are those of AAPCS64 at the entry of a function: the arguments are in x0 to x7 and v0 to v7 and on the stack at sp, and the result goes
+   to x0 (or v0).
+   The answer. The next armu_linux_step returns the thread to the guest: it runs on from its registers as they then are. That is the whole answer of
+   an embedder that writes x0 and runs again. Other threads and other processes take their turns in the same steps, as always, so the next
+   ARMU_LINUX_HOSTCALL may be of another thread: an embedder with several threads tells the events apart by armu_linux_hostcall_event.tid. One
+   event is reported per step and none is lost: a step returns at the entry, so no second thread enters the region before the first entry was reported.
+   Calling the guest. Instead of returning at once, the embedder may first run a function of the guest on the parked thread: it keeps pc and x30,
+   writes the arguments to x0 to x7, the address of the function to pc and an address of the region to x30, and runs. When the function returns,
+   the thread enters the region at that address, which is an event like any other: the result is in x0, and the embedder puts pc and x30 back
+   before it goes on. Inside the function the guest may call the host again, and the embedder may call the guest again from there, to any depth:
+   the frames of the guest are on the stack of the thread, and what the embedder kept for each call that is not finished is the embedder's own
+   stack. The stack needs no preparation: at a call sp is a multiple of 16 and AArch64 Linux has no red zone, so nothing below sp is live; an
+   embedder that needs memory of the guest for arguments takes it below sp and moves sp down by a multiple of 16 for the call. The function keeps
+   x19 to x29, sp and the low halves of v8 to v15, as AAPCS64 has every function do, so beside pc and x30 the embedder saves only what it wants of
+   the caller-saved registers: the arguments of the host call it is answering, if it reads them after the function returned.
+   Holding. An answer that is not ready (the embedder waits for something outside) need not stop the other threads: armu_linux_hostcall_hold
+   keeps the thread parked over the steps that follow, and armu_linux_hostcall_resume returns it to the guest at the next step. When every other
+   thread waits and one is held, the run waits for the embedder and is no deadlock: armu_linux_step returns ARMU_LINUX_WAIT, with the earliest
+   deadline of the others in the timeout_ns of the outcome, or -1. (With a deadline the layer first asks the host to sleep until it, as for any wait: a
+   host that wants the step back answers armu_host.sleep with ARMU_ERRNO_EAGAIN.)
+   Signals. A parked thread takes no signal: a handler would run on registers that are the embedder's. A signal sent to it stays pending and is
+   acted on when the thread goes on, before its next instruction, as around a system call; a signal sent to its process is taken by another
+   thread that does not block it, as always. If the embedder has started a function of the guest, the handler runs first and returns into it.
+   A handler may itself call the host: that is one more event of its thread, nested like any other. The exception is a signal whose action
+   ends the process (SIGKILL, or the default action of most): it ends the process of a held thread at the turn of that thread, as a kernel
+   ends a process that is blocked.
+   Exit. A parked thread goes away with its process: exit_group or execve of another thread, or a signal that ends the process. Nothing is
+   reported for it; from then on armu_linux_hostcall_state_ptr answers NULL for its tid and the two functions that take the tid answer
+   ARMU_ERR_ARG, and the embedder drops what it kept for the call. A tid is not used again in a run, except by execve: when a thread other than the
+   first calls it, the program that follows runs under the pid, the tid of the first thread. So an event with tid equal to pid is the call of a new
+   program when the embedder holds an answer for that tid: it drops that answer.
+   Fork. The child of a fork has the one thread that forked, so no parked thread is copied. A fork made inside a function that the embedder
+   started returns in the child as well: its return to the region is an event with the pid of the child.
+   Budget. A step ends at a host call, so a step with a budget is bounded as before: it handles one host call at most, and armu_linux_charged
+   counts ARMU_LINUX_CALL_COST for it, as the layer charges a system call. The turn of a held thread is charged
+   ARMU_LINUX_CALL_COST like that of any waiting thread, so a step with held threads returns within its budget too. A thread that calls the host
+   in a loop loses its turn to the other threads after as many calls as one that makes system calls. A host call ends the stretch of its thread as a
+   system call does, so with exact_budget the schedule is a function of the instructions and of the answers of the embedder.
+   The end of the run. Once the run has ended (ARMU_LINUX_EXIT, ARMU_LINUX_STOP) no thread is parked.
+   Snapshot. A snapshot may be taken while threads are parked, as at any time between two steps: which threads are parked, held or not, their
+   registers and the last event are state of the layer and are restored exactly. What the embedder knows of the calls in progress (what an address
+   means, the registers it kept for each unfinished call of the guest) is its own to keep with the snapshot. The change to a page source
+   (armu_linux_set_page_source) keeps them too: the new engines have the region, a parked thread keeps its registers and stays parked (it loses its
+   exclusive monitor, as every thread does there), and a compact snapshot restores it so.
+   The other parts of the run. A host call needs no page of guest memory: it is reported and answered between two steps, so no round of "Fetch"
+   is made for it, and a step that returns ARMU_LINUX_FETCH reports none. The registers of a parked thread are no guest memory, so an eviction or
+   a write to swap takes nothing of a host call; the pages the copies below bring in are resident like those a step brings in, and go at the next
+   eviction (the end of the next armu_linux_step, or armu_linux_set_resident_limit), and a page the embedder wrote to stays resident, or is written
+   out with swap, as one the guest stored to.
+   Call the functions below between two calls of armu_linux_step, as for a snapshot: from a function of the host table or of the page source they
+   answer ARMU_ERR_BUSY (NULL for armu_linux_hostcall_state_ptr). */
+#define ARMU_LINUX_HOSTCALL_REGION_LO 0x800000000000ull   /* 2^47 */
+typedef struct {
+  int64_t pid, tid;   /* the process and the thread that entered the region */
+  uint64_t addr;      /* the address entered (armu_event.addr of ARMU_EV_HOSTCALL) */
+} armu_linux_hostcall_event;
+/* The event of the last ARMU_LINUX_HOSTCALL. ARMU_OK, or ARMU_ERR_ARG for NULL and for a run that has not returned one. */
+int32_t armu_linux_hostcall(const armu_linux *p, armu_linux_hostcall_event *out);
+/* The registers of the thread tid, which is parked in a host call, or NULL for any other tid. The pointer is valid until the next call of
+   armu_linux_step, armu_linux_hostcall_resume for the thread or armu_linux_set_page_source: ask again after each. */
+armu_cpu_state *armu_linux_hostcall_state_ptr(armu_linux *p, int64_t tid);
+/* Keeps the thread tid parked until armu_linux_hostcall_resume. ARMU_OK, also for a thread that is held already, or ARMU_ERR_ARG for a thread that is
+   not parked in a host call. */
+int32_t armu_linux_hostcall_hold(armu_linux *p, int64_t tid);
+/* Returns the thread tid to the guest: it runs at its next turn, from its registers as they are now. ARMU_OK, or ARMU_ERR_ARG for a thread that is not
+   parked in a host call. For the thread of the last event that was not held it is what the next armu_linux_step does anyway. */
+int32_t armu_linux_hostcall_resume(armu_linux *p, int64_t tid);
+
+/* Guest memory of a process, by address. The memory of a process is no one range of the embedder's (the pages of a lazy area lie where the block
+   had room, and with a page source each page is a frame of its own), so no pointer is handed out: the bytes are copied, through the checked accessor
+   that the system calls use. pid is a live process (the initial process stays readable after the run has ended); the calls are for any process, not
+   only one with a parked thread. Call them between two calls of armu_linux_step.
+   Both return ARMU_OK and store the number of bytes copied in *len, or ARMU_ERR_ARG for NULL (also len) and for a pid that names no live process;
+   *len is written on ARMU_OK only. A count smaller than n means that the
+   address addr + count is not memory of the process, by the rule of a system call (see "Memory"): in the direct region a page that no mapping
+   holds, or a reservation that mprotect has not opened, and any address outside the direct region and every lazy area. The bytes before it were
+   copied. A page of a lazy area that was never touched reads as zeros and stays untouched. A write gives such a page memory, as a store of the
+   guest does, and it too stops short at a page that needs memory when the process already holds all it may: nothing is killed for the embedder's
+   write. A write drops the decoded code under the bytes, so the embedder may write code; with first_touch_frames the pages it touches first
+   count as those of the loader (ARMU_FIRST_TOUCH_CALL with an empty chain).
+   With a page source (armu_linux_set_page_source) a page in the source is brought in as a system call brings it, and the copy waits for the
+   source. A source that does not give it at once refuses the copy whole: ARMU_ERR_UNIMPL (with *len as it was), and a write has written nothing (it brings in the
+   pages it reaches before it writes a byte). A count would say that the page is no memory of the process, and a copy makes no round of
+   "Fetch": an embedder whose source answers ARMU_HOST_FETCH_FIRST brings the pages in through the steps of the guest or has them at hand. When the
+   source failed (any value but ARMU_OK and ARMU_HOST_FETCH_FIRST) the run stops at its next step as for any failure of the source. */
+int32_t armu_linux_mem_read(armu_linux *p, int64_t pid, uint64_t addr, void *buf, size_t n, size_t *len);
+int32_t armu_linux_mem_write(armu_linux *p, int64_t pid, uint64_t addr, const void *buf, size_t n, size_t *len);
+
+/* Connections from outside.
+   A server of the guest binds and listens as it does for the processes of the run, and the embedder hands it a connection: armu_linux_conn_open
+   is the connect of a client on the same machine, and the int32_t it returns names the client's connection, which the embedder reads and writes with
+   the functions below. They are the stream functions of host.h with the roles exchanged, and answer as a host answers them: a value >= 0 (the
+   connection, the bytes moved, 0 from a read at the end of the stream, the events) or a negated ARMU_ERRNO_E* number, by the rule at the top of
+   host.h: where a description below names ARMU_ERRNO_EAGAIN, the function returns -ARMU_ERRNO_EAGAIN, so no errno is ever taken for a count. ARMU_ERRNO_EAGAIN is
+   "not now"; the errno of a connection that failed is the same at every call until the close; ARMU_ERRNO_EINVAL is a NULL handle, a NULL buffer
+   with n > 0, or a `how` that is none of ARMU_HOST_SHUT_*; ARMU_ERRNO_EBADF is a connection that is not open; ARMU_ERRNO_EIO is a call
+   from a function of the host table, which the rule below forbids. No function of the host table is called: an embedder whose requests arrive as events pushes each one when it arrives, the layer
+   knows nothing of where it came from, and the bytes in flight are in the layer, as those of a connection of the run are.
+   Which sockets. The connect is one to the loopback address at the port, 127.0.0.1 first and then ::1: it reaches a socket that listens at the
+   wildcard address or at a loopback address, of either internet family, as the connect of a process of the run does. A server that binds
+   to 127.0.0.1 because it trusts only its own machine is reached too: the embedder is the proxy in front of it, on that machine, and decides
+   itself which requests it passes.
+   What the guest sees is a connection from its own machine: accept returns it, getpeername names the loopback address of the family and a port
+   the layer chooses (the next free one from 32768, the same in every run), getsockname the loopback address and the port of the listener. The
+   embedder gives no address: where a request came from is for the embedder to say in the request, as a proxy does (X-Forwarded-For). The
+   queue of the listener, poll and epoll, the half-close of either side, a reset by either side (ARMU_HOST_SHUT_RESET here; a close that lingers
+   for 0 seconds or leaves bytes unread there) and a listener that closes with the connection still in its queue (a reset) are those of a
+   connection of the run, which tests/e2e/linux/inbound.c compares with a kernel. Each direction holds at most 65536 bytes, charged to the
+   memory budget of the run.
+   Waiting. A thread that waits in accept, or for events, on a listening socket of an internet family, or for bytes or room of a connection
+   from outside, waits for the embedder: when nothing else can run, armu_linux_step returns ARMU_LINUX_WAIT, not a deadlock.
+   Once the run has ended (ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL, ARMU_LINUX_STOP) the guest is gone: a connection reads what was written to it and then the end of the
+   stream, and a connect is refused.
+   Call these functions between two calls of armu_linux_step, as for a snapshot, and not from a function of the host table; then call
+   armu_linux_step again, which asks every waiting thread again.
+   Snapshot. A listener is in the snapshot. A connection from outside is not the restored run's to keep, since the client that holds its other
+   end is not restored with it: armu_linux_after_restore resets every one (the guest reads ECONNRESET once, then the end, as for a connection
+   to the outside) and no connection is open afterwards. The run that was snapshotted keeps its own.
+
+   Connect to the socket that listens at the port. Returns the connection, 0 to 1023, or ARMU_ERRNO_ECONNREFUSED when no socket listens there, ARMU_ERRNO_EAGAIN
+   when the queue of the listener is full (a kernel lets the client try again: call again after the guest has run), ARMU_ERRNO_EMFILE when 1024
+   connections are open, ARMU_ERRNO_ENOMEM when the memory budget of the run has no room. */
+int32_t armu_linux_conn_open(armu_linux *p, uint16_t port);
+/* Read at most n bytes the guest wrote: the bytes moved, 0 once the guest ended its writing (shutdown, or a close) and every byte was read,
+   ARMU_ERRNO_EAGAIN when there is none yet, ARMU_ERRNO_ECONNRESET for a connection the guest reset. */
+int32_t armu_linux_conn_read(armu_linux *p, int32_t conn, void *buf, size_t n);
+/* Write at most n bytes for the guest to read: the bytes taken, ARMU_ERRNO_EAGAIN when the guest has 65536 unread, ARMU_ERRNO_EPIPE after
+   ARMU_HOST_SHUT_WR or once the guest closed, ARMU_ERRNO_ECONNRESET for a connection the guest reset, ARMU_ERRNO_ENOMEM when the memory budget of the
+   run has no room. Bytes for a guest that shut its reading down are taken and dropped. */
+int32_t armu_linux_conn_write(armu_linux *p, int32_t conn, const void *buf, size_t n);
+/* What the connection is ready for, in the bits and the meaning of armu_host.poll: it moves no bytes. */
+int32_t armu_linux_conn_poll(armu_linux *p, int32_t conn, uint32_t events);
+/* End a direction, as armu_host.shutdown does (ARMU_HOST_SHUT_*): after ARMU_HOST_SHUT_WR the guest reads the end after the bytes written so
+   far, and ARMU_HOST_SHUT_RESET resets the connection: the guest reads ECONNRESET, and the connection answers ARMU_ERRNO_ECONNRESET until it is closed. */
+int32_t armu_linux_conn_shutdown(armu_linux *p, int32_t conn, uint32_t how);
+/* Close the connection: the guest reads what was written and then the end of the stream, or, when bytes it wrote were not read here, a reset, as
+   after the close of a socket. ARMU_ERRNO_EBADF, as from the four functions above, for a connection that is not open. */
+int32_t armu_linux_conn_close(armu_linux *p, int32_t conn);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,0 +1,31 @@
+[package]
+name = "armuser-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+publish = false
+categories = ["emulators", "no-std"]
+description = "The core of an AArch64 user-mode emulator: decoder, execution, memory and CPU state, with no dependencies and no panicking path"
+# Only the sources: the tests, the C inputs of the repository and anything in a build directory stay out of the package.
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
+
+[lib]
+name = "armuser_core"
+
+[features]
+# On WebAssembly targets, the common case of single-precision arithmetic computes with the target's floating-point instructions, whose results
+# WebAssembly fixes for every host (src/fp/float.rs). No effect on other targets.
+wasm-float = []
+
+# cfg(armuser_code_allocator), set for the whole build (RUSTFLAGS=--cfg=armuser_code_allocator): the blocks of decoded code come from armu_code_calloc and go back to
+# armu_code_free, which the program that links the core defines (include/armuser/mem.h). A cfg and not a feature: only the program that links can decide it.
+# cfg(armuser_test_entries), set for this crate alone by the test build (cmake/tests.cmake): the two C entries of tests/include/core/decode.h, which no released library exports.
+# cfg(armuser_freestanding), set for this crate alone: it is the whole Rust part of the link and supplies the panic handler. Leave it off when a crate
+# that uses std links the core.   cargo rustc --release -p armuser-core --crate-type staticlib -- --cfg=armuser_freestanding
+
+[lints]
+workspace = true

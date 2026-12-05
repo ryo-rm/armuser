@@ -1,0 +1,11 @@
+# The tools of the repository, at exact versions, for a contributor and for every job of CI (the action .github/actions/toolchain installs them with mise-action). `mise install` installs them; Rust is pinned by
+# rust-toolchain.toml. pnpm is the one of the packageManager field of package.json: change them together.
+[tools]
+node = "26.14.0"
+pnpm = "12.26.0"
+hk = "2.15.0"
+actionlint = "1.7.12"
+java = "temurin-27.0.1.1+4"
+cmake = "4.5.1"
+
+# Rust is not listed: rustup reads rust-toolchain.toml (with its targets), and mise would install a second Rust without them.

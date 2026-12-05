@@ -1,0 +1,4 @@
+{
+  "files": [],
+  "references": [{ "path": "core" }, { "path": "linux" }, { "path": "linux/tsconfig.host-node.json" }, { "path": "node-api" }, { "path": "node-api/tsconfig.node.json" }]
+}

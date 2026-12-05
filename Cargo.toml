@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/elf", "crates/linux", "crates/wasm", "crates/unicorn_compat", "examples/core-rust"]
+# Tools that build a package of their own under the build directory (Miri's sysroot) must not take it for a member.
+exclude = ["build"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/ryo-rm/armuser"
+keywords = ["aarch64", "arm64", "emulator", "interpreter", "wasm"]
+
+[workspace.dependencies]
+armuser-core = { path = "crates/core" }
+armuser-elf = { path = "crates/elf" }
+armuser-linux = { path = "crates/linux" }
+
+# cfg(kani): the proof harnesses, which only the Kani verifier sets. The other three are the cfgs of the build (crates/core/Cargo.toml, crates/elf/Cargo.toml; armuser_test_entries is set by cmake/tests.cmake).
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(armuser_freestanding)', 'cfg(armuser_code_allocator)', 'cfg(armuser_test_entries)'] }
+
+# A lint is fixed or allowed here with its reason; an allow in a source file is for one site whose reason is beside it.
+[workspace.lints.clippy]
+# The contract of an extern "C" entry is in the C header, on its declaration; that of another unsafe function is the comment above it.
+missing_safety_doc = "allow"
+# A feature carries the name the architecture gives it: FEAT_LSE is LSE.
+upper_case_acronyms = "allow"
+# A system call has six arguments, and its helpers take them beside the process.
+too_many_arguments = "allow"
+# A type is written where it is used.
+type_complexity = "allow"
+# The surface is fixed: no Default, is_empty or error type is added for a lint.
+new_without_default = "allow"
+len_without_is_empty = "allow"
+result_unit_err = "allow"
+
+# One profile for every artifact. panic = "abort": no unwinding crosses the C boundary. The core must also be free of panicking paths: with a shared
+# WebAssembly memory the link accepts no object of the prebuilt core library, so a panic path in the core is a link error.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+# A guest-controlled value that overflows in the loader or the Linux layer must stop at the overflow, not wrap.
+[profile.release.package.armuser-elf]
+overflow-checks = true
+[profile.release.package.armuser-linux]
+overflow-checks = true

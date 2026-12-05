@@ -1,0 +1,40 @@
+name: Wrong result
+description: An instruction or system call gives a wrong result, or a guest receives an unexpected signal or stops.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If a guest escapes its sandbox or crashes the emulator itself, [report it privately](https://github.com/ryo-rm/armuser/security/advisories/new). Keep the reproducer in that private report.
+
+        Write the title in English. Use the language you write best for the body.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Instruction result
+        - System-call result
+        - Guest signal or stop
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Input
+      description: "An instruction: its word in hex and the register and flag state before it (including FPCR, FPSR and the vector registers it reads). A system call, guest signal or stop: a small guest program (C source or a statically linked binary) and the command that runs it."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: The state or output you expected, and where it comes from (hardware model and OS, the Arm specification, or a Linux kernel with its version).
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: "The state or output of armuser, and its version. If the run stopped or a signal killed the program: the exact message, with the reason of the stop or the name of the signal."
+    validations:
+      required: true

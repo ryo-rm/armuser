@@ -1,0 +1,7 @@
+{
+  "rules": {
+    "unicorn/no-useless-spread": "off",
+    "unicorn/no-new-array": "off",
+    "no-unused-vars": ["error", { "argsIgnorePattern": "^_", "ignoreRestSiblings": true }]
+  }
+}

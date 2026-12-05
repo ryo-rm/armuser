@@ -1,0 +1,7 @@
+run:
+  0x10000: 4 bytes, x2 = 0
+  0x10004: 4 bytes, x2 = 0
+  0x10008: 4 bytes, x2 = 0
+  0x1000c: 4 bytes, x2 = 35
+x2 = 36
+load from 0x50000000: read of unmapped memory, pc = 0x10000

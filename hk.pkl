@@ -1,0 +1,63 @@
+// Git hooks and the lint entry. `hk check --all` runs every step on the whole tree, as the job `lint` of ci.yml does.
+// The version in the two URLs below is the hk of mise.toml: change them together.
+amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Builtins.pkl"
+
+local rustfmt = (Builtins.cargo_fmt) {
+  // tests/compile_fail is a workspace of its own.
+  workspace_indicator = null
+  check = "cargo fmt --all --check && cargo fmt --manifest-path tests/compile_fail/Cargo.toml --check"
+  fix = "cargo fmt --all && cargo fmt --manifest-path tests/compile_fail/Cargo.toml"
+  check_list_files = null
+}
+
+// oxlint is a devDependency of pnpm-lock.yaml, not a tool of mise.toml.
+local oxlint = (Builtins.ox_lint) { prefix = List("pnpm", "exec") }
+
+local actionlint = Builtins.actionlint
+
+// The commands name no files: clippy and fallow check the whole workspace on every run. Builtins.cargo_clippy is not used: it runs once per crate directory
+// without -D warnings or --all-targets and walks into tests/compile_fail, whose sources do not compile on purpose.
+local clippy = new Step {
+  check = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+}
+
+local clippyPlain = new Step {
+  env { ["RUSTFLAGS"] = "--cfg=armuser_code_allocator" }
+  check = "cargo clippy -p armuser-wasm --target wasm32-unknown-unknown --features armuser-core/wasm-float --locked -- -D warnings"
+}
+
+// hk has no builtin for fallow (its knip builtin is another tool). --fail-on-issues makes every finding fail, a warning and a duplicate included.
+local fallow = new Step {
+  check = "pnpm exec fallow dead-code --fail-on-issues && pnpm exec fallow dupes --fail-on-issues && pnpm exec fallow architecture --fail-on-issues"
+}
+
+hooks {
+  ["pre-commit"] {
+    steps {
+      ["rustfmt"] = rustfmt
+      ["oxlint"] = oxlint
+      ["actionlint"] = actionlint
+    }
+  }
+  ["pre-push"] {
+    steps {
+      ["rustfmt"] = rustfmt
+      ["oxlint"] = oxlint
+      ["actionlint"] = actionlint
+      ["clippy"] = clippy
+      ["clippy-plain"] = clippyPlain
+      ["fallow"] = fallow
+    }
+  }
+  ["check"] {
+    steps {
+      ["rustfmt"] = rustfmt
+      ["oxlint"] = oxlint
+      ["actionlint"] = actionlint
+      ["clippy"] = clippy
+      ["clippy-plain"] = clippyPlain
+      ["fallow"] = fallow
+    }
+  }
+}

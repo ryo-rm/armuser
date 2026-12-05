@@ -1,0 +1,3 @@
+# Build output stays under build/, which git ignores. The CMake harness passes its own --target-dir.
+[build]
+target-dir = "build/cargo"

@@ -1,0 +1,40 @@
+{
+  "supportEntry": [
+    "tests/e2e/*.test.mjs", "tests/unit/standalone.mjs",
+    "tests/e2e/linux/oracle.mjs",
+    "tests/difftest/*.ts", "tools/*.ts",
+    "examples/worker-*/scripts/*.mjs", "examples/worker-*/*.config.ts", "examples/worker-*/test/*",
+    "examples/node-program/*.config.ts", "examples/node-program/test/*.test.ts",
+    "packages/*/test/*.test-d.ts", "packages/linux/test/readme_code.ts", "packages/node-api/test/node_tests_preload.ts", "packages/node-api/test/guests/build_node_tests.ts"
+  ],
+  "ignorePatterns": ["crates/wasm/host_imports.js"],
+  "ignoreDependencies": [
+    "workerd",
+    // cf builds a project with Wrangler, its npm build tool, and finds it in the dependencies of the project: examples/worker-addon names it and imports nothing from it.
+    "wrangler"
+  ],
+  "ignoreBinaries": ["bsdtar", "ctest", "em-config", "qemu-system-aarch64"],
+  "ignoreUnresolvedImports": ["../dist/version.js", "./guest.json", "./libnode_api.so.bin", "./armuser_ffi_musl.elf.bin", "./ld-musl-aarch64.so.1.bin", "./libc.bin", "./argon2.node.mjs"],
+  "rules": { "unused-class-members": "off", "unlisted-binaries": "error", "unused-dev-dependencies": "error", "stale-suppressions": "error" },
+  "boundaries": {
+    "zones": [
+      { "name": "core", "patterns": ["packages/core/**"] },
+      { "name": "linux", "patterns": ["packages/linux/**"] },
+      { "name": "node-api", "patterns": ["packages/node-api/**"] }
+    ],
+    "rules": [
+      { "from": "core", "allow": [] },
+      { "from": "linux", "allow": ["core"] },
+      { "from": "node-api", "allow": ["linux"] }
+    ]
+  },
+  "duplicates": {
+    "ignore": ["examples/**", "**/*.d.ts"],
+    "ignoredClones": [
+      // The datagram receive of packages/linux/src/host-memory and of packages/linux/src/host-node: AGENTS.md has the two hosts share no code but the device files.
+      "dup:5f66416c:2",
+      // mkdir and symlink of packages/linux/src/host-memory (walked), and the prologues of unlink, rename, symlink and link of packages/linux/src/host-node (locate): each call checks its own paths and claimed names before its own action.
+      "dup:6b599196:2", "dup:0e147814:2", "dup:e80e41fa:2"
+    ]
+  }
+}

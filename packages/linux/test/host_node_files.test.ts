@@ -1,0 +1,147 @@
+// The Node host over a directory of this machine: what it refuses, what it keeps and what it does when the file system answers an error.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { HostError, nodeHost } from '@armuser/linux/host-node';
+import { useScratch } from './scratch.ts';
+
+const O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_CREAT = 0o100, O_DIRECTORY = 0o40000;
+const ENOENT = 2, ENXIO = 6, EFBIG = 27;
+const buf = (text: string) => Buffer.from(text);
+const modeOf = (h: ReturnType<typeof nodeHost>, p: string) => {
+  const b = new Uint8Array(64);
+  expect(h.stat(buf(p), 0, b)).toBe(0);
+  return new DataView(b.buffer).getUint32(40, true) & 0o7777;
+};
+// The descriptors of this process, where the system lists them: the check is skipped where it does not.
+const descriptors = () => fs.readdirSync('/dev/fd').length;
+
+describe('the Node host', () => {
+  const scratch = useScratch();
+  const made: ReturnType<typeof nodeHost>[] = [];
+  const track = (h: ReturnType<typeof nodeHost>) => { made.push(h); return h; };
+  afterEach(() => { for (const h of made.splice(0)) h.dispose(); });
+
+  test('a write at a position Node cannot take is refused, not made at the start of the file', () => {
+    fs.writeFileSync(path.join(scratch.dir, 'f'), 'abcdef');
+    const h = track(nodeHost({ root: scratch.dir }));
+    const fd = h.open(buf('/f'), O_RDWR, 0o644);
+    expect(fd).toBeGreaterThanOrEqual(0);
+    expect(h.seek(fd, 1n << 60n, 0)).toBe(1n << 60n);
+    expect(h.write(fd, buf('X'))).toBe(-EFBIG);
+    expect(fs.readFileSync(path.join(scratch.dir, 'f'), 'latin1')).toBe('abcdef');
+  });
+
+  // A file of the root that is no regular file or directory is not a file the guest can open: a FIFO would stop the one thread of the process until a writer
+  // came, and a device node would be the device of this machine.
+  describe('a FIFO or a socket of the root', () => {
+    let h: ReturnType<typeof nodeHost>, server: net.Server;
+    beforeEach(async () => {
+      execFileSync('mkfifo', [path.join(scratch.dir, 'fifo')]);
+      server = net.createServer();
+      await new Promise<void>((resolve) => server.listen(path.join(scratch.dir, 'sock'), resolve));
+      h = nodeHost({ root: scratch.dir });
+    });
+    afterEach(() => { h.dispose(); server.close(); });
+
+    test.each([O_RDONLY, O_WRONLY, O_RDWR])('is refused with ENXIO, not waited for a writer, when opened with flags %d (FIFO)', (flags) => {
+      expect(h.open(buf('/fifo'), flags, 0)).toBe(-ENXIO);
+    });
+    test('a socket is refused with ENXIO', () => { expect(h.open(buf('/sock'), O_RDONLY, 0)).toBe(-ENXIO); });
+    test('a directory still opens', () => { expect(h.open(buf('/'), O_DIRECTORY, 0)).toBeGreaterThanOrEqual(3); });
+  });
+
+  describe('an owners file that cannot be written', () => {
+    let h: ReturnType<typeof nodeHost>, fd: number, root: string;
+    beforeEach((ctx) => {
+      if (process.getuid?.() === 0) ctx.skip('root writes into a directory of mode 0555');
+      root = path.join(scratch.dir, 'root');
+      fs.mkdirSync(root);
+      fs.writeFileSync(path.join(root, 'f'), 'f');
+      fs.chmodSync(scratch.dir, 0o555);
+      h = nodeHost({ root });
+      fd = h.open(buf('/f'), O_RDONLY, 0);
+    });
+
+    test('fchown ends the run by name, not as an errno of the guest', () => { expect(() => h.fchown(fd, 1000, 1000)).toThrow(HostError);
+      expect(() => h.fchown(fd, 1000, 1000)).toThrow(/owners file/);
+    });
+    test('chown ends the run by name', () => { expect(() => h.chown(buf('/f'), 0, 5, 7)).toThrow(HostError);
+      expect(() => h.chown(buf('/f'), 0, 5, 7)).toThrow(/owners file/);
+    });
+    test('chmod ends the run by name, and changes nothing when its bookkeeping fails', () => {
+      const before = fs.statSync(path.join(root, 'f')).mode & 0o7777;
+      expect(() => h.chmod(buf('/f'), 0, 0o4755)).toThrow(HostError);
+      expect(() => h.chmod(buf('/f'), 0, 0o4755)).toThrow(/owners file/);
+      expect(fs.statSync(path.join(root, 'f')).mode & 0o7777).toBe(before);
+    });
+    test('no temporary file is left beside the root', () => {
+      expect(() => h.chown(buf('/f'), 0, 5, 7)).toThrow(HostError);
+      expect(fs.readdirSync(scratch.dir)).toEqual(['root']);
+    });
+  });
+
+  // The platform refuses a chmod to a set-user-id bit only on some file systems, which this machine may not have: the calls that refuse are replaced here.
+  describe('a file system that refuses chmod', () => {
+    let h: ReturnType<typeof nodeHost>;
+    beforeEach(() => {
+      fs.writeFileSync(path.join(scratch.dir, 'f'), 'x');
+      h = nodeHost({ root: scratch.dir });
+    });
+    afterEach(() => { vi.restoreAllMocks(); h.dispose(); });
+    const refused = () => { throw Object.assign(new Error('refused'), { code: 'EPERM' }); };
+
+    test('shows no special bit that it did not take', () => {
+      const before = modeOf(h, '/f');
+      vi.spyOn(fs, 'chmodSync').mockImplementation(refused);
+      expect(h.chmod(buf('/f'), 0, 0o4755)).toBe(-1);
+      vi.restoreAllMocks();
+      expect(modeOf(h, '/f')).toBe(before);
+    });
+    test('a create that fails leaves no file', () => {
+      vi.spyOn(fs, 'fchmodSync').mockImplementation(refused);
+      expect(h.open(buf('/new'), O_WRONLY | O_CREAT, 0o644)).toBe(-1);
+      vi.restoreAllMocks();
+      expect(fs.existsSync(path.join(scratch.dir, 'new'))).toBe(false);
+    });
+    test('a create that fails leaves no descriptor', (ctx) => {
+      if (!fs.existsSync('/dev/fd')) ctx.skip('the system lists no descriptors');
+      const before = descriptors();
+      vi.spyOn(fs, 'fchmodSync').mockImplementation(refused);
+      expect(h.open(buf('/new'), O_WRONLY | O_CREAT, 0o644)).toBe(-1);
+      expect(descriptors()).toBe(before);
+    });
+  });
+
+  // The layer's walk asks the host for each directory of a path in turn (stat of /a, then /a/a, ...): a host stat that walked again from the root would make one
+  // lookup at depth d cost d*d/2 lstat calls, and a guest could make a lookup of WALK_MAX host calls hold the run for minutes. The count of the platform calls is
+  // what shows it, so the calls are counted.
+  test('it stats each directory of a deep path once while the layer walks it name by name', () => {
+    const depth = 100;
+    fs.mkdirSync(path.join(scratch.dir, ...Array(depth).fill('a')), { recursive: true });
+    const h = track(nodeHost({ root: scratch.dir })), out = new Uint8Array(128);
+    const lstat = vi.spyOn(fs, 'lstatSync');
+    try {
+      for (let d = 1; d <= depth; d++) expect(h.stat(buf('/a'.repeat(d)), 0, out)).toBe(0);
+      expect(lstat.mock.calls.length).toBeLessThanOrEqual(3 * depth);
+    } finally {
+      lstat.mockRestore();
+    }
+  });
+
+  // What the host remembers of the directories it walked is forgotten by every other host call: a guest that turns one of them into a link reaches through
+  // it only the root.
+  test('a directory it walked and the guest then replaced by a link leads into the root, not out of it', () => {
+    const root = path.join(scratch.dir, 'root'), outside = path.join(scratch.dir, 'outside');
+    fs.mkdirSync(path.join(root, 'a', 'b'), { recursive: true });
+    fs.mkdirSync(path.join(outside, 'b'), { recursive: true });
+    fs.writeFileSync(path.join(outside, 'b', 'secret'), 'x');
+    const h = track(nodeHost({ root })), out = new Uint8Array(128);
+    expect(h.stat(buf('/a/b/secret'), 0, out)).toBe(-ENOENT);
+    expect(h.rename(buf('/a'), buf('/moved'))).toBe(0);
+    expect(h.symlink(buf(outside), buf('/a'))).toBe(0);
+    expect(h.stat(buf('/a/b/secret'), 0, out)).toBe(-ENOENT);
+  });
+});

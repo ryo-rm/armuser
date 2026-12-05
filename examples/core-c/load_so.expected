@@ -1,0 +1,18 @@
+libguest.so: 0x31000 bytes at 0x10000000
+  import puts: host function 4
+  import strlen: host function 3
+  import malloc: host function 0
+  import memcpy: host function 2
+  import free: host function 1
+  import each: host function 5
+  import launch_rocket: nobody supplies it
+initialisers: 1
+  the guest says: the initialiser ran
+greet("host")
+  the guest says: hello, host
+  returned "hello, host", blocks on the host's heap: 1
+release: blocks on the host's heap: 0
+sum({1, 2, 3, 4})
+  returned 12: 10 and the 2 calls its thread-local counter has seen
+launch(3)
+  stopped: the guest called launch_rocket, which nobody supplies

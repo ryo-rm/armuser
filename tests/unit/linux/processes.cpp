@@ -1,0 +1,462 @@
+// Tests of the calls of the group processes (processes, threads, scheduling and handles; crates/linux/src/calls/processes.rs and handles_state.rs).
+// The tests use the host table, assembler and process fixture of linux_fixture.h.
+#include "../linux_fixture.h"
+#include "dynamic.h"
+#include "threads.h"
+
+namespace {
+
+// One call with the arguments given and the stop the layer makes at it: the oracle shows what the kernel answers, and cannot show what the layer refuses.
+void stops_at(uint64_t nr, std::initializer_list<uint64_t> args, uint32_t word, const char *message, bool path = false) {
+  Proc g;
+  Guest c;
+  c.sys(nr, args, 0).finish();
+  g.start(c);
+  g.put(kBuf, &word, 4);
+  if (path) g.put_str(kPath, "bin/x");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), message);
+}
+
+// linux.h: at most 64 processes exist at a time, and a child nobody has waited for still counts. Each process has its own copy of the memory, and 64 of
+// kSmallMem are more than the 256 MiB of a WebAssembly build of this test, so only the native build runs it.
+#ifndef __EMSCRIPTEN__
+TEST_CASE("test_the_65th_process_is_refused_with_eagain_until_a_child_is_waited_for") {
+  Proc g;
+  Guest c;
+  for (int i = 0; i < 62; i++) c.fork().sys(NR_exit_group, {0}).parent();
+  c.fork(18).sys(NR_exit_group, {0}).parent();                               // the 64th process, with the parent: it must be made, so a lower limit fails
+  c.fork(19).sys(NR_exit_group, {0}).parent()
+      .sys(NR_wait4, {~0ull, kBuf, 0, 0}, 20)
+      .fork(21).sys(NR_exit_group, {0}).parent()
+      .finish();
+  g.start(c, kSmallMem);
+  g.run();
+  CHECK_LE(1, g.x(18));                                                       // a process id, not an errno
+  CHECK_EQ(g.x(19), -11);                                                    // EAGAIN
+  CHECK_LE(1, g.x(20));                                                       // the child that was waited for
+  CHECK_LE(1, g.x(21));                                                       // its place is free again
+}
+#endif
+
+TEST_CASE("test_sched_setscheduler_stops_on_a_policy_or_a_flag_the_layer_would_not_keep") {
+  stops_at(NR_sched_setscheduler, {0, 1, kBuf}, 5, "unimplemented sched_setscheduler to a policy other than SCHED_OTHER");        // FIFO, priority 5
+  stops_at(NR_sched_setscheduler, {0, 3, kBuf}, 0, "unimplemented sched_setscheduler to a policy other than SCHED_OTHER");        // BATCH
+  stops_at(NR_sched_setscheduler, {0, 0x40000000, kBuf}, 0, "unimplemented sched_setscheduler with SCHED_RESET_ON_FORK");
+  stops_at(NR_sched_setscheduler, {1, 0, kBuf}, 0, "unimplemented sched_setscheduler of another process");                        // pid 1 is no thread of the run
+}
+
+// Policy 7 is SCHED_EXT, which only a kernel built with sched_ext has: the layer is a kernel without it, so the policy does not exist.
+TEST_CASE("test_sched_setscheduler_to_policy_7_is_einval") {
+  Proc g;
+  Guest c;
+  c.sys(NR_sched_setscheduler, {0, 7, kBuf}, 20).finish();
+  g.start(c);
+  const uint32_t priority = 0;
+  g.put(kBuf, &priority, 4);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), -kEinval);
+}
+
+TEST_CASE("test_sched_setattr_stops_on_what_the_layer_would_not_keep_and_refuses_what_a_kernel_refuses") {
+  struct { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t rest[4]; } attr = {56, 0, 0, 0, 0, {}};
+  auto run = [&](const char *message) {
+    Proc g;
+    Guest c;
+    c.sys(NR_sched_setattr, {0, kBuf, 0}, 0).finish();
+    g.start(c);
+    g.put(kBuf, &attr, sizeof attr);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    CHECK_EQ(std::string(armu_linux_message(g.p)), message);
+  };
+  attr.nice = 5;
+  run("unimplemented sched_setattr with a nice value");
+  attr.nice = 0;
+  attr.flags = 1;   // SCHED_FLAG_RESET_ON_FORK
+  run("unimplemented sched_setattr with scheduling flags");
+  attr.flags = 0;
+  attr.policy = 2;
+  attr.priority = 3;
+  run("unimplemented sched_setattr to a policy other than SCHED_OTHER");
+}
+
+TEST_CASE("test_ioprio_and_personality_stop_on_a_value_that_would_have_to_be_remembered") {
+  stops_at(NR_ioprio_set, {1, 0, (2 << 13) | 4}, 0, "unimplemented ioprio_set to a value other than the default");
+  stops_at(NR_ioprio_set, {3, 0, 3 << 13}, 0, "unimplemented ioprio_set to a value other than the default");
+  stops_at(NR_ioprio_set, {1, 1, 0}, 0, "unimplemented ioprio_set of another process");
+  stops_at(NR_ioprio_get, {2, 7, 0}, 0, "unimplemented ioprio_get of a process group or a user that is not this process's");
+  stops_at(NR_personality, {0x40000}, 0, "unimplemented personality persona 0x40000 (ADDR_NO_RANDOMIZE)");
+}
+
+TEST_CASE("test_calls_on_another_thread_stop_by_name") {
+  stops_at(NR_get_robust_list, {1, kBuf, kBuf + 8}, 0, "unimplemented get_robust_list of another thread");
+  stops_at(NR_sched_getattr, {1, kBuf, 56, 0}, 0, "unimplemented sched_getattr of another process");
+  stops_at(NR_sched_setaffinity, {1, 8, kBuf}, 1, "unimplemented sched_setaffinity of another process");
+  stops_at(NR_sched_rr_get_interval, {1, kBuf}, 0, "unimplemented sched_rr_get_interval of another process");
+}
+
+TEST_CASE("test_execveat_stops_on_flags_and_directories_it_does_not_resolve") {
+  stops_at(NR_execveat, {kAtFdcwd, kPath, 0, 0, 0x1000}, 0, "unimplemented execveat flags 0x1000 (AT_EMPTY_PATH)");
+  stops_at(NR_execveat, {kAtFdcwd, kPath, 0, 0, 0x100}, 0, "unimplemented execveat flags 0x100 (AT_SYMLINK_NOFOLLOW)");
+}
+
+TEST_CASE("test_sched_and_affinity_answer_for_the_one_cpu") {
+  Proc g;
+  Guest c;
+  c.sys(NR_sched_setaffinity, {0, 8, kBuf}, 19)         // cpu 0 and a cpu that is not there
+      .sys(NR_sched_setaffinity, {0, 8, kBuf + 8}, 20)  // only a cpu that is not there
+      .sys(NR_sched_setaffinity, {0, 1ull << 32, kBuf}, 21)   // the size is an unsigned int: 0
+      .sys(NR_sched_setaffinity, {~0ull, 8, kBuf}, 22)  // a negative pid
+      .sys(NR_getcpu, {kBuf + 16, kBuf + 20, 0}, 23)
+      .finish();
+  g.start(c);
+  const uint64_t two[2] = {3, 2};
+  g.put(kBuf, two, 16);
+  const uint32_t ones = ~0u;
+  g.put(kBuf + 16, &ones, 4);
+  g.put(kBuf + 20, &ones, 4);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), -kEinval);
+  CHECK_EQ(g.x(21), -kEinval);
+  CHECK_EQ(g.x(22), -3);
+  CHECK_EQ(g.x(23), 0);
+  CHECK_EQ(g.get32(kBuf + 16), 0);
+  CHECK_EQ(g.get32(kBuf + 20), 0);
+}
+
+TEST_CASE("test_sched_getattr_refuses_a_size_above_a_page") {
+  Proc g;
+  Guest c;
+  c.sys(NR_sched_getattr, {0, kBuf, 4096, 0}, 19).sys(NR_sched_getattr, {0, kBuf, 8192, 0}, 20).finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), -kEinval);
+}
+
+// clone3 names the exit signal in a field of its own, and a thread has none: the two together are EINVAL, where clone ignores the low byte.
+TEST_CASE("test_clone3_of_a_thread_with_an_exit_signal_is_einval") {
+  Proc g;
+  Guest c;
+  c.sys(NR_clone3, {kBuf, 64}, 19);
+  c.forks.push_back(c.code.size());
+  c.code.push_back(0xb5000000u);    // cbnz x0, parent
+  c.sys(NR_exit, {0}).parent();
+  c.sys(NR_sched_yield, {}).finish();
+  g.start(c);
+  // clone_args: flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls
+  const uint64_t args[8] = {0x10f00, 0, 0, 0, 17, 0x900000 - 0x10000, 0x10000, 0};   // CLONE_VM | FS | FILES | SIGHAND | THREAD, SIGCHLD
+  g.put(kBuf, args, sizeof args);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEinval);
+}
+
+// A program that armu_linux_exec refused after the loader wrote into the block leaves nothing for the next one: its stack is zero where the refused file
+// wrote (an image that reaches into the stack range is refused after it is loaded).
+TEST_CASE("test_a_refused_program_leaves_none_of_its_bytes_in_the_stack_of_the_next") {
+  Proc g;
+  Guest done;
+  done.sys(NR_exit_group, {0});
+  std::vector<uint8_t> bad = elf_of(done.code);
+  const uint64_t at = kStackLo, entry = kStackLo + 0x78;
+  memcpy(bad.data() + 80, &at, 8);    // p_vaddr and p_paddr
+  memcpy(bad.data() + 88, &at, 8);
+  memcpy(bad.data() + 24, &entry, 8); // e_entry
+  const armu_linux_config cfg = config_for(&g.table);
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+  const char *argv[] = {"guest", nullptr};
+  CHECK_EQ(armu_linux_exec(g.p, bad.data(), bad.size(), argv, argv + 1) != ARMU_OK, true);
+  const std::vector<uint8_t> good = elf_of(done.code);
+  REQUIRE_EQ(armu_linux_exec(g.p, good.data(), good.size(), argv, argv + 1), ARMU_OK);
+  const std::vector<uint8_t> low = g.get(kStackLo, 256);
+  CHECK_EQ(std::all_of(low.begin(), low.end(), [](uint8_t b) { return b == 0; }), true);
+}
+
+// The files of /proc and /sys that the layer answers itself (crates/linux/src/procfs.rs): their layout is the kernel's, which tests/e2e/linux/procfs.c records;
+// what that program cannot show is what depends on the process, and what the layer knows only after a call has changed it.
+std::string text_at(const Proc &g, uint64_t addr, size_t n) {
+  const std::vector<uint8_t> v = g.get(addr, n);
+  return std::string(v.begin(), v.end());
+}
+
+TEST_CASE("test_proc_self_status_reports_the_ids_the_name_and_the_threads_of_the_process_as_it_is_now") {
+  Proc g;
+  Guest c;
+  c.sys(NR_setresuid, {1, 2, 3}, 19)
+      .sys(NR_prctl, {15, kPath2}, 20)                         // PR_SET_NAME
+      .sys(NR_openat, {uint64_t(-100), kPath, 0, 0}, 21)
+      .sys(NR_read, {3, kBuf, 2048}, 22)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/proc/self/status");
+  g.put_str(kPath2, "renamed");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(21), 3);
+  const int64_t n = g.x(22);
+  CHECK_EQ(n > 0, true);
+  const std::string status = text_at(g, kBuf, size_t(n));
+  CHECK_EQ(status.rfind("Name:\trenamed\nUmask:\t0022\nState:\tR (running)\nTgid:\t100\nPid:\t100\nPPid:\t1\nTracerPid:\t0\nUid:\t1\t2\t3\t2\n", 0), size_t(0));
+  CHECK_EQ(status.find("\nGid:\t0\t0\t0\t0\nVmSize:\t") != std::string::npos, true);
+  CHECK_EQ(status.size() >= 12 && status.compare(status.size() - 12, 12, "\nThreads:\t1\n") == 0, true);
+}
+
+TEST_CASE("test_proc_stat_has_one_cpu_whose_times_follow_the_clock_of_the_run") {
+  Proc g;
+  g.host.step_ns = 20000000;   // every read of the clock moves it 20 ms: a slice of the guest takes time
+  Guest c;
+  c.sys(NR_openat, {uint64_t(-100), kPath, 0, 0}, 19).sys(NR_read, {3, kBuf, 1024}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "/proc/stat");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  const std::string stat = text_at(g, kBuf, size_t(g.x(20)));
+  // The counters of a line, after its name.
+  auto counters = [&](const std::string &name) {
+    std::vector<unsigned long long> v;
+    const size_t at = stat.find(name + " ");
+    CHECK_EQ(at != std::string::npos, true);
+    const std::string line = stat.substr(at + name.size(), stat.find('\n', at) - at - name.size());
+    for (size_t i = 0; i < line.size();) {
+      if (line[i] == ' ') { i++; continue; }
+      size_t used = 0;
+      v.push_back(std::stoull(line.substr(i), &used));
+      i += used;
+    }
+    return v;
+  };
+  const std::vector<unsigned long long> sum = counters("cpu"), one = counters("cpu0");
+  CHECK_EQ(sum.size(), size_t(10));
+  CHECK_EQ(sum == one, true);
+  CHECK_EQ(stat.compare(0, 5, "cpu  "), 0);
+  CHECK_EQ(stat.find("\nbtime ") != std::string::npos, true);
+  const unsigned long long user = sum[0], user0 = one[0], idle = sum[3], idle0 = one[3];
+  CHECK_EQ(user, user0);
+  CHECK_EQ(idle, idle0);
+  CHECK_EQ(user >= 1, true);   // the guest ran, and the ticks are 10 ms
+  CHECK_EQ(stat.back(), '\n');
+}
+
+TEST_CASE("test_the_cpu_lists_of_sys_name_the_one_cpu_and_refuse_a_write_that_a_proc_file_takes_and_fails") {
+  Proc g;
+  Guest c;
+  c.sys(NR_openat, {uint64_t(-100), kPath, 0, 0}, 19)         // possible
+      .sys(NR_read, {3, kBuf, 64}, 20)
+      .sys(NR_openat, {uint64_t(-100), kPath, 1, 0}, 21)      // possible for writing
+      .sys(NR_openat, {uint64_t(-100), kPath2, 1, 0}, 22)     // /proc/stat for writing
+      .sys(NR_write, {4, kBuf, 1}, 23)
+      .sys(NR_openat, {uint64_t(-100), kPath2, 0x4000, 0}, 24)   // O_DIRECTORY
+      .sys(NR_openat, {uint64_t(-100), kPath2, 0300, 0}, 25)      // O_CREAT | O_EXCL
+      .sys(NR_newfstatat, {uint64_t(-100), kPath, kBuf + 256, 0}, 26)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/sys/devices/system/cpu/possible");
+  g.put_str(kPath2, "/proc/stat");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 2);
+  CHECK_EQ(text_at(g, kBuf, 2) == "0\n", true);
+  CHECK_EQ(g.x(21), -13);   // EACCES
+  CHECK_EQ(g.x(22), 4);
+  CHECK_EQ(g.x(23), -5);    // EIO
+  CHECK_EQ(g.x(24), -20);   // ENOTDIR
+  CHECK_EQ(g.x(25), -17);   // EEXIST
+  CHECK_EQ(g.x(26), 0);
+  CHECK_EQ(g.get32(kBuf + 256 + 16), 0100444u);   // st_mode
+  CHECK_EQ(g.get64(kBuf + 256 + 48), 4096u);      // st_size
+}
+
+// The files are mode 0444: a kernel checks that before the file's own operations, so only the privilege opens them for writing (and then the write fails).
+TEST_CASE("test_a_proc_file_is_not_opened_for_writing_without_the_privilege") {
+  Proc g;
+  Guest c;
+  c.sys(NR_setresuid, {1000, 1000, 1000}, 19)
+      .sys(NR_openat, {uint64_t(-100), kPath, 1, 0}, 20)         // O_WRONLY
+      .sys(NR_openat, {uint64_t(-100), kPath, 2, 0}, 21)         // O_RDWR
+      .sys(NR_openat, {uint64_t(-100), kPath, 01000, 0}, 22)     // O_RDONLY | O_TRUNC
+      .sys(NR_openat, {uint64_t(-100), kPath, 0, 0}, 23)         // read only is open to everyone
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/proc/stat");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), -13);   // EACCES
+  CHECK_EQ(g.x(21), -13);
+  CHECK_EQ(g.x(22), -13);
+  CHECK_EQ(g.x(23), 3);
+}
+
+// A write of a file of the status of a process fails as a file with no write operation does: EINVAL. /proc/stat is the recorded EIO.
+TEST_CASE("test_a_write_to_the_status_of_a_process_is_einval") {
+  Proc g;
+  Guest c;
+  c.sys(NR_openat, {uint64_t(-100), kPath, 1, 0}, 19).sys(NR_write, {3, kBuf, 1}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "/proc/self/status");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.x(20), -22);   // EINVAL
+}
+
+// The recording on a kernel: /proc/stat maps to EIO, /sys/devices/system/cpu/possible and /proc/self/status to ENODEV.
+TEST_CASE("test_the_files_the_layer_answers_cannot_be_mapped") {
+  constexpr uint64_t kPath3 = 0x800200;
+  Proc g;
+  Guest c;
+  c.sys(NR_openat, {uint64_t(-100), kPath, 0, 0}, 19)
+      .sys(NR_mmap, {0, 0x1000, kProtRead, kMapPrivate, 3, 0}, 20)
+      .sys(NR_openat, {uint64_t(-100), kPath2, 0, 0}, 21)
+      .sys(NR_mmap, {0, 0x1000, kProtRead, kMapPrivate, 4, 0}, 22)
+      .sys(NR_openat, {uint64_t(-100), kPath3, 0, 0}, 23)
+      .sys(NR_mmap, {0, 0x1000, kProtRead, kMapPrivate, 5, 0}, 24)
+      .finish();
+  g.start(c);
+  g.put_str(kPath3, "/proc/self/status");
+  g.put_str(kPath, "/proc/stat");
+  g.put_str(kPath2, "/sys/devices/system/cpu/possible");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), -5);    // EIO
+  CHECK_EQ(g.x(22), -19);   // ENODEV
+  CHECK_EQ(g.x(24), -19);
+}
+
+// A name with a slash after it asks for a directory, and these are files.
+TEST_CASE("test_a_proc_file_named_with_a_trailing_slash_is_enotdir") {
+  Proc g;
+  Guest c;
+  c.sys(NR_newfstatat, {uint64_t(-100), kPath, kBuf, 0}, 19)
+      .sys(NR_newfstatat, {uint64_t(-100), kPath2, kBuf, 0}, 20)
+      .sys(NR_openat, {uint64_t(-100), kPath, 0, 0}, 21)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/proc/stat/");
+  g.put_str(kPath2, "/proc/self/status/");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -20);   // ENOTDIR
+  CHECK_EQ(g.x(20), -20);
+  CHECK_EQ(g.x(21), -20);
+}
+
+}  // namespace
+
+// waitid reports the real user of the child in si_uid, as it was when the child exited, and P_PID takes no id of 0 or less (EINVAL).
+TEST_CASE("test_waitid_reports_the_real_user_of_the_child_and_refuses_a_pid_of_zero") {
+  Proc g;
+  Guest c;
+  c.sys(NR_waitid, {1, 0, kBuf + 0x100, 4, 0}, 19)        // P_PID 0
+      .sys(NR_waitid, {1, ~0ull, kBuf + 0x100, 4, 0}, 20)   // P_PID -1
+      .fork()
+      .sys(NR_setresuid, {1000, 2000, 2000})
+      .sys(NR_exit_group, {0})
+      .parent()
+      .sys(NR_waitid, {0, 0, kBuf + 0x200, 4, 0}, 21)      // P_ALL, WEXITED
+      .finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEinval);
+  CHECK_EQ(g.x(20), -kEinval);
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(g.get32(kBuf + 0x214), 1000);   // si_uid
+}
+
+// linux.h: the child of a vfork runs on the memory of its parent, and the calling thread waits until the child execs or exits.
+constexpr uint64_t kVfork = 0x4111;   // CLONE_VM | CLONE_VFORK | SIGCHLD
+
+TEST_CASE("test_the_parent_of_a_vfork_finds_what_the_child_stored_before_it_exited") {
+  Proc g;
+  Guest c;
+  c.fork(19, kVfork).mov(10, 7);
+  store(c, 10, kBuf + 0x300);
+  c.sys(NR_exit_group, {3}).parent().sys(NR_wait4, {~0ull, kBuf + 0x400, 0, 0}, 20).finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.get32(kBuf + 0x300), 7);
+  CHECK_EQ(g.x(20), g.x(19));
+  CHECK_EQ(g.get32(kBuf + 0x400), 3u << 8);
+}
+
+TEST_CASE("test_the_parent_of_a_vfork_waits_for_the_child") {
+  Proc g;
+  Guest c;
+  c.fork(19, kVfork);
+  for (int i = 0; i < 3; i++) c.sys(NR_sched_yield, {});
+  c.sys(NR_write, {1, kBuf + 0x100, 1}).sys(NR_exit_group, {0}).parent().sys(NR_write, {1, kBuf + 0x101, 1}).finish();
+  g.start(c);
+  g.put(kBuf + 0x100, "cp", 2);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, "cp");
+}
+
+// The lent space is the parent's program: a step that ends while the child still runs leaves the run with its program.
+TEST_CASE("test_a_step_that_ends_inside_a_vfork_is_followed_by_a_step_that_reaches_the_exit") {
+  Proc g;
+  Guest c;
+  c.fork(19, kVfork);
+  for (int i = 0; i < 200; i++) c.sys(NR_sched_yield, {});
+  c.sys(NR_exit_group, {0}).parent().sys(NR_exit_group, {5}).finish();
+  g.start(c);
+  CHECK_EQ(g.step(20), ARMU_LINUX_YIELD);
+  armu_linux_outcome o = {};
+  CHECK_EQ(armu_linux_step(g.p, 0, &o), ARMU_OK);
+  CHECK_EQ(o.kind, ARMU_LINUX_EXIT);
+  CHECK_EQ(o.code, 5);
+}
+
+TEST_CASE("test_a_failed_execve_in_the_child_of_a_vfork_is_told_through_memory") {
+  Proc g;
+  Guest c;
+  c.fork(19, kVfork).sys(NR_execve, {kPath, 0, 0}, 11);
+  store(c, 11, kBuf + 0x300);
+  c.sys(NR_exit_group, {127}).parent().sys(NR_wait4, {~0ull, kBuf + 0x400, 0, 0}).finish();
+  g.start(c);
+  g.put_str(kPath, "/nope");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.get32(kBuf + 0x300), (uint32_t) -2);   // ENOENT
+  CHECK_EQ(g.get32(kBuf + 0x400), 127u << 8);
+}
+
+// A parent with another thread cannot lend its memory (its cpus are in the machine): the child has a copy and the caller waits as well.
+TEST_CASE("test_the_child_of_a_vfork_of_a_process_with_two_threads_has_a_copy_and_the_caller_waits") {
+  Proc g;
+  Guest c;
+  thread(c, 21, kStacks);
+  c.sys(NR_futex, {kBuf + 0x500, kFutexWait, 0}).parent();   // the thread waits for ever
+  c.fork(19, kVfork).mov(10, 7);
+  store(c, 10, kBuf + 0x300);
+  for (int i = 0; i < 3; i++) c.sys(NR_sched_yield, {});
+  c.sys(NR_write, {1, kBuf + 0x100, 1}).sys(NR_exit_group, {0}).parent().sys(NR_write, {1, kBuf + 0x101, 1}).finish();
+  g.start(c);
+  g.put(kBuf + 0x100, "cp", 2);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, "cp");
+  CHECK_EQ(g.get32(kBuf + 0x300), 0);   // what the child stored is in its copy
+}
+
+TEST_CASE("test_a_thread_in_the_child_of_a_vfork_stops_by_name") {
+  Proc g;
+  Guest c;
+  c.fork(19, kVfork);
+  thread(c, 21, kStacks);
+  c.parent().sys(NR_exit_group, {0}).parent().finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented clone of a thread in the child of a vfork");
+}

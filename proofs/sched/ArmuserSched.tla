@@ -1,0 +1,637 @@
+---------------------------- MODULE ArmuserSched ----------------------------
+(* The count of waiting turns and the charges of a step in the scheduler of the Linux layer (crates/linux), checked by TLC.
+
+   WHAT THIS IS. A model of one algorithm, written by reading the code: ArmuLinux.waiting, the count of turns in a row that ended with their
+   thread waiting, which decides when armu_linux_step stops the run as a "deadlock" or returns "waiting for the host", and the charge of
+   every iteration of the loop, which makes a step with a budget return. It is not a proof of the code: nothing checks that the code does
+   what the model does. It earns its place by what it finds when the two are changed together: a reset of the count or a charge that is
+   missing, or a reset where nothing changed, in the model fails a property below, also on paths that no unit test of the layer reaches.
+   A change to ArmuLinux::run, steps, turn, syscall, unpark, pass, idle, pause, exit, exit_thread, enter_hostcall, held_turn or to
+   armu_linux_notify and armu_linux_hostcall_resume changes the operator that names it here, in the same pull request.
+
+   WHAT IS MODELLED. One step of the model is one iteration of the loop of ArmuLinux::steps (crates/linux/src/lib.rs): the turn of a parked
+   thread (ArmuLinux::unpark), the turn of a thread the embedder holds in a host call (ArmuLinux::held_turn), a signal acted on at the top
+   of the loop (ArmuLinux::deliver), or one event of the current thread: a system call handled by ArmuLinux::syscall, the end of its slice,
+   a fault, or its entry into the hostcall region (ArmuLinux::enter_hostcall). Each operator below names the function it follows. The guest
+   program is not modelled: in user mode a thread makes any call of the constant Ops with any argument of the small domains, and stores to
+   any futex word. A task is a thread; its number is its tid. A group is a process; its number is its pid, the tid of its first thread.
+   The module has operators for more calls than the configurations explore (pipes, ppoll, requeue, the robust list, faults): they are the
+   ways a thread comes to wait and stops waiting, and a configuration that lists one in Ops explores it.
+
+   PROPERTIES (the names are those of the .cfg files).
+     DeadlockSound     the "deadlock" stop is reported only when no thread can make progress: every thread is inside a wait that nothing has
+                       ended, that has no deadline, whose retry would change nothing, that the host cannot end, and has no signal to act on.
+     DeadlockComplete  from a state where no thread can make progress, the stop, or "waiting for the host" when the host can end a wait, is
+                       reported within one round of turns: no reset of the count keeps the run turning for ever.
+     WaitSound         the run reports "waiting for the host" only when every thread waits, a retry of each call that runs again would change
+                       nothing, and the host or a deadline can end a wait.
+     StepBound         a step (one call of armu_linux_step with a budget) makes at most Budget iterations of the loop, whatever they are,
+                       since each one is charged.
+   Each configuration X.cfg that must pass has configurations that must fail, with the same constants: X_no_thread_exit, X_no_notify and
+   X_no_charge are the code without one reset or with one charge missing (FixThreadExit, FixNotify, FixCharge = FALSE) and violate
+   DeadlockSound, WaitSound and StepBound; X_stuck and X_waits show that the states DeadlockComplete and WaitSound speak of are reached
+   (StuckUnreached, WaitUnreached). A property is listed in X.cfg only if one of these shows that it can fail there.
+
+   NOT IN THE MODEL. What the loop does besides: a step that ends to fetch contents and is repeated (ARMU_LINUX_FETCH), a process that
+   runs out of memory, a page source that fails, the stretches a slice is made of and armu_linux_config.exact_budget, and the timers (A8).
+   What a pipe carries, the tree of processes, the order of futex wakes and the delivery of each signal are tested on the code itself,
+   by tests/unit/linux and tests/e2e/linux, and no property here speaks of them.
+
+   BOUND. TLC explores every reachable state of the constants of a .cfg: at most MaxTasks threads over a run, NPipes pipes of Cap bytes, reads and
+   writes of at most MaxLen bytes, MaxBytes bytes per pipe over a run, MaxDup descriptors of a process on one description, turns of Calls system
+   calls, handlers nested MaxFrames deep, the futex words Addrs with values 0 and 1, the bitsets over Bits. Nothing is claimed beyond these bounds.
+
+   ASSUMPTIONS (each one is a way the model is smaller than the code).
+     A1  A run that stops for another named reason (an unimplemented call, a host that cannot sleep) is not followed further. Calls that fail or
+         succeed without changing the modelled state are the one call "nop".
+     A2  Guest memory is valid where a modelled call reads or writes it (so the clear-child-tid word is mapped: when its page is unmapped the
+         exit stores and wakes nothing), and the stack has room for a signal frame.
+     A3  Every description is a blocking pipe end. Host files never wait, so they are not modelled; O_NONBLOCK calls never wait and are "nop" or a
+         short write, which sendfile covers. A write is one range.
+     A4  Signals are SIGUSR1 (any signal whose default action ends the process), SIGSEGV (the signal of a fault), SIGPIPE and SIGCHLD. SIGKILL is
+         SIGUSR1 with the default action and no mask. SA_NOCLDWAIT is modelled through SIG_IGN, which takes the same branch of ArmuLinux::exit. A
+         handler blocks its own signal and nothing else (no sa_mask, no SA_NODEFER, no SA_RESETHAND), and returns through an unmodified frame.
+     A5  wait takes any matching zombie, where the code takes the oldest. execve closes all or none of the descriptors of a description. ppoll
+         names at most one description; pselect6 and epoll_pwait wait as it does (Proc::park) and are not modelled apart. kill names a live process and tkill a live thread; clone always has room (MAX_PROCS, MAX_THREADS).
+     A6  The host calls armu_linux_step again after a yield. With HostStops the host may stop the core at any turn.
+     A7  A slice is at least one instruction, so a thread standing at a system call makes it.
+     A8  Time is not modelled, and neither are the timers of a process (setitimer, timer_create, timerfd_create), whose signals
+         ArmuLinux::fire_timers sends from outside a system call. A deadline may have passed at any turn of its thread (the clock is the host's). When every thread waits, the code
+         ends the waits with the earliest deadline (a parked wait, or a wait for events that runs again: Wait::Poll); the model ends any non-empty
+         set of the waits that have one. So no property says when a
+         sleep ends, only that a wait with a deadline is never part of a deadlock and that an ended wait returns.
+     A9  The robust list is guest memory: at the exit of a thread any futex word may be a lock the walk marks and wakes one waiter of, or a
+         pending lock it finds free and wakes one waiter of (Proc::robust_walk, with "robust" in Ops). A futex word holds 0 or 1 (any other value).
+         The exclusive monitor, which ArmuLinux::run clears when a slice ends, is not modelled.
+     A10 The host has one stream (standard input), which holds bytes or not: a read takes all of them ("hread"), a wait for events sees them
+         ("hpoll"). The host supplies bytes inside a step, from one of its functions, and then calls armu_linux_notify (HostSupply), or between two
+         steps, and then only calls armu_linux_step again (HostResume). After "waiting for the host" the host calls again only when it has something
+         new or a deadline has passed; after a yield it always calls again. A write that the host cannot take waits as a read does and is not
+         modelled apart. A host that does not wait for a deadline itself (armu_host.sleep answers ARMU_ERRNO_EAGAIN) is "hsleep" in Ops.
+     A11 A charge is one unit for each iteration of the loop, where the code charges the instructions a thread was given and ARMU_LINUX_CALL_COST
+         for a system call, a fault, a signal acted on and the turn of a waiting or held thread: all that matters is that no iteration is free
+         but the one that ends the step with a host call. Budget = 0 is armu_linux_step without a budget.
+     A12 A host call is an entry of user code into the hostcall region ("hostcall" in Ops); what the embedder writes to the registers of a parked
+         thread is not modelled, so a guest function it starts there is user code of the thread like any other. The embedder holds and resumes
+         between two steps only (armu_linux_hostcall_hold, armu_linux_hostcall_resume), calls armu_linux_step again after every host call, and
+         may resume a thread it holds whenever it calls again (HostAnswer).
+
+   TIE TO THE CODE. Review, and two assertions. The functions named above carry a comment that names this file. ArmuLinux::idle asserts in
+   debug builds a part of what DeadlockSound says at the "deadlock" stop (every thread waits and none has a result), and ArmuLinux::check asserts that the count is at most the number of threads; the "proofs" preset runs the
+   unit tests of the layer with these assertions on. Nothing else ties the model to the code. *)
+EXTENDS Integers, Sequences, FiniteSets, TLC
+
+CONSTANTS MaxTasks, NPipes, Cap, PipeBuf, MaxLen, MaxBytes, MaxDup, Calls, MaxFrames,
+          Ops,           \* the calls the guest may make, and "store", "fault", "robust", "timeout", "bitset", "cmp", "fork_ctid" for their variants
+          KillSigs,      \* the signals kill and tkill may send
+          CatchSigs,     \* the signals rt_sigaction and rt_sigprocmask may name
+          Dispositions,  \* what rt_sigaction may install: "dfl", "ign", "h" (handler), "hr" (handler with SA_RESTART)
+          FixThreadExit, \* ArmuLinux::exit_thread: the exit of a thread starts the count of waiting turns at 0
+          HostStops,     \* the host may stop the core at any turn (ARMU_YIELD_STOP_REQUEST)
+          Budget,        \* armu_linux_step: the charges after which a step returns ARMU_LINUX_YIELD, 0 for no budget
+          FixNotify,     \* armu_linux_notify and ArmuLinux::pass, which takes its mark: the count of waiting turns starts again
+          FixCharge,     \* ArmuLinux::run: every iteration of the loop is charged, not only the end of a slice
+          Addrs,         \* the futex words of a process (positive integers)
+          Bits           \* the bits of a futex bitset
+
+VARIABLES procs,    \* ArmuLinux.procs: the pids of the live processes in the order of their turns
+          cur,      \* ArmuLinux.cur, counted from 1
+          th,       \* Proc.th: the thread of a process whose turn it is, 0 for no process
+          rest,     \* Proc.rest: its other threads, first the ones still to run in this round
+          turn,     \* Proc.turn
+          waiting,  \* ArmuLinux.waiting
+          calls,    \* ArmuLinux.calls, capped at Calls
+          result,   \* ArmuLinux.result: "run", "exit" (the initial process ended) or "deadlock"; and what armu_linux_step returned to the host
+                    \* that is not the end of the run: "yield" (ARMU_LINUX_YIELD), "wait" (ARMU_LINUX_WAIT) or "hostcall" (ARMU_LINUX_HOSTCALL)
+          tg,       \* the process of a live thread (Proc.pid), 0 for a dead one
+          ppid,     \* Proc.ppid, 0 for NO_PARENT
+          zombies,  \* ArmuLinux.zombies
+          nextId,   \* ArmuLinux.next_pid
+          fds,      \* Proc.fds: how many descriptors of a process share each description
+          act,      \* Proc.sigactions
+          mask,     \* Thread.sigmask
+          tpend,    \* Thread.pending
+          ppend,    \* Proc.pending
+          wait,     \* Thread.wait: "none", "retry" (Wait::Retry), "poll" (Wait::Poll), "futex", "sleep", or in a host call: "hostcall"
+                    \* (Wait::Hostcall, not held: the thread of a reported event) or "held" (held by the embedder)
+          timed,    \* Thread.deadline is set
+          done,     \* Thread.done: "none", "woken" (Some(0)) or "timeout" (Some(timed_out()))
+          hostw,    \* Thread.host: the wait is one the host can end
+          hready,   \* the host has bytes for its stream: what armu_host.read and armu_host.poll answer
+          used,     \* the charges of this step (the local `used` of ArmuLinux::run)
+          iters,    \* ghost: the iterations of the loop in this step
+          faddr,    \* Wait::Futex.addr
+          fbits,    \* Wait::Futex.bitset
+          fq,       \* per process, its threads whose wait is a futex, in the order of Wait::Futex.seq
+          wrote,    \* Thread.wrote
+          call,     \* the system call the pc of a thread stands at, or none
+          frames,   \* the signal frames on the stack of a thread: the mask and the call to go back to
+          ctid,     \* Thread.clear_tid
+          word,     \* the futex words of a process: guest memory
+          buf,      \* Pipe.buf
+          readers,  \* Pipe.readers
+          writers,  \* Pipe.writers
+          made,     \* pipes created so far
+          sent,     \* ghost: bytes that entered a pipe. The bytes of a pipe are numbered in the order they enter.
+          recv,     \* ghost: bytes that left a pipe
+          ran       \* ghost: what the last iteration of the loop did, the call it made, and the thread and process whose turn it was
+
+vars == <<procs, cur, th, rest, turn, waiting, calls, result, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
+          fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, ran, hostw, hready, used, iters>>
+
+ASSUME Ops \subseteq {"nop", "pipe2", "close", "dup", "read", "write", "sendfile", "ppoll", "clone", "clone_thread", "wait", "kill", "tkill", "exit",
+                     "exit_group", "sched_yield", "set_tid", "sigaction", "sigmask", "sigreturn", "execve", "futex_wait", "futex_wake",
+                     "futex_requeue", "nanosleep", "hread", "hpoll", "store", "fault", "robust", "timeout", "bitset", "cmp", "fork_ctid",
+                     "hsupply", "hsleep", "hostcall"}
+ASSUME KillSigs \subseteq {10, 11, 13, 17} /\ CatchSigs \subseteq {10, 11, 13, 17} /\ Dispositions \subseteq {"dfl", "ign", "h", "hr"}
+
+Ids == 1..MaxTasks
+Pipes == 1..NPipes
+Desc == Pipes \X {"r", "w"}
+SIGUSR == 10
+SIGSEGV == 11
+SIGPIPE == 13
+SIGCHLD == 17
+Sig == {SIGUSR, SIGSEGV, SIGPIPE, SIGCHLD}
+NoAddr == 0
+NoCmp == 2  \* no value to compare: a futex word holds 0 or 1
+NoFds == [d \in Desc |-> 0]
+\* a, b: addresses, pids or pipes; n: a count or a value; lim, cmp: of a requeue; tm: a timeout is given.
+Call(op) == [op |-> op, a |-> 0, b |-> 0, n |-> 0, lim |-> 0, cmp |-> NoCmp, tm |-> FALSE, bits |-> {}, ds |-> {}, ss |-> {}, disp |-> "dfl"]
+NoCall == Call("none")
+NoRan == [k |-> "none", op |-> "none", t |-> 0, g |-> 0]
+Min2(a, b) == IF a < b THEN a ELSE b
+Lowest(X) == CHOOSE x \in X : \A y \in X : x <= y
+Range(q) == {q[i] : i \in DOMAIN q}
+Without(q, T) == SelectSeq(q, LAMBDA x : x \notin T)
+
+\* The state as one record, so that the steps of the code compose as functions.
+S == [procs |-> procs, cur |-> cur, th |-> th, rest |-> rest, turn |-> turn, waiting |-> waiting, calls |-> calls, result |-> result, tg |-> tg,
+      ppid |-> ppid, zombies |-> zombies, nextId |-> nextId, fds |-> fds, act |-> act, mask |-> mask, tpend |-> tpend, ppend |-> ppend,
+      wait |-> wait, timed |-> timed, done |-> done, faddr |-> faddr, fbits |-> fbits, fq |-> fq, wrote |-> wrote, call |-> call,
+      frames |-> frames, ctid |-> ctid, word |-> word, buf |-> buf, readers |-> readers, writers |-> writers, made |-> made, sent |-> sent,
+      recv |-> recv, ran |-> ran, hostw |-> hostw, hready |-> hready]
+Commit(n) ==
+  /\ procs' = n.procs /\ cur' = n.cur /\ th' = n.th /\ rest' = n.rest /\ turn' = n.turn /\ waiting' = n.waiting /\ calls' = n.calls
+  /\ result' = n.result /\ tg' = n.tg /\ ppid' = n.ppid /\ zombies' = n.zombies /\ nextId' = n.nextId /\ fds' = n.fds /\ act' = n.act
+  /\ mask' = n.mask /\ tpend' = n.tpend /\ ppend' = n.ppend /\ wait' = n.wait /\ timed' = n.timed /\ done' = n.done /\ faddr' = n.faddr
+  /\ fbits' = n.fbits /\ fq' = n.fq /\ wrote' = n.wrote /\ call' = n.call /\ frames' = n.frames /\ ctid' = n.ctid /\ word' = n.word
+  /\ buf' = n.buf /\ readers' = n.readers /\ writers' = n.writers /\ made' = n.made /\ sent' = n.sent /\ recv' = n.recv /\ ran' = n.ran
+  /\ hostw' = n.hostw /\ hready' = n.hready
+
+Live(s) == {t \in Ids : s.tg[t] # 0}
+Group(s, g) == {t \in Ids : s.tg[t] = g}
+Groups(s) == Range(s.procs)
+CurG(s) == s.procs[s.cur]
+CurT(s) == s.th[CurG(s)]
+\* ArmuLinux::threads
+NThreads(s) == Cardinality(Live(s))
+Held(s, g) == {d \in Desc : s.fds[g][d] > 0}
+Parked(s, t) == s.wait[t] \in {"futex", "sleep"}
+\* A wait for events runs its call again like a retry, and may have a deadline like a parked wait (Wait::Poll).
+Polling(s, t) == s.wait[t] = "poll"
+\* ArmuLinux::idle: a wait with a deadline that nothing has ended.
+Timed(s, t) == (Parked(s, t) \/ Polling(s, t)) /\ s.done[t] = "none" /\ s.timed[t]
+\* The count of waiting turns starts again: nothing that waits has been seen to wait since.
+Fresh(s) == [s EXCEPT !.waiting = 0]
+
+\* Proc::rotate: the next thread of the process g is current. more is FALSE when every thread has had its turn.
+Rotated(s, g) ==
+  LET r == s.rest[g]
+      k == s.turn[g] + 1
+      s1 == IF r = <<>> THEN s ELSE [s EXCEPT !.th[g] = Head(r), !.rest[g] = Append(Tail(r), s.th[g])]
+  IN [s |-> [s1 EXCEPT !.turn[g] = IF k >= Len(r) + 1 THEN 0 ELSE k], more |-> k < Len(r) + 1]
+NextProc(s) == [s EXCEPT !.cur = IF @ + 1 <= Len(s.procs) THEN @ + 1 ELSE 1]
+\* ArmuLinux::next
+NextTurn(s) ==
+  LET r == Rotated([s EXCEPT !.calls = 0], CurG(s))
+  IN IF r.more THEN r.s ELSE NextProc(r.s)
+\* Proc::add_thread: the new thread k takes its turn after the ones that still wait for theirs in this round.
+AddThread(s, g, k) ==
+  LET r == s.rest[g]
+      at == IF Len(r) >= s.turn[g] THEN Len(r) - s.turn[g] ELSE 0
+  IN [s EXCEPT !.rest[g] = SubSeq(r, 1, at) \o <<k>> \o SubSeq(r, at + 1, Len(r))]
+
+\* Drop for File: when the last descriptor of a description goes, the pipe loses that end. f is the new table of descriptors.
+OpenIn(f, d) == \E g \in Ids : f[g][d] > 0
+Closed(s, f) ==
+  [s EXCEPT !.fds = f,
+            !.readers = [i \in Pipes |-> IF OpenIn(s.fds, <<i, "r">>) /\ ~OpenIn(f, <<i, "r">>) THEN @[i] - 1 ELSE @[i]],
+            !.writers = [i \in Pipes |-> IF OpenIn(s.fds, <<i, "w">>) /\ ~OpenIn(f, <<i, "w">>) THEN @[i] - 1 ELSE @[i]]]
+
+\* The signals ArmuLinux::deliver would act on in the thread t: the ones sent to it and the ones sent to its process, without the ones it blocks.
+Ready(s, t) == (s.tpend[t] \cup s.ppend[s.tg[t]]) \ s.mask[t]
+\* Proc::fatal_pending: those of them whose arrival ends the process.
+KillReady(s, t) == {sig \in Ready(s, t) : s.act[s.tg[t]][sig] = "dfl" /\ sig # SIGCHLD}
+\* The signals the scheduler acts on at the turn of t: a held thread takes no handler, only its end.
+Acts(s, t) == IF s.wait[t] = "held" THEN KillReady(s, t) ELSE Ready(s, t)
+InHostcall(s, t) == s.wait[t] \in {"hostcall", "held"}
+
+\* The threads Proc::futex_wake looks at: parked on a, with a bitset that meets bits, not woken yet, in the order they began to wait.
+Waiters(s, g, a, bits) == SelectSeq(s.fq[g], LAMBDA u : s.faddr[u] = a /\ s.done[u] = "none" /\ s.fbits[u] \cap bits # {})
+\* Proc::futex_wake: wakes the first n and moves the next lim to wait on the word to (NoAddr: none). A thread that moves takes a new
+\* Wait::Futex.seq, so it goes to the end of the order, behind the threads that wait on the word already.
+FutexWake(s, g, a, bits, n, to, lim) ==
+  LET w == Waiters(s, g, a, bits)
+      W == {w[j] : j \in 1..Min2(n, Len(w))}
+      M == IF to = NoAddr THEN {} ELSE {w[j] : j \in (n + 1)..Min2(Len(w), n + lim)}
+  IN [s EXCEPT !.done = [u \in Ids |-> IF u \in W THEN "woken" ELSE @[u]],
+               !.faddr = [u \in Ids |-> IF u \in M THEN to ELSE @[u]],
+               !.fq[g] = Without(@, M) \o SelectSeq(w, LAMBDA u : u \in M)]
+\* The wait of the thread t is over, whatever it was.
+EndWait(s, t) ==
+  [s EXCEPT !.fq = [g \in Ids |-> Without(@[g], {t})], !.wait[t] = "none", !.timed[t] = FALSE, !.done[t] = "none", !.faddr[t] = NoAddr,
+            !.fbits[t] = {}, !.hostw[t] = FALSE]
+
+\* What is left of threads and processes that are gone: nothing.
+WipeTasks(s, T) ==
+  LET Keep(f, v) == [x \in Ids |-> IF x \in T THEN v ELSE f[x]]
+  IN [s EXCEPT !.fq = [g \in Ids |-> Without(@[g], T)], !.tg = Keep(@, 0), !.mask = Keep(@, {}), !.tpend = Keep(@, {}), !.wait = Keep(@, "none"),
+               !.timed = Keep(@, FALSE), !.done = Keep(@, "none"), !.faddr = Keep(@, NoAddr), !.fbits = Keep(@, {}), !.wrote = Keep(@, 0),
+               !.call = Keep(@, NoCall), !.frames = Keep(@, <<>>), !.ctid = Keep(@, NoAddr), !.hostw = Keep(@, FALSE)]
+WipeGroups(s, G) ==
+  LET Keep(f, v) == [x \in Ids |-> IF x \in G THEN v ELSE f[x]]
+  IN [s EXCEPT !.ppid = Keep(@, 0), !.act = Keep(@, [x \in Sig |-> "dfl"]), !.word = Keep(@, [a \in Addrs |-> 0]), !.fq = Keep(@, <<>>),
+               !.th = Keep(@, 0), !.rest = Keep(@, <<>>), !.turn = Keep(@, 0), !.ppend = Keep(@, {})]
+
+\* ArmuLinux::exit for the current process g, with all its threads.
+GroupExit(s, g) ==
+  IF g = 1 THEN
+    \* The initial process: every other process is dropped and the run ends. Its own Proc stays, with its threads, until armu_linux_free.
+    LET s1 == Closed(s, [h \in Ids |-> IF h = 1 THEN s.fds[1] ELSE NoFds])
+        s2 == WipeGroups(WipeTasks(s1, Ids \ Group(s, 1)), Ids \ {1})
+    IN [s2 EXCEPT !.waiting = 0, !.procs = <<1>>, !.cur = 1, !.zombies = {}, !.result = "exit"]
+  ELSE
+    LET par == s.ppid[g]
+        left == Without(s.procs, {g})
+        s1 == Closed(s, [s.fds EXCEPT ![g] = NoFds])
+        s2 == WipeGroups(WipeTasks(s1, Group(s, g)), {g})
+        \* The children lose their parent, and nobody waits for the zombies of g.
+        s3 == [s2 EXCEPT !.waiting = 0, !.procs = left, !.cur = IF s.cur <= Len(left) THEN s.cur ELSE 1, !.calls = 0,
+                         !.ppid = [h \in Ids |-> IF @[h] = g THEN 0 ELSE @[h]], !.zombies = {z \in @ : z.ppid # g}]
+    IN IF par = 0 THEN s3
+       ELSE LET s4 == [s3 EXCEPT !.ppend[par] = @ \cup {SIGCHLD}]
+            IN IF s3.act[par][SIGCHLD] = "ign" THEN s4 ELSE [s4 EXCEPT !.zombies = @ \cup {[pid |-> g, ppid |-> par]}]
+
+\* Proc::robust_walk: for every futex word the list of the exiting thread decides: nothing, a lock it marks and wakes one waiter of ("mark"), or
+\* the pending lock found free, of which it wakes one waiter ("free").
+RECURSIVE Robust(_, _, _, _)
+Robust(s, g, f, A) ==
+  IF A = {} THEN s
+  ELSE LET a == Lowest(A)
+           s1 == IF f[a] = "mark" THEN [s EXCEPT !.word[g][a] = 1] ELSE s
+       IN Robust(IF f[a] = "none" THEN s ELSE FutexWake(s1, g, a, Bits, 1, NoAddr, 0), g, f, A \ {a})
+\* ArmuLinux::exit_thread for the current thread t of a process with other threads: Proc::thread_leaves (the robust list, then the
+\* clear-child-tid word is zeroed and one waiter on it is woken), then Proc::drop_thread.
+ThreadExit(s, t) ==
+  LET g == s.tg[t]
+      a == s.ctid[t]
+      r == s.rest[g]
+      more == s.turn[g] < Len(r)
+      Left(u) ==
+        LET s1 == IF a = NoAddr THEN u ELSE FutexWake([u EXCEPT !.word[g][a] = 0], g, a, Bits, 1, NoAddr, 0)
+            s2 == [WipeTasks(s1, {t}) EXCEPT !.th[g] = Head(r), !.rest[g] = Tail(r), !.turn[g] = IF more THEN @ ELSE 0, !.calls = 0,
+                                             !.waiting = IF FixThreadExit THEN 0 ELSE @]
+        IN IF more THEN s2 ELSE NextProc(s2)
+  IN {Left(Robust(s, g, f, Addrs)) : f \in IF "robust" \in Ops THEN [Addrs -> {"none", "mark", "free"}] ELSE {[x \in Addrs |-> "none"]}}
+
+\* Proc::enter_handler. A wait ends (EINTR, or the count of a write that moved bytes) unless the handler has SA_RESTART and the call can start
+\* over: a call that runs again, or a futex wait without a timeout. A wait for events never starts over. Then the frame goes back to the system call.
+EnterHandler(s, t, sig) ==
+  LET restart == s.act[s.tg[t]][sig] = "hr"
+      again == restart /\ s.wrote[t] = 0 /\ (s.wait[t] = "retry" \/ (s.wait[t] = "futex" /\ ~s.timed[t]))
+      ends == s.wait[t] # "none" /\ ~again
+      back == IF ends THEN NoCall ELSE s.call[t]
+  IN [EndWait(s, t) EXCEPT !.frames[t] = Append(@, [mask |-> s.mask[t], call |-> back]), !.call[t] = NoCall,
+                           !.wrote[t] = IF ends THEN 0 ELSE @, !.mask[t] = @ \cup {sig}]
+
+\* ArmuLinux::deliver, when Ready is not empty: a signal sent to the thread is acted on before one sent to the process, and the lowest of them
+\* first (sigevents_state::take, Proc::arrives). The signals of a fault, which the layer takes before the others, are not told apart here.
+Deliver(s) ==
+  LET t == CurT(s)
+      g == s.tg[t]
+      own == Ready(s, t) \cap s.tpend[t]
+      sig == IF own # {} THEN Lowest(own) ELSE Lowest(Ready(s, t))
+      d == s.act[g][sig]
+      s1 == IF sig \in s.tpend[t] THEN [s EXCEPT !.tpend[t] = @ \ {sig}] ELSE [s EXCEPT !.ppend[g] = @ \ {sig}]
+  IN IF d = "ign" \/ (d = "dfl" /\ sig = SIGCHLD) THEN s1
+     ELSE IF d = "dfl" THEN GroupExit(s1, g)
+     ELSE EnterHandler(s1, t, sig)
+
+\* ArmuLinux::fault: the signal is forced. A thread that blocks it, and a process without a handler for it, dies by it.
+Fault(s) ==
+  LET t == CurT(s)
+      g == s.tg[t]
+  IN IF SIGSEGV \in s.mask[t] \/ s.act[g][SIGSEGV] \notin {"h", "hr"} THEN GroupExit(s, g) ELSE Fresh(EnterHandler(s, t, SIGSEGV))
+
+Appended(s, i, k) == IF k = 0 THEN s ELSE [s EXCEPT !.buf[i] = @ \o [j \in 1..k |-> s.sent[i] + j], !.sent[i] = @ + k]
+\* Proc::pipe_write: how many bytes the write c of thread t moves now.
+WriteMoves(s, t, c) ==
+  LET room == Cap - Len(s.buf[c.a])
+      before == Min2(s.wrote[t], c.n)
+  IN Min2(c.n - before, IF c.n <= PipeBuf /\ room < c.n THEN 0 ELSE room)
+\* Proc::ppoll: whether the description d is ready. n = 0 asks for no event, so only a hangup or an error counts.
+PollReady(s, g, d, n) ==
+  \/ s.fds[g][d] = 0
+  \/ d[2] = "w" /\ (s.readers[d[1]] = 0 \/ (n = 1 /\ Len(s.buf[d[1]]) < Cap))
+  \/ d[2] = "r" /\ (s.writers[d[1]] = 0 \/ (n = 1 /\ s.buf[d[1]] # <<>>))
+
+\* How a call leaves its thread: the After of the code, and for After::Block what Proc::wait_for was told (the kind of wait, a deadline or none).
+\* t is the calling thread after the call: execve gives it the pid as its tid.
+\* host: the call asked the host, which had nothing (HostState.host_wait): the wait is one the host can end.
+Out(s, t, after) == [s |-> s, t |-> t, after |-> after, w |-> "retry", timed |-> FALSE, host |-> FALSE]
+Ret(s, t) == Out(s, t, "ret")
+Block(s, t) == Out(s, t, "block")
+
+\* Proc::dispatch and ArmuLinux::kernel: the outcomes of the call c of thread t.
+Do(s, t, c) ==
+  LET g == s.tg[t] IN
+  CASE c.op = "nop" -> {Ret(s, t)}
+    [] c.op = "pipe2" ->  \* Proc::pipe2, File::pipe_end
+         LET i == s.made + 1
+         IN {Ret([s EXCEPT !.made = i, !.fds[g][<<i, "r">>] = 1, !.fds[g][<<i, "w">>] = 1, !.readers[i] = 1, !.writers[i] = 1], t)}
+    [] c.op = "close" -> {Ret(Closed(s, [s.fds EXCEPT ![g][CHOOSE d \in c.ds : TRUE] = @ - 1]), t)}
+    [] c.op = "dup" -> {Ret([s EXCEPT !.fds[g][CHOOSE d \in c.ds : TRUE] = @ + 1], t)}
+    [] c.op = "read" ->  \* Proc::pipe_read
+         IF s.fds[g][<<c.a, "r">>] = 0 THEN {Ret(s, t)}
+         ELSE IF s.buf[c.a] = <<>> THEN (IF s.writers[c.a] = 0 THEN {Ret(s, t)} ELSE {Block(s, t)})
+         ELSE LET k == Min2(Len(s.buf[c.a]), c.n)
+              IN {Ret([s EXCEPT !.buf[c.a] = SubSeq(@, k + 1, Len(@)), !.recv[c.a] = @ + k], t)}
+    [] c.op = "write" ->  \* Proc::pipe_write, Proc::broken_pipe: SIGPIPE is sent to the writing thread
+         IF s.fds[g][<<c.a, "w">>] = 0 THEN {Ret(s, t)}
+         ELSE IF s.readers[c.a] = 0 THEN {Ret([s EXCEPT !.wrote[t] = 0, !.tpend[t] = @ \cup {SIGPIPE}], t)}
+         ELSE LET k == WriteMoves(s, t, c)
+                  total == Min2(s.wrote[t], c.n) + k
+                  s1 == Appended(s, c.a, k)
+              IN IF total = c.n THEN {Ret([s1 EXCEPT !.wrote[t] = 0], t)} ELSE {Block([s1 EXCEPT !.wrote[t] = total], t)}
+    [] c.op = "sendfile" ->  \* Proc::sendfile to a pipe: the host file gives any count up to the room
+         IF s.fds[g][<<c.a, "w">>] = 0 THEN {Ret(s, t)}
+         ELSE IF s.readers[c.a] = 0 THEN {Ret([s EXCEPT !.wrote[t] = 0, !.tpend[t] = @ \cup {SIGPIPE}], t)}
+         ELSE IF Len(s.buf[c.a]) = Cap THEN {Block(s, t)}
+         ELSE {Ret(Appended(s, c.a, k), t) : k \in 0..Min2(Cap - Len(s.buf[c.a]), c.n)}
+    [] c.op = "ppoll" ->  \* Proc::ppoll, Proc::park: with a timeout (c.tm) the deadline may have passed, or the scheduler has ended the wait at it
+         IF (\E d \in c.ds : PollReady(s, g, d, c.n)) \/ s.done[t] = "timeout" THEN {Ret(s, t)}
+         ELSE {[Block(s, t) EXCEPT !.w = "poll", !.timed = c.tm]} \cup (IF c.tm THEN {Ret(s, t)} ELSE {})
+    [] c.op = "clone" ->  \* ArmuLinux::kernel "clone", Proc::snapshot: a process with one thread, a copy of the calling one. c.a is its
+                          \* clear-child-tid word (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID), in its own copy of the memory.
+         LET k == s.nextId
+             s1 == [s EXCEPT !.nextId = k + 1, !.procs = Append(@, k), !.tg[k] = k, !.th[k] = k, !.ppid[k] = g, !.fds[k] = s.fds[g],
+                             !.act[k] = s.act[g], !.mask[k] = s.mask[t], !.frames[k] = s.frames[t], !.word[k] = s.word[g], !.ctid[k] = c.a]
+         IN {Ret(IF c.a = NoAddr THEN s1 ELSE [s1 EXCEPT !.word[k][c.a] = 1], t)}
+    [] c.op = "clone_thread" ->  \* ArmuLinux::clone_thread. c.a is the clear-child-tid word, which holds the tid while the thread lives.
+         LET k == s.nextId
+             s1 == AddThread([s EXCEPT !.nextId = k + 1, !.tg[k] = g, !.mask[k] = s.mask[t], !.ctid[k] = c.a], g, k)
+         IN {Ret(IF c.a = NoAddr THEN s1 ELSE [s1 EXCEPT !.word[g][c.a] = 1], t)}
+    [] c.op = "wait" ->  \* ArmuLinux::wait. c.a is a pid or 0 for any child, c.n = 1 is WNOHANG.
+         LET zs == {z \in s.zombies : z.ppid = g /\ (c.a = 0 \/ z.pid = c.a)}
+             kids == {h \in Groups(s) : s.ppid[h] = g /\ (c.a = 0 \/ h = c.a)}
+         IN IF zs # {} THEN {Ret([s EXCEPT !.zombies = @ \ {z}], t) : z \in zs}
+            ELSE IF kids = {} \/ c.n = 1 THEN {Ret(s, t)} ELSE {Block(s, t)}
+    [] c.op = "kill" ->  \* ArmuLinux::kernel "kill": the signal goes to the process c.a, and the turn of a sender in another process ends
+         {Ret([s EXCEPT !.ppend[c.a] = @ \cup {c.n}, !.calls = IF c.a # g THEN Calls ELSE @], t)}
+    [] c.op = "tkill" -> {Ret([s EXCEPT !.tpend[c.a] = @ \cup {c.n}], t)}  \* ArmuLinux::thread_kill, Thread::post
+    [] c.op = "exit" -> {Out(s, t, "exit_thread")}
+    [] c.op = "exit_group" -> {Out(s, t, "exit")}
+    [] c.op = "sched_yield" -> {Out(s, t, "yield")}
+    [] c.op = "set_tid" -> {Ret([s EXCEPT !.ctid[t] = c.a], t)}  \* set_tid_address
+    [] c.op = "sigaction" -> {Ret([s EXCEPT !.act[g][c.a] = c.disp], t)}  \* Proc::rt_sigaction
+    [] c.op = "sigmask" -> {Ret([s EXCEPT !.mask[t] = c.ss], t)}  \* Proc::rt_sigprocmask
+    [] c.op = "sigreturn" ->  \* Proc::rt_sigreturn: the mask and the pc of the frame come back
+         LET f == s.frames[t][Len(s.frames[t])]
+         IN {Out([s EXCEPT !.frames[t] = SubSeq(@, 1, Len(@) - 1), !.mask[t] = f.mask, !.call[t] = f.call], t, "resume")}
+    [] c.op = "execve" ->  \* Proc::execve, Proc::only_this_thread: the other threads go, the caller stays with the pid as its tid, its mask and
+                           \* its pending signals; handlers go back to the default, the descriptors with close-on-exec close, the stack is new
+         LET s1 == WipeTasks(s, Group(s, g) \ {t})
+             s2 == [s1 EXCEPT !.th[g] = g, !.rest[g] = <<>>, !.turn[g] = 0, !.tg[g] = g, !.mask[g] = s.mask[t], !.tpend[g] = s.tpend[t],
+                              !.call[g] = s.call[t]]
+             s3 == [(IF t = g THEN s2 ELSE WipeTasks(s2, {t})) EXCEPT !.act[g] = [x \in Sig |-> IF @[x] = "ign" THEN "ign" ELSE "dfl"],
+                                                                       !.frames[g] = <<>>, !.ctid[g] = NoAddr]
+         IN {Ret(Closed(s3, [s.fds EXCEPT ![g] = [d \in Desc |-> IF d \in c.ds THEN 0 ELSE @[d]]]), g)}
+    [] c.op = "futex_wait" ->  \* Proc::futex, FUTEX_WAIT and FUTEX_WAIT_BITSET: the word is compared and the thread parks in one call
+         IF s.word[g][c.a] # c.n THEN {Ret(s, t)}
+         ELSE {[Out([s EXCEPT !.faddr[t] = c.a, !.fbits[t] = c.bits, !.fq[g] = Append(@, t)], t, "block") EXCEPT !.w = "futex", !.timed = c.tm]}
+    [] c.op = "futex_wake" -> {Ret(FutexWake(s, g, c.a, c.bits, c.n, NoAddr, 0), t)}  \* FUTEX_WAKE and FUTEX_WAKE_BITSET
+    [] c.op = "futex_requeue" ->  \* FUTEX_REQUEUE, and FUTEX_CMP_REQUEUE when c.cmp is a value: wakes c.n waiters of c.a, moves c.lim to c.b
+         IF c.cmp # NoCmp /\ s.word[g][c.a] # c.cmp THEN {Ret(s, t)} ELSE {Ret(FutexWake(s, g, c.a, Bits, c.n, c.b, c.lim), t)}
+    [] c.op = "nanosleep" -> {[Out(s, t, "block") EXCEPT !.w = "sleep", !.timed = TRUE]}  \* Proc::sleep_until
+    [] c.op = "hread" ->  \* Proc::read of a stream of the host, Proc::host_waits: the host answers ARMU_ERRNO_EAGAIN when it has nothing
+         IF s.hready THEN {Ret([s EXCEPT !.hready = FALSE], t)} ELSE {[Block(s, t) EXCEPT !.host = TRUE]}
+    [] c.op = "hpoll" ->  \* Proc::ppoll over a stream of the host, events::readiness: armu_host.poll answers
+         IF s.hready THEN {Ret(s, t)} ELSE {[Block(s, t) EXCEPT !.w = "poll", !.host = TRUE]}
+
+\* ArmuLinux::syscall, After::Return, After::Resume and After::Yield
+Returned(n, yield) ==
+  LET k == Min2(n.calls + 1, Calls)
+      m == [Fresh(n) EXCEPT !.calls = k]
+  IN IF yield \/ (NThreads(n) > 1 /\ k >= Calls) THEN NextTurn(m) ELSE m
+
+\* The threads whose wait the host can end: a call that asked the host, and a thread in a host call, which waits for the embedder (ArmuLinux::idle).
+HostWaits(s) == {u \in Live(s) : (s.wait[u] # "none" /\ s.done[u] = "none" /\ s.hostw[u]) \/ InHostcall(s, u)}
+\* ArmuLinux::pause: the step returns ARMU_LINUX_WAIT, and the count of waiting turns starts again, so that the next step asks every thread again.
+Paused(b) == NextTurn([Fresh(b) EXCEPT !.result = "wait"])
+\* ArmuLinux::pass and ArmuLinux::idle: the turn of t ended waiting. When every thread has waited in a row, the waits with a deadline end (A8) or,
+\* with a host that does not wait itself (and for a deadline no time reaches, which no host waits for), the step returns; without a deadline the
+\* step returns when the host can end a wait, and the run stops as a deadlock when it cannot.
+Pass(b, t, moved) ==
+  LET w == IF moved THEN 1 ELSE b.waiting + 1
+      b1 == [b EXCEPT !.waiting = w]
+      due == {u \in Live(b) : Timed(b, u)}
+  IN IF w < NThreads(b) THEN {NextTurn(b1)}
+     ELSE IF due = {} THEN (IF HostWaits(b1) # {} THEN {Paused(b1)} ELSE {[b1 EXCEPT !.result = "deadlock"]})
+     ELSE {NextTurn([Fresh(b1) EXCEPT !.done = [u \in Ids |-> IF u \in D THEN "timeout" ELSE @[u]]]) : D \in (SUBSET due) \ {{}}}
+          \cup (IF "hsleep" \in Ops THEN {Paused(b1)} ELSE {})
+
+\* ArmuLinux::syscall, After::Block: the pc goes back to the system call, a signal ends the wait, and otherwise the turn passes.
+Blocked(o, t, moved) ==
+  LET b == [o.s EXCEPT !.wait[t] = o.w, !.timed[t] = o.timed, !.hostw[t] = o.host] IN
+  IF Ready(b, t) # {} THEN {Fresh(Deliver(b))} ELSE Pass(b, t, moved)
+
+\* ArmuLinux::syscall: a call that does not wait leaves no deadline and no result of a wait for events behind.
+Settled(o) == [o.s EXCEPT !.timed[o.t] = FALSE, !.done[o.t] = "none", !.hostw[o.t] = FALSE]
+\* ArmuLinux::syscall for the call c of the current thread t
+Syscall(s, t, c) ==
+  LET s0 == [s EXCEPT !.wait[t] = "none", !.call[t] = c, !.hostw[t] = FALSE] IN
+  UNION {CASE o.after = "ret" -> {Returned([Settled(o) EXCEPT !.call[o.t] = NoCall], FALSE)}
+           [] o.after = "yield" -> {Returned([Settled(o) EXCEPT !.call[o.t] = NoCall], TRUE)}
+           [] o.after = "resume" -> {Returned(Settled(o), FALSE)}
+           [] o.after = "block" -> Blocked(o, t, o.s.wrote[t] # s.wrote[t])
+           [] o.after = "exit" -> {GroupExit(o.s, o.s.tg[t])}
+           [] o.after = "exit_thread" -> IF o.s.rest[o.s.tg[t]] = <<>> THEN {GroupExit(o.s, o.s.tg[t])} ELSE ThreadExit(o.s, t)
+         : o \in Do(s0, t, c)}
+
+\* ArmuLinux::unpark: the turn of a parked thread t. A wait that ended returns and the thread runs at once; the deadline may have passed (A8); a
+\* signal interrupts the wait; otherwise the turn passes.
+Returns(s, t) == Fresh([EndWait(s, t) EXCEPT !.call[t] = NoCall])
+Unpark(s, t) ==
+  IF s.done[t] # "none" THEN {Returns(s, t)}
+  ELSE (IF s.timed[t] THEN {Returns(s, t)} ELSE {}) \cup (IF Ready(s, t) # {} THEN {Fresh(Deliver(s))} ELSE Pass(s, t, FALSE))
+
+\* ArmuLinux::held_turn: the turn of a thread t the embedder holds. A signal that ends the process ends it; otherwise the turn passes as that of a
+\* waiting thread.
+HeldTurn(s, t) == IF KillReady(s, t) # {} THEN {GroupExit(s, s.tg[t])} ELSE Pass(s, t, FALSE)
+\* ArmuLinux::enter_hostcall: the current thread t entered the hostcall region. It is parked, the step returns the event, and the call counts for
+\* the turn as a system call does.
+EnterHostcall(s, t) ==
+  LET k == Min2(s.calls + 1, Calls)
+      m == [Fresh(s) EXCEPT !.wait[t] = "hostcall", !.calls = k, !.result = "hostcall"]
+  IN IF NThreads(s) > 1 /\ k >= Calls THEN NextTurn(m) ELSE m
+
+\* The calls user code may make. On leaves out what a .cfg does not explore.
+On(op, set) == IF op \in Ops THEN set ELSE {}
+SomeBits == IF "bitset" \in Ops THEN (SUBSET Bits) \ {{}} ELSE {Bits}
+UserCalls(s, t) ==
+  LET g == s.tg[t]
+      held == Held(s, g)
+      ends(e) == {i \in Pipes : <<i, e>> \in held}
+      fits(i, k) == s.sent[i] + k <= MaxBytes
+      kin == {h \in Groups(s) : s.ppid[h] = g} \cup {z.pid : z \in {z \in s.zombies : z.ppid = g}}
+      room == s.nextId <= MaxTasks
+  IN On("nop", {Call("nop")})
+     \cup On("pipe2", IF s.made < NPipes THEN {Call("pipe2")} ELSE {})
+     \cup On("close", {[Call("close") EXCEPT !.ds = {d}] : d \in held})
+     \cup On("dup", {[Call("dup") EXCEPT !.ds = {d}] : d \in {x \in held : s.fds[g][x] < MaxDup}})
+     \cup On("read", {[Call("read") EXCEPT !.a = x[1], !.n = x[2]] : x \in ends("r") \X (1..MaxLen)})
+     \cup On("write", {[Call("write") EXCEPT !.a = x[1], !.n = x[2]] : x \in {y \in ends("w") \X (1..MaxLen) : fits(y[1], y[2])}})
+     \cup On("sendfile", {[Call("sendfile") EXCEPT !.a = x[1], !.n = x[2]] : x \in {y \in ends("w") \X (1..MaxLen) : fits(y[1], y[2])}})
+     \cup On("ppoll", {[Call("ppoll") EXCEPT !.n = x[1], !.ds = x[2], !.tm = x[3]] : x \in (0..1) \X ({{}} \cup {{d} : d \in held}) \X ({FALSE} \cup On("timeout", {TRUE}))})
+     \cup On("clone", IF room THEN {[Call("clone") EXCEPT !.a = a] : a \in {NoAddr} \cup On("fork_ctid", Addrs)} ELSE {})
+     \cup On("clone_thread", IF room THEN {[Call("clone_thread") EXCEPT !.a = a] : a \in Addrs \cup {NoAddr}} ELSE {})
+     \cup On("wait", {[Call("wait") EXCEPT !.a = x[1], !.n = x[2]] : x \in (kin \cup {0}) \X (0..1)})
+     \cup On("kill", {[Call("kill") EXCEPT !.a = x[1], !.n = x[2]] : x \in Groups(s) \X KillSigs})
+     \cup On("tkill", {[Call("tkill") EXCEPT !.a = x[1], !.n = x[2]] : x \in Live(s) \X KillSigs})
+     \cup On("exit", {Call("exit")})
+     \cup On("exit_group", {Call("exit_group")})
+     \cup On("sched_yield", {Call("sched_yield")})
+     \cup On("set_tid", {[Call("set_tid") EXCEPT !.a = a] : a \in {x \in Addrs \cup {NoAddr} : x # s.ctid[t]}})
+     \cup On("sigaction", {[Call("sigaction") EXCEPT !.a = x[1], !.disp = x[2]] : x \in {y \in CatchSigs \X Dispositions : s.act[g][y[1]] # y[2]}})
+     \cup On("sigmask", {[Call("sigmask") EXCEPT !.ss = m] : m \in {m \in SUBSET CatchSigs : m # s.mask[t]}})
+     \cup On("sigreturn", IF s.frames[t] # <<>> THEN {Call("sigreturn")} ELSE {})
+     \cup On("execve", {[Call("execve") EXCEPT !.ds = ds] : ds \in SUBSET held})
+     \cup On("futex_wait", {[Call("futex_wait") EXCEPT !.a = x[1], !.n = x[2], !.tm = x[3], !.bits = x[4]]
+                            : x \in Addrs \X (0..1) \X ({FALSE} \cup On("timeout", {TRUE})) \X SomeBits})
+     \cup On("futex_wake", {[Call("futex_wake") EXCEPT !.a = x[1], !.n = x[2], !.bits = x[3]] : x \in Addrs \X {1, MaxTasks} \X SomeBits})
+     \cup On("futex_requeue", {[Call("futex_requeue") EXCEPT !.a = x[1], !.b = x[2], !.n = x[3], !.lim = x[4], !.cmp = x[5]]
+                               : x \in {y \in Addrs \X Addrs \X (0..1) \X {1, MaxTasks} \X ({NoCmp} \cup On("cmp", 0..1)) : y[1] # y[2]}})
+     \cup On("nanosleep", {Call("nanosleep")})
+     \cup On("hread", {Call("hread")})
+     \cup On("hpoll", {Call("hpoll")})
+
+\* ARMU_EV_YIELD in ArmuLinux::run: the slice ended, or the host stopped the core
+Yielded(s) == NextTurn(Fresh(s))
+\* User code stores to a futex word: no event of the core, so nothing of the scheduler changes.
+Stores(s, t) == On("store", {[s EXCEPT !.word[s.tg[t]][a] = 1 - @, !.ran = [NoRan EXCEPT !.k = "store"]] : a \in Addrs})
+
+\* One iteration of the loop of ArmuLinux::run. A parked thread is looked at by ArmuLinux::unpark. A signal is acted on when its thread is about to
+\* run and is not inside a call that runs again; a thread whose pc stands at a system call makes that call; user code makes any call, ends its
+\* slice, faults, or stores.
+LoopTop(s0) ==
+  LET s1 == s0
+      t == CurT(s1)
+      \* The thread of an event that the embedder did not hold goes on in this iteration, after the signals that came meanwhile.
+      s == IF s1.wait[t] = "hostcall" THEN [s1 EXCEPT !.wait[t] = "none"] ELSE s1
+      Ran(k, op) == [k |-> k, op |-> op, t |-> t, g |-> s.tg[t]]
+      Did(set, k, op) == {[n EXCEPT !.ran = Ran(k, op)] : n \in set}
+  IN IF Parked(s, t) THEN Did(Unpark(s, t), "unpark", "none")
+     ELSE IF s.wait[t] = "held" THEN Did(HeldTurn(s, t), "held", "none")
+     ELSE IF s.wait[t] = "none" /\ Ready(s, t) # {} THEN Did({Deliver(s)}, "deliver", "none")
+     ELSE IF s.call[t].op # "none" THEN Did(Syscall(s, t, s.call[t]), "svc", s.call[t].op)
+                                        \cup (IF HostStops THEN Did({Yielded(s)}, "stop", "none") ELSE {})
+     ELSE UNION {Did(Syscall(s, t, c), "user", c.op) : c \in UserCalls(s, t)} \cup Did({Yielded(s)}, "user", "none")
+          \cup Did(On("fault", {Fault(s)}), "user", "fault") \cup Stores(s, t)
+          \cup Did(On("hostcall", {EnterHostcall(s, t)}), "user", "hostcall")
+
+Init ==
+  /\ procs = <<1>> /\ cur = 1 /\ waiting = 0 /\ calls = 0 /\ result = "run" /\ zombies = {} /\ nextId = 2 /\ made = 0
+  /\ ran = NoRan
+  /\ th = [g \in Ids |-> IF g = 1 THEN 1 ELSE 0] /\ rest = [g \in Ids |-> <<>>] /\ turn = [g \in Ids |-> 0]
+  /\ tg = [t \in Ids |-> IF t = 1 THEN 1 ELSE 0]
+  /\ ppid = [g \in Ids |-> 0]
+  /\ fds = [g \in Ids |-> NoFds]
+  /\ act = [g \in Ids |-> [x \in Sig |-> "dfl"]]
+  /\ mask = [t \in Ids |-> {}] /\ tpend = [t \in Ids |-> {}] /\ ppend = [g \in Ids |-> {}]
+  /\ wait = [t \in Ids |-> "none"] /\ timed = [t \in Ids |-> FALSE] /\ done = [t \in Ids |-> "none"]
+  /\ faddr = [t \in Ids |-> NoAddr] /\ fbits = [t \in Ids |-> {}] /\ fq = [g \in Ids |-> <<>>]
+  /\ wrote = [t \in Ids |-> 0]
+  /\ call = [t \in Ids |-> NoCall] /\ frames = [t \in Ids |-> <<>>] /\ ctid = [t \in Ids |-> NoAddr]
+  /\ word = [g \in Ids |-> [a \in Addrs |-> 0]]
+  /\ buf = [i \in Pipes |-> <<>>] /\ readers = [i \in Pipes |-> 0] /\ writers = [i \in Pipes |-> 0]
+  /\ sent = [i \in Pipes |-> 0] /\ recv = [i \in Pipes |-> 0]
+  /\ hostw = [t \in Ids |-> FALSE] /\ hready = FALSE /\ used = 0 /\ iters = 0
+
+\* ArmuLinux::run: what an iteration is charged, and the return of the step when the charges reach the budget. A store of user code is no
+\* iteration. Without FixCharge only the end of a slice is charged.
+\* The iteration of a host call is not charged: it ends the step.
+Charge(n) == IF n.ran.k = "store" \/ Budget = 0 \/ n.ran.op = "hostcall" THEN 0
+             ELSE IF FixCharge \/ (n.ran.k \in {"user", "stop"} /\ n.ran.op = "none") THEN 1 ELSE 0
+Took(n) ==
+  LET u == used + Charge(n) IN
+  /\ Commit(IF Budget > 0 /\ u >= Budget /\ n.result = "run" THEN [n EXCEPT !.result = "yield"] ELSE n)
+  /\ used' = u
+  /\ iters' = IF n.ran.k = "store" \/ Budget = 0 THEN iters ELSE iters + 1
+Step == result = "run" /\ \E n \in LoopTop(S) : Took(n)
+\* armu_linux_notify, called by a function of the host inside a step, after the host got bytes for its stream (A10). The code leaves a mark in
+\* the state the run shares with its host, and ArmuLinux::pass, the one reader of the count of waiting turns, takes the mark before it counts:
+\* to every reader the count starts again at the call, which is what the action does.
+HostSupply ==
+  /\ result = "run" /\ "hsupply" \in Ops /\ ~hready
+  /\ Commit([(IF FixNotify THEN Fresh(S) ELSE S) EXCEPT !.hready = TRUE, !.ran = [NoRan EXCEPT !.k = "host"]])
+  /\ UNCHANGED <<used, iters>>
+\* The host calls armu_linux_step again: always after a yield; after "waiting for the host" when it has new bytes, which need no notify between
+\* two steps, or when a wait has a deadline (A8, A10).
+HostResume ==
+  /\ \/ result = "yield" /\ hready' = hready
+     \/ result = "wait" /\ "hsupply" \in Ops /\ ~hready /\ hready' = TRUE
+     \/ result = "wait" /\ (\E u \in Live(S) : Timed(S, u)) /\ hready' = hready
+  /\ result' = "run" /\ used' = 0 /\ iters' = 0 /\ ran' = [NoRan EXCEPT !.k = "host"]
+  /\ UNCHANGED <<procs, cur, th, rest, turn, waiting, calls, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
+                 fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, hostw>>
+\* The embedder between two steps, and its next call of armu_linux_step (A12). After a host call it calls again, and may first hold the thread of
+\* the event (armu_linux_hostcall_hold); whenever it calls again it may resume threads it holds (armu_linux_hostcall_resume, which starts the count
+\* of waiting turns again); after "waiting for the host" this is a reason to call again, beside those of HostResume.
+HostAnswer ==
+  /\ "hostcall" \in Ops /\ result \in {"hostcall", "yield", "wait"}
+  /\ \E H \in SUBSET {u \in Live(S) : wait[u] = "hostcall"}, R \in SUBSET {u \in Live(S) : wait[u] = "held"} :
+       /\ result = "wait" => R # {}
+       /\ result = "yield" => H \cup R # {}
+       /\ Commit([(IF R = {} THEN S ELSE Fresh(S)) EXCEPT !.wait = [u \in Ids |-> IF u \in H THEN "held" ELSE IF u \in R THEN "none" ELSE @[u]],
+                                                         !.result = "run", !.ran = [NoRan EXCEPT !.k = "host"]])
+  /\ used' = 0 /\ iters' = 0
+\* A run that has ended stays as it is, and so does one that waits for a host that has nothing new.
+Next == Step \/ HostSupply \/ HostResume \/ HostAnswer \/ (result \in {"exit", "deadlock", "wait"} /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+
+FrameBound == \A t \in Ids : Len(frames[t]) <= MaxFrames
+
+----------------------------------------------------------------------------
+\* A turn of the thread t, inside a call that runs again, would change nothing, whatever the outcome (Must) or for one outcome (May).
+MustBlock(s, t) == \A o \in Do(s, t, s.call[t]) : o.after = "block" /\ o.s = s
+MayBlock(s, t) == \E o \in Do(s, t, s.call[t]) : o.after = "block" /\ o.s = s
+\* Nothing ends the wait of t: no signal, and a call that would wait again, or a parked wait without a wake and without a deadline.
+Stuck(s, t) ==
+  /\ s.wait[t] \notin {"none", "hostcall"} /\ Acts(s, t) = {}
+  /\ s.wait[t] \in {"retry", "poll"} => MustBlock(s, t)
+  /\ Parked(s, t) => s.done[t] = "none" /\ ~s.timed[t]
+AllStuck(s) == \A t \in Live(s) : Stuck(s, t)
+
+DeadlockSound == result = "deadlock" => AllStuck(S) /\ HostWaits(S) = {}
+
+\* The turn of a waiting thread, as LoopTop takes it without the host: when every thread is stuck each turn has one outcome, and the stop comes
+\* within a round.
+Turn(s) == LET t == CurT(s) IN IF Parked(s, t) THEN Unpark(s, t) ELSE IF s.wait[t] = "held" THEN HeldTurn(s, t) ELSE Syscall(s, t, s.call[t])
+RECURSIVE Retried(_, _)
+Retried(s, k) == IF k = 0 \/ s.result # "run" THEN s ELSE Retried(CHOOSE n \in Turn(s) : TRUE, k - 1)
+DeadlockComplete == (result = "run" /\ AllStuck(S)) => Retried(S, NThreads(S)).result = IF HostWaits(S) = {} THEN "deadlock" ELSE "wait"
+
+\* A turn of the thread t would leave it waiting: Stuck, but for a deadline, which the host may wait for.
+Idle(s, t) ==
+  /\ s.wait[t] \notin {"none", "hostcall"} /\ Acts(s, t) = {}
+  /\ s.wait[t] \in {"retry", "poll"} => IF s.timed[t] THEN MayBlock(s, t) ELSE MustBlock(s, t)
+  /\ Parked(s, t) => s.done[t] = "none"
+WaitSound == result = "wait" => (\A t \in Live(S) : Idle(S, t)) /\ (HostWaits(S) # {} \/ \E t \in Live(S) : Timed(S, t))
+StepBound == iters <= Budget
+
+\* Not properties of the code: each names states a configuration must reach for a property above to say something there. A *_stuck.cfg or
+\* *_waits.cfg lists one as its invariant, and CTest expects TLC to report its violation.
+StuckUnreached == ~(result = "run" /\ AllStuck(S))
+WaitUnreached == result # "wait"
+=============================================================================

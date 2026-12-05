@@ -1,0 +1,16 @@
+[package]
+name = "armuser-example-core-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "call_function"
+path = "src/call_function.rs"
+
+[dependencies]
+armuser-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+# find_package(armuser CONFIG): the targets armuser::core, armuser::elf, armuser::linux and armuser::unicorn_compat. Link exactly one of them: each
+# static library holds the layers below it. The libraries are always installed, and each is a component of that name.
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+@ARMU_FIND_DEPENDENCIES@
+include("${CMAKE_CURRENT_LIST_DIR}/armuserTargets.cmake")
+foreach(_armu_component @ARMU_LIBRARIES@)
+  set(armuser_${_armu_component}_FOUND TRUE)
+endforeach()
+unset(_armu_component)
+check_required_components(armuser)

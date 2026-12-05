@@ -1,0 +1,15 @@
+[package]
+name = "armuser-unicorn-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "armuser_unicorn_compat"
+
+[dependencies]
+armuser-core.workspace = true
+
+[lints]
+workspace = true

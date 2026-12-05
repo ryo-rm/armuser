@@ -1,0 +1,1143 @@
+// Tests of the loader of shared objects (include/armuser/so.h) on the libraries of tests/so, which tests/so/build.cmake builds: what the loader
+// links runs on the core, a damaged file fails by name, and the loader agrees with the dynamic linker of a C library that links the same files inside the Linux layer.
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+#include "armuser/mem.h"
+#include "armuser/so.h"
+#include "linux/process.h"
+#define DOCTEST_CONFIG_IMPLEMENT
+#include <doctest/doctest.h>
+#include "run_tests.h"
+
+namespace {
+
+using Bytes = std::vector<uint8_t>;
+std::string g_dir;
+
+Bytes file(const std::string &name) {
+  const std::string path = g_dir + "/" + name;
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) { printf("SETUP FAILED cannot read %s\n", path.c_str()); abort(); }
+  fseek(f, 0, SEEK_END);
+  Bytes b((size_t) ftell(f));
+  rewind(f);
+  if (fread(b.data(), 1, b.size(), f) != b.size()) { printf("SETUP FAILED cannot read %s\n", path.c_str()); abort(); }
+  fclose(f);
+  return b;
+}
+
+// The address space of a test: objects in [kLoadLo, kLoadHi), a stack, one thread-local block, the descriptor resolver, and the host-call region,
+// whose first half holds the functions the test supplies and whose second half is the unresolved range.
+constexpr uint64_t kPage = 4096, kLoadLo = 0x10000000, kLoadHi = 0x30000000, kStack = 0x60000000, kStackSize = 0x40000, kTls = 0x61000000, kStub = 0x62000000;
+constexpr uint64_t kHost = 0x70000000, kUnresolved = 0x70100000, kUnresolvedSize = 0x100000, kExit = 0x7fff0000;
+constexpr uint32_t kRwx = ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X;
+
+struct Machine {
+  armu_engine *e = nullptr;
+  armu_cpu *cpu = nullptr;
+  armu_so_set *so = nullptr;
+  using Function = std::function<uint64_t(Machine &, const uint64_t *x)>;
+  std::map<std::string, Function> host;   // the functions the embedder supplies, by name
+  std::map<std::string, uint64_t> data;   // the objects it supplies: guest addresses of memory it mapped
+  std::vector<std::string> imports;       // the names the resolver was asked for and took: the i-th has the address kHost + 4 * i
+  std::string stopped;                    // the unresolved symbol a call reached
+  uint64_t tls_size = 0;
+
+  explicit Machine(uint64_t unresolved_size = kUnresolvedSize, uint32_t max_objects = 0, uint64_t tlsdesc = kStub) {
+    armu_config cfg = ARMU_CONFIG_INIT;
+    REQUIRE_EQ(armu_engine_new(&cfg, &e), ARMU_OK);
+    REQUIRE_EQ(armu_cpu_new(e, &cpu), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(e, kStack, kStackSize, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(e, kStub, kPage, ARMU_PROT_R | ARMU_PROT_X, nullptr), ARMU_OK);
+    REQUIRE_EQ(armu_so_tlsdesc_stub(e, kStub), ARMU_OK);
+    REQUIRE_EQ(armu_engine_set_hostcall_region(e, kHost, kUnresolved + kUnresolvedSize - kHost), ARMU_OK);
+    const uint64_t breakpoints[] = {kExit};
+    REQUIRE_EQ(armu_engine_set_breakpoints(e, breakpoints, 1), ARMU_OK);
+    armu_cpu_state_ptr(cpu)->sp = kStack + kStackSize;
+    armu_so_config so_cfg = ARMU_SO_CONFIG_INIT;
+    so_cfg.max_objects = max_objects;
+    so_cfg.resolve = resolve;
+    so_cfg.user = this;
+    so_cfg.unresolved_lo = kUnresolved;
+    so_cfg.unresolved_size = unresolved_size;
+    so_cfg.tlsdesc = tlsdesc;
+    REQUIRE_EQ(armu_so_new(&so_cfg, &so), ARMU_OK);
+  }
+  ~Machine() {
+    armu_so_free(so);
+    armu_cpu_free(cpu);
+    armu_engine_free(e);
+  }
+  Machine(const Machine &) = delete;
+
+  static int32_t resolve(void *user, const char *name, uint32_t, uint64_t *addr) {
+    Machine &m = *(Machine *) user;
+    if (m.data.count(name)) { *addr = m.data[name]; return 1; }
+    if (!m.host.count(name)) return 0;
+    auto it = std::find(m.imports.begin(), m.imports.end(), name);
+    if (it == m.imports.end()) it = m.imports.insert(m.imports.end(), name);
+    *addr = kHost + 4 * (uint64_t) (it - m.imports.begin());
+    return 1;
+  }
+
+  // Place an object where the loader proposes, map the range and load it. Returns the result of armu_so_add.
+  int32_t try_add(const Bytes &b, const char *name, uint32_t *object = nullptr) {
+    uint64_t size = 0, align = 0, addr = 0;
+    const int32_t measured = armu_so_measure(so, b.data(), b.size(), &size, &align);
+    if (measured != ARMU_OK) return measured;
+    REQUIRE_EQ(armu_so_propose(so, size, align, kLoadLo, kLoadHi, &addr), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(e, addr, size, kRwx, nullptr), ARMU_OK);
+    return armu_so_add(so, e, b.data(), b.size(), name, addr, object);
+  }
+  uint32_t add(const std::string &name) {
+    uint32_t object = ~0u;
+    const int32_t r = try_add(file(name), name.c_str(), &object);
+    if (r != ARMU_OK) { printf("SETUP FAILED armu_so_add %s: %s\n", name.c_str(), armu_so_message(so)); abort(); }
+    return object;
+  }
+  // Add the objects that the objects of the set need and the set lacks, object after object: the order of the gABI. rename maps a needed name to a
+  // file, or to "" for an object the embedder does not load.
+  void add_needed(const std::map<std::string, std::string> &rename = {}) {
+    for (uint32_t o = 0; o < armu_so_count(so); o++) {
+      for (uint32_t i = 0; const char *name = armu_so_needed(so, o, i); i++) {
+        if (armu_so_find(so, name, nullptr) == ARMU_OK) continue;
+        const auto it = rename.find(name);
+        if (it != rename.end() && it->second.empty()) continue;   // the embedder declines this one: it supplies its symbols itself
+        uint32_t object;
+        const int32_t r = try_add(file(it == rename.end() ? name : it->second), name, &object);
+        if (r != ARMU_OK) { printf("SETUP FAILED armu_so_add %s: %s\n", name, armu_so_message(so)); abort(); }
+      }
+    }
+  }
+
+  uint64_t word(uint64_t addr) {
+    uint64_t v = 0;
+    REQUIRE_EQ(armu_mem_read(e, addr, &v, 8), ARMU_OK);
+    return v;
+  }
+  uint32_t word32(uint64_t addr) {
+    uint32_t v = 0;
+    REQUIRE_EQ(armu_mem_read(e, addr, &v, 4), ARMU_OK);
+    return v;
+  }
+  std::string text(uint64_t addr) {
+    std::string s;
+    for (char c; armu_mem_read(e, addr + s.size(), &c, 1) == ARMU_OK && c;) s += c;
+    return s;
+  }
+  uint64_t sym(const char *name) {
+    armu_so_symbol s = {};
+    if (armu_so_sym(so, ARMU_SO_ANY, name, &s) != ARMU_OK) { printf("SETUP FAILED no symbol %s\n", name); abort(); }
+    return s.addr;
+  }
+
+  // Call a guest function and return x0. A host function may call again: the registers of the outer call are saved and restored around the inner one,
+  // which runs on the same stack below it.
+  uint64_t call(uint64_t fn, std::initializer_list<uint64_t> args = {}) {
+    armu_cpu_state *st = armu_cpu_state_ptr(cpu);
+    const armu_cpu_state saved = *st;
+    st->pc = fn;
+    st->x[30] = kExit;
+    st->sp &= ~15ull;
+    size_t i = 0;
+    for (uint64_t a : args) st->x[i++] = a;
+    uint64_t result = ~0ull;
+    for (;;) {
+      armu_event ev;
+      REQUIRE_EQ(armu_cpu_run(cpu, 0, 0, &ev), ARMU_OK);
+      if (ev.kind == ARMU_EV_BREAKPOINT) { result = st->x[0]; break; }
+      if (ev.kind == ARMU_EV_HOSTCALL && ev.addr < kUnresolved && (ev.addr - kHost) / 4 < imports.size()) {
+        st->x[0] = host.at(imports[(ev.addr - kHost) / 4])(*this, st->x);
+        continue;
+      }
+      const char *name = nullptr;
+      // A call of an unresolved function stops by its name, and so does a read or a write of an unresolved object.
+      if ((ev.kind == ARMU_EV_HOSTCALL || ev.kind == ARMU_EV_FAULT) && (name = armu_so_unresolved(so, ev.addr)) != nullptr) stopped = name;
+      else stopped = "event " + std::to_string(ev.kind) + " code " + std::to_string(ev.code) + " at " + where(st->pc) + ", address " + where(ev.addr);
+      break;
+    }
+    *st = saved;
+    return result;
+  }
+  uint64_t call(const char *name, std::initializer_list<uint64_t> args = {}) { return call(sym(name), args); }
+
+  void relocate() {
+    if (armu_so_relocate(so, e) != ARMU_OK) { printf("SETUP FAILED armu_so_relocate: %s\n", armu_so_message(so)); abort(); }
+  }
+  // One guest thread: its block, filled, and the thread pointer.
+  void thread() {
+    uint64_t align = 0;
+    REQUIRE_EQ(armu_so_tls_layout(so, &tls_size, &align), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(e, kTls, (tls_size + kPage - 1) & ~(kPage - 1), ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+    REQUIRE_EQ(armu_so_tls_init(so, e, kTls), ARMU_OK);
+    armu_cpu_state_ptr(cpu)->tpidr_el0 = kTls;
+  }
+  std::vector<uint64_t> inits() {
+    size_t n = 0;
+    REQUIRE_EQ(armu_so_init_list(so, e, nullptr, 0, &n), ARMU_OK);
+    std::vector<uint64_t> list(n);
+    REQUIRE_EQ(armu_so_init_list(so, e, list.data(), list.size(), &n), ARMU_OK);
+    return list;
+  }
+  std::vector<uint64_t> finis(uint32_t object = ARMU_SO_ANY) {
+    size_t n = 0;
+    REQUIRE_EQ(armu_so_fini_list(so, e, object, nullptr, 0, &n), ARMU_OK);
+    std::vector<uint64_t> list(n);
+    REQUIRE_EQ(armu_so_fini_list(so, e, object, list.data(), list.size(), &n), ARMU_OK);
+    return list;
+  }
+  // The numbers the initialisers and finalisers of the test libraries noted (tests/so/so.h).
+  std::vector<int> log() {
+    std::vector<int> ids;
+    const uint64_t n = word32(sym("so_log_n"));
+    for (uint64_t i = 0; i < n && i < 64; i++) ids.push_back((int) word32(sym("so_log") + 4 * i));
+    return ids;
+  }
+  // The object a guest address is in, as "name+offset", or the number itself.
+  std::string where(uint64_t addr) {
+    armu_so_symbol s = {};
+    if (armu_so_addr(so, addr, &s, nullptr) != ARMU_OK) return std::to_string(addr);
+    armu_so_info info;
+    REQUIRE_EQ(armu_so_object(so, s.object, &info), ARMU_OK);
+    return std::string(armu_so_name(so, s.object)) + "+" + std::to_string(addr - info.bias);
+  }
+};
+
+// What the tests read of an ELF file on their own, so that the loader is not checked against itself.
+struct Elf {
+  const Bytes &b;
+  struct Ph { uint32_t type; uint64_t off, vaddr, filesz, memsz; };
+  struct Rel { uint64_t offset; uint32_t type; size_t at; };   // at: the file offset of the entry, 0 for a packed one
+  std::vector<Ph> ph;
+  std::map<uint64_t, uint64_t> dyn;
+  size_t phoff = 0, dynamic = 0, dynamic_size = 0;
+
+  template <class T> T get(size_t at) const {
+    T v = 0;
+    if (at + sizeof v <= b.size()) memcpy(&v, b.data() + at, sizeof v);
+    return v;
+  }
+  explicit Elf(const Bytes &bytes) : b(bytes) {
+    phoff = get<uint64_t>(32);
+    for (size_t i = 0; i < get<uint16_t>(56); i++) {
+      const size_t at = phoff + 56 * i;
+      ph.push_back({get<uint32_t>(at), get<uint64_t>(at + 8), get<uint64_t>(at + 16), get<uint64_t>(at + 32), get<uint64_t>(at + 40)});
+      if (ph.back().type == 2) { dynamic = ph.back().off; dynamic_size = ph.back().filesz; }
+    }
+    for (size_t at = dynamic; at + 16 <= dynamic + dynamic_size && get<uint64_t>(at) != 0; at += 16) dyn[get<uint64_t>(at)] = get<uint64_t>(at + 8);
+  }
+  size_t offset(uint64_t vaddr) const {
+    for (const Ph &p : ph)
+      if (p.type == 1 && vaddr >= p.vaddr && vaddr < p.vaddr + p.filesz) return (size_t) (p.off + vaddr - p.vaddr);
+    return 0;
+  }
+  uint64_t tag(uint64_t t) const { const auto it = dyn.find(t); return it == dyn.end() ? 0 : it->second; }
+  // Every word a relocation of DT_RELA, DT_JMPREL or DT_RELR changes.
+  std::vector<Rel> relocations() const {
+    std::vector<Rel> r;
+    for (const auto &[table, size] : {std::pair{7, 8}, std::pair{23, 2}}) {
+      const size_t at = offset(tag(table));
+      for (size_t i = 0; at && i + 24 <= tag(size); i += 24) r.push_back({get<uint64_t>(at + i), get<uint32_t>(at + i + 8), at + i});
+    }
+    uint64_t next = 0;
+    const size_t at = offset(tag(36));
+    for (size_t i = 0; at && i + 8 <= tag(35); i += 8) {
+      const uint64_t entry = get<uint64_t>(at + i);
+      if (!(entry & 1)) { r.push_back({entry, 1027, 0}); next = entry + 8; continue; }
+      for (unsigned bit = 1; bit < 64; bit++)
+        if (entry >> bit & 1) r.push_back({next + 8 * (bit - 1), 1027, 0});
+      next += 8 * 63;
+    }
+    return r;
+  }
+};
+
+std::string join(const std::vector<int> &v) {
+  std::string s;
+  for (int x : v) s += (s.empty() ? "" : " ") + std::to_string(x);
+  return s;
+}
+
+// liba.so and libb.so with the embedder's main_add, linked and run: data relocations, a table of functions of both objects, a weak symbol nobody
+// defines, every thread-local access model, the initialisers and finalisers in order. The same holds for the file with Android's packed relocations.
+void two_libraries_link_and_run(const Bytes &liba) {
+  Machine m;
+  m.host["main_add"] = [](Machine &, const uint64_t *x) { return x[0] + x[1]; };
+  uint32_t a = ~0u;
+  REQUIRE_EQ(m.try_add(liba, "liba.so", &a), ARMU_OK);
+  m.add_needed();
+  CHECK_EQ(armu_so_count(m.so), 2);
+  uint32_t b = ~0u;
+  CHECK_EQ(armu_so_find(m.so, "libb.so", &b), ARMU_OK);
+  m.relocate();
+  CHECK_EQ(armu_so_ifunc_count(m.so), 0);
+  m.thread();
+
+  armu_so_info ia, ib;
+  REQUIRE_EQ(armu_so_object(m.so, a, &ia), ARMU_OK);
+  REQUIRE_EQ(armu_so_object(m.so, b, &ib), ARMU_OK);
+  CHECK_EQ(m.word(m.sym("a_pointer")), m.sym("a_value"));
+  CHECK_EQ(m.word(m.sym("a_pointer_b")), m.sym("b_value"));
+  CHECK_EQ(m.where(m.word(m.sym("a_table"))).substr(0, 4), "liba");      // a function no other object sees
+  CHECK_EQ(m.word(m.sym("a_table") + 8), m.sym("b_twice"));
+  CHECK_EQ(m.word(m.sym("a_table") + 16), m.sym("a_exported"));
+  CHECK_EQ(m.word(m.sym("a_table") + 24), 0);
+
+  // The initialisers: libb.so first, since liba.so needs it. Each saw its thread-local variable hold its initial value (else it notes one more).
+  const std::vector<uint64_t> inits = m.inits();
+  CHECK_EQ(inits.size(), 3);
+  for (uint64_t f : inits) m.call(f);
+  CHECK_EQ(join(m.log()), "20 10 12");
+  CHECK_EQ(m.inits().size(), 0);   // listed once
+
+  CHECK_EQ(m.call("a_call", {0, 1}), 2);
+  CHECK_EQ(m.call("a_call", {1, 5}), 10);
+  CHECK_EQ(m.call("a_call", {2, 1}), 8);
+  CHECK_EQ(m.call("a_has_missing"), 0);
+  CHECK_EQ(m.call("a_calls_main", {1}), 43);
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+
+  // Thread-local variables: each accessor returns thread pointer + the object's offset + the symbol's value, and the block holds the initial image.
+  armu_so_symbol s;
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "a_tls", &s), ARMU_OK);
+  CHECK_EQ(s.type, 6);
+  CHECK_EQ(m.call("a_tls_general"), kTls + s.addr);
+  CHECK_EQ(m.word32(kTls + s.addr), 5);
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "b_tls", &s), ARMU_OK);
+  CHECK_EQ(s.object, b);
+  CHECK_EQ(m.call("a_tls_general_b"), kTls + s.addr);
+  CHECK_EQ(m.call("b_tls_address"), kTls + s.addr);
+  CHECK_EQ(m.word32(kTls + s.addr), 9);
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "a_tls_ie", &s), ARMU_OK);
+  CHECK_EQ(m.call("a_tls_initial"), kTls + s.addr);
+  CHECK_EQ(m.word32(kTls + s.addr), 8);
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "a_tls_bss", &s), ARMU_OK);
+  CHECK_EQ(m.call("a_tls_zero"), kTls + s.addr);
+  CHECK_EQ(m.word32(kTls + s.addr), 0);
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "a_tls_big", &s), ARMU_OK);
+  CHECK_EQ(m.call("a_tls_aligned"), kTls + s.addr);
+  CHECK_EQ((kTls + s.addr) % 64, 0);
+  CHECK_EQ(m.text(kTls + s.addr), "aligned");
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "a_tls_ptr", &s), ARMU_OK);
+  CHECK_EQ(m.call("a_tls_pointer"), kTls + s.addr);
+  CHECK_EQ(m.word(kTls + s.addr), m.sym("a_value"));        // the image was copied after its relocation
+  const uint64_t local = m.call("a_tls_local") - kTls;      // a variable without a dynamic symbol: inside the block of liba.so
+  CHECK_EQ(local >= ia.tls_offset && local + 4 <= ia.tls_offset + ia.tls_size, 1);
+  CHECK_EQ(m.word32(kTls + local), 6);
+  // The layout: the control block, then the blocks in the order added, each congruent to its segment's address modulo its alignment.
+  CHECK_EQ(ia.tls_module, 1);
+  CHECK_EQ(ib.tls_module, 2);
+  CHECK_EQ(ia.tls_offset, 64);
+  CHECK_EQ(ib.tls_offset >= ia.tls_offset + ia.tls_size, 1);
+  CHECK_EQ(m.tls_size, ib.tls_offset + ib.tls_size);
+
+  // The finalisers: the opposite order.
+  for (uint64_t f : m.finis()) m.call(f);
+  CHECK_EQ(join(m.log()), "20 10 12 19 29");
+  CHECK_EQ(m.finis(b).size(), 1);
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+}
+TEST_CASE("test_two_libraries_link_against_each_other_and_the_embedder_and_run") { two_libraries_link_and_run(file("liba.so")); }
+TEST_CASE("test_androids_packed_relocations_link_the_same") { two_libraries_link_and_run(file("liba-android.so")); }
+
+// No linker for AArch64 writes relocation tables without addends (DT_REL), which the ABI allows: liba.so is rewritten to have them. Each entry
+// loses its addend to the word it relocates (the second word, for a thread-local descriptor), and the dynamic section names the tables anew.
+Bytes without_addends(const Bytes &with) {
+  const Elf elf(with);
+  Bytes b = with;
+  const auto put = [&](size_t at, uint64_t v) { memcpy(b.data() + at, &v, 8); };
+  std::map<uint64_t, uint64_t> sizes;   // the tag of each table's size, and the size of the rewritten table
+  for (const auto &[table, size] : {std::pair{7, 8}, std::pair{23, 2}}) {
+    const size_t at = elf.offset(elf.tag(table)), n = elf.tag(size) / 24;
+    for (size_t i = 0; i < n; i++) {
+      const uint64_t offset = elf.get<uint64_t>(at + 24 * i), info = elf.get<uint64_t>(at + 24 * i + 8), addend = elf.get<uint64_t>(at + 24 * i + 16);
+      const size_t word = elf.offset(offset) + ((uint32_t) info == 1031 ? 8 : 0);
+      if (elf.offset(offset) == 0) { printf("SETUP FAILED a relocated word that the file does not hold\n"); abort(); }
+      put(at + 16 * i, offset);       // the shorter entries never overtake the ones still to be read
+      put(at + 16 * i + 8, info);
+      // A PLT slot has no addend: a linker leaves the lazy-binding target (the address of PLT0) in the word, and the loader must ignore it.
+      put(word, (uint32_t) info == 1026 ? 0x4000 : addend);
+    }
+    sizes[size] = 16 * n;
+  }
+  for (size_t at = elf.dynamic; elf.get<uint64_t>(at) != 0; at += 16) {
+    const uint64_t tag = elf.get<uint64_t>(at);
+    if (tag == 7) put(at, 17);                        // DT_RELA -> DT_REL
+    if (tag == 8) { put(at, 18); put(at + 8, sizes[8]); }   // DT_RELASZ -> DT_RELSZ
+    if (tag == 9) { put(at, 19); put(at + 8, 16); }   // DT_RELAENT -> DT_RELENT
+    if (tag == 2) put(at + 8, sizes[2]);              // DT_PLTRELSZ
+    if (tag == 20) put(at + 8, 17);                   // DT_PLTREL = DT_REL
+  }
+  return b;
+}
+TEST_CASE("test_relocation_tables_without_addends_link_the_same") { two_libraries_link_and_run(without_addends(file("liba.so"))); }
+
+TEST_CASE("test_a_declined_symbol_gets_an_address_that_names_it") {
+  Machine m;
+  m.add("liba.so");
+  m.add("libb.so");   // main_add is the embedder's, and this embedder supplies nothing
+  m.relocate();
+  m.thread();
+  // A call of a declined function enters the unresolved range, and the address gives the name back.
+  CHECK_EQ(m.call("a_calls_main", {1}), ~0ull);
+  CHECK_EQ(std::string(m.stopped.c_str()), "main_add");
+  CHECK_EQ(std::string(armu_so_unresolved(m.so, kUnresolved + 3)), "main_add");
+  CHECK_EQ(armu_so_unresolved(m.so, kUnresolved + 4), nullptr);
+  CHECK_EQ(armu_so_unresolved(m.so, kUnresolved - 4), nullptr);
+  // A weak symbol nobody defines is null, not an address of the range.
+  CHECK_EQ(m.call("a_has_missing"), 0);
+
+  // A pointer to a declined symbol holds its address: the personality routine libcxa.so names in its data, with every other import of the object
+  // (a name is listed once, however many relocations use it).
+  Machine cx;
+  const uint32_t object = cx.add("libcxa.so");
+  cx.relocate();
+  std::map<std::string, uint64_t> declined;
+  for (uint64_t at = kUnresolved; const char *name = armu_so_unresolved(cx.so, at); at += 4) declined[name] = at;
+  CHECK_EQ(declined.count("cx_throw") + declined.count("so_note") + declined.count("__cxa_begin_catch"), 3);
+  const Bytes bytes = file("libcxa.so");
+  armu_so_info info;
+  REQUIRE_EQ(armu_so_object(cx.so, object, &info), ARMU_OK);
+  size_t pointers = 0;
+  for (const Elf::Rel &r : Elf(bytes).relocations())
+    if (r.type == 257 && cx.word(info.bias + r.offset) == declined["__gxx_personality_v0"]) pointers++;
+  CHECK_EQ(pointers, 1);
+}
+
+// libcxa.so alone, as the linker writes it by default and with Android's packed tables and tags: its one initialiser is a relative relocation
+// (packed in DT_RELR either way) and lies in the object, and a call through its procedure linkage table reaches the import by name.
+TEST_CASE("test_packed_relative_relocations_under_both_tags") {
+  for (const char *name : {"libcxa.so", "libcxa-android.so"}) {
+    Machine m;
+    m.add(name);
+    m.relocate();
+    const std::vector<uint64_t> inits = m.inits();
+    CHECK_EQ(inits.size(), 1);
+    CHECK_EQ(m.where(inits.empty() ? 0 : inits[0]).substr(0, 6), "libcxa");
+    CHECK_EQ(m.call("cx_catch", {1}), ~0ull);
+    CHECK_EQ(std::string(m.stopped.c_str()), "cx_throw");
+  }
+}
+
+TEST_CASE("test_a_configuration_is_read_by_its_size") {
+  armu_so_set *so = nullptr;
+  armu_so_config cfg = ARMU_SO_CONFIG_INIT;
+  CHECK_EQ(cfg.size, sizeof cfg);
+  CHECK_EQ(armu_so_new(&cfg, &so), ARMU_OK);
+  armu_so_free(so);
+  // A size that does not hold the size field.
+  so = reinterpret_cast<armu_so_set *>(&cfg);   // a failure must write *out, not leave it
+  for (uint32_t size : {0u, 3u}) {
+    cfg.size = size;
+    CHECK_EQ(armu_so_new(&cfg, &so), ARMU_ERR_SIZE);
+    CHECK_EQ(so, nullptr);
+  }
+  // A caller built against an older header passes the size of its structure, and what it lacks is zero: here nothing after max_objects.
+  cfg = ARMU_SO_CONFIG_INIT;
+  cfg.size = offsetof(armu_so_config, resolve);
+  cfg.unresolved_lo = 2;   // beyond the size the caller gave: not read (2 is not a multiple of 4)
+  CHECK_EQ(armu_so_new(&cfg, &so), ARMU_OK);
+  armu_so_free(so);
+  // A size that ends inside a member is not the size of any header: it would read half a function pointer.
+  cfg = ARMU_SO_CONFIG_INIT;
+  cfg.resolve = reinterpret_cast<armu_so_resolve_fn>(&armu_so_new);   // any non-NULL value
+  for (size_t size : {offsetof(armu_so_config, resolve) + 2, offsetof(armu_so_config, user) - 1, offsetof(armu_so_config, max_objects) + 1, size_t{5}}) {
+    cfg.size = static_cast<uint32_t>(size);
+    so = reinterpret_cast<armu_so_set *>(&cfg);   // a failure must write *out, not leave it
+    CHECK_EQ(armu_so_new(&cfg, &so), ARMU_ERR_SIZE);
+    CHECK_EQ(so, nullptr);
+  }
+  // A size at the end of each member is one.
+  for (size_t size : {offsetof(armu_so_config, max_objects), offsetof(armu_so_config, user), offsetof(armu_so_config, unresolved_size), offsetof(armu_so_config, tlsdesc)}) {
+    cfg.size = static_cast<uint32_t>(size);
+    CHECK_EQ(armu_so_new(&cfg, &so), ARMU_OK);
+    armu_so_free(so);
+  }
+  // A caller built against a later header: a tail of zeros is its defaults, anything else is a member this library does not know.
+  struct Later { armu_so_config c; uint64_t member; } later = {ARMU_SO_CONFIG_INIT, 0};
+  later.c.size = sizeof later;
+  CHECK_EQ(armu_so_new(&later.c, &so), ARMU_OK);
+  armu_so_free(so);
+  later.member = 1;
+  so = reinterpret_cast<armu_so_set *>(&cfg);   // a failure must write *out, not leave it
+  CHECK_EQ(armu_so_new(&later.c, &so), ARMU_ERR_SIZE);
+  CHECK_EQ(so, nullptr);
+  // A size above 65536 is no size of any header, whatever follows it.
+  alignas(8) static uint8_t wide[65540];
+  const uint32_t over = 65540;
+  memcpy(wide, &over, sizeof over);
+  so = reinterpret_cast<armu_so_set *>(&cfg);
+  CHECK_EQ(armu_so_new(reinterpret_cast<const armu_so_config *>(wide), &so), ARMU_ERR_SIZE);
+  CHECK_EQ(so, nullptr);
+  so = reinterpret_cast<armu_so_set *>(&cfg);
+  CHECK_EQ(armu_so_new(nullptr, &so), ARMU_ERR_ARG);
+  CHECK_EQ(so, nullptr);
+  // An argument that is wrong is still an argument.
+  cfg = ARMU_SO_CONFIG_INIT;
+  cfg.unresolved_lo = 2;
+  CHECK_EQ(armu_so_new(&cfg, &so), ARMU_ERR_ARG);
+}
+
+TEST_CASE("test_without_an_unresolved_range_a_declined_symbol_fails_by_name") {
+  Machine with_b(0);
+  with_b.add("libb.so");
+  with_b.add("liba.so");
+  CHECK_EQ(armu_so_relocate(with_b.so, with_b.e), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(with_b.so)), "liba.so: undefined symbol: main_add");
+  // A thread-local variable has no address the embedder could give: without the object that defines it the relocation fails, range or not.
+  Machine m;
+  m.add("liba.so");
+  CHECK_EQ(armu_so_relocate(m.so, m.e), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "liba.so: a thread-local relocation names an undefined symbol: b_tls");
+  // The object is half-linked: the set refuses to go on until it is removed.
+  CHECK_EQ(armu_so_relocate(m.so, m.e), ARMU_ERR_STATE);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "an object of the set failed to relocate: remove it");
+  uint64_t lo = 0, hi = 0;
+  REQUIRE_EQ(armu_so_remove(m.so, 0, &lo, &hi), ARMU_OK);
+  CHECK_EQ(lo, kLoadLo);
+  CHECK_EQ(armu_so_relocate(m.so, m.e), ARMU_OK);
+}
+
+TEST_CASE("test_an_indirect_function_is_resolved_by_the_embedder_before_it_is_called") {
+  for (uint64_t choice = 0; choice < 2; choice++) {
+    Machine m;
+    m.add("libifunc.so");
+    m.relocate();
+    // Three words wait for a resolver: the pointer to pick, the slot its calls go through, and the slot of the hidden function.
+    const size_t n = armu_so_ifunc_count(m.so);
+    CHECK_EQ(n, 3);
+    for (size_t i = 0; i < n; i++) {
+      uint64_t resolver = 0;
+      REQUIRE_EQ(armu_so_ifunc(m.so, i, &resolver), ARMU_OK);
+      REQUIRE_EQ(armu_so_ifunc_apply(m.so, m.e, i, m.call(resolver, {choice})), ARMU_OK);
+    }
+    CHECK_EQ(m.call("pick_call", {1}), choice ? 1001 : 2);
+    CHECK_EQ(m.call(m.word(m.sym("pick_pointer")), {1}), choice ? 1001 : 2);
+    CHECK_EQ(m.call("quiet_call", {1}), choice ? 2001 : 3);
+    CHECK_EQ(m.call(m.word(m.sym("quiet_pointer")), {1}), choice ? 2001 : 3);
+    CHECK_EQ(std::string(m.stopped.c_str()), "");
+    // dlsym of an indirect function gives its resolver, and says so.
+    armu_so_symbol s;
+    REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "pick", &s), ARMU_OK);
+    CHECK_EQ(s.type, 10);
+    // The entries applied are dropped by the next relocation.
+    REQUIRE_EQ(armu_so_relocate(m.so, m.e), ARMU_OK);
+    CHECK_EQ(armu_so_ifunc_count(m.so), 0);
+  }
+}
+
+TEST_CASE("test_the_queries_an_embedder_answers_the_guest_with") {
+  Machine m;
+  const uint32_t a = m.add("liba.so"), b = m.add("libb.so");
+  m.relocate();
+  CHECK_EQ(std::string(armu_so_needed(m.so, a, 0)), "libb.so");
+  CHECK_EQ(armu_so_needed(m.so, a, 1), nullptr);
+  CHECK_EQ(armu_so_needed(m.so, 99, 0), nullptr);
+  CHECK_EQ(std::string(armu_so_soname(m.so, b)), "libb.so");
+  CHECK_EQ(armu_so_soname(m.so, 99), nullptr);
+  CHECK_EQ(std::string(armu_so_name(m.so, a)), "liba.so");
+  CHECK_EQ(armu_so_name(m.so, 99), nullptr);
+  const char *name = nullptr;
+  CHECK_EQ(armu_so_find(m.so, "libz.so", nullptr), ARMU_SO_NONE);
+
+  // dlsym, in the set and in one object, and dladdr back.
+  armu_so_symbol s, t;
+  CHECK_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "b_twice", &s), ARMU_OK);
+  CHECK_EQ(s.object, b);
+  CHECK_EQ(s.type, 2);
+  CHECK_EQ(armu_so_sym(m.so, a, "b_twice", &t), ARMU_SO_NONE);
+  CHECK_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "a_missing", &t), ARMU_SO_NONE);
+  CHECK_EQ(armu_so_addr(m.so, s.addr + 4, &t, &name), ARMU_OK);
+  CHECK_EQ(std::string(name), "b_twice");
+  CHECK_EQ(t.addr, s.addr);
+  CHECK_EQ(t.object, b);
+  CHECK_EQ(armu_so_addr(m.so, kStack, &t, &name), ARMU_SO_NONE);
+  armu_so_info info;
+  REQUIRE_EQ(armu_so_object(m.so, b, &info), ARMU_OK);
+  CHECK_EQ(armu_so_addr(m.so, info.hi - 1, &t, &name), ARMU_OK);   // inside the object, past every symbol
+  CHECK_EQ(std::string(name), "");
+
+  // dl_iterate_phdr: the program headers are in guest memory at phdr and equal the entries the loader gives; .eh_frame_hdr is where PT_GNU_EH_FRAME says.
+  CHECK_EQ(info.bias, info.lo);
+  CHECK_LE(1, info.phnum);
+  uint32_t eh = 0;
+  for (uint32_t i = 0; i < info.phnum; i++) {
+    uint8_t ph[56], guest[56];
+    REQUIRE_EQ(armu_so_phdr(m.so, b, i, ph), ARMU_OK);
+    REQUIRE_EQ(armu_mem_read(m.e, info.phdr + 56 * i, guest, 56), ARMU_OK);
+    CHECK_EQ(memcmp(ph, guest, 56), 0);
+    uint32_t type;
+    uint64_t vaddr;
+    memcpy(&type, ph, 4);
+    memcpy(&vaddr, ph + 16, 8);
+    if (type == 0x6474e550) { eh++; CHECK_EQ(info.eh_frame_hdr, info.bias + vaddr); }
+  }
+  CHECK_EQ(eh, 1);
+  CHECK_EQ(m.word32(info.eh_frame_hdr) & 0xff, 1);   // the version byte of .eh_frame_hdr
+  uint8_t beyond[56];
+  CHECK_EQ(armu_so_phdr(m.so, b, info.phnum, beyond), ARMU_ERR_ARG);
+  CHECK_EQ(m.word(info.dynamic), 14);                // the first tag of libb.so's dynamic section: DT_SONAME
+
+  // Unload: the range to invalidate and unmap comes back, the index is free, and the next object may take the place.
+  uint64_t lo = 0, hi = 0, addr = 0;
+  REQUIRE_EQ(armu_so_remove(m.so, b, &lo, &hi), ARMU_OK);
+  CHECK_EQ(lo, info.lo);
+  CHECK_EQ(hi, info.hi);
+  CHECK_EQ(armu_so_remove(m.so, b, &lo, &hi), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "no such object");
+  CHECK_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "b_twice", &s), ARMU_SO_NONE);
+  REQUIRE_EQ(armu_so_propose(m.so, hi - lo, 65536, kLoadLo, kLoadHi, &addr), ARMU_OK);
+  CHECK_EQ(addr, lo);
+  CHECK_EQ(armu_so_propose(m.so, hi - lo, 65536, lo, lo + 4096, &addr), ARMU_SO_NONE);
+}
+
+TEST_CASE("test_lookup_follows_the_order_the_objects_were_added_after_a_removal_reuses_an_index") {
+  // Three copies of one library define the same names. Removing the first frees index 0, which the third takes: it is still the youngest.
+  Machine m;
+  const Bytes b = file("libb.so");
+  uint32_t first = ~0u, second = ~0u, third = ~0u;
+  REQUIRE_EQ(m.try_add(b, "b1", &first), ARMU_OK);
+  REQUIRE_EQ(m.try_add(b, "b2", &second), ARMU_OK);
+  uint64_t lo, hi;
+  REQUIRE_EQ(armu_so_remove(m.so, first, &lo, &hi), ARMU_OK);
+  REQUIRE_EQ(m.try_add(b, "b3", &third), ARMU_OK);
+  CHECK_EQ(third, first);
+  armu_so_symbol s;
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "b_twice", &s), ARMU_OK);
+  CHECK_EQ(s.object, second);
+}
+
+TEST_CASE("test_a_failed_query_names_its_reason") {
+  Machine m;
+  const uint32_t b = m.add("libb.so");
+  armu_so_info info;
+  armu_so_symbol s;
+  uint8_t header[64];
+  uint64_t addr;
+  CHECK_EQ(armu_so_object(m.so, 99, &info), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "no such object");
+  CHECK_EQ(armu_so_phdr(m.so, b, 9999, header), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "no such program header");
+  CHECK_EQ(armu_so_sym(m.so, 99, "b_twice", &s), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "no such object");
+  CHECK_EQ(armu_so_propose(m.so, 0, 4096, kLoadLo, kLoadHi, &addr), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the size is 0 or the alignment is not a power of two");
+}
+
+TEST_CASE("test_what_the_loader_refuses_by_name") {
+  // An object over another, and an address that is not aligned.
+  Machine m;
+  const Bytes a = file("liba.so"), b = file("libb.so");
+  uint64_t size, align;
+  REQUIRE_EQ(armu_so_measure(m.so, b.data(), b.size(), &size, &align), ARMU_OK);
+  CHECK_EQ(align, 65536);
+  REQUIRE_EQ(armu_mem_map(m.e, kLoadLo, 2 * size, kRwx, nullptr), ARMU_OK);
+  CHECK_EQ(armu_so_add(m.so, m.e, b.data(), b.size(), "b", kLoadLo + 4096, nullptr), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the address is not a multiple of the object's alignment");
+  REQUIRE_EQ(armu_so_add(m.so, m.e, b.data(), b.size(), "b", kLoadLo, nullptr), ARMU_OK);
+  CHECK_EQ(armu_so_add(m.so, m.e, b.data(), b.size(), "b", kLoadLo, nullptr), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the range overlaps an object of the set");
+  // Memory that is not mapped.
+  CHECK_EQ(armu_so_add(m.so, m.e, b.data(), b.size(), "b", kLoadHi, nullptr), ARMU_ERR_UNMAPPED);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the object is outside mapped guest memory");
+  // A thread-local segment after the layout was given out.
+  REQUIRE_EQ(armu_so_tls_layout(m.so, &size, &align), ARMU_OK);
+  CHECK_EQ(m.try_add(a, "a"), ARMU_ERR_STATE);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the object has a PT_TLS segment and the thread-local layout is closed (armu_so_tls_layout)");
+  CHECK_EQ(m.try_add(file("libifunc.so"), "ifunc"), ARMU_OK);   // one without is still welcome
+  // A full set.
+  Machine one(kUnresolvedSize, 1);
+  CHECK_EQ(one.try_add(b, "b"), ARMU_OK);
+  CHECK_EQ(one.try_add(a, "a"), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(one.so)), "the set is full (armu_so_config.max_objects)");
+  // Thread-local descriptors without a resolver for them.
+  Machine none(kUnresolvedSize, 0, 0);
+  CHECK_EQ(none.try_add(b, "b"), ARMU_OK);
+  CHECK_EQ(armu_so_relocate(none.so, none.e), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(none.so)), "the object has TLS descriptors and the set has no resolver for them (armu_so_config.tlsdesc)");
+  // Not a shared object.
+  Bytes exec = b;
+  exec[16] = 2;
+  CHECK_EQ(m.try_add(exec, "exec"), ARMU_ERR_FORMAT);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "not a shared object: the ELF type is not ET_DYN");
+  // A file that is not an ELF file at all, and one cut inside its program headers.
+  CHECK_EQ(m.try_add(Bytes(10, 0), "empty"), ARMU_ERR_FORMAT);
+  CHECK_EQ(m.try_add(Bytes(b.begin(), b.begin() + 100), "cut"), ARMU_ERR_FORMAT);
+}
+
+TEST_CASE("test_a_module_number_and_an_offset_for_code_that_calls_tls_get_addr") {
+  // No compiler here emits the general-dynamic model without descriptors, so the two relocations it uses are made from the initial-exec one of
+  // liba.so: its type becomes R_AARCH64_TLS_DTPMOD64 and then R_AARCH64_TLS_DTPREL64.
+  Bytes a = file("liba.so");
+  const Elf elf(a);
+  uint64_t at = 0, got = 0;
+  for (const Elf::Rel &r : elf.relocations())
+    if (r.type == 1030) { at = r.at; got = r.offset; }
+  CHECK_EQ(at != 0, 1);
+  for (uint32_t type : {1028u, 1029u}) {
+    Machine m;
+    memcpy(a.data() + at + 8, &type, 4);
+    m.add("libb.so");
+    uint32_t object;
+    REQUIRE_EQ(m.try_add(a, "liba.so", &object), ARMU_OK);
+    m.relocate();
+    armu_so_info info;
+    REQUIRE_EQ(armu_so_object(m.so, object, &info), ARMU_OK);
+    armu_so_symbol s;
+    REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "a_tls_ie", &s), ARMU_OK);
+    CHECK_EQ(info.tls_module, 2);
+    CHECK_EQ(m.word(info.bias + got), type == 1028 ? 2 : s.addr - info.tls_offset);
+  }
+}
+
+// A C++ exception thrown in libcxb.so and caught in libcxa.so, with the pinned libstdc++ and libgcc_s loaded beside them and no C library: the
+// functions of the C library that the throw reaches are host functions, and every other import of the two runtime libraries stays unresolved and
+// is never called. The unwinder asks for the objects through dl_iterate_phdr, which the host answers from the loader's queries by calling the
+// unwinder's callback as guest code, once per object: it finds the frames of each object through the PT_GNU_EH_FRAME header.
+TEST_CASE("test_a_cxx_exception_crosses_two_libraries_with_the_host_as_the_c_library") {
+  constexpr uint64_t kHeap = 0x64000000, kHeapSize = 0x100000;
+  Machine m;
+  REQUIRE_EQ(armu_mem_map(m.e, kHeap, kHeapSize, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+  static uint64_t used, iterations;
+  used = iterations = 0;
+  const auto allocate = [](uint64_t n) { const uint64_t at = kHeap + used; used += (n + 15) & ~15ull; return at; };
+  m.host["malloc"] = [&](Machine &, const uint64_t *x) { return allocate(x[0]); };
+  m.host["free"] = [](Machine &, const uint64_t *) { return 0; };
+  m.host["memset"] = [](Machine &m, const uint64_t *x) {
+    const Bytes fill(x[2], (uint8_t) x[1]);
+    REQUIRE_EQ(armu_mem_write(m.e, x[0], fill.data(), fill.size()), ARMU_OK);
+    return x[0];
+  };
+  m.host["memcpy"] = [](Machine &m, const uint64_t *x) {
+    Bytes copy(x[2]);
+    REQUIRE_EQ(armu_mem_read(m.e, x[1], copy.data(), copy.size()), ARMU_OK);
+    REQUIRE_EQ(armu_mem_write(m.e, x[0], copy.data(), copy.size()), ARMU_OK);
+    return x[0];
+  };
+  m.host["strlen"] = [](Machine &m, const uint64_t *x) { return (uint64_t) m.text(x[0]).size(); };
+  // pthread_once(control, routine): one thread, so the control word only says whether the routine ran.
+  m.host["pthread_once"] = [](Machine &m, const uint64_t *x) {
+    const uint64_t control = x[0], routine = x[1];
+    if (m.word32(control) == 0) {
+      const uint32_t done = 1;
+      REQUIRE_EQ(armu_mem_write(m.e, control, &done, 4), ARMU_OK);
+      m.call(routine);
+    }
+    return uint64_t{0};
+  };
+  // dl_iterate_phdr(callback, data): a struct dl_phdr_info per object, in guest memory, and a call of the guest's callback with it.
+  m.host["dl_iterate_phdr"] = [&](Machine &m, const uint64_t *x) {
+    const uint64_t callback = x[0], data = x[1], record = allocate(80);
+    iterations++;
+    for (uint32_t o = 0; o < armu_so_count(m.so); o++) {
+      armu_so_info info;
+      if (armu_so_object(m.so, o, &info) != ARMU_OK) continue;
+      // dlpi_addr, dlpi_name, dlpi_phdr, dlpi_phnum, dlpi_adds, dlpi_subs, dlpi_tls_modid, dlpi_tls_data; the name is the empty string after them.
+      const uint64_t fields[9] = {info.bias, record + 64, info.phdr, info.phnum, 1, 0, info.tls_module, info.tls_module ? kTls + info.tls_offset : 0, 0};
+      REQUIRE_EQ(armu_mem_write(m.e, record, fields, sizeof fields), ARMU_OK);
+      const uint64_t stop = m.call(callback, {record, 64, data});
+      if (stop) return stop;
+    }
+    return uint64_t{0};
+  };
+  // An imported object is guest memory of the host's: the word the stack protector of the runtime libraries compares against.
+  m.data["__stack_chk_guard"] = allocate(8);
+  m.add("libcxa.so");
+  m.add_needed({{"libc.musl-aarch64.so.1", ""}});
+  m.relocate();
+  m.thread();
+  // The initialisers of the three test objects; the ones of the runtime libraries set up what a throw does not use (streams, locales).
+  for (uint64_t f : m.inits())
+    if (m.where(f).compare(0, 6, "libstd") != 0 && m.where(f).compare(0, 6, "libgcc") != 0) m.call(f);
+  CHECK_EQ(join(m.log()), "20 40 30");
+  static std::set<std::string> called;
+  called.clear();
+  for (auto &[name, function] : m.host) function = [name = name, inner = function](Machine &m, const uint64_t *x) { called.insert(name); return inner(m, x); };
+  CHECK_EQ(m.call("cx_catch", {41}), 42);
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+  CHECK_LE(1, iterations);
+  // What a throw and a catch took from the C library.
+  std::string names;
+  for (const std::string &name : called) names += (names.empty() ? "" : " ") + name;
+  CHECK_EQ(names, "dl_iterate_phdr free malloc memcpy memset pthread_once strlen");
+}
+
+// A range of host memory around an object, filled with a pattern: what the loader writes outside the object shows.
+struct Canary {
+  static constexpr uint64_t kMargin = 16384, kAt = kLoadLo, kOther = kLoadLo + 0x1000000;
+  uint64_t size;
+  Bytes host;
+  Canary(Machine &m, uint64_t object_size) : size(object_size), host(object_size + 2 * kMargin) {
+    REQUIRE_EQ(armu_mem_map(m.e, kAt - kMargin, host.size(), kRwx, host.data()), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(m.e, kTls, 65536, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(m.e, kOther, 0x40000, kRwx, nullptr), ARMU_OK);
+  }
+  void fill() { memset(host.data(), 0xa5, host.size()); }
+  // Whether everything outside the first `occupied` bytes of the object's place still holds the pattern.
+  bool intact(uint64_t occupied) const {
+    const auto all = [](const uint8_t *p, size_t n) { return std::all_of(p, p + n, [](uint8_t c) { return c == 0xa5; }); };
+    const size_t from = (size_t) std::min<uint64_t>(kMargin + occupied, host.size());
+    return all(host.data(), kMargin) && all(host.data() + from, host.size() - from);
+  }
+};
+
+// Load, link and question a file that may be damaged, in a set that holds libb.so (which liba.so needs for a thread-local variable). Every call ends
+// in a result or in an error with a message, and nothing is written outside the range the loader says the file occupies; a file it does not
+// measure occupies nothing. Returns whether the file was linked.
+bool survives(Machine &m, Canary &canary, const Bytes &b) {
+  static const Bytes libb = file("libb.so");
+  canary.fill();
+  armu_so_config cfg = ARMU_SO_CONFIG_INIT;
+  cfg.unresolved_lo = kUnresolved;
+  cfg.unresolved_size = kUnresolvedSize;
+  cfg.tlsdesc = kStub;
+  armu_so_set *so;
+  REQUIRE_EQ(armu_so_new(&cfg, &so), ARMU_OK);
+  REQUIRE_EQ(armu_so_add(so, m.e, libb.data(), libb.size(), "libb.so", Canary::kOther, nullptr), ARMU_OK);
+  uint64_t size = 0, align = 0, occupied = 0;
+  uint32_t object = 0;
+  bool named = true, linked = false;
+  const auto ok = [&](int32_t r) {
+    if (r != ARMU_OK && armu_so_message(so)[0] == 0) named = false;
+    return r == ARMU_OK;
+  };
+  // A damaged header may claim a larger range than the memory around the object: the loader then meets unmapped memory, which is an error as well.
+  if (ok(armu_so_measure(so, b.data(), b.size(), &occupied, &align)) && ok(armu_so_add(so, m.e, b.data(), b.size(), "damaged", Canary::kAt, &object))) {
+    linked = ok(armu_so_relocate(so, m.e));
+    uint64_t list[64];
+    size_t n = 0;
+    const char *name = nullptr;
+    armu_so_symbol s;
+    armu_so_info info;
+    ok(armu_so_tls_layout(so, &size, &align));
+    ok(armu_so_tls_init(so, m.e, kTls));
+    ok(armu_so_init_list(so, m.e, list, 64, &n));
+    ok(armu_so_fini_list(so, m.e, ARMU_SO_ANY, list, 64, &n));
+    for (size_t i = 0; i < armu_so_ifunc_count(so) && i < 64; i++) ok(armu_so_ifunc(so, i, list)) && ok(armu_so_ifunc_apply(so, m.e, i, 0));
+    for (uint32_t i = 0; i < 64 && armu_so_needed(so, object, i); i++) {}
+    armu_so_soname(so, object);
+    for (const char *symbol : {"a_value", "a_table", "b_twice", "so_note", "cx_catch", "pick", "missing"}) armu_so_sym(so, ARMU_SO_ANY, symbol, &s);
+    for (uint64_t at = Canary::kAt; at < Canary::kAt + canary.size; at += 0x1234) armu_so_addr(so, at, &s, &name);
+    for (uint64_t k = 0; k < 64; k++) armu_so_unresolved(so, kUnresolved + 4 * k);
+    if (armu_so_object(so, object, &info) == ARMU_OK)
+      for (uint32_t i = 0; i < info.phnum && i < 64; i++) armu_so_phdr(so, object, i, list);
+  }
+  armu_so_free(so);
+  INFO("a damaged file of ", b.size(), " bytes");
+  CHECK_MESSAGE(named, "an error without a message");
+  CHECK_MESSAGE(canary.intact(occupied), "the loader wrote outside the object");
+  return linked;
+}
+
+const char *const kSwept[] = {"liba.so", "libb.so", "libcxa.so", "libcxb.so", "libifunc.so", "liba-android.so", "libcxa-android.so"};
+
+TEST_CASE("test_every_truncation_of_a_library_is_loaded_or_refused_by_name") {
+  for (const char *name : kSwept) {
+    Machine m;
+    const Bytes whole = file(name);
+    uint64_t size, align;
+    REQUIRE_EQ(armu_so_measure(m.so, whole.data(), whole.size(), &size, &align), ARMU_OK);
+    Canary canary(m, size);
+    size_t linked = 0;
+    for (size_t n = 0; n <= whole.size(); n++) linked += survives(m, canary, Bytes(whole.begin(), whole.begin() + n));
+    CHECK_LE(1, linked);                   // the whole file links, and so does one that lost only what is not loaded
+    CHECK_LE(linked + 500, whole.size());  // a file cut in its tables does not
+  }
+}
+
+TEST_CASE("test_a_library_with_one_damaged_field_is_loaded_or_refused_by_name") {
+  size_t fields = 0, linked = 0;
+  for (const char *name : kSwept) {
+    Machine m;
+    const Bytes whole = file(name);
+    const Elf elf(whole);
+    uint64_t size, align;
+    REQUIRE_EQ(armu_so_measure(m.so, whole.data(), whole.size(), &size, &align), ARMU_OK);
+    Canary canary(m, size);
+    // The fields: file offset and width. Program headers, the dynamic section, then the tables the dynamic section names: symbols, both hash
+    // tables, version indexes, and the relocation tables in each encoding.
+    std::vector<std::pair<size_t, size_t>> at;
+    const auto words = [&](size_t from, size_t bytes, size_t width) {
+      for (size_t i = 0; from && i + width <= bytes && from + i + width <= whole.size(); i += width) at.push_back({from + i, width});
+    };
+    words(elf.phoff, 56 * elf.ph.size(), 8);
+    words(elf.dynamic, elf.dynamic_size, 8);
+    const size_t symbols = elf.tag(4) ? elf.get<uint32_t>(elf.offset(elf.tag(4)) + 4) : 16;
+    for (size_t i = 0; i < symbols; i++) {
+      const size_t sym = elf.offset(elf.tag(6)) + 24 * i;
+      for (const auto &[field, width] : {std::pair{0, 4}, std::pair{4, 1}, std::pair{5, 1}, std::pair{6, 2}, std::pair{8, 8}, std::pair{16, 8}}) at.push_back({sym + field, width});
+    }
+    if (elf.tag(4)) words(elf.offset(elf.tag(4)), 8 + 4 * (elf.get<uint32_t>(elf.offset(elf.tag(4))) + symbols), 4);
+    words(elf.offset(elf.tag(0x6ffffef5)), 16 + 8 * 4 + 4 * 2 * symbols, 4);   // the header, and the filter, buckets and chains that follow as far as they go
+    words(elf.offset(elf.tag(0x6ffffff0)), 2 * symbols, 2);
+    words(elf.offset(elf.tag(7)), elf.tag(8), 8);
+    words(elf.offset(elf.tag(23)), elf.tag(2), 8);
+    words(elf.offset(elf.tag(36)), elf.tag(35), 8);
+    words(elf.offset(elf.tag(0x60000011)), elf.tag(0x60000012), 1);
+    for (const auto &[offset, width] : at) {
+      uint64_t old = 0;
+      memcpy(&old, whole.data() + offset, width);
+      // Nothing, everything, a neighbour, the next page, the largest positive number and a huge one.
+      for (uint64_t value : {uint64_t{0}, ~uint64_t{0}, old ^ 1, old + 0x1000, ~uint64_t{0} >> 1, old | uint64_t{1} << (8 * width - 1), old + 8, old - 8}) {
+        if (width < 8) value &= (uint64_t{1} << 8 * width) - 1;
+        if (value == old) continue;
+        Bytes damaged = whole;
+        memcpy(damaged.data() + offset, &value, width);
+        linked += survives(m, canary, damaged);
+        fields++;
+      }
+    }
+  }
+  CHECK_LE(2000, fields);
+  CHECK_LE(100, linked);            // damage the loader cannot see still links
+  CHECK_LE(linked, fields - 100);   // and damage it can see does not
+}
+
+// The files the dynamic linker of the C library opens, in memory, and what the program wrote.
+struct Files {
+  std::map<std::string, Bytes> files;
+  struct Open { const Bytes *data; size_t pos; };
+  std::map<int32_t, Open> open;
+  int32_t next = 3;
+  std::string out, err;
+};
+Files &fs(void *u) { return *(Files *) u; }
+void describe(const Bytes &b, armu_host_stat *s) {
+  *s = {};
+  s->ino = (uint64_t) (uintptr_t) &b;
+  s->size = b.size();
+  s->mode = 0100755;
+  s->nlink = 1;
+}
+
+const armu_host kFiles = {
+  sizeof(armu_host), 0,
+  nullptr,
+  [](void *u, int32_t fd, void *buf, size_t n) -> int32_t {
+    if (fd < 3) return -ARMU_ERRNO_EAGAIN;   // standard input has nothing yet: the program waits there
+    Files::Open &o = fs(u).open.at(fd);
+    const size_t k = o.pos < o.data->size() ? std::min(n, o.data->size() - o.pos) : 0;
+    memcpy(buf, o.data->data() + o.pos, k);
+    o.pos += k;
+    return (int32_t) k;
+  },
+  [](void *u, int32_t fd, const void *buf, size_t n) -> int32_t {
+    (fd == 1 ? fs(u).out : fs(u).err).append((const char *) buf, n);
+    return (int32_t) n;
+  },
+  [](void *u, int32_t fd, int64_t offset, int32_t whence) -> int64_t {
+    Files::Open &o = fs(u).open.at(fd);
+    const int64_t from = whence == ARMU_HOST_SEEK_CUR ? (int64_t) o.pos : whence == ARMU_HOST_SEEK_END ? (int64_t) o.data->size() : 0;
+    o.pos = (size_t) (from + offset);
+    return from + offset;
+  },
+  [](void *u, int32_t fd) -> int32_t { fs(u).open.erase(fd); return 0; },
+  [](void *u, const char *path, size_t len, uint32_t, uint32_t) -> int32_t {
+    const auto it = fs(u).files.find(std::string(path, len));
+    if (it == fs(u).files.end()) return -ARMU_ERRNO_ENOENT;
+    fs(u).open[fs(u).next] = {&it->second, 0};
+    return fs(u).next++;
+  },
+  [](void *u, const char *path, size_t len, uint32_t, armu_host_stat *out) -> int32_t {
+    const auto it = fs(u).files.find(std::string(path, len));
+    if (it == fs(u).files.end()) return -ARMU_ERRNO_ENOENT;
+    describe(it->second, out);
+    return 0;
+  },
+  [](void *u, int32_t fd, armu_host_stat *out) -> int32_t {
+    if (fd < 3) { *out = {}; out->mode = 010600; return 0; }
+    describe(*fs(u).open.at(fd).data, out);
+    return 0;
+  },
+  [](void *, int32_t, void *, size_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, int32_t) -> int64_t { return 1000000000; },
+  [](void *, void *buf, size_t n) -> int32_t { memset(buf, 7, n); return 0; },
+  [](void *, const char *, size_t, uint32_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, const char *, size_t, uint32_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, const char *, size_t, const char *, size_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, const char *, size_t, uint32_t, int64_t, int64_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, const char *, size_t, void *, size_t) -> int32_t { return -ARMU_ERRNO_EINVAL; },
+  [](void *, int64_t) -> int32_t { return 0; },
+  [](void *, const char *, size_t, uint32_t, uint32_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, int32_t, uint32_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, const char *, size_t, uint32_t, uint32_t, uint32_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, int32_t, uint32_t, uint32_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, const char *, size_t, const char *, size_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, const char *, size_t, const char *, size_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, int32_t, int64_t) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, const char *, size_t, armu_host_statfs *) -> int32_t { return -ARMU_ERRNO_ENOSYS; },
+  [](void *, int32_t, uint32_t events) -> int32_t { return (int32_t) (events & ARMU_HOST_POLL_OUT); },
+  nullptr, nullptr, nullptr,   // no streams
+  nullptr, nullptr, nullptr,   // no datagrams
+};
+
+// The names the program's objects go by, in the order both linkers load them: the program, then what it needs, object after object.
+const std::pair<const char *, const char *> kSet[] = {{"main", "main"}, {"liba.so", "liba.so"}, {"libb.so", "libb.so"}, {"libcxa.so", "libcxa.so"}, {"libcxb.so", "libcxb.so"},
+  {"libstdc++.so.6", "libstdc++.so.6"}, {"libgcc_s.so.1", "libgcc_s.so.1"}, {"libc.musl-aarch64.so.1", "libc.so"}};
+
+// The same eight files linked twice: by the dynamic linker of the pinned musl, which runs as guest code in the Linux layer, and by the loader.
+// The two are compared on what both decide: every relocated word (as object and offset, since the two place the objects elsewhere), the addresses
+// of symbols, the offsets of the thread-local variables, and the order of the initialisers.
+TEST_CASE("test_the_loader_agrees_with_the_dynamic_linker_of_a_c_library") {
+  // 1. The C library's linker. The program prints what it sees and then waits on standard input, so the run stops with everything linked.
+  Files files;
+  for (const auto &[name, path] : kSet) files.files[std::string(strncmp(name, "libc.", 5) == 0 ? "/lib/" : "/usr/lib/") + name] = file(path);
+  files.files["/lib/ld-musl-aarch64.so.1"] = file("libc.so");
+  armu_host host = kFiles;
+  host.user = &files;
+  armu_linux_config cfg = ARMU_LINUX_CONFIG_INIT;
+  cfg.host = &host;
+  armu_linux *run;
+  REQUIRE_EQ(armu_linux_new(&cfg, &run), ARMU_OK);
+  const Bytes program = file("main");
+  const char *const argv[] = {"main", nullptr}, *const envp[] = {"LD_LIBRARY_PATH=/usr/lib", nullptr};
+  REQUIRE_EQ(armu_linux_exec(run, program.data(), program.size(), argv, envp), ARMU_OK);
+  armu_linux_outcome outcome = {};
+  REQUIRE_EQ(armu_linux_step(run, 0, &outcome), ARMU_OK);
+  const int32_t result = (int32_t) outcome.kind;
+  if (result != ARMU_LINUX_WAIT) printf("the run ended with %d: %s\n%s%s", result, armu_linux_message(run), files.out.c_str(), files.err.c_str());
+  CHECK_EQ(result, ARMU_LINUX_WAIT);
+  // What it printed, by the first word of each line.
+  std::map<std::string, std::vector<std::string>> printed;
+  for (size_t at = 0, end; (end = files.out.find('\n', at)) != std::string::npos; at = end + 1) {
+    const std::string line = files.out.substr(at, end - at);
+    printed[line.substr(0, line.find(' '))].push_back(line.find(' ') == std::string::npos ? "" : line.substr(line.find(' ') + 1));
+  }
+  CHECK_EQ(printed["ready"].size(), 1);
+  CHECK_EQ(std::string(printed["call"].empty() ? "" : printed["call"][0].c_str()), "2 10 8 0 43");
+  CHECK_EQ(std::string(printed["catch"].empty() ? "" : printed["catch"][0].c_str()), "42");
+  // Where it put each object: "base NAME ADDRESS". A library goes by the path it was found at, and the C library by the path of the interpreter, which it is.
+  const auto ends_with = [](const std::string &s, const std::string &end) { return s.size() >= end.size() && s.compare(s.size() - end.size(), end.size(), end) == 0; };
+  std::vector<uint64_t> theirs(std::size(kSet), 0);
+  for (const std::string &line : printed["base"]) {
+    const std::string name = line.substr(0, line.rfind(' '));
+    for (size_t i = 0; i < std::size(kSet); i++)
+      if (ends_with(name, i == std::size(kSet) - 1 ? "ld-musl-aarch64.so.1" : kSet[i].first)) theirs[i] = strtoull(line.substr(line.rfind(' ') + 1).c_str(), nullptr, 16);
+  }
+
+  // 2. The loader, on the same files in the same order, found by the names each object needs.
+  Machine m;
+  m.add("main");
+  m.add_needed({{"libc.musl-aarch64.so.1", "libc.so"}});
+  CHECK_EQ(armu_so_count(m.so), std::size(kSet));
+  m.relocate();
+  CHECK_EQ(armu_so_ifunc_count(m.so), 0);
+  CHECK_EQ(m.imports.size(), 0);
+  m.thread();
+  std::vector<armu_so_info> ours(std::size(kSet));
+  std::vector<Bytes> bytes;
+  for (uint32_t i = 0; i < std::size(kSet); i++) {
+    CHECK_EQ(std::string(armu_so_name(m.so, i)), kSet[i].first);
+    REQUIRE_EQ(armu_so_object(m.so, i, &ours[i]), ARMU_OK);
+    CHECK_EQ(theirs[i] != 0, 1);
+    bytes.push_back(file(kSet[i].second));
+  }
+  // An address as the object it is in and the offset there, or itself when it is in none: the form both linkers must agree on.
+  const auto place = [&](uint64_t addr, bool mine) -> std::pair<int, uint64_t> {
+    for (size_t i = 0; i < std::size(kSet); i++) {
+      const uint64_t base = mine ? ours[i].bias : theirs[i];
+      if (addr >= base && addr - base < ours[i].hi - ours[i].lo) return {(int) i, addr - base};
+    }
+    return {-1, addr};
+  };
+  const auto their_word = [&](uint64_t addr) {
+    uint64_t v = 0;
+    REQUIRE_EQ(armu_mem_read(run->eng, addr, &v, 8), ARMU_OK);
+    return v;
+  };
+
+  // 3. Every relocated word of every object.
+  // One object has run by then on the C library's side and not on the loader's: the C library itself, whose code replaces pointers in its own data
+  // as it starts (measured here: a word of the stdout stream, which changes at the first write, and one beside _dl_debug_addr, the linker's own
+  // record). Such a word still points into the C library on both sides; a handful is allowed, and counted.
+  size_t words = 0, differ = 0, descriptors = 0, offsets = 0, rewritten = 0;
+  const int libc = (int) std::size(kSet) - 1;
+  for (size_t i = 0; i < std::size(kSet); i++) {
+    const Elf elf(bytes[i]);
+    for (const Elf::Rel &r : elf.relocations()) {
+      uint64_t at = r.offset;
+      bool same;
+      if (r.type == 1031) {
+        // A descriptor: the first word is each linker's own resolver, the C library's inside the C library and the loader's where the embedder
+        // put it; the second is the offset from the thread pointer.
+        same = place(their_word(theirs[i] + at), false).first == libc && m.word(ours[i].bias + at) == kStub;
+        at += 8;
+        descriptors++;
+      } else {
+        same = true;
+      }
+      offsets += r.type == 1030;
+      const uint64_t a = their_word(theirs[i] + at), b = m.word(ours[i].bias + at);
+      // An offset from the thread pointer is a number both must compute alike; any other word is an address or a constant.
+      same = same && (r.type == 1030 || r.type == 1031 ? a == b : place(a, false) == place(b, true));
+      words++;
+      if (!same && (int) i == libc && r.type == 1027 && place(a, false).first == libc && place(b, true).first == libc) {
+        rewritten++;
+        continue;
+      }
+      if (!same && differ++ < 10) printf("  %s+0x%" PRIx64 " type %u: the C library has 0x%" PRIx64 ", the loader 0x%" PRIx64 "\n", kSet[i].first, r.offset, r.type, a, b);
+    }
+  }
+  printf("  %zu relocated words compared, %zu descriptors, %zu thread-pointer offsets, %zu words the C library rewrote in itself\n", words, descriptors, offsets, rewritten);
+  CHECK_EQ(differ, 0);
+  CHECK_LE(rewritten, 4);
+  CHECK_LE(6000, words);
+  CHECK_LE(5, descriptors);
+  CHECK_LE(1, offsets);
+
+  // 4. The addresses of symbols: "sym NAME ADDRESS" is what dlsym gave the program.
+  CHECK_LE(10, printed["sym"].size());
+  for (const std::string &line : printed["sym"]) {
+    const std::string name = line.substr(0, line.find(' '));
+    const uint64_t their_address = strtoull(line.substr(line.find(' ') + 1).c_str(), nullptr, 16);
+    armu_so_symbol s = {};
+    const int32_t found = armu_so_sym(m.so, ARMU_SO_ANY, name.c_str(), &s);
+    CHECK_EQ(found, their_address ? (int32_t) ARMU_OK : (int32_t) ARMU_SO_NONE);
+    if (place(their_address, false) != place(s.addr, true)) printf("  symbol %s differs\n", name.c_str());
+    CHECK_EQ(place(their_address, false) == place(s.addr, true), 1);
+  }
+
+  // 5. The thread-local variables: "tls NAME OFFSET" is the address the program got from the accessor of each access model, less its thread
+  // pointer. The loader's side runs the same accessors on the core, with the block the loader filled.
+  const std::pair<const char *, const char *> accessors[] = {{"a_tls", "a_tls_general"}, {"b_tls", "a_tls_general_b"}, {"b_tls", "b_tls_address"},
+    {"a_tls_static", "a_tls_local"}, {"a_tls_ie", "a_tls_initial"}, {"a_tls_bss", "a_tls_zero"}, {"a_tls_big", "a_tls_aligned"}, {"a_tls_ptr", "a_tls_pointer"}};
+  const std::vector<std::string> &tls = printed["tls"];
+  CHECK_EQ(tls.size(), std::size(accessors) + 1);
+  const auto offset_of = [](const std::string &line) { return strtoull(line.substr(line.find(' ') + 1).c_str(), nullptr, 10); };
+  // The first line is the program's own variable, which it reaches with the local-exec model: an offset the static linker computed, with no
+  // relocation left. It holds only if the first block is where the ABI says, right after the control block at the alignment of the segment.
+  CHECK_EQ(ours[0].tls_offset, 16);
+  CHECK_EQ(tls.empty() ? 0 : offset_of(tls[0]), ours[0].tls_offset);
+  for (size_t k = 0; k < std::size(accessors) && k + 1 < tls.size(); k++) {
+    CHECK_EQ(tls[k + 1].substr(0, tls[k + 1].find(' ')), accessors[k].first);
+    CHECK_EQ(m.call(accessors[k].second) - kTls, offset_of(tls[k + 1]));
+  }
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+
+  // 6. The order of the initialisers: "log" is what the program read from so_log after its linker ran them. The loader lists the functions of all
+  // eight objects; the ones of the five test objects run here, in the order listed (the others need a kernel under them).
+  size_t ran = 0;
+  for (uint64_t f : m.inits())
+    if (place(f, true).first <= 4) { m.call(f); ran++; }
+  CHECK_LE(5, ran);
+  CHECK_EQ(join(m.log()), printed["log"].empty() ? "" : printed["log"][0].c_str());
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+  armu_linux_free(run);
+}
+
+}  // namespace
+
+// usage: armuser_so_unit [DOCTEST OPTIONS] DIRECTORY, the directory of the libraries that tests/so/build.cmake built.
+int main(int argc, char **argv) {
+  doctest::Context context(argc, argv);
+  if (argc > 1 && argv[argc - 1][0] != '-') g_dir = argv[argc - 1];
+  return run_tests(context);
+}

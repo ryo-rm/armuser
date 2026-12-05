@@ -1,0 +1,13 @@
+# Code outside the core, under forbid(unsafe_code), that must not compile: each file of src/bin is one entry that the core keeps closed, with the
+# error it must fail with on its first line (run.cmake checks it with `cargo check`; `ok.rs` must compile, so that a failure is not a broken setup).
+[package]
+name = "armuser-compile-fail"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+armuser-core = { path = "../../crates/core" }
+
+# A workspace of its own: the files here fail to build by design, so they are not members of the repository's workspace.
+[workspace]

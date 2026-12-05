@@ -1,0 +1,25 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  // The tasks of the JavaScript side: the scripts of the same names in packages/NAME/package.json and in the examples that are members of the workspace.
+  // CMake and CI call turbo once for a task (package.json: build:js, test:js, lint:js); the order of the packages is the order of their dependencies.
+  "tasks": {
+    // dist/ of a package also holds what the wasm32 build of CMake writes there (the modules, the fingerprint), so turbo neither stores nor restores it:
+    // the script runs each time and writes only what changed (tools/build_js.ts).
+    "build": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/tools/build_js.ts", "$TURBO_ROOT$/packages/tsconfig.base.json"],
+      "cache": false
+    },
+    // The tests of a package and of an example take what the packages ship from their dist/ (git ignores it, so it is named): the compiled JavaScript
+    // and the modules CMake built. A pinned download of build/ext (cmake/fetch.cmake checks its SHA-256) is named in the test that reads it, with its version.
+    "test": {
+      "dependsOn": ["build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/*/dist/**", "$TURBO_ROOT$/tests/support/**", "$TURBO_ROOT$/tools/features_ast.ts", "$TURBO_ROOT$/packages/tsconfig.test.json"]
+    },
+    // The packaging checks: the manifest and the declarations of the package as `npm pack` takes them.
+    "lint": {
+      "dependsOn": ["build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/*/dist/**"]
+    }
+  }
+}

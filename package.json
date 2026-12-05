@@ -1,0 +1,27 @@
+{
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.26.0+sha512.5b4e5e08e703dcbc8bfe091e747d1cf70b3449d96da39137b050cb4904f3eaa4ce3cf9e45fb09a3290a64f03d8e8b370f95b90ef9a937fd00fb39f83348345a9",
+  "scripts": {
+    "build:js": "turbo run build --filter=./packages/*",
+    "test:js": "turbo run test",
+    "lint:js": "turbo run lint",
+    "build": "cmake --build --preset wasm32 --target armuser_package",
+    "test:packages": "turbo run lint test --filter=./packages/*"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
+    "@armuser/core": "workspace:^",
+    "@armuser/linux": "workspace:^",
+    "@armuser/node-api": "workspace:^",
+    "@node-rs/argon2-linux-arm64-musl": "2.2.2",
+    "@types/node": "26.6.11",
+    "fallow": "3.53.0",
+    "oxlint": "1.96.0",
+    "publint": "0.3.25",
+    "turbo": "2.11.13",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
+    "workerd": "1.20261203.1"
+  }
+}

@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/@ARMU_PC_TO_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: @ARMU_PC_NAME@
+Description: @ARMU_PC_DESCRIPTION@
+Version: @PROJECT_VERSION@
+URL: @ARMU_REPOSITORY_URL@
+Cflags: -I${includedir}
+Libs: -L${libdir} -l@ARMU_PC_LIBRARY@ @ARMU_NATIVE_LIBS_FLAGS@

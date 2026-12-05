@@ -1,0 +1,175 @@
+MIT License
+
+Copyright (c) 2026 The armuser authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Third-party notices
+
+What the built artifacts contain besides this project: the generated encoding table (every binary), the Rust runtime libraries (every binary), and the
+Emscripten runtime (the Emscripten modules). Whoever redistributes a built artifact in binary form passes on this file, or these notices, with it.
+
+1. Arm AARCHMRS (every static library and wasm module)
+
+crates/core/src/generated/a64_encodings.rs is generated from the Arm AARCHMRS
+machine-readable architecture data, which is distributed under the BSD
+3-clause license:
+
+Copyright (c) 2010-2026 Arm Limited or its affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+2. The Rust runtime libraries (every static library and wasm module)
+
+The static libraries (libarmuser_core.a, libarmuser_elf.a, libarmuser_linux.a, libarmuser_unicorn_compat.a) and the wasm modules (armuser_core.wasm, armuser_linux.wasm,
+armuser_linux_emscripten.wasm) link the Rust libraries core, alloc and compiler_builtins. The Linux layer, the Unicorn-compatible API and the two Rust-std modules
+(armuser_linux.wasm, armuser_linux_emscripten.wasm) also link std and the crates std bundles. Each is available under the MIT license, which is the license
+text at the top of this file with the copyright line below in place of the first line, or under the Apache License 2.0 at the user's option:
+
+  core, alloc, std, libc            Copyright (c) The Rust Project Developers
+  compiler_builtins                 Copyright (c) The Rust Project Developers (its libm below)
+  dlmalloc (armuser_linux.wasm)     Copyright (c) 2014 Alex Crichton
+  cfg-if, rustc-demangle            Copyright (c) 2014 Alex Crichton
+  gimli                             Copyright (c) 2015 The Rust Project Developers
+  addr2line                         Copyright (c) 2016-2018 The gimli Developers
+  object                            Copyright (c) 2015 The Gimli Developers
+  hashbrown                         Copyright (c) 2016 Amanieu d'Antras
+  miniz_oxide                       Copyright (c) 2017 Frommi
+  adler2                            Copyright (C) Jonas Schievink
+  memchr                            Copyright (c) 2015 Andrew Gallant
+
+The mathematical functions of compiler_builtins (libm) are ports of code under these notices, which the static libraries carry whole and the wasm
+modules only for the functions they use:
+
+  Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+  Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute this software is freely granted,
+  provided that this notice is preserved.
+
+  Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved. (same terms as the 1993 notice)
+
+  Copyright (c) 2018 Jorge Aparicio (the libm crate, MIT license, text at the top)
+
+  Copyright © 2005-2020 Rich Felker, et al. (musl, from which libm is derived, MIT license, text at the top)
+
+  Copyright (c) 2005 David Schultz <das@FreeBSD.ORG>
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+  1. Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in the
+     documentation and/or other materials provided with the distribution.
+
+  THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+  ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+  OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+  HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+  SUCH DAMAGE.
+
+  Copyright (c) 2021-2025 Alexei Sibidanov, Paul Zimmermann, Tom Hubrecht and Claude-Pierre Jeannerod (CORE-MATH, MIT license, text at the top)
+
+The tables of Unicode data in core and std are covered by:
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2024 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+3. The Emscripten runtime (armuser_linux_emscripten.wasm and armuser_linux_emscripten.mjs: built for the tests of this repository, in no release file)
+
+The module built by Emscripten holds the C library that Emscripten ships, which is musl, and the memory allocator dlmalloc by Doug Lea, which its author
+released into the public domain. The JavaScript module around it is generated from the Emscripten runtime. Both are under the MIT license, the text at
+the top of this file with these copyright lines in place of the first line:
+
+  musl:        Copyright (c) 2005-2020 Rich Felker, et al.
+  Emscripten:  Copyright (c) 2010-2014 Emscripten authors, see the AUTHORS file of Emscripten
+
+4. The Node-API headers of Node.js (libnode_api.so, every package that ships it)
+
+packages/node-api/src/node-api/node_api.S, from which libnode_api.so (which @armuser/node-api loads into the guest) is built, is generated by tools/gen_node_api.ts from js_native_api.h and node_api.h of Node.js v26.14.0: its function names, signatures and table come from them. Node.js is under the MIT license,
+the text at the top of this file with this copyright line in place of the first line:
+
+  Node.js:  Copyright Node.js contributors. All rights reserved.

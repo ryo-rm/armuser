@@ -1,0 +1,1 @@
+A file of the directory the host serves as the root of the guest.

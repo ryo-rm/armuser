@@ -1,0 +1,60 @@
+# Working on armuser
+
+armuser is an AArch64 user-mode emulator with C, Rust and JavaScript APIs.
+Start with [checkout setup](CONTRIBUTING.md#set-up-a-checkout) and the
+[platform prerequisites](README.md#build-and-test).
+
+## Layout
+
+- `crates/core` decodes and executes instructions. `crates/elf` loads ELF images.
+  `crates/linux` implements the guest OS. `crates/wasm` exposes it to WebAssembly.
+- `include/armuser/` holds the public C contracts. `tests/unit/` exercises the C API.
+- `packages/{core,linux,node-api}/src/` holds the public JavaScript APIs.
+  Use erasable TypeScript and explicit export signatures. The build writes `dist/`.
+- JavaScript tests live beside their package or example in `test/`. Import packages by name.
+  The wasm32 build supplies the WebAssembly modules and AArch64 guest binaries.
+
+## Rules
+
+- Keep Rust crates free of third-party dependencies. The core has no crate dependencies.
+  ELF depends on core. Linux and Unicorn compatibility may use ELF and core independently.
+- Validate guest-controlled values and return the specified errno or a named stop.
+  Keep core `no_std` and panic-free. Confine its unsafe code to `api.rs`, `engine.rs` and `vmem.rs`.
+  In ELF and Linux, keep unsafe code at the existing FFI and checked guest-memory boundaries.
+- Compute floating-point results and flags with integer arithmetic. The opt-in WebAssembly
+  path in `fp/float.rs` is the exception. Compare new fast paths against the integer kernels.
+- Keep published names, signatures, values and layouts stable. Document C contracts on their
+  declarations. Extend sized Linux configuration and host structs at the end, keeping new hooks optional.
+- A new instruction class has decoder and execution code, a registration in `classes.rs` and
+  tests in `tests/unit/classes/`. Preserve feature bits. Verify every form before reporting a feature.
+- Put each syscall in its group's `CALLS` table. Record Linux expected output with
+  `tests/e2e/linux/oracle.mjs`. Never edit the kernel's recorded output by hand.
+- Use only MIT or BSD code in `crates/` and `include/`. Keep Arm ASL out. Pin tools and dependencies in their
+  manifests and lockfiles. Pin other downloads by revision and SHA-256 in CMake.
+- Write public prose and code comments in English. Keep local paths, session notes and
+  plans out of the public tree. See the [contribution requirements](CONTRIBUTING.md#what-a-change-comes-with).
+
+## Build and test
+
+After setup, keep the repository's Node ahead of the SDK's Node on PATH.
+Run each ordinary preset from the repository root. Keep WebAssembly builds serial.
+
+```sh
+cmake --preset native && cmake --build --preset native && ctest --preset native
+emcmake cmake --preset wasm32 && cmake --build --preset wasm32 && ctest --preset wasm32
+emcmake cmake --preset wasm64 && cmake --build --preset wasm64 && ctest --preset wasm64
+mise exec -- hk check --all
+```
+
+- For instruction changes, run `ctest --preset native -L difftest-smoke` on AArch64.
+  The [full hardware comparison](CONTRIBUTING.md#rejected-outright) needs the pinned
+  assembler or a matching corpus and manifest. Ask a reviewer if you lack those inputs.
+- For core or `crates/linux/src/guest.rs` changes, run `proofs-core` and the Kani, Miri
+  and decoder checks in [ci.yml](.github/workflows/ci.yml). For scheduler, host-call or
+  notification changes, run `proofs-sched` and the notification Miri check. Update the
+  corresponding TLA+ model in `proofs/` when a modeled operation changes.
+- Configure and build with `cmake --preset proofs && cmake --build --preset proofs`.
+  Use `ctest --preset proofs -L proofs-core` or `-L proofs-sched` for the selected family.
+- Before release, run `ctest --preset proofs`, the `rust-proofs` CI job and the full hardware gate.
+  Align Cargo and npm versions, example ranges and lockfiles. The [release workflow](.github/workflows/release.yml)
+  requires a verified, signed annotated tag on the commit that passed push CI on `main`.

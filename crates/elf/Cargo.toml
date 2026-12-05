@@ -1,0 +1,25 @@
+[package]
+name = "armuser-elf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+publish = false
+categories = ["emulators", "parser-implementations"]
+description = "Static ELF loader and loader and linker of shared objects for the armuser AArch64 core, independent of the guest operating system"
+# Only the sources: the tests, the C inputs of the repository and anything in a build directory stay out of the package.
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
+
+[lib]
+name = "armuser_elf"
+
+[dependencies]
+armuser-core.workspace = true
+
+# cfg(armuser_freestanding): this crate and the core are the whole Rust part of the link, and this crate supplies the panic handler:
+#   cargo rustc --release -p armuser-elf --crate-type staticlib -- --cfg=armuser_freestanding
+[lints]
+workspace = true
