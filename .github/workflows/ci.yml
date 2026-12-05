@@ -194,7 +194,8 @@ jobs:
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup --use-local-bundle "build/ext/$bundle"
           for crate in core linux; do
-            cargo kani -p "armuser-$crate" -Z stubbing -j 2 --output-format terse | tee kani.log
+            # The two guest-memory solvers together exceed the memory of a standard runner.
+            cargo kani -p "armuser-$crate" -Z stubbing -j 1 --output-format terse | tee kani.log
             # Every harness is verified: the count of the source is the count of the log.
             n=$(grep -rh 'kani::proof' "crates/$crate/src" | grep -vc '^ *//')
             test "$n" -gt 0

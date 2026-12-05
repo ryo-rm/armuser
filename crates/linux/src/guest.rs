@@ -638,6 +638,10 @@ impl GuestMem {
     // The NUL-terminated string at addr, without the NUL, in an owned buffer. A string of max bytes or more is TooLong, and a byte outside guest memory
     // before the NUL is Fault.
     pub fn read_cstr(&self, addr: u64, max: u64) -> Result<Vec<u8>, CStrError> {
+        with_cstr_scratch(max, |scratch| self.read_cstr_into(addr, max, scratch))
+    }
+
+    fn read_cstr_into(&self, addr: u64, max: u64, scratch: &mut [u8]) -> Result<Vec<u8>, CStrError> {
         let mut out = Vec::new();
         let mut i = 0u64;
         while i < max {
@@ -645,8 +649,7 @@ impl GuestMem {
             // A piece is what the memory holds from at to the end of its page: one check of the range, and the NUL is looked for in the copy. A byte the
             // memory does not hold is a piece of one, so that the read says whether it can be read.
             let n = self.room(at, (max - i).min(PAGE - at % PAGE)).max(1) as usize;
-            let mut piece = [0u8; PAGE as usize];
-            let piece = piece.get_mut(..n).ok_or(CStrError::Fault)?;
+            let piece = scratch.get_mut(..n).ok_or(CStrError::Fault)?;
             self.read(at, piece).ok_or(CStrError::Fault)?;
             if let Some(end) = piece.iter().position(|&b| b == 0) {
                 out.extend_from_slice(piece.get(..end).unwrap_or_default());
@@ -2531,6 +2534,11 @@ impl GuestMem {
     }
 }
 
+fn with_cstr_scratch<T>(max: u64, use_buffer: impl FnOnce(&mut [u8]) -> T) -> T {
+    let mut page = [0u8; PAGE as usize];
+    use_buffer(&mut page[..max.min(PAGE) as usize])
+}
+
 // Why read_cstr failed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CStrError {
@@ -2755,10 +2763,51 @@ mod proofs {
         kani::cover!(r.is_some());
     }
 
+    // The string harness admits at most four bytes. Give the same sized, initialized slice to the original reader.
+    fn bounded_cstr_scratch<T>(max: u64, use_buffer: impl FnOnce(&mut [u8]) -> T) -> T {
+        assert!(max <= 4);
+        let mut short = [0u8; 4];
+        use_buffer(&mut short[..max as usize])
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn cstr_scratch_providers_match_for_bounded_strings() {
+        let max: u64 = kani::any();
+        kani::assume(max <= 4);
+        let answer: u64 = kani::any();
+        let replacement: [u8; 4] = kani::any();
+        let visits = std::cell::Cell::new(0);
+        let mut contract = |buf: &mut [u8]| {
+            visits.set(visits.get() + 1);
+            assert!(buf.len() == max as usize);
+            for i in 0..4 {
+                if i < buf.len() {
+                    assert!(buf[i] == 0);
+                    buf[i] = replacement[i];
+                }
+            }
+            for i in 0..4 {
+                if i < buf.len() {
+                    assert!(buf[i] == replacement[i]);
+                }
+            }
+            answer
+        };
+        assert!(with_cstr_scratch(max, &mut contract) == answer);
+        assert!(visits.get() == 1);
+        assert!(bounded_cstr_scratch(max, &mut contract) == answer);
+        assert!(visits.get() == 2);
+        kani::cover!(max == 0);
+        kani::cover!(max == 4);
+    }
+
     // read_cstr: a string it returns ends at a NUL inside the region, is shorter than max and holds no NUL; TooLong only when max bytes passed without a NUL
     // inside the region; Fault only when a byte before the NUL is outside it (or the address passes 2^64).
     #[kani::proof]
     #[kani::unwind(6)]
+    // On a large-memory machine, RUSTFLAGS="--cfg armuser_kani_page_scratch" checks the same harness with the production allocation.
+    #[cfg_attr(not(armuser_kani_page_scratch), kani::stub(with_cstr_scratch, bounded_cstr_scratch))]
     fn cstr_ends_inside_the_region() {
         let mut host: [u8; 32] = kani::any();
         let mem = region(&mut host);

@@ -18,9 +18,10 @@ armuser-core = { path = "crates/core" }
 armuser-elf = { path = "crates/elf" }
 armuser-linux = { path = "crates/linux" }
 
-# cfg(kani): the proof harnesses, which only the Kani verifier sets. The other three are the cfgs of the build (crates/core/Cargo.toml, crates/elf/Cargo.toml; armuser_test_entries is set by cmake/tests.cmake).
+# Kani sets cfg(kani). The optional armuser_kani_page_scratch uses the production page allocation for the full guest string proof.
+# The remaining cfgs come from the build (crates/core/Cargo.toml, crates/elf/Cargo.toml and cmake/tests.cmake).
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(armuser_freestanding)', 'cfg(armuser_code_allocator)', 'cfg(armuser_test_entries)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(armuser_kani_page_scratch)', 'cfg(armuser_freestanding)', 'cfg(armuser_code_allocator)', 'cfg(armuser_test_entries)'] }
 
 # A lint is fixed or allowed here with its reason; an allow in a source file is for one site whose reason is beside it.
 [workspace.lints.clippy]
