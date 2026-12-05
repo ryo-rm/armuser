@@ -20,6 +20,7 @@ const run = promisify(execFile);
 const SUITES = ['js-native-api', 'node-api'];
 const TIMEOUT = 90000, HANG_TIMEOUT = 30000;   // milliseconds a process may run: any, and one that is expected not to end
 const SEA_TEST = 'node-api/test_sea_addon/test.js';
+const HELLO_TEST = 'node-api/1_hello_world/test.js';
 
 // What cannot be as in Node, by design (each is stated with the entry's limits in packages/node-api/src/node-api.ts).
 const LIMIT: Record<string, string> = {
@@ -39,7 +40,7 @@ const FAILS: Record<string, string> = {
   'js-native-api/test_finalizer/test.js': 'gc',
   'js-native-api/test_finalizer/test_fatal_finalize.js': 'abort',
   'js-native-api/test_string/test.js': 'externalString',
-  'node-api/1_hello_world/test.js': 'tmpCopy',
+  [HELLO_TEST]: 'worker',
   'node-api/test_async/test-async-hooks.js': 'asyncHooks',
   'node-api/test_async/test-uncaught.js': 'executeWaits',
   'node-api/test_async/test.js': 'executeWaits',
@@ -84,7 +85,7 @@ fs.mkdirSync(src);
 execFileSync('tar', ['-xzf', pinned(NODE_SOURCE), '-C', src, '--strip-components=1', ...[...SUITES.map((s) => `test/${s}`), 'test/common', 'test/fixtures/sea/addon'].map((d) => `${NODE_SOURCE_DIR}/${d}`)], { stdio: 'ignore' });
 // The library of the guest's root: the C library, libnode_api.so, what C++ add-ons name, and the thread functions of libuv that some test add-ons call.
 unpackPackages(sysroot, CXX_PACKAGES);
-muslRoot(root, sysroot);
+muslRoot(root);
 fs.mkdirSync(path.join(root, 'usr/lib'), { recursive: true });
 fs.copyFileSync(new URL(import.meta.resolve('@armuser/node-api/libnode_api.so')), path.join(root, 'usr/lib/libnode_api.so'));
 for (const name of ['libgcc_s.so.1', 'libstdc++.so.6']) fs.copyFileSync(path.join(sysroot, 'usr/lib', name), path.join(root, 'usr/lib', name));
@@ -149,11 +150,19 @@ async function runFile(row: Row, timeout: number, ctx: TestContext) {
   // Node's test/common/tmpdir uses TEST_SERIAL_ID to isolate files while concurrent rows run.
   const env = { ...process.env, TEST_SERIAL_ID: encodeURIComponent(row.key), NODE_API_ROOT: root, NODE_OPTIONS: `--expose-gc --import=${new URL('node_tests_preload.ts', import.meta.url).href}` };
   if (HANGS.has(row.key) && process.platform !== 'win32') return runHanging(row, env, ctx);
-  return run(process.execPath, [row.file], { cwd: row.dir, env, timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 24 })
+  // This fixture's eval Worker inherits execArgv but skips the ESM preload. Block native
+  // loading so an AArch64 Linux host cannot silently execute the guest add-on itself.
+  const args = row.key === HELLO_TEST ? ['--no-addons', row.file] : [row.file];
+  return run(process.execPath, args, { cwd: row.dir, env, timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 24 })
     .then(({ stdout }) => {
       skipIfReported(stdout, ctx);
       return { code: 0, signal: null };
-    }, (e: { code?: number; signal?: string; stderr: string }) => {
+    }, (e: { code?: number; signal?: string; stdout: string; stderr: string }) => {
+      if (row.key === HELLO_TEST) {
+        expect(e.stdout.trimEnd()).toBe('binding.hello() = world');
+        expect(e.stderr).toContain("code: 'ERR_DLOPEN_DISABLED'");
+        expect(e.stderr).toMatch(/\bat \[worker eval\]:\d+/);
+      }
       // The standalone executable loads hello.node from sea.js through its own native loader.
       // It can run on a compatible host. On other hosts only its dlopen failure is an expected limit.
       if (row.key === SEA_TEST && e.code === 7 && e.stderr.includes("code: 'ERR_DLOPEN_FAILED'") && /\bat sea\.js:\d+/.test(e.stderr)) {

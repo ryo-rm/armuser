@@ -5,15 +5,15 @@
 // Compiling is the driver's own work: --sysroot finds the musl headers. The Alpine packages hold no GCC installation (no crtbegin.o, no libgcc.a), so clang does not
 // find the libstdc++ headers by itself, and the link names the start files and the shared libraries: that is lld with -flavor gnu.
 //
-// It writes into OUT: SUITE/NAME/TARGET.node for each add-on that was built, libuv_threads.so (the thread functions of libuv that some add-ons call, from uv_threads.c), and
-// unbuilt.json, the add-ons that were not built, by SUITE/NAME/TARGET, each with the reason.
+// It writes SUITE/NAME/TARGET.node for each upstream add-on that was built, libuv_threads.so for the thread functions that some call, and addon.node for entry.test.ts.
+// unbuilt.json lists the upstream targets that did not build, each with its reason.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CXX_PACKAGES, NODE_SOURCE, NODE_SOURCE_DIR, pinned } from '../../../../tests/support/pinned.ts';
-import { nodeHeaders, unpackPackages } from '../sysroot.ts';
+import { unpackPackages } from '../sysroot.ts';
 
 const SUITES = ['js-native-api', 'node-api'];
 interface Target { target_name: string; sources: string[]; defines?: string[]; conditions?: unknown }
@@ -71,13 +71,16 @@ const [out, llvmBin] = process.argv.slice(2);
 if (!out || !llvmBin) throw new Error('usage: node build_node_tests.ts OUT LLVM_BIN');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-node-tests-'));
 try {
-  const src = path.join(work, 'src'), sysroot = path.join(work, 'sysroot'), headers = path.join(work, 'headers');
+  const src = path.join(work, 'src'), sysroot = path.join(work, 'sysroot'), headers = path.join(src, 'src');
   fs.mkdirSync(src);
-  execFileSync('tar', ['-xzf', pinned(NODE_SOURCE), '-C', src, '--strip-components=1', ...[...SUITES.map((s) => `test/${s}`), 'deps/uv/include'].map((d) => `${NODE_SOURCE_DIR}/${d}`)], { stdio: 'ignore' });
-  nodeHeaders(headers);
+  execFileSync('tar', ['-xzf', pinned(NODE_SOURCE), '-C', src, '--strip-components=1', ...[...SUITES.map((s) => `test/${s}`), 'deps/uv/include', 'src/js_native_api.h', 'src/js_native_api_types.h', 'src/node_api.h', 'src/node_api_types.h'].map((d) => `${NODE_SOURCE_DIR}/${d}`)], { stdio: 'ignore' });
   unpackPackages(sysroot, CXX_PACKAGES);
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
+  const addonObject = path.join(work, 'addon.o');
+  execFileSync(path.join(llvmBin, 'clang'), ['--target=aarch64-linux-musl', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror', `--sysroot=${sysroot}`,
+    '-I', headers, '-c', fileURLToPath(new URL('addon.c', import.meta.url)), '-o', addonObject]);
+  execFileSync(path.join(llvmBin, 'lld'), ['-flavor', 'gnu', '-shared', '--build-id=none', '-soname', 'addon.node', '-o', path.join(out, 'addon.node'), addonObject]);
   const shim = path.join(work, 'uv_threads');
   execFileSync(path.join(llvmBin, 'clang'), ['--target=aarch64-linux-musl', '-fPIC', '-O1', '-Wall', '-Wextra', '-Werror', `--sysroot=${sysroot}`,
     '-c', fileURLToPath(new URL('uv_threads.c', import.meta.url)), '-o', `${shim}.o`]);

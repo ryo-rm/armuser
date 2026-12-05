@@ -1,7 +1,5 @@
 // @armuser/node-api itself: the smallest add-on (guests/addon.c) loaded into a guest and called from JavaScript, and the contracts of the entry: registrations, the errors
-// that end the guest, threads and pump(), and snapshots. The add-on is compiled when the file runs, against the musl headers and the Node-API headers of the pinned
-// downloads, by the clang of the build (build/guests/llvm-bin).
-import { execFileSync } from 'node:child_process';
+// that end the guest, threads and pump(), and snapshots. The node_api_tests_build fixture builds the add-on for AArch64 Linux with musl.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,9 +10,8 @@ import * as ffi from '@armuser/linux/ffi';
 import { moduleFingerprint } from '@armuser/linux/fingerprint';
 import { built } from '../../../tests/support/built.ts';
 import { HOST_KINDS, hostFactory } from '../../../tests/support/hosts.ts';
-import { MUSL, MUSL_DEV } from '../../../tests/support/pinned.ts';
 import { shippedModule } from '../../linux/test/module.ts';
-import { muslRoot, nodeHeaders, unpackPackages } from './sysroot.ts';
+import { muslRoot } from './sysroot.ts';
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-node-api-entry-'));
 const root = path.join(work, 'root');
@@ -23,17 +20,10 @@ let module: WebAssembly.Module;
 
 beforeAll(async () => {
   module = await shippedModule();
-  // The add-on: C against the headers of the pinned release and the musl headers, with the Node-API functions left undefined as a published add-on has them.
-  const sysroot = path.join(work, 'sysroot'), headers = path.join(work, 'headers');
-  unpackPackages(sysroot, [MUSL, MUSL_DEV]);
-  nodeHeaders(headers);
-  muslRoot(root, sysroot);
+  muslRoot(root);
   fs.mkdirSync(path.join(root, 'usr/lib'), { recursive: true });
   fs.copyFileSync(new URL(import.meta.resolve('@armuser/node-api/libnode_api.so')), path.join(root, 'usr/lib/libnode_api.so'));
-  const llvmBin = built('llvm-bin');
-  execFileSync(path.join(llvmBin, 'clang'), ['--target=aarch64-linux-musl', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror', `--sysroot=${sysroot}`,
-    '-I', headers, '-c', new URL('guests/addon.c', import.meta.url).pathname, '-o', path.join(work, 'addon.o')]);
-  execFileSync(path.join(llvmBin, 'lld'), ['-flavor', 'gnu', '-shared', '--build-id=none', '-soname', 'addon.node', '-o', path.join(root, 'addon.node'), path.join(work, 'addon.o')]);
+  fs.copyFileSync(built('node-api-tests/addon.node'), path.join(root, 'addon.node'));
 });
 afterAll(() => { fs.rmSync(work, { recursive: true, force: true }); });
 

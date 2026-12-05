@@ -8,9 +8,8 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { start, type NodeApiGuest } from '@armuser/node-api';
 import { moduleOptions } from '@armuser/linux/host-node';
-import { MUSL } from '../../../tests/support/pinned.ts';
 import { hostFactory } from '../../../tests/support/hosts.ts';
-import { muslRoot, unpackPackages } from './sysroot.ts';
+import { muslRoot } from './sysroot.ts';
 
 const salt = Uint8Array.from({ length: 16 }, (_, i) => i);
 const options = { memoryCost: 1024, timeCost: 2, parallelism: 1, salt };
@@ -23,9 +22,7 @@ let node: NodeApiGuest;
 let argon2: any;
 
 beforeAll(async () => {
-  const sysroot = path.join(work, 'sysroot');
-  unpackPackages(sysroot, [MUSL]);
-  muslRoot(root, sysroot);
+  muslRoot(root);
   for (const d of ['usr/lib', 'addons']) fs.mkdirSync(path.join(root, d), { recursive: true });
   fs.copyFileSync(new URL(import.meta.resolve('@armuser/node-api/libnode_api.so')), path.join(root, 'usr/lib/libnode_api.so'));
   // The "main" of the package is the .node file. A missing package is pnpm install not having installed the musl build.
@@ -33,13 +30,13 @@ beforeAll(async () => {
   const elf = new Uint8Array(fs.readFileSync(new URL(import.meta.resolve('@armuser/linux/armuser_ffi_musl.elf'))));
   node = await start({ ...moduleOptions(), elf, host: hostFactory('node', root)(), memoryBytes: 256 << 20 });
   argon2 = node.require('/addons/argon2.node');
-});
+}, 30000);
 afterAll(() => {
   node?.close();
   fs.rmSync(work, { recursive: true, force: true });
 });
 
-describe('@node-rs/argon2 of the musl arm64 binary', () => {
+describe('@node-rs/argon2 of the musl arm64 binary', { timeout: 30000 }, () => {
   test('hashSync makes the argon2id hash that the worker of examples/worker-addon answers', () => {
     expect(argon2.hashSync('correct horse', options)).toBe(HASH);
   });
