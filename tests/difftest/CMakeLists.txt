@@ -33,7 +33,7 @@ else()
   # .cjs: the package.json of the repository makes a .js file below it an ES module.
   set(js ${CMAKE_CURRENT_BINARY_DIR}/replay_wasm.cjs)
   add_custom_command(OUTPUT ${js}
-    COMMAND ${CMAKE_COMMAND} -E env EMCC_CORES=2 ${ARMU_EMXX} -std=c++20 -O3 -pthread -fno-strict-aliasing -Wall -Wextra -I ${PROJECT_SOURCE_DIR}/include -I ${PROJECT_BINARY_DIR}/include
+    COMMAND ${CMAKE_COMMAND} -E env EMCC_CORES=2 ${ARMU_EMXX} -std=c++20 -O3 -pthread -fno-strict-aliasing -Wall -Wextra -I ${PROJECT_SOURCE_DIR}/include
       -I ${PROJECT_SOURCE_DIR}/tests/include -I ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/replay.cpp ${lib} -o ${js}
       -sINITIAL_MEMORY=384MB -sSTACK_SIZE=1MB -sENVIRONMENT=node -sNODERAWFS=1 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=0
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/replay.cpp ${CMAKE_CURRENT_SOURCE_DIR}/harness.h ${CMAKE_CURRENT_SOURCE_DIR}/trial.h ${lib} VERBATIM)

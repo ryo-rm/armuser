@@ -16,10 +16,7 @@ if [ "$PROG" = difftest ]; then
     *) echo "RED: the difftest oracle is the host CPU: it needs an AArch64 host under macOS or Linux, got $(uname -sm). This host replays recorded vectors only: tests/difftest/replay.sh VECTORS WORKDIR" >&2; exit 1 ;;
   esac
 fi
-# armuser/version.h is written by the build: configure one first.
-BUILD_INCLUDE=${ARMUSER_BUILD_DIR:-$ROOT/build/native}/include
-[ -f "$BUILD_INCLUDE/armuser/version.h" ] || { echo "build.sh: no armuser/version.h in $BUILD_INCLUDE: configure a build first (cmake --preset native)" >&2; exit 1; }
-FLAGS="-std=c++20 -O3 -pthread -fno-strict-aliasing -Wall -Wextra -I $WS/include -I $BUILD_INCLUDE -I $ROOT/tests/include -I $H"
+FLAGS="-std=c++20 -O3 -pthread -fno-strict-aliasing -Wall -Wextra -I $WS/include -I $ROOT/tests/include -I $H"
 DIR=${ARMUSER_CARGO_DIR:-$ROOT/build/cargo-difftest}
 CARGO="cargo rustc --release -j 2 -p armuser-core --crate-type staticlib"
 if [ "$TARGET" = wasm ]; then

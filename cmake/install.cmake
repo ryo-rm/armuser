@@ -8,8 +8,7 @@ include(CMakePackageConfigHelpers)
 # CMake 4.5 would make install_prep/ targets for these files and warn that the libraries come from the cargo build, not from a target.
 set(CMAKE_SKIP_INSTALL_PREP_TARGETS ON)
 
-install(DIRECTORY include/armuser DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} PATTERN "*.in" EXCLUDE)
-install(FILES ${PROJECT_BINARY_DIR}/include/armuser/version.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/armuser)
+install(DIRECTORY include/armuser DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.h")
 install(FILES ${ARMU_LIBRARY_FILES} DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 set(ARMU_LIBRARY_TARGETS ${ARMU_LIBRARIES})
