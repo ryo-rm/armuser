@@ -10,8 +10,9 @@ armuser is an MIT-licensed AArch64 user-mode emulator to embed: a CPU core with 
 
 | Artifact | Where the tests run it |
 |---|---|
-| `armuser_linux.wasm`, 32-bit memory, in `@armuser/linux` | Node 24.19 and 26; workerd, the runtime of Cloudflare Workers |
-| `armuser_core.wasm`, in `@armuser/core` | Node 24.19 and 26 |
+| `armuser_linux.wasm`, 32-bit memory, in [@armuser/linux](https://www.npmjs.com/package/@armuser/linux) | Node 24.19 and 26; workerd, the runtime of Cloudflare Workers |
+| `armuser_core.wasm`, in [@armuser/core](https://www.npmjs.com/package/@armuser/core) | Node 24.19 and 26 |
+| arm64 Linux Node add-ons loaded with [@armuser/node-api](https://www.npmjs.com/package/@armuser/node-api) | Node 24.19 and 26; workerd |
 | the 64-bit module, the static libraries for Emscripten and the native static libraries | built from source; tested on Linux x86_64 and aarch64 |
 
 No test runs a module in a browser, and no test deploys to Cloudflare. The module in the packages interprets the instructions.
@@ -22,7 +23,7 @@ Run an arm64 Linux program, static or dynamically linked (its libraries are file
 
 	npx @armuser/linux --root DIR ./program args...
 
-`./program` is a file of this machine; for a dynamically linked one, `DIR` holds its dynamic linker and libraries, such as an unpacked arm64 root file system of a distribution. `DIR` is the directory the guest sees as `/`; `--help` lists the options, and `--module FILE` (or the environment variable `ARMUSER_MODULE`) runs another build of the module. The guest has 64 MiB and an empty environment unless the command says otherwise: `--memory SIZE` (a whole number of MiB from 1 MiB to 1 TiB, in bytes or with K, M or G), `--env NAME=VALUE` (repeatable) and `--argv0 NAME` (the name it starts as; its path inside `DIR`).
+`./program` is a file of this machine; for a dynamically linked one, `DIR` holds its dynamic linker and libraries, such as an unpacked arm64 root file system of a distribution. `DIR` is the directory the guest sees as `/`; `--help` lists the options, and `--module FILE` (or the environment variable `ARMUSER_MODULE`) runs another build of the module. The guest has 64 MiB and an empty environment unless the command says otherwise: `--memory SIZE` (a whole number of MiB from 1 MiB to 1 TiB, in bytes or with K, M or G), `--env NAME=VALUE` (repeatable) and `--argv0 NAME` (overrides the host program path passed as the guest’s `argv[0]`).
 
 The exit status is the guest's, and 128 plus the signal for a guest that a signal killed (a fault the guest does not handle is the kill by its signal: 139 for a null dereference). Any other stop (something not implemented, a failure of the host), a usage error and a root that is not there print the reason and exit with 125; a program that cannot be run exits with 126, and one that is not there with 127.
 
@@ -82,7 +83,7 @@ The tests run `scripts/assets.mjs`, `scripts/snapshot.mjs` and each `src/index.t
 
 C. `include/armuser/cpu.h` and `mem.h`, in `libarmuser_core.a`: map memory, write code, set registers and run until an event (a system call, a host call, a fault, a breakpoint, the end of a budget). The core has no loader, no system call and no clock. Start from `examples/core-c/call_function.c`; after `cmake --install build/native --prefix DIR`, with `DIR/lib/pkgconfig` in `PKG_CONFIG_PATH`, it builds with:
 
-	cc main.c $(pkg-config --cflags --libs armuser-core)
+	cc examples/core-c/call_function.c $(pkg-config --cflags --libs armuser-core)
 
 Emscripten. The `wasm32` and `wasm64` presets build the same libraries, and `ctest --preset wasm32 -L examples` links and runs the C examples on them. `cmake --install` of such a build gives the same tree, which a project under Emscripten's toolchain names in `CMAKE_FIND_ROOT_PATH`; the `wasm64` preset compiles with `-sMEMORY64=1` in its C flags, and so does a project that links its libraries.
 
@@ -101,7 +102,7 @@ The loaders and the Linux layer from C. `include/armuser/so.h` loads a shared ob
 A CMake project gets the targets `armuser::core`, `armuser::elf`, `armuser::linux` and `armuser::unicorn_compat` (link one; each holds the layers below it). From 1.0.0 on, a release of the same major version may add to `cpu.h`, `mem.h`, `elf.h`, `so.h`, `linux.h`, `host.h`, `paging.h` and `diagnostics.h` but removes or changes nothing (`cpu.h`, "Versions"; `compat/unicorn.h` follows its own "Versions" paragraph), so `find_package(armuser 1.0 CONFIG)` takes any 1.x. `tests/consume/` is a project that takes the libraries each of these ways:
 
 - Installed: `find_package(armuser 1.0 CONFIG REQUIRED COMPONENTS core)` (the components are the four library names) with `DIR` in `CMAKE_PREFIX_PATH`, or with Emscripten's toolchain in `CMAKE_FIND_ROOT_PATH`; or `pkg-config --cflags --libs armuser-core` (also `armuser-elf`, `armuser-linux`, `armuser-unicorn-compat`) with `DIR/lib/pkgconfig` in `PKG_CONFIG_PATH`.
-- From source: `FetchContent_Declare` of this repository, or `add_subdirectory` of a checkout or submodule, then `FetchContent_MakeAvailable`. Only the libraries are built: the tests and the proofs are never built, and the install rules only with `ARMUSER_INSTALL` (on by default only when this is the top-level project). cargo builds in `CARGO_TARGET_DIR` of the environment if it is set. cargo and the pinned toolchain must be installed.
+- From source: use `FetchContent_Declare` and `FetchContent_MakeAvailable` for this repository, or `add_subdirectory` for a checkout or submodule. Only the libraries are built: the tests and the proofs are never built, and the install rules only with `ARMUSER_INSTALL` (on by default only when this is the top-level project). cargo builds in `CARGO_TARGET_DIR` of the environment if it is set. cargo and the pinned toolchain must be installed.
 - Prebuilt, no Rust: each release has `armuser-VERSION-x86_64-unknown-linux-gnu.tar.gz` and `armuser-VERSION-aarch64-unknown-linux-gnu.tar.gz` (`cmake --build build/native --target package` makes the one of your host). `FetchContent_Declare(armuser URL ... URL_HASH SHA256=...)` and `FetchContent_MakeAvailable(armuser)`, then `find_package(armuser 1.0 CONFIG REQUIRED PATHS ${armuser_SOURCE_DIR} NO_DEFAULT_PATH)`.
 
 ## Limits
@@ -143,6 +144,6 @@ For an incorrect instruction result or an unexpected guest signal, use the publi
 
 ## Licence and notices
 
-MIT, see `LICENSE`. The code contains no GPL or LGPL code and no Arm ASL. The built artifacts also contain code under other licences, whose notices are in `LICENSE` under Third-party notices: Arm's BSD 3-clause notice for the encoding table (in every binary), the Rust runtime libraries, and the Emscripten runtime and musl in the Emscripten module. Whoever redistributes a static library or a wasm module must ship `LICENSE` (or its third-party section) with it, in the documentation or other materials that accompany the binary.
+Armuser is licensed under the MIT licence. [LICENSE](LICENSE) lists the third-party notices for the encoding table, Rust runtime libraries, Emscripten runtime and Node-API headers. The emulator source contains no Arm ASL. The Node add-on package also ships Alpine’s musl dynamic linker, which includes GCC runtime code with separate licences and linking exceptions. See the [Node-API package notices](packages/node-api/README.md#licence). Whoever redistributes a static library or a wasm module must ship `LICENSE` (or its third-party section) with it, in the documentation or other materials that accompany the binary.
 
 Arm and AArch64 are trademarks of Arm Limited, Linux is a trademark of Linus Torvalds, and Unicorn names the Unicorn Engine project; armuser is not affiliated with or endorsed by them.

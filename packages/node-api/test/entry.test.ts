@@ -68,6 +68,33 @@ describe('top-level add-on exports', () => {
     expect(written.join('')).toBe('exports closed\n');
   });
 
+  test('each guest returning the same exports object can be unloaded', async () => {
+    const exports = {};
+    vi.stubGlobal('armuserTestExport', exports);
+    const addon = fs.readFileSync(path.join(root, 'addon.node'));
+    const closed: string[] = [];
+    for (const owner of ['first', 'second']) {
+      expect(await loadAddon(addon, { env, stdout: () => closed.push(owner) })).toBe(exports);
+    }
+    unloadAddon(exports);
+    expect(closed).toEqual(['second']);
+    unloadAddon(exports);
+    expect(closed).toEqual(['second', 'first']);
+    expect(() => unloadAddon(exports)).toThrow(TypeError);
+  });
+
+  test('unloading the preceding guest still works when a cleanup hook calls back into unloadAddon', async () => {
+    const exports = {};
+    vi.stubGlobal('armuserTestExport', exports);
+    const addon = fs.readFileSync(path.join(root, 'addon.node'));
+    const firstClosed = vi.fn();
+    expect(await loadAddon(addon, { env, stdout: firstClosed })).toBe(exports);
+    expect(await loadAddon(addon, { env, stdout: () => unloadAddon(exports) })).toBe(exports);
+    unloadAddon(exports);
+    expect(firstClosed).toHaveBeenCalledOnce();
+    expect(() => unloadAddon(exports)).toThrow(TypeError);
+  });
+
   test('synchronous require returns a promise export itself', async () => {
     const exports = Promise.resolve(42);
     vi.stubGlobal('armuserTestExport', exports);

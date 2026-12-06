@@ -241,8 +241,8 @@ const address = (v: Pointer): number => (typeof v === 'bigint' ? Number(v) : v >
 export class ArmuserError extends Error {
   override readonly name: 'ArmuserError';
   readonly code: ArmuserErrorCode | (string & {});
-  constructor(code: string, message: string) {
-    super(message);
+  constructor(code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'ArmuserError';
     this.code = code;
   }
@@ -302,16 +302,20 @@ export async function loadCore(options: { module: ModuleSource }): Promise<Core>
   const { module } = options;
   let compiled: WebAssembly.Module;
   if (module instanceof WebAssembly.Module) compiled = module;
-  else if (typeof module === 'string' || (typeof URL === 'function' && module instanceof URL)) {
-    const response = await fetch(module);
-    if (!response.ok) throw new ArmuserError('ERR_ARMUSER_MODULE', `could not fetch the module: ${response.status}`);
-    compiled = await WebAssembly.compile(await response.arrayBuffer());
-  } else if (typeof (module as Response)?.arrayBuffer === 'function') {
-    if ((module as Response).ok === false) throw new ArmuserError('ERR_ARMUSER_MODULE', `could not read the module: ${(module as Response).status}`);
-    compiled = await WebAssembly.compile(await (module as Response).arrayBuffer());
-  }
   else if (module instanceof ArrayBuffer || ArrayBuffer.isView(module)) compiled = await WebAssembly.compile(module as BufferSource);
-  else throw new TypeError('module is bytes, a URL, a Response or a WebAssembly.Module');
+  else {
+    let response: Response;
+    if (typeof module === 'string' || (typeof URL === 'function' && module instanceof URL)) {
+      try { response = await fetch(module); }
+      catch (error) { throw new ArmuserError('ERR_ARMUSER_MODULE', 'could not fetch the module', { cause: error }); }
+    } else if (typeof (module as Response)?.arrayBuffer === 'function') response = module as Response;
+    else throw new TypeError('module is bytes, a URL, a Response or a WebAssembly.Module');
+    if (response.ok === false) throw new ArmuserError('ERR_ARMUSER_MODULE', `could not read the module: ${response.status}`);
+    let bytes: ArrayBuffer;
+    try { bytes = await response.arrayBuffer(); }
+    catch (error) { throw new ArmuserError('ERR_ARMUSER_MODULE', 'could not read the module', { cause: error }); }
+    compiled = await WebAssembly.compile(bytes);
+  }
   const alloc = allocator();
   const x = (await WebAssembly.instantiate(compiled, { env: { calloc: alloc.calloc, free: alloc.free } })).exports as unknown as Exports;
   // Before any other call: a module of another release is not read as if it were this one's.
@@ -424,6 +428,7 @@ class CoreImpl implements Core {
   // A new engine: one guest address space with its code cache. features is a set (a BigInt: the OR of masks) or a list of names; without it, or with 0n,
   // the engine has every feature the core reports. codeChunkInsns is armu_config.code_chunk_insns: 0, or the instructions of a chunk of decoded code.
   newEngine({ features = 0n, codeChunkInsns = 0 }: { features?: bigint | string[]; codeChunkInsns?: number } = {}): Engine {
+    if (!Number.isInteger(codeChunkInsns) || codeChunkInsns < 0 || codeChunkInsns > 0xffffffff) throw new RangeError('codeChunkInsns must be an unsigned 32-bit integer');
     let set = features as bigint;
     if (Array.isArray(features)) {
       const ids = new Map(this.features().map((f) => [f.name, f.mask]));
@@ -438,8 +443,8 @@ class CoreImpl implements Core {
     const P = this.wide ? 8 : 4;
     const words = set === 0n ? 0 : Math.max(1, Math.ceil(set.toString(2).length / 64));
     const cfg = this.malloc(16 + P), out = this.malloc(8), at = words === 0 ? 0 : this.malloc(8 * words);
-    if (!cfg || !out || (words !== 0 && !at)) throw this.nomem();
     try {
+      if (!cfg || !out || (words !== 0 && !at)) throw this.nomem();
       const v = this.dv();
       v.setUint32(cfg, 16 + P, true);
       v.setUint32(cfg + 4, codeChunkInsns, true);
@@ -520,6 +525,8 @@ class EngineImpl implements Engine {
   }
   write(addr: Int, bytes: Uint8Array): void {
     const { core } = this;
+    // Allocating the transfer buffer can grow the module and detach an input view of its memory.
+    if (bytes.buffer === core.memory.buffer) bytes = new Uint8Array(bytes);
     const buf = core.malloc(bytes.length);
     if (!buf) throw core.nomem();
     try {
@@ -551,7 +558,7 @@ class EngineImpl implements Engine {
     if (!out) throw core.nomem();
     try {
       core.check(core.x.armu_cpu_new(this.ptr, core.big(out)));
-      const cpu = new CpuImpl(core, core.readPointer(out));
+      const cpu = new CpuImpl(this, core.readPointer(out));
       this.cpus.add(cpu);
       return cpu;
     } finally {
@@ -571,12 +578,15 @@ class EngineImpl implements Engine {
 
 class CpuImpl implements Cpu {
   core: CoreImpl;
+  #engine: EngineImpl | null;
   ptr: Pointer | null;
   event: number;
   stateAt: number;
   state: CpuStateImpl;
-  constructor(core: CoreImpl, ptr: Pointer) {
+  constructor(engine: EngineImpl, ptr: Pointer) {
+    const { core } = engine;
     this.core = core;
+    this.#engine = engine;
     this.ptr = ptr;
     this.event = core.malloc(EVENT_SIZE);
     if (!this.event) {
@@ -638,10 +648,12 @@ class CpuImpl implements Cpu {
     }
   }
   free(): void {
-    if (this.ptr === null) return;
+    if (this.#engine === null) return;
     this.core.x.armu_cpu_free(this.ptr);
     this.core.release(this.event);
     this.state.kill();
     this.ptr = null;
+    this.#engine.cpus.delete(this);
+    this.#engine = null;
   }
 }

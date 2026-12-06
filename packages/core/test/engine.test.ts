@@ -1,6 +1,6 @@
 // The memory of an engine through the loader: mapped pages, a direct region and its executable ranges, the protection object, the decoded code it
 // keeps, and the memory of the module that the engines share.
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { loadCore, type Core, type Engine } from '@armuser/core';
 import { ADD_X0_X1_3, CODE, RWX, SVC_123, moduleBytes, words } from './module.ts';
 
@@ -17,6 +17,22 @@ describe('mapped memory', () => {
     engine.mapDirect(CODE, 65536n, RWX);
     engine.write(CODE, words(ADD_X0_X1_3, SVC_123));
     expect(engine.read(CODE, 8)).toEqual(words(ADD_X0_X1_3, SVC_123));
+  });
+
+  test('write copies an input view of module memory even when its transfer buffer grows the module', async () => {
+    const fresh = await loadCore({ module: moduleBytes() });
+    const target = fresh.newEngine();
+    try {
+      const length = 65536;
+      target.map(CODE, length, { read: true, write: true });
+      const input = Buffer.from(fresh.memory.buffer, 0, length);
+      const expected = new Uint8Array(input);
+      target.write(CODE, input);
+      expect(input.byteLength).toBe(0);
+      expect(target.read(CODE, length)).toEqual(expected);
+    } finally {
+      target.free();
+    }
   });
 
   test('a read of an address that is not mapped is ERR_ARMUSER_UNMAPPED, with a message that says so', () => {
@@ -146,7 +162,7 @@ describe('codeChunkInsns', () => {
     expect(bytes).toBeLessThanOrEqual(32 * 1024 + 1024);
   });
 
-  test.each([1, 16, 48, 2048])('%d is a RangeError', (insns) => {
+  test.each([1, 16, 48, 2048, 32.5, 2 ** 32 + 32, NaN])('%d is a RangeError', (insns) => {
     expect(() => core.newEngine({ codeChunkInsns: insns })).toThrow(RangeError);
   });
 
@@ -162,6 +178,15 @@ describe('codeChunkInsns', () => {
 });
 
 describe('the memory of the module', () => {
+  test('failed engine allocations leave enough space to reuse a freed engine', async () => {
+    const fresh = await loadCore({ module: moduleBytes() });
+    fresh.newEngine().free();
+    vi.spyOn(fresh.memory, 'grow').mockImplementation(() => { throw new RangeError('memory is full'); });
+    const features = 1n << 524288n;   // the feature set needs more than one 64 KiB Wasm page
+    for (let i = 0; i < 1400; i++) expect(() => fresh.newEngine({ features })).toThrow(expect.objectContaining(noMemory));
+    fresh.newEngine().free();
+  });
+
   function engines(n: number): void {
     for (let i = 0; i < n; i++) {
       const one = core.newEngine();

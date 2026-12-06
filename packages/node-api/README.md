@@ -2,7 +2,7 @@
 
 Load a Node add-on (a `.node` file built for arm64 Linux with musl) into an [armuser](https://github.com/ryo-rm/armuser) guest and call it from JavaScript as `require()` would, for a runtime that cannot load native code. The add-on's machine code runs in the guest and its Node-API calls are answered by JavaScript.
 
-Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The package depends on `@armuser/linux`, whose `ffi` entry it uses.
+Install [@armuser/node-api from npm](https://www.npmjs.com/package/@armuser/node-api) with `npm install @armuser/node-api`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The package depends on [@armuser/linux](https://www.npmjs.com/package/@armuser/linux), whose `ffi` entry it uses.
 
 ## Code
 

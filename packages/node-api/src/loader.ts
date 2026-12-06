@@ -38,7 +38,7 @@ export interface LoadAddonOptions {
 }
 
 const ADDON = '/addon.node';
-const guests = new WeakMap<object, NodeApiGuest>();
+const guests = new WeakMap<object, NodeApiGuest[]>();
 
 const bytesOf = (value: unknown): Uint8Array | null => (value instanceof ArrayBuffer ? new Uint8Array(value) : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null);
 const isElf = (bytes: Uint8Array): boolean => bytes.length > 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
@@ -101,7 +101,9 @@ export async function loadAddonWith(parts: () => Promise<Parts>, addon: ArrayBuf
     exports = node.require(ADDON);
     if (isObject(exports)) {
       if (needsSynchronousRequire(exports)) throw new ArmuserError('ERR_ARMUSER_STATE', 'loadAddon(): exports with a then method or accessor require synchronous NodeApiGuest.require()');
-      guests.set(exports, node);
+      const owners = guests.get(exports);
+      if (owners) owners.push(node);
+      else guests.set(exports, [node]);
     }
   } catch (e) {
     node.close();
@@ -114,13 +116,15 @@ export async function loadAddonWith(parts: () => Promise<Parts>, addon: ArrayBuf
 /**
  * Ends the guest behind what `loadAddon` returned: the teardown of `NodeApiGuest.close()` (the cleanup hooks and the finalizers of the add-on run, its
  * streams are flushed). Each outstanding Node-API deferred rejects with an ArmuserError (ERR_ARMUSER_STATE). A promise already resolved to a thenable continues
- * to follow it. A function of the exports then throws, as every call of a guest that ended does. The exports object
+ * to follow it. A function of the closed guest then throws. If several loads return the same exports object, call unloadAddon once for each load.
+ * Each call closes the most recently loaded guest that still owns the object. The exports object
  * is the key: an add-on whose exports are not an object or a function (a string, a number) cannot be named here, and its guest lives until the process or the
  * isolate ends. A value that `loadAddon` did not return, and exports that were unloaded already, are a TypeError.
  */
 export function unloadAddon(exports: object): void {
-  const guest = isObject(exports) ? guests.get(exports) : undefined;
-  if (guest === undefined) throw new TypeError('unloadAddon(): the value is not the exports of a loaded add-on: loadAddon did not return it, or it was unloaded already');
-  guests.delete(exports);
+  const owners = isObject(exports) ? guests.get(exports) : undefined;
+  if (!owners) throw new TypeError('unloadAddon(): the value is not the exports of a loaded add-on: loadAddon did not return it, or it was unloaded already');
+  const guest = owners.pop()!;
+  if (owners.length === 0) guests.delete(exports);
   guest.close();
 }

@@ -303,6 +303,20 @@ export function conformance(makeArea: () => MakeHost, { linkOfLink }: { linkOfLi
     ] as const)('%s is %s', (_, name, call) => { expect(call()).toBe(-E[name]); });
 
     test('CREAT and EXCL make a new file', () => { expect(h.open('/new', O.WRONLY | O.CREAT | O.EXCL)).toBeGreaterThanOrEqual(3); });
+    test('exclusive creation at a dangling link leaves its target absent', () => {
+      expect(h.symlink('missing', '/dangling')).toBe(0);
+      expect(h.open('/dangling', O.WRONLY | O.CREAT | O.EXCL)).toBe(-E.EEXIST);
+      expect(h.stat('/missing')).toBe(-E.ENOENT);
+      expect(h.open('/dangling', O.WRONLY | O.CREAT)).toBeGreaterThanOrEqual(3);
+      expect(h.info('/missing').size).toBe(0);
+    });
+    test('an empty write beyond the end preserves the size and position', () => {
+      const fd = h.open('/f', RW);
+      expect(h.seek(fd, 10, 0)).toBe(10);
+      expect(h.write(fd, '')).toBe(0);
+      expect(h.seek(fd, 0, 1)).toBe(10);
+      expect(h.info('/f').size).toBe(4);
+    });
     test('a directory opens with DIRECTORY', () => { expect(h.open('/d', O.RDONLY | O.DIRECTORY)).toBeGreaterThanOrEqual(3); });
     test('a symbolic link is followed unless NOFOLLOW says not', () => { expect(h.text(h.open('/l', O.RDONLY))).toBe('data'); });
     test('TRUNC empties the file', () => {
@@ -868,6 +882,11 @@ export function conformance(makeArea: () => MakeHost, { linkOfLink }: { linkOfLi
     let fd: number;
     beforeEach(() => { h.make('/f', '0123456789'); fd = h.open('/f', RW); });
 
+    test('a negative size is EINVAL and preserves the contents', () => {
+      expect(h.ftruncate(fd, -1)).toBe(-E.EINVAL);
+      expect(h.finfo(fd).size).toBe(10);
+      expect(h.text(fd)).toBe('0123456789');
+    });
     test('a smaller size cuts the file, and the position stays, past the end', () => {
       h.seek(fd, 8, 0);
       expect(h.ftruncate(fd, 4)).toBe(0);

@@ -217,17 +217,17 @@ jobs:
           subject-path: 'release/*'
 
       # @armuser/core first: @armuser/linux depends on it, and @armuser/node-api on @armuser/linux. The tarballs are those of pnpm pack, with the versions in their dependencies. Trusted publishing (OIDC, the id-token right above) is the standard form: each package
-      # names this workflow and the environment "release" as its trusted publisher. A name that does not exist yet cannot have one, so its first version is
-      # published with the repository secret NPM_TOKEN, when it is set; with provenance either way.
+      # names this workflow and the environment "release" as its trusted publisher. Only the initial v1.0.0 release can use the bootstrap token.
       - name: Publish the npm packages
         shell: bash
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ needs.check.outputs.tag == 'v1.0.0' && secrets.NPM_TOKEN || '' }}
         run: |
           set -euo pipefail
-          # The token of the secret is read from the environment (empty when the secret is not set: OIDC then publishes).
-          # shellcheck disable=SC2016  # npm expands ${NODE_AUTH_TOKEN} itself
-          npm config set '//registry.npmjs.org/:_authToken' '${NODE_AUTH_TOKEN}'
+          if [[ -n "$NODE_AUTH_TOKEN" ]]; then
+            # shellcheck disable=SC2016  # npm expands ${NODE_AUTH_TOKEN} itself
+            npm config set '//registry.npmjs.org/:_authToken' '${NODE_AUTH_TOKEN}'
+          fi
           version=${TAG#v}
           for name in core linux node-api; do
             file="./release/armuser-$name-$version.tgz"
