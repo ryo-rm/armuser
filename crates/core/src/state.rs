@@ -4,7 +4,7 @@ pub use crate::engine::{RawCpu, RawEngine};
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::*;
 
-// ARMU_VERSION: major << 16 | minor << 8 | patch, read from the version of the crate, which a packaged crate has (packages/core/test/load.test.ts checks it against packages/core/package.json; the build writes armuser/version.h from the same version).
+// ARMU_VERSION: major << 16 | minor << 8 | patch, read from the version of the crate, which a packaged crate has (packages/core/test/load.test.ts checks it against packages/core/package.json; CMake checks include/armuser/version.h against the crate version).
 const fn version_of(text: &str) -> u32 {
     let b = text.as_bytes();
     let (mut v, mut part, mut i) = (0u32, 0u32, 0);

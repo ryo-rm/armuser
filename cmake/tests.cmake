@@ -270,7 +270,7 @@ if(NOT EMSCRIPTEN)
   set(ARMU_UC_MACROS "")
   if(ARMU_UC_CLANG)
     # The SDK clang has no default target. Read the declarations for the host that builds the native tests.
-    set(ARMU_UC_CLANG_COMMAND ${ARMU_UC_CLANG} --target=${ARMU_RUST_TARGET} -x c -I${PROJECT_SOURCE_DIR}/include -I${PROJECT_BINARY_DIR}/include)
+    set(ARMU_UC_CLANG_COMMAND ${ARMU_UC_CLANG} --target=${ARMU_RUST_TARGET} -x c -I${PROJECT_SOURCE_DIR}/include)
     execute_process(COMMAND ${ARMU_UC_CLANG_COMMAND} -E -dM ${ARMU_UC_HEADER} OUTPUT_VARIABLE ARMU_UC_DEFINES RESULT_VARIABLE ARMU_UC_RC ERROR_VARIABLE ARMU_UC_ERR)
     if(NOT ARMU_UC_RC EQUAL 0)
       message(FATAL_ERROR "${ARMU_UC_CLANG} -E -dM ${ARMU_UC_HEADER} failed:\n${ARMU_UC_ERR}")
@@ -665,6 +665,11 @@ if(NOT EMSCRIPTEN)
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(rust_safe_api rust_linux_notify rust_linux_lock rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
+
+# The public headers also work directly from a source checkout or archive. Use only its include directory.
+add_test(NAME consume_source_headers_c COMMAND ${CMAKE_C_COMPILER} -I${PROJECT_SOURCE_DIR}/include -fsyntax-only ${PROJECT_SOURCE_DIR}/tests/consume/main.c)
+add_test(NAME consume_source_headers_cxx COMMAND ${CMAKE_CXX_COMPILER} -x c++ -I${PROJECT_SOURCE_DIR}/include -fsyntax-only ${PROJECT_SOURCE_DIR}/tests/consume/main.c)
+set_tests_properties(consume_source_headers_c consume_source_headers_cxx PROPERTIES LABELS consume)
 
 # A project that takes the libraries as a dependency (tests/consume/), the ways it can: the install tree through find_package and through
 # pkg-config, FetchContent of this repository, and the packed archive of the install tree (target package), which needs no Rust.
