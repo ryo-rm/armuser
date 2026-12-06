@@ -57,5 +57,6 @@ mise exec -- hk check --all
   Use `ctest --preset proofs -L proofs-core` or `-L proofs-sched` for the selected family.
 - Before release, run `ctest --preset proofs`, the `rust-proofs` CI job and the full hardware gate.
   Align Cargo and npm versions, example ranges and lockfiles. The [release workflow](.github/workflows/release.yml)
-  requires an annotated tag on the commit that passed push CI on `main`. GitHub must verify
+  requires an annotated tag on the commit that passed push CI on `main`. Run the manual
+  `ci.yml` workflow on that same commit to verify Rust proofs. GitHub must verify
   the tag signature for every release except `v1.0.0`, which may also use an unsigned tag.

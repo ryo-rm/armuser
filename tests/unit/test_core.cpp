@@ -1407,47 +1407,78 @@ TEST_CASE("test_protect_that_removes_write_waits_for_the_running_cpu") {
 
 static const uint64_t kCodePg = 0x30000000;   // a page of the page map that holds code
 
-static void *code_page(uint32_t v) {          // movz x0, #v ; svc #0
+static uint32_t movz_x0(uint32_t v) { return 0xd2800000 | (v << 5); }
+
+static uint32_t *code_page(uint32_t v) {      // movz x0, #v ; svc #0
   uint32_t *p = (uint32_t *) aligned_alloc(4096, 4096);
   memset(p, 0, 4096);
-  p[0] = 0xd2800000 | (v << 5); p[1] = 0xd4000001;
+  p[0] = movz_x0(v); p[1] = 0xd4000001;
   return p;
 }
 
-// Another cpu fetches the page again and again: every run starts with an empty cursor.
-static void fetch_until(armu_cpu *c, std::atomic<bool> *stop) {
+// Keep all 20000 remaps, but bound the work a reader can do while the writer is descheduled. Synchronizing once per
+// 100 rounds guarantees a successful fetch of 200 distinct first mappings and leaves the intervening remaps free to race.
+static constexpr int kRemapRounds = 20000;
+static constexpr int kRemapBatch = 100;
+static_assert(kRemapRounds % kRemapBatch == 0 && 2 * kRemapRounds <= 0xffff);  // both mapping IDs fit in MOVZ's immediate
+
+static void fetch_remapped_pages(armu_cpu *cpu, std::atomic<bool> &first_mapped, int &wrong) {
+  armu_cpu_state *state = armu_cpu_state_ptr(cpu);
   armu_event ev;
-  while (!stop->load()) { armu_cpu_state_ptr(c)->pc = kCodePg; armu_cpu_run(c, 0, 0, &ev); }
+  for (int round = 0; round < kRemapRounds; round += kRemapBatch) {
+    const uint64_t first = 2 * round + 1;
+    first_mapped.wait(false);
+    state->pc = kCodePg; state->x[0] = 0;
+    if (armu_cpu_run(cpu, 0, 0, &ev) != ARMU_OK || ev.kind != ARMU_EV_SYSCALL || state->x[0] != first) ++wrong;
+    first_mapped.store(false);
+    first_mapped.notify_one();
+    // One fetch attempt per map or unmap in this batch. The writer can reach the next first mapping, where it waits.
+    const uint64_t last = round + kRemapBatch == kRemapRounds ? 2 * kRemapRounds : first + 2 * kRemapBatch;
+    for (int fetch = 0; fetch < 4 * kRemapBatch; ++fetch) {
+      state->pc = kCodePg; state->x[0] = 0;
+      if (armu_cpu_run(cpu, 0, 0, &ev) != ARMU_OK) ++wrong;
+      else if (ev.kind == ARMU_EV_SYSCALL) wrong += state->x[0] < first || state->x[0] > last;
+      else if (ev.kind != ARMU_EV_FAULT || ev.code != ARMU_FAULT_FETCH) ++wrong;
+    }
+  }
 }
 
-// Map the page with one, unmap it, map it with two and run it: how many runs returned something else than two's value.
-static int stale_runs_after_remap(Fx *f, void *one, void *two, int rounds) {
+// Give each mapping its own return value. Only change the host pages after the preceding unmap has returned.
+static int stale_runs_after_remap(Fx *f, uint32_t *one, uint32_t *two, std::atomic<bool> &first_mapped) {
   int stale = 0;
-  for (int i = 0; i < rounds; i++) {
+  for (int i = 0; i < kRemapRounds; i++) {
+    const uint32_t first = 2 * i + 1;
+    one[0] = movz_x0(first);
+    two[0] = movz_x0(first + 1);
     REQUIRE_EQ(armu_mem_map(f->e, kCodePg, 4096, ARMU_PROT_R | ARMU_PROT_X, one), ARMU_OK);
+    if (i % kRemapBatch == 0) {
+      first_mapped.store(true);
+      first_mapped.notify_one();
+      first_mapped.wait(true);
+    }
     REQUIRE_EQ(armu_mem_unmap(f->e, kCodePg, 4096), ARMU_OK);
     REQUIRE_EQ(armu_mem_map(f->e, kCodePg, 4096, ARMU_PROT_R | ARMU_PROT_X, two), ARMU_OK);
     f->st->pc = kCodePg; f->st->x[0] = 0;
-    armu_cpu_run(f->c, 0, 0, &f->ev);
-    stale += f->st->x[0] != 2;
+    if (armu_cpu_run(f->c, 0, 0, &f->ev) != ARMU_OK || f->ev.kind != ARMU_EV_SYSCALL || f->st->x[0] != first + 1) ++stale;
     REQUIRE_EQ(armu_mem_unmap(f->e, kCodePg, 4096), ARMU_OK);
   }
   return stale;
 }
 
 TEST_CASE("test_a_page_mapped_again_runs_its_own_code_while_another_cpu_fetches_it") {
-  void *one = code_page(1), *two = code_page(2);
+  uint32_t *one = code_page(1), *two = code_page(2);
   // Every round decodes the page at least once: 20000 decoded pages are far more than the fixed memory of the WebAssembly build holds.
   Fx f; fx_new(&f);
   armu_cpu *other;
   REQUIRE_EQ(armu_cpu_new(f.e, &other), ARMU_OK);
-  std::atomic<bool> stop{false};
-  std::thread t(fetch_until, other, &stop);
-  const int stale = stale_runs_after_remap(&f, one, two, 20000);
-  stop = true;
+  std::atomic<bool> first_mapped{false};
+  int wrong_fetches = 0;
+  std::thread t([&] { fetch_remapped_pages(other, first_mapped, wrong_fetches); });
+  const int stale = stale_runs_after_remap(&f, one, two, first_mapped);
   t.join();
   armu_cpu_free(other);
   fx_free(&f);
+  CHECK_EQ(wrong_fetches, 0);
   CHECK_EQ(stale, 0);   // no run after the second map executed code decoded from the first mapping
   free(one); free(two);
 }
@@ -1728,7 +1759,6 @@ TEST_CASE("test_a_large_direct_region_costs_what_runs_in_it") {
 // ---- a page is decoded where it is executed ----
 
 static const uint32_t kAdd1 = 0x91000400, kSvc = 0xd4000001;   // add x0, x0, #1 ; svc #0
-static uint32_t movz_x0(uint32_t v) { return 0xd2800000 | (v << 5); }
 static uint32_t b_to(int64_t bytes) { return 0x14000000 | ((uint32_t) (bytes / 4) & 0x03ffffff); }
 
 #if !defined(__EMSCRIPTEN__)
