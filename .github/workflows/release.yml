@@ -1,6 +1,5 @@
 name: release
 
-# The tag ruleset on v* restricts creation to maintainers and prevents updates and deletion.
 # The trusted publishers of npm name this file and the environment "release".
 on:
   push:
@@ -27,7 +26,7 @@ jobs:
       tag: ${{ steps.source.outputs.tag }}
       commit: ${{ steps.check.outputs.commit }}
     runs-on: ubuntu-24.04
-    # Long enough to wait for the ci.yml run that the push of main started together with the tag.
+    # Allow time for CI already running on the release commit.
     timeout-minutes: 120
     permissions:
       contents: read
@@ -56,7 +55,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', steps.source.outputs.tag) || github.sha }}
 
-      - name: Verify the version tag and the CI run on its commit
+      - name: Verify the version tag and its commit
         id: check
         shell: bash
         env:
@@ -78,12 +77,40 @@ jobs:
             (.verification | .verified == true or
               ($tag == "v1.0.0" and .verified == false and .reason == "unsigned" and has("signature") and .signature == null))
           ' > /dev/null || { echo "$TAG must point directly to $commit and have a verified signature unless it is the unsigned v1.0.0 tag" >&2; exit 1; }
-          runs() { gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --commit "$commit" --event push --limit 1 --json databaseId --jq '.[].databaseId' "$@"; }
-          # The tag is often pushed together with main: wait for the ci.yml run of the commit to appear and finish.
-          for _ in $(seq 10); do id=$(runs); [ -n "$id" ] && break; sleep 30; done
-          [ -n "$id" ] || { echo "ci.yml has no push run on $commit: push the commit to main, then re-run this workflow" >&2; exit 1; }
-          gh run watch "$id" --repo "$GITHUB_REPOSITORY" --interval 60 > /dev/null || true
-          [ -n "$(runs --status success)" ] || { echo "ci.yml has no successful push run on $commit: re-run the failed jobs of this workflow once it has" >&2; exit 1; }
+
+      - name: Wait for successful CI on the release commit
+        shell: bash
+        env:
+          COMMIT: ${{ steps.check.outputs.commit }}
+          TAG: ${{ steps.source.outputs.tag }}
+          WAIT_FOR_CI: 'true'
+          GH_TOKEN: ${{ github.token }}
+        run: &require_green_ci |
+          set -euo pipefail
+          while true; do
+            pending=false
+            for event in push workflow_dispatch; do
+              filters=(--event "$event")
+              if [[ "$event" == push ]]; then
+                filters+=(--branch main)
+              elif [[ "$TAG" == v1.0.0 && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+                # The original v1.0.0 tag build predates the same-commit manual CI requirement.
+                continue
+              fi
+              state=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$COMMIT" "${filters[@]}" \
+                --limit 1 --json status,conclusion --jq '.[0] | [(.status // "missing"), (.conclusion // "")] | join("/")')
+              case "$state" in
+                completed/success) continue ;;
+                missing/) if [[ "$WAIT_FOR_CI" == true && $SECONDS -lt 300 ]]; then pending=true; continue; fi ;;
+                queued/*|requested/*|waiting/*|pending/*|in_progress/*)
+                  if [[ "$WAIT_FOR_CI" == true ]]; then pending=true; continue; fi ;;
+              esac
+              echo "Latest $event CI for $COMMIT is $state; release requires completed/success" >&2
+              exit 1
+            done
+            if [[ "$pending" == false ]]; then break; fi
+            sleep 30
+          done
 
   prebuilt:
     needs: [check]
@@ -210,6 +237,14 @@ jobs:
                   (.signature.certificate.runInvocationURI | startswith($run)) and
                   any(.statement.subject[]; .name == $name and .digest.sha256 == $hash))' > /dev/null
           done
+
+      - name: Confirm successful CI before publishing
+        shell: bash
+        env:
+          COMMIT: ${{ needs.check.outputs.commit }}
+          WAIT_FOR_CI: 'false'
+          GH_TOKEN: ${{ github.token }}
+        run: *require_green_ci
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         if: github.event_name == 'push'
