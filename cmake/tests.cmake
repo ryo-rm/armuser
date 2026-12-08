@@ -76,7 +76,7 @@ endfunction()
 
 # Each instruction class brings its tests as one file in tests/unit/classes/.
 file(GLOB ARMU_CLASS_TESTS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/unit/classes/*.cpp)
-add_executable(armuser_unit tests/unit/test_core.cpp ${ARMU_CLASS_TESTS})
+add_executable(armuser_unit tests/unit/test_core.cpp tests/unit/test_signals.cpp ${ARMU_CLASS_TESTS})
 target_link_libraries(armuser_unit PRIVATE doctest::doctest)
 # core/decode.h: the decoder entry and the word of each feature that the feature tests run (what only the tests read of the core). The two C entries are in the
 # core of the test build alone, with cfg(armuser_test_entries) (crates/core/Cargo.toml; cmake/compiled_modules.cmake sets it for the relaxed kinds, which add two more): the libraries that cmake installs do not export them.
