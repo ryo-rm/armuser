@@ -2,7 +2,7 @@
 
 armuser is an MIT-licensed AArch64 user-mode emulator to embed: a CPU core with a C API, and an optional Linux user-mode layer that runs unmodified arm64 Linux programs, their files, time and randomness coming from a host object you write or take from this repository. It is written in Rust and built as WebAssembly (32- and 64-bit memory) and as native libraries.
 
-- A small implementation: no third-party crate, no npm dependency outside armuser, and a module that imports only the host table, its page source and the place it writes pages to, with no JavaScript glue.
+- A small implementation: no third-party crate, no npm dependency outside armuser, and and a default module that imports only the host table, its page source and the place it writes pages to, with no JavaScript glue.
 - [Small memory](#small-memory): a guest restored from a snapshot gets a page when it first touches it, and can run under a resident limit.
 - [The instruction core alone](#the-core-alone): `libarmuser_core.a`, `@armuser/core` and a Unicorn-compatible C API, without the Linux layer.
 
@@ -14,8 +14,9 @@ armuser is an MIT-licensed AArch64 user-mode emulator to embed: a CPU core with 
 | `armuser_core.wasm`, in [@armuser/core](https://www.npmjs.com/package/@armuser/core) | Node 24.19 and 26 |
 | arm64 Linux Node add-ons loaded with [@armuser/node-api](https://www.npmjs.com/package/@armuser/node-api) | Node 24.19 and 26; workerd |
 | the 64-bit module, the static libraries for Emscripten and the native static libraries | built from source; tested on Linux x86_64 and aarch64 |
+| `armuser_core_jit.wasm`, `armuser_core_aot.wasm`, `armuser_linux_jit.wasm`, `armuser_linux_aot.wasm`, in the same packages ([compiled code](#compiled-code)) | Node 26; the two `_aot` modules also in workerd, with code compiled on Node |
 
-No test runs a module in a browser, and no test deploys to Cloudflare. The module in the packages interprets the instructions.
+No test runs a module in a browser or deploys to Cloudflare. The default modules interpret the instructions; the others also run compiled code.
 
 ## Run a program
 
@@ -73,7 +74,92 @@ Copy either directory, and in the copy:
 	npm run dev
 	npm run deploy
 
-The tests run `scripts/assets.mjs`, `scripts/snapshot.mjs` and each `src/index.ts` in workerd; nothing runs `npm run dev` or `npm run deploy`.
+The tests run `scripts/assets.mjs`, `scripts/snapshot.mjs` and each `src/index.ts` in workerd; nothing runs `npm run dev` or `npm run deploy`. Both examples use the default module; a worker can run code compiled ahead of time instead ([below](#compiled-code)).
+
+## Compiled code
+
+Two more modules in each package run guest code compiled to WebAssembly. The module is chosen when it is loaded: the default modules are unchanged and hold none of this.
+
+| Module | Import specifiers | Holds | Size (wasm32) |
+|---|---|---|---|
+| default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter | 341 KiB, 1122 KiB |
+| jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code | 567 KiB, 1350 KiB |
+| aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code | 415 KiB, 1198 KiB |
+
+jit compiles a guest page of 4 KiB into a WebAssembly module once the page has been entered `threshold` times (option `jit: { threshold, maxCodeBytes }`, command line `--jit` and `--jit-max-code-bytes`; 0 compiles at the first entry), and compiles no more pages once the live ones hold `maxCodeBytes` emitted bytes (0, the default, is no limit). The limit is per engine (per process in `@armuser/linux`); no page is evicted for it, and a page refused for it stays interpreted until it is decoded again. jit needs a runtime that lets a program compile WebAssembly, such as Node; elsewhere `loadCore` refuses the core's jit module, and the Linux layer the option `jit`, with `ERR_ARMUSER_NO_COMPILE`; use the aot module there.
+
+aot runs pages compiled earlier where nothing can be compiled, such as Cloudflare Workers. Record the pages on a host that can compile (`aotRecord`), pack them with `packAot` of `@armuser/core` into bundle modules, and install those, compiled by the program, with the option `aot`. A bundle is tied to the compiler's version, the pointer width, `wasmFloat`, the engine's guest features and the layout, which the jit and aot modules of one package version share, so a bundle recorded with the jit module installs in the aot module; one that differs in any of them is refused with `ERR_ARMUSER_MODULE`, whose message names the field. A page runs installed code only if the bundle holds its key and its words are the recorded ones; any other page is interpreted (or compiled, with jit on). `jitStats().aotMatches` counts the pages that ran installed code, out of `aotLookups`.
+
+The core, recording on one engine and installing on another:
+
+	import fs from 'node:fs';
+	import { loadCore, packAot } from '@armuser/core';
+	const wasm = (name) => fs.readFileSync(new URL(import.meta.resolve(`@armuser/core/${name}`)));
+	// mov x0, #1000; loop: subs x0, x0, #1; b.ne loop; svc #0
+	const code = new Uint8Array(new Uint32Array([0xd2807d00, 0xf1000400, 0x54ffffe1, 0xd4000001]).buffer);
+	function runOn(engine) {
+	  engine.map(0x400000n, 65536n, { read: true, write: true, execute: true });
+	  engine.write(0x400000n, code);
+	  const cpu = engine.newCpu();
+	  cpu.state.pc = 0x400000n;
+	  return cpu.run();   // { kind: 'syscall', imm: 0 }
+	}
+	// Compile each page at its first entry, and record what was compiled.
+	const jit = await loadCore({ module: wasm('armuser_core_jit.wasm') });
+	const pages = [];
+	const recording = jit.newEngine({ jit: { threshold: 0 }, aotRecord: (page) => pages.push(page) });
+	runOn(recording);
+	console.log(recording.jitStats().pagesCompiled);   // 1
+	// Pack the pages and install them in a core that has no compiler.
+	const aot = await loadCore({ module: wasm('armuser_core_aot.wasm') });
+	const installed = aot.newEngine({ aot: packAot(pages).map((bytes) => new WebAssembly.Module(bytes)) });
+	runOn(installed);
+	console.log(installed.jitStats().aotMatches);   // 1
+
+The Linux layer takes the same options in `start`, `run` and `restore`; with a compiled `WebAssembly.Module`, as in a worker, also the module's own fingerprint (`jitModuleFingerprint` or `aotModuleFingerprint` of `@armuser/linux/fingerprint`):
+
+	import fs from 'node:fs';
+	import { run } from '@armuser/linux';
+	import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
+	import { jitModuleFingerprint } from '@armuser/linux/fingerprint';
+	const host = nodeHost({ root: 'DIR' });
+	const r = await run({ ...moduleOptions(import.meta.resolve('@armuser/linux/armuser_linux_jit.wasm')), fingerprint: jitModuleFingerprint,
+	  jit: { threshold: 64 }, elf: fs.readFileSync('program'), argv: ['program'], host });
+	host.dispose();
+
+The command, with `M` the `dist` directory of the installed `@armuser/linux` (`node_modules/@armuser/linux/dist`): compile, record into a bundle, then run from it with the module that has no compiler (`--jit-stats` prints the counters to stderr):
+
+	armuser --root DIR --module M/armuser_linux_jit.wasm --jit 64 ./program args...
+	armuser --root DIR --module M/armuser_linux_jit.wasm --jit 64 --aot-record program.aot.wasm ./program args...
+	armuser --root DIR --module M/armuser_linux_aot.wasm --aot program.aot.wasm --jit-stats ./program args...
+
+A worker: record the worker's program with the second command on Node, put `program.aot.wasm` beside `src/index.ts` of a copy of `examples/worker-command`, and there import the aot module and the bundle, which the bundler gives as compiled modules, and pass the bundle to `start`:
+
+	import module from '@armuser/linux/armuser_linux_aot.wasm';
+	import { aotModuleFingerprint } from '@armuser/linux/fingerprint';
+	import bundle from './program.aot.wasm';
+	// start({ module, fingerprint: aotModuleFingerprint, aot: [bundle], elf: ..., argv: COMMAND, ... })
+
+Declare the bundle's type in `src/aot.d.ts`, or the type check fails: `declare module '*.aot.wasm' { const bundle: WebAssembly.Module; export default bundle; }`.
+
+The static libraries have the same functions under Emscripten ([The core alone](#the-core-alone)).
+
+| Program (wasm32, threshold 64) | Interpreter | jit | aot |
+|---|---|---|---|
+| `bench/jit/a_int.c`, integer loop | 2.73 s | 0.33 s | |
+| `bench/jit/b_mem.c`, loads and stores | 2.12 s | 0.64 s | |
+| `bench/jit/c_fib.c`, recursive calls | 2.48 s | 0.52 s | |
+| Lua 5.4 (Alpine), `bench/jit/real/work/loop.lua 3000000`, command line | 12.0 s | 4.2 s | 4.1 s |
+
+Measured on an Apple M4 Pro with Node 26.14.0, the modules of the packages from the `wasm32` preset. C programs: `node bench/jit/run.mjs NAME` (jit adds `--module packages/core/dist/armuser_core_jit.wasm --jit 64`), the median of the three runs it prints, each on a fresh engine with decoding and compiling included. Lua: the commands above on a root you supply (the header of `bench/jit/real/bench.mjs` describes it), two runs each.
+
+What it costs. Compiled code lives in the runtime's code space, outside the module's memory and outside the bounds of [Small memory](#small-memory), and a page is decoded whole before it is compiled. Each engine with jit on also keeps 256 KiB of the module's memory; in `@armuser/linux`, each process has an engine. `maxCodeBytes` bounds the emitted bytes, not what the runtime makes of them. The loader reserves 16384 entries of the function table for compiled pages (`jitSlots` of `loadCore`; fixed in `@armuser/linux`). An installed bundle takes a slot for each of its pages when its first page is entered; when the slots run out, a page stays interpreted (`pagesNoSlot`).
+
+Memory. In the Lua run above (macOS, Apple M4 Pro, Node 26.14.0, three or more runs each, with other work on the machine), the largest resident set of the Node process was 178 to 181 MB interpreted, 282 to 284 MB with jit (58 live pages, 3.4 MB emitted) and 265 to 275 MB with aot (a bundle of 3.6 MB). Most of the increase is memory that V8's optimizing compiler used while compiling and freed, which the allocator of macOS keeps resident; the resident set can dip during the run and grow back. It depends on how many threads compile at once. With `node --v8-pool-size=1` the largest resident set was 225 to 228 MB with jit and 213 to 221 MB with aot, taking 5 to 10% longer with jit and 5 to 6% longer with aot; with `--liftoff-only` (no optimizing compiler) it was 193 to 194 MB with jit, taking 2.1 to 2.3 times as long, still faster than interpreted. In workerd 1.20261203.1 on the same machine, the same program with the 58-page bundle installed (aot, 64 MiB of guest memory) peaked at 434 to 476 MB against 183 to 184 MB interpreted; most of the memory was taken at load, before the guest ran. With the bundle it ran in 6.6 to 6.9 s against 15.7 s. With `--wasm-num-compilation-tasks=1` in the config's `v8Flags` it peaked at 273 to 277 MB in 6.8 to 7.0 s; with `--liftoff-only`, 213 MB, but no faster than interpreted. A bundle of the 8 hottest pages peaked at 388 to 412 MB in a short run; its effect on run time in workerd was not measured. Linux was not measured, nor was the memory accounting of a deployed Worker.
+
+What differs. A guest that follows the architecture gets the same results and events at the same instructions. Where a run with a budget stops is not promised beyond the bound of `cpu.h`: a run with `exact` (`cpu.run`) or `exactBudget` (`start`) is interpreted, as are breakpoints and block events. After a store to code without the cache maintenance the architecture asks for, a cpu may run old instructions of the whole page. A snapshot holds no compiled code. With `@armuser/linux` it holds no settings either: give `jit` or `aot` to `restore` again. With the core, call `engine.afterRestore()` before any cpu runs; the engine keeps its `jit` settings, and code compiled ahead of time runs again only after `engine.aotInstall(bundles)`.
+
+Floating point. The jit and aot modules of the packages are built with the feature `wasm-float`: they use WebAssembly's float operations only where the result and flags equal those of the integer kernels. The default modules use integer arithmetic only.
 
 ## Libraries and add-ons of the guest
 
@@ -88,6 +174,10 @@ C. `include/armuser/cpu.h` and `mem.h`, in `libarmuser_core.a`: map memory, writ
 	cc examples/core-c/call_function.c $(pkg-config --cflags --libs armuser-core)
 
 Emscripten. The `wasm32` and `wasm64` presets build the same libraries, and `ctest --preset wasm32 -L examples` links and runs the C examples on them. `cmake --install` of such a build gives the same tree, which a project under Emscripten's toolchain names in `CMAKE_FIND_ROOT_PATH`; the `wasm64` preset compiles with `-sMEMORY64=1` in its C flags, and so does a project that links its libraries.
+
+Compiled code under Emscripten. Configured with `-DARMUSER_JIT=ON` (the compiler to WebAssembly) or `-DARMUSER_AOT=ON` (only code compiled ahead of time), and `-DBUILD_TESTING=OFF`, the same libraries hold the functions of `include/armuser/jit.h` and define for the programs that link them, through their CMake targets and the `Cflags` of their pkg-config files, the macros that say so, for a program that chooses at compile time: `ARMU_HAS_JIT` and `ARMU_HAS_AOT` (with `ARMUSER_AOT`, `ARMU_HAS_AOT` alone). `jit.h` declares the functions whatever the library holds, so a program that links `libarmuser_core.a` without CMake or pkg-config defines nothing, and a call to a function its library lacks fails to link with that function's name. The install tree has the component `jit` or `aot` and the JavaScript library `lib/armuser_jit.js` (`armuser_JS_LIBRARY` of the CMake package, `pkg-config --variable=jslibrary armuser-core`), which defines the host functions of `jit.h` over the program's memory and function table. The program links it and lets its table grow, never with `-pthread` (the memory is not shared), and the library reserves the slots of compiled code at the end of the table before `main` (`Module.armuserJitSlots` entries, 16384 by default), past the program's own entries and before any it adds later (`addFunction`); `tests/consume_jit/` does so on wasm32 and wasm64:
+
+	target_link_options(app PRIVATE "SHELL:--js-library ${armuser_JS_LIBRARY}" -sALLOW_TABLE_GROWTH)
 
 JavaScript. `@armuser/core` runs the same core over `armuser_core.wasm`; its README has the code.
 
@@ -113,6 +203,7 @@ A CMake project gets the targets `armuser::core`, `armuser::elf`, `armuser::linu
 - `/proc` and `/sys` hold only the few files about the process and the processor that the layer answers itself (`crates/linux/src/procfs.rs`); every other path goes to the host.
 - Network: loopback sockets between the processes of one run; TCP connections and datagrams to addresses outside it that the host carries for the guest (none unless the embedder lists them; a guest resolves names through the name server of its `/etc/resolv.conf` this way); the connect of a guest to a local socket path that the host answers (`ARMU_HOST_STREAM_UNIX`; none unless the embedder serves it); and the connections the embedder makes to a server of the guest (`armu_linux_conn_open`, `Session.connect`).
 - No EL1, EL2 or EL3 (no translation tables), and no PAC, BTI, SVE, SME or MTE.
+- Compiled code only in WebAssembly builds whose memory is not shared; the native libraries interpret.
 - A system call the layer does not implement stops the run and names itself, except the few it answers with ENOSYS as a kernel does; none is answered with a guess.
 
 ## What is supported
@@ -126,11 +217,12 @@ A CMake project gets the targets `armuser::core`, `armuser::elf`, `armuser::linu
 - Hardware: `tests/difftest/` runs every instruction form it can generate on the CPU of an AArch64 host (macOS or Linux) and on the core and compares registers and flags. Making a new corpus needs the `llvm-mc` named by its hash in `tests/difftest/run.sh` (a macOS build that is not downloadable); any AArch64 host replays a corpus it is given (`ARMUSER_CORPUS`, see `tests/difftest/run.sh`). `tests/difftest/gate_baseline.tsv` holds the result of each form.
 - Kernel: `tests/e2e/linux/` holds system-call programs whose output on the layer must equal the output recorded on a Linux kernel booted under qemu (`tests/e2e/linux/expected/`, recorded again by `oracle.mjs`). The ID registers a program can read are recorded the same way.
 - Real programs: the programs above check their own results.
+- Compiled code: the tests of label `jit` run their guests interpreted, compiled and from installed bundles, and compare the results, the floating-point forms with an interpreter built with integer arithmetic only.
 - Checks beyond the tests: TLA+ models of two concurrent algorithms of the core (the page map with the decoded pages, and the lock of doubleword pairs) and of the scheduler's count of waiting turns, written from the code and kept in step with it by review, with no mechanical link to the code; Kani harnesses for the guest-memory accessors, the page and frame bookkeeping and the floating-point fast paths; the safe API of the core under Miri; and a test of all 2^32 instruction words through the decoder (`proofs/` with `ctest --preset proofs`, and the `rust-proofs` job of `.github/workflows/ci.yml`).
 
 ## Build and test
 
-`AGENTS.md` has the presets and commands: `native`, `wasm32`, `wasm64` and `proofs`. The toolchain is pinned in `rust-toolchain.toml`. Every preset needs CMake 3.25 or later, a C++20 compiler, `base64` (for the Arm files, which their repository serves encoded), Node and pnpm (the versions of `mise.toml`, which `mise install` installs); `native` also pkg-config (the consume tests) and Emscripten 7.0.3 on the PATH (its LLVM tools build the guest libraries of the shared-object tests and the `load_so` example); the `wasm` presets need Emscripten 7.0.3 and Node; `wasm64` also the nightly toolchain that `ARMU_NIGHTLY` of the `wasm64` preset in `CMakePresets.json` names, with `rust-src`; `proofs` also Java. On x86-64 Linux the SDK's clang lacks the AArch64 target. With mise 2026.12.3 as in CI, trust the guest compiler configuration with `mise trust cmake/guest-clang/mise.toml` and install it with `mise -C cmake/guest-clang install --locked conda:clang-23`. The npm inputs are locked in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`); every other external input is named by URL and SHA-256 in CMake where it is used and downloaded into `build/ext/` by the test that needs it. The inputs of the hardware test are described at the top of `tests/difftest/run.sh`.
+`AGENTS.md` has the presets and commands: `native`, `wasm32`, `wasm64` and `proofs`; `-DARMUSER_COMPILED_MODULES=ON` on a WebAssembly preset adds the modules with compiled code and their tests. The toolchain is pinned in `rust-toolchain.toml`. Every preset needs CMake 3.25 or later, a C++20 compiler, `base64` (for the Arm files, which their repository serves encoded), Node and pnpm (the versions of `mise.toml`, which `mise install` installs); `native` also pkg-config (the consume tests) and Emscripten 7.0.3 on the PATH (its LLVM tools build the guest libraries of the shared-object tests and the `load_so` example); the `wasm` presets need Emscripten 7.0.3 and Node, and pkg-config with `-DARMUSER_COMPILED_MODULES=ON`; `wasm64` also the nightly toolchain that `ARMU_NIGHTLY` of the `wasm64` preset in `CMakePresets.json` names, with `rust-src`; `proofs` also Java. On x86-64 Linux the SDK's clang lacks the AArch64 target. With mise 2026.12.3 as in CI, trust the guest compiler configuration with `mise trust cmake/guest-clang/mise.toml` and install it with `mise -C cmake/guest-clang install --locked conda:clang-23`. The npm inputs are locked in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`); every other external input is named by URL and SHA-256 in CMake where it is used and downloaded into `build/ext/` by the test that needs it. The inputs of the hardware test are described at the top of `tests/difftest/run.sh`.
 
 ## Reporting a containment bug
 

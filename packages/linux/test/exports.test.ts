@@ -3,12 +3,15 @@ import fs from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import { ENTRY_NAMES } from './entry_names.ts';
 
+// A build without ARMUSER_COMPILED_MODULES (cmake/tests.cmake) ships no module with compiled code, and its fingerprint module exports theirs as undefined.
+const COMPILED = process.env.ARMUSER_COMPILED_MODULES !== 'OFF';
+
 const bytesOf = (specifier: string): Uint8Array<ArrayBuffer> => new Uint8Array(fs.readFileSync(new URL(import.meta.resolve(specifier))));
 
 describe('the exports map', () => {
   test('has the entries of the package and no other', () => {
     const { exports } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { exports: Record<string, unknown> };
-    expect(Object.keys(exports)).toEqual(['.', './snapshot', './diagnostics', './host-node', './host-memory', './ffi', './armuser_linux.wasm', './armuser_ffi_musl.elf', './fingerprint', './package.json']);
+    expect(Object.keys(exports)).toEqual(['.', './snapshot', './diagnostics', './host-node', './host-memory', './ffi', './armuser_linux.wasm', './armuser_linux_jit.wasm', './armuser_linux_aot.wasm', './armuser_ffi_musl.elf', './fingerprint', './package.json']);
   });
 
   test('exports the manifest of the package under its own name', async () => {
@@ -24,6 +27,18 @@ describe('an entry', () => {
 
   test('armuser_linux.wasm is a valid WebAssembly module', () => {
     expect(WebAssembly.validate(bytesOf('@armuser/linux/armuser_linux.wasm'))).toBe(true);
+  });
+
+  // A worker is given the module compiled and cannot hash it: the fingerprints stand for the bytes (cmake/fingerprint.cmake).
+  test.runIf(COMPILED).each([['jit', 'jitModuleFingerprint'], ['aot', 'aotModuleFingerprint']] as const)('armuser_linux_%s.wasm has its fingerprint in @armuser/linux/fingerprint', async (kind, name) => {
+    const names = (await import('@armuser/linux/fingerprint')) as Record<string, string>;
+    const { fingerprint } = await import('@armuser/linux');
+    expect(names[name]).toBe(await fingerprint(bytesOf(`@armuser/linux/armuser_linux_${kind}.wasm`)));
+  });
+
+  test.runIf(!COMPILED)('@armuser/linux/fingerprint exports the fingerprints of the modules with compiled code as undefined', async () => {
+    const names = (await import('@armuser/linux/fingerprint')) as Record<string, unknown>;
+    expect([names.jitModuleFingerprint, names.aotModuleFingerprint]).toEqual([undefined, undefined]);
   });
 
   test('armuser_ffi_musl.elf is an ELF file', () => {

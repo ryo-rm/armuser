@@ -384,7 +384,7 @@ fn twin_of(p: &Proc, host: crate::host::Host, block: u32) -> Result<Twin, i32> {
     let mut mem = p.mem.frames_twin(host, block).ok_or(ARMU_ERR_NOMEM)?;
     // The hostcall region belongs to the run, so the new engine has it too: a thread parked in a host call goes on into it as before.
     let mut machine = Machine::new(&mut mem, p.code_chunk_insns, host.state().hostcall_region_size.get())?;
-    let mut cores = vec![machine.core()];
+    let mut cores = vec![crate::jit::made(&mut machine, host.state())?.core()];
     for _ in 0..p.rest.len() {
         cores.push(machine.new_cpu()?);
     }

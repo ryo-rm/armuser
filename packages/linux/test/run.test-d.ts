@@ -2,10 +2,11 @@
 import { describe, expectTypeOf, test } from 'vitest';
 import {
   HOSTCALL_REGION_LO, start, run, restore,
-  type DriveOptions, type Host, type HostcallEvent, type HostcallState, type Outcome, type RunOutcome, type Session, type Snapshot, type StartOptions, type StopReason,
+  type AotPage, type CompiledCodeOptions, type DriveOptions, type Host, type HostcallEvent, type JitStats, type HostcallState, type Outcome, type RunOutcome, type Session, type Snapshot, type StartOptions, type StopReason,
 } from '@armuser/linux';
 import { moduleOptions } from '@armuser/linux/host-node';
 import { memoryHost } from '@armuser/linux/host-memory';
+import { aotModuleFingerprint, jitModuleFingerprint } from '@armuser/linux/fingerprint';
 import type { CpuState } from '@armuser/core';
 
 declare const bytes: Uint8Array<ArrayBuffer>;
@@ -38,6 +39,13 @@ describe('run', () => {
 describe('start', () => {
   test('promises a session', () => {
     expectTypeOf(start(options)).resolves.toEqualTypeOf<Session>();
+  });
+
+  // A build of the package without the modules with compiled code exports their fingerprints as undefined, which the option takes as none.
+  test('takes the fingerprint of a module with compiled code, which a build may lack', () => {
+    expectTypeOf(jitModuleFingerprint).toEqualTypeOf<string | undefined>();
+    expectTypeOf(aotModuleFingerprint).toEqualTypeOf<string | undefined>();
+    void start({ ...options, module: new WebAssembly.Module(bytes), fingerprint: jitModuleFingerprint, jit: {} });
   });
 
   test('takes the module as a URL, a Response or a compiled module with its fingerprint', () => {
@@ -115,5 +123,20 @@ describe('a host call', () => {
   test('is answered by the function of a drive, which sets a register of the event', () => {
     expectTypeOf<NonNullable<DriveOptions['hostcall']>>().parameters.toEqualTypeOf<[HostcallEvent, Session]>();
     void run({ ...options, hostcallRegionSize: 4096, hostcall: (event, s) => { event.state?.setX(0, s.hostcall()?.tid ?? 0); } });
+  });
+});
+
+describe('compiled code', () => {
+  test('is options of a start and of a restore, and a session reads its counters', () => {
+    expectTypeOf<StartOptions>().toMatchTypeOf<CompiledCodeOptions>();
+    expectTypeOf<CompiledCodeOptions['jit']>().toEqualTypeOf<{ threshold?: number; maxCodeBytes?: number } | undefined>();
+    expectTypeOf<CompiledCodeOptions['aot']>().toEqualTypeOf<WebAssembly.Module[] | undefined>();
+    expectTypeOf<NonNullable<CompiledCodeOptions['aotRecord']>>().parameters.toEqualTypeOf<[AotPage]>();
+    expectTypeOf<NonNullable<CompiledCodeOptions['compile']>>().returns.toEqualTypeOf<WebAssembly.Module>();
+    const pages: string[] = [];
+    void start({ ...options, jit: { threshold: 64 }, aotRecord: (page) => { pages.push(page.key); }, compile: (b) => new WebAssembly.Module(b as Uint8Array<ArrayBuffer>) });
+    void restore({ module: bytes, host, snapshot, jit: { maxCodeBytes: 1 << 20 }, aot: [] });
+    expectTypeOf(session.jitStats()).toEqualTypeOf<JitStats>();
+    expectTypeOf<JitStats>().toHaveProperty('pagesCompiled').toBeNumber();
   });
 });

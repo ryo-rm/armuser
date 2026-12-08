@@ -20,5 +20,10 @@ name = "armuser_linux"
 armuser-core.workspace = true
 armuser-elf.workspace = true
 
+[features]
+# Compiled code for the engine of every process (src/jit.rs; include/armuser/linux.h and jit.h): the features of the core of the same names.
+jit = ["aot", "armuser-core/jit"]
+aot = ["armuser-core/aot"]
+
 [lints]
 workspace = true

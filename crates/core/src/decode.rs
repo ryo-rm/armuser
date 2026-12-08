@@ -55,7 +55,7 @@ macro_rules! all_ops {
 classes!(all_ops);
 
 // One decoded instruction, 32 bytes. What a, b, c, imm and imm2 mean is per operation and written where the decoder fills them.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct Insn {
     pub op: Op,

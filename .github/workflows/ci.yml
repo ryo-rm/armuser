@@ -110,6 +110,63 @@ jobs:
           test "$(node --version)" = v24.19.0
           ctest --preset wasm32 -L javascript --no-tests=error
 
+  # Compiled code (crates/core/src/jit/): the wasm32 and wasm64 presets with ARMUSER_COMPILED_MODULES build the modules with it (cmake/compiled_modules.cmake), and the
+  # tests of the label jit compare the interpreter with the compiler and with code compiled ahead of time and installed.
+  jit:
+    name: compiled code ${{ matrix.preset }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        preset: [wasm32, wasm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: ${{ matrix.preset }}
+          emscripten: 'true'
+
+      - name: Configure and build
+        shell: bash
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          source emsdk/emsdk_env.sh
+          emcmake cmake --preset "$PRESET" -DARMUSER_COMPILED_MODULES=ON
+          cmake --build --preset "$PRESET"
+
+      # The Node of mise.toml, as in the job presets.
+      - name: Test
+        shell: bash
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
+          test "$(node --version)" = "v$(mise current node)"
+          ctest --preset "$PRESET" -L jit --no-tests=error
+
+      # What the release builds, packs and tests on this option (release.yml), so that a change to the exports of the four shipped modules fails here and not
+      # after the tag: the lints of the packages, and the packed test, which installs the tarballs and runs the modules from them.
+      - name: Pack and lint the packages with the modules with compiled code
+        if: matrix.preset == 'wasm32'
+        shell: bash
+        env:
+          ARMUSER_COMPILED_MODULES: 'ON'
+          ARMUSER_JIT_DIR: ${{ github.workspace }}/build/wasm32/jit
+        run: |
+          set -euo pipefail
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
+          test "$(node --version)" = "v$(mise current node)"
+          ctest --preset wasm32 -L release --no-tests=error
+          pnpm --filter @armuser/node-api exec vitest run test/packed.test.ts
+
   # Formatting and lints: the steps of hk.pkl (actionlint on the workflows among them), on the whole tree.
   lint:
     name: lint
@@ -217,7 +274,7 @@ jobs:
             if [ "$(grep -cE '[0-9]+ of [0-9]+ cover properties satisfied' kani.log)" != "$n" ]; then
               echo "armuser-$crate: a harness has no cover property"; exit 1
             fi
-            if grep -oE '[0-9]+ of [0-9]+ cover properties satisfied' kani.log | awk '$1 != $3' | grep -q .; then
+            if grep -oE '[0-9]+ of [0-9]+ cover properties satisfied' kani.log | awk '$1 != $3 { bad = 1 } END { exit !bad }'; then
               echo "armuser-$crate: a cover property was not satisfied"; exit 1
             fi
           done

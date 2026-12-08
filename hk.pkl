@@ -30,6 +30,12 @@ local clippyPlain = new Step {
   check = "cargo clippy -p armuser-wasm --target wasm32-unknown-unknown --features armuser-core/wasm-float --locked -- -D warnings"
 }
 
+// The compiled-code features of the core (jit includes aot, wasm-relaxed-simd includes wasm-float), which only WebAssembly targets build.
+local clippyJit = new Step {
+  env { ["RUSTFLAGS"] = "--cfg=armuser_code_allocator" }
+  check = "cargo clippy -p armuser-core --target wasm32-unknown-unknown --features jit,wasm-relaxed-simd --locked -- -D warnings"
+}
+
 // hk has no builtin for fallow (its knip builtin is another tool). --fail-on-issues makes every finding fail, a warning and a duplicate included.
 local fallow = new Step {
   check = "pnpm exec fallow dead-code --fail-on-issues && pnpm exec fallow dupes --fail-on-issues && pnpm exec fallow architecture --fail-on-issues"
@@ -50,6 +56,7 @@ hooks {
       ["actionlint"] = actionlint
       ["clippy"] = clippy
       ["clippy-plain"] = clippyPlain
+      ["clippy-jit"] = clippyJit
       ["fallow"] = fallow
     }
   }
@@ -60,6 +67,7 @@ hooks {
       ["actionlint"] = actionlint
       ["clippy"] = clippy
       ["clippy-plain"] = clippyPlain
+      ["clippy-jit"] = clippyJit
       ["fallow"] = fallow
     }
   }

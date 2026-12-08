@@ -54,6 +54,8 @@
 // slow side of guest accesses) is safe Rust over the types those three export.
 #![no_std]
 #![deny(unsafe_code)]
+// The check of wasm-relaxed-simd (fp/float.rs) needs the SIMD intrinsics of wasm64, which only a nightly toolchain has; memory64 builds use one already.
+#![cfg_attr(all(target_arch = "wasm64", feature = "wasm-relaxed-simd"), feature(simd_wasm64))]
 
 #[rustfmt::skip]
 mod generated {
@@ -75,6 +77,8 @@ mod features;
 mod fp;
 mod half;
 mod int;
+#[cfg(feature = "aot")]
+mod jit;
 mod mem_ops;
 mod memory;
 mod run;
@@ -91,7 +95,11 @@ mod vmem;
 
 pub use api::{strerror, MemHook, MemHookFn};
 pub use engine::Config;
+#[cfg(feature = "jit")]
+pub use engine::JitConfig;
 pub use engine::{Cpu, CpuRunner, Engine, EngineWithFrames, FrameTable, StopHandle};
+#[cfg(feature = "aot")]
+pub use jit::{AotEntry, AotHeader, JitStats};
 pub use safe::{Error, ErrorKind, Event, FaultKind, Features, Hwcaps, Prot, RunFlags, YieldReason};
 pub use state::CpuState;
 
@@ -152,6 +160,10 @@ pub fn level_missing(name: &str, i: u32) -> Option<&'static str> {
 /// A structure is built from its `Default` and assignment: a later version adds members where the C structure does.
 pub mod ffi {
     pub use crate::api::RawMemHookFn;
+    #[cfg(feature = "aot")]
+    pub use crate::api::{
+        armu_aot_clear, armu_aot_header, armu_aot_install, armu_jit_after_restore, armu_jit_forget_slots, armu_jit_slots, armu_jit_stats, RawJitStats,
+    };
     pub use crate::api::{
         armu_code_cache_bytes, armu_code_invalidate, armu_cpu_clear_exclusive, armu_cpu_free, armu_cpu_new, armu_cpu_request_stop, armu_cpu_run,
         armu_cpu_state_ptr,
@@ -164,6 +176,8 @@ pub mod ffi {
         armu_feature_bit, armu_feature_count, armu_feature_mask, armu_feature_name, armu_feature_requires, armu_feature_words, armu_features_base,
         armu_features_default,
     };
+    #[cfg(feature = "jit")]
+    pub use crate::api::{armu_jit_disable, armu_jit_enable, armu_jit_record, RawJitConfig, JIT_CONFIG_MEMBER_ENDS};
     pub use crate::api::{
         armu_level_count, armu_level_features, armu_level_missing, armu_level_name, armu_strerror, armu_sysreg_read, armu_sysreg_write, armu_version,
     };

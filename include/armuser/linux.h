@@ -204,6 +204,7 @@
 #include <stdint.h>
 #include "armuser/cpu.h"   /* armu_cpu_state, the registers of a thread in a host call */
 #include "armuser/host.h"
+#include "armuser/jit.h"    /* armu_jit_config, armu_aot_entry and armu_jit_counters, for the functions of compiled code */
 
 #ifdef __cplusplus
 extern "C" {
@@ -663,6 +664,30 @@ int32_t armu_linux_conn_shutdown(armu_linux *p, int32_t conn, uint32_t how);
 /* Close the connection: the guest reads what was written and then the end of the stream, or, when bytes it wrote were not read here, a reset, as
    after the close of a socket. ARMU_ERRNO_EBADF, as from the four functions above, for a connection that is not open. */
 int32_t armu_linux_conn_close(armu_linux *p, int32_t conn);
+
+/* Compiled code (jit.h), for a build of the layer over a core with the feature jit or aot; a build without them has none of these functions.
+   The settings belong to the run: each function below acts on the engine of every live process and the run keeps the settings for the engine of
+   every process it makes later, by fork, exec or a compact snapshot. Two runs of one module instance have their own settings and counters.
+   A snapshot holds no settings that a restore keeps: armu_linux_after_restore turns compiled code off for the run and every engine and forgets the
+   range of slots of the instance that wrote it, and the embedder gives the range of the restored instance (jit.h, armu_jit_slots) and the settings
+   again, by these functions, before the next armu_linux_step. Each is for between two calls of armu_linux_step: ARMU_ERR_ARG for a
+   NULL run, ARMU_ERR_BUSY from a function of the host table. A refusal of the core's function leaves the run's settings as they were; an engine that
+   took them before another refused keeps them. The declarations are there whatever the library has, as in jit.h. */
+/* armu_aot_install for the engine of every process: the n entries, as jit.h says, which the run copies (ARMU_ERR_NOMEM). n = 0 is armu_linux_aot_clear. */
+int32_t armu_linux_aot_install(armu_linux *p, const armu_aot_entry *entries, uint32_t n);
+int32_t armu_linux_aot_clear(armu_linux *p);
+/* armu_aot_header of the engines of the run, which every process shares, into out: the header modules made ahead of time for the run must have.
+   ARMU_ERR_ARG for NULL, or for a run with no process; ARMU_ERR_BUSY from a function of the host table. */
+int32_t armu_linux_aot_header(const armu_linux *p, armu_aot_build *out);
+/* The counters of armu_jit_stats summed over the engines of the run: those of the live processes and those of every process that has gone. out is
+   read and written as armu_jit_stats reads and writes it (ARMU_ERR_SIZE). live_pages and code_bytes are those of the live engines. A restore keeps the counters of
+   the processes that had gone before it, as an engine keeps its own from its creation. */
+int32_t armu_linux_jit_stats(const armu_linux *p, armu_jit_counters *out);
+/* armu_jit_enable for the engine of every process, cfg read as there (ARMU_ERR_ARG for NULL, ARMU_ERR_SIZE); armu_jit_disable likewise. */
+int32_t armu_linux_jit_enable(armu_linux *p, const armu_jit_config *cfg);
+int32_t armu_linux_jit_disable(armu_linux *p);
+/* armu_jit_record for the engine of every process: on = 1 hands the program each page they compile (armu_jit_recorded), 0 stops; another value is ARMU_ERR_ARG. */
+int32_t armu_linux_jit_record(armu_linux *p, uint32_t on);
 
 #ifdef __cplusplus
 }

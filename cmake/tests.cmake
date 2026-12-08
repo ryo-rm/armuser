@@ -79,7 +79,7 @@ file(GLOB ARMU_CLASS_TESTS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/unit/cl
 add_executable(armuser_unit tests/unit/test_core.cpp ${ARMU_CLASS_TESTS})
 target_link_libraries(armuser_unit PRIVATE doctest::doctest)
 # core/decode.h: the decoder entry and the word of each feature that the feature tests run (what only the tests read of the core). The two C entries are in the
-# core of the test build alone, with cfg(armuser_test_entries) (crates/core/Cargo.toml): the libraries that cmake installs do not export them.
+# core of the test build alone, with cfg(armuser_test_entries) (crates/core/Cargo.toml; cmake/compiled_modules.cmake sets it for the relaxed kinds, which add two more): the libraries that cmake installs do not export them.
 set(ARMU_TEST_ENTRIES --cfg=armuser_test_entries)
 target_include_directories(armuser_unit PRIVATE tests/include)
 if(EMSCRIPTEN)
@@ -378,10 +378,17 @@ if(EMSCRIPTEN)
   # packages/NAME takes dist, the one entry of its "files".
   # @armuser/linux ships the plain 32-bit module, its fingerprint and the stand-in program of its ffi entry, @armuser/core the core alone, @armuser/node-api the
   # library that stands for the node executable in the guest. The memory64 builds are not shipped: they need a runtime with memory64, and a snapshot is
-  # tied to one build, so a second width would double what an install carries; they stay a build option.
+  # tied to one build, so a second width would double what an install carries; they stay a build option. With ARMUSER_COMPILED_MODULES, @armuser/core and
+  # @armuser/linux also ship their modules with compiled code (cmake/compiled_modules.cmake); without it, none is left in dist from an earlier build.
   if(NOT ARMU_MEMORY64)
     set(ARMU_PACKAGES ${PROJECT_SOURCE_DIR}/packages)
+    set(ARMU_PACKAGE_STALE "")
+    if(NOT ARMUSER_COMPILED_MODULES)
+      set(ARMU_PACKAGE_STALE COMMAND ${CMAKE_COMMAND} -E rm -f ${ARMU_PACKAGES}/core/dist/armuser_core_jit.wasm ${ARMU_PACKAGES}/core/dist/armuser_core_aot.wasm
+        ${ARMU_PACKAGES}/linux/dist/armuser_linux_jit.wasm ${ARMU_PACKAGES}/linux/dist/armuser_linux_aot.wasm)
+    endif()
     add_custom_target(armuser_package ALL
+      ${ARMU_PACKAGE_STALE}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${ARMU_PACKAGES}/core/dist ${ARMU_PACKAGES}/linux/dist ${ARMU_PACKAGES}/node-api/dist
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_STANDALONE} ${ARMU_PACKAGES}/core/dist
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_PLAIN} ${PROJECT_BINARY_DIR}/ffi/armuser_ffi_musl.elf ${ARMU_PACKAGES}/linux/dist
@@ -487,6 +494,9 @@ if(EMSCRIPTEN)
       COMMAND ${CMAKE_COMMAND} -E create_symlink ${ARMU_LLVM_BIN} ${ARMU_BUILT_DIR}/llvm-bin
       COMMENT "build/guests: the guests and the tools that the tests find" VERBATIM)
   endif()
+  if(ARMUSER_COMPILED_MODULES)
+    include(${PROJECT_SOURCE_DIR}/cmake/compiled_modules.cmake)
+  endif()
   # The packages the e2e tests unpack beyond those of busybox_fetched and so_fetched, and Arm's feature description: tests/e2e/inputs.cmake.
   include(${PROJECT_SOURCE_DIR}/tests/e2e/inputs.cmake)
   # One test list, run on the Emscripten module and on the plain one, and on each host: packages/linux/src/host-node (files of a directory) and packages/linux/src/host-memory (files in memory).
@@ -526,9 +536,16 @@ if(EMSCRIPTEN)
     # The tests that live with what they test: packages/NAME/test of each npm package and the test of each example that is a member of the workspace,
     # written for vitest. turbo runs the `test` script of each after the `build` scripts it needs (turbo.json), all in this one entry; a test takes the
     # modules from the packages' exports, which armuser_package filled, and a pinned download from build/ext (tests/support/pinned.ts).
+    # Whether the packages have the modules with compiled code (cmake/compiled_modules.cmake): packages/node-api/test/packed.test.ts and tools/publint.ts
+    # take their absence from dist only from a build without them, and the packed test compares them with the files of ARMUSER_JIT_DIR, the directory of that build.
+    if(ARMUSER_COMPILED_MODULES)
+      set(ARMU_COMPILED_STATE ON)
+    else()
+      set(ARMU_COMPILED_STATE OFF)
+    endif()
     # --force: the entry runs the tests each time and takes no result from turbo's record of an earlier run, which does not know the Node that ran it.
     add_test(NAME turbo_test COMMAND ${ARMU_TURBO} test --force WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(turbo_test PROPERTIES LABELS javascript TIMEOUT 3600 PROCESSORS 4 FIXTURES_REQUIRED "built;e2e_fetched;busybox_fetched;so_fetched;node_api_fetched;musl_source_fetched;node_api_tests_built")
+    set_tests_properties(turbo_test PROPERTIES LABELS javascript TIMEOUT 3600 PROCESSORS 4 FIXTURES_REQUIRED "built;e2e_fetched;busybox_fetched;so_fetched;node_api_fetched;musl_source_fetched;node_api_tests_built" ENVIRONMENT "ARMUSER_COMPILED_MODULES=${ARMU_COMPILED_STATE};ARMUSER_JIT_DIR=${ARMU_JIT_DIR}")
     # The add-ons of Node's own Node-API tests (packages/node-api/test/node_tests.test.ts), built for AArch64 musl from the pinned release into build/guests/node-api-tests
     # by the AArch64 guest compiler and linker, before turbo_test runs.
     add_test(NAME node_api_tests_build COMMAND node ${PROJECT_SOURCE_DIR}/packages/node-api/test/guests/build_node_tests.ts ${ARMU_BUILT_DIR}/node-api-tests ${ARMU_LLVM_BIN}
@@ -537,7 +554,7 @@ if(EMSCRIPTEN)
     set_property(TEST node_api_tests_build APPEND PROPERTY LABELS javascript)
     # The packaging checks of the packages, their `lint` scripts: publint on the manifest, and Are the Types Wrong on the declarations of what npm packs.
     add_test(NAME turbo_lint COMMAND ${ARMU_TURBO} lint --force WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(turbo_lint PROPERTIES LABELS "package;javascript;release" TIMEOUT 600 FIXTURES_REQUIRED built)
+    set_tests_properties(turbo_lint PROPERTIES LABELS "package;javascript;release" TIMEOUT 600 FIXTURES_REQUIRED built ENVIRONMENT ARMUSER_COMPILED_MODULES=${ARMU_COMPILED_STATE})
   endif()
   add_test(NAME e2e_memory COMMAND node --test --test-concurrency=2 ${ARMU_E2E_LIST})
   set_tests_properties(e2e_memory PROPERTIES TIMEOUT 900 ENVIRONMENT "ARMUSER_MODULE=${ARMU_PLAIN};ARMUSER_E2E_DIR=${PROJECT_BINARY_DIR}/e2e-memory;ARMUSER_HOST=memory;${ARMU_E2E_ENV}")

@@ -243,6 +243,38 @@ macro_rules! check_attn {
     };
 }
 
+// With compiled code (jit/): at a block boundary of a run that is not exact, enter the compiled code of the cursor's page, if pc is in it. Then the
+// loop goes on at st.pc, after the boundary check when the function left at a boundary, or without it when the instruction at pc is left to
+// the interpreter (skip keeps the loop from entering again before it ran).
+#[cfg(feature = "aot")]
+macro_rules! jit_enter {
+    ($st:ident, $m:ident, $cur:ident, $chunk:ident, $cbase:ident, $pc:ident, $used:ident, $bstart:ident, $limit:ident, $skip:ident, $budget:expr, $stop:expr) => {
+        if $m.engine().jit.on.load(core::sync::atomic::Ordering::Relaxed) && $pc != $skip {
+            let hit = match $cur.page() {
+                Some((page, base)) if $pc.wrapping_sub(base) < PAGE => crate::jit::enter($st, $m, page, base, $pc, &mut $used, $limit),
+                _ => None,
+            };
+            if let Some(interp) = hit {
+                $pc = $st.pc;
+                $bstart = $pc;
+                if interp {
+                    $skip = $pc;
+                } else {
+                    if $used >= $limit {
+                        $budget
+                    }
+                    check_attn!($m, $cur, $chunk, $cbase, $stop);
+                }
+                continue;
+            }
+        }
+    };
+}
+#[cfg(not(feature = "aot"))]
+macro_rules! jit_enter {
+    ($($t:tt)*) => {};
+}
+
 // hooks: the run has a breakpoint, ARMU_RUN_BLOCK_EVENTS or ARMU_RUN_MEM_HOOK. It runs as an exact run with a check per instruction; a run without hooks pays nothing.
 // shown: in a run with the memory hook, the cpu's registers, which the hook reads, while st is the run's copy of them (cpu_run_entered).
 #[allow(unused_assignments)] // the cursor reset of check_attn is dead where a fetch follows at once
@@ -264,6 +296,8 @@ fn run_loop<const EXACT: bool>(
                                              // page than Cursor::page.
     let mut chunk: Chunk = Chunk::NONE;
     let mut cbase = 0u64;
+    #[cfg(feature = "aot")]
+    let mut jit_skip = u64::MAX;
 
     let exit = 'run: {
         // A pending stop request is consumed by one YIELD before any instruction runs. attn is the word as the start of the run saw it
@@ -322,6 +356,22 @@ fn run_loop<const EXACT: bool>(
                     Near::Hit(c) => {
                         chunk = c;
                         cbase = c.base(pc);
+                        if !EXACT {
+                            jit_enter!(
+                                st,
+                                m,
+                                cur,
+                                chunk,
+                                cbase,
+                                pc,
+                                used,
+                                bstart,
+                                limit,
+                                jit_skip,
+                                break 'run Exit::YieldBudget,
+                                break 'run Exit::YieldStopRequest
+                            );
+                        }
                         continue;
                     }
                     Near::Hostcall => break 'run Exit::Hostcall,
@@ -331,6 +381,22 @@ fn run_loop<const EXACT: bool>(
                     Ok(c) => {
                         chunk = c;
                         cbase = c.base(pc);
+                        if !EXACT {
+                            jit_enter!(
+                                st,
+                                m,
+                                cur,
+                                chunk,
+                                cbase,
+                                pc,
+                                used,
+                                bstart,
+                                limit,
+                                jit_skip,
+                                break 'run Exit::YieldBudget,
+                                break 'run Exit::YieldStopRequest
+                            );
+                        }
                     }
                     Err(e) => break 'run e,
                 }
@@ -491,6 +557,20 @@ fn run_loop<const EXACT: bool>(
                         break 'run Exit::YieldBudget;
                     }
                     check_attn!(m, cur, chunk, cbase, break 'run Exit::YieldStopRequest);
+                    jit_enter!(
+                        st,
+                        m,
+                        cur,
+                        chunk,
+                        cbase,
+                        pc,
+                        used,
+                        bstart,
+                        limit,
+                        jit_skip,
+                        break 'run Exit::YieldBudget,
+                        break 'run Exit::YieldStopRequest
+                    );
                 }
                 Flow::MemFault => break 'run Exit::MemFault,
                 Flow::Syscall => break 'run Exit::Syscall,

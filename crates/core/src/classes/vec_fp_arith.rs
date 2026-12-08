@@ -16,16 +16,16 @@ pub const TOP: u32 = super::top(&[0x0e, 0x0f, 0x1e, 0x1f]);
 const FABD: u8 = 0;
 const FADDP: u8 = 1;
 const FDIV: u8 = 2;
-const FMLA: u8 = 3;
-const FMLS: u8 = 4;
+pub(crate) const FMLA: u8 = 3;
+pub(crate) const FMLS: u8 = 4;
 const FMULX: u8 = 5;
 const FRECPS: u8 = 6;
 const FRSQRTS: u8 = 7;
 const FNMUL: u8 = 8;
 
-const VECTOR: i64 = 0; // Vd = op(Vn, Vm)
+pub(crate) const VECTOR: i64 = 0; // Vd = op(Vn, Vm)
 const SCALAR: i64 = 1; // one lane, the rest of Vd cleared
-const ELEM: i64 = 2; // Vd = op(Vn, Vm[imm])
+pub(crate) const ELEM: i64 = 2; // Vd = op(Vn, Vm[imm])
 const SCALAR_ELEM: i64 = 3;
 const PAIR: i64 = 4; // scalar FADDP: Vn[0] + Vn[1]
 

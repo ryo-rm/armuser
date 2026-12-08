@@ -32,8 +32,49 @@
 // intrinsics Rust has not stabilised, one at a time (scalar below). tests/unit/classes/fp_fast.cpp compares every form that takes them with the kernel on the
 // wasm32 and wasm64 presets (the test unit_wasm_float).
 
+#[cfg(feature = "wasm-relaxed-simd")]
+pub(crate) use relaxed::relaxed_fused;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use scalar::{fma_lanes, mul_lanes};
+
+// The check of the feature wasm-relaxed-simd (jit/relaxed.rs keeps its outcome): WebAssembly lets an engine compute f32x4.relaxed_madd(a, b, c), a * b + c,
+// and f32x4.relaxed_nmadd, -(a * b) + c, either with one rounding or with the product rounded first, and promises only that one engine gives the same results
+// for the whole run of a program. These are the instructions compiled code emits for FMLA and FMLS (jit/fp.rs), run here in the engine that runs the
+// module, on lanes where the two roundings differ: x = 2^i (1 + 2^-12), y = 2^j (1 + 2^-12), whose product 2^(i+j) (1 + 2^-11 + 2^-24) is a tie that
+// rounds to 2^(i+j) (1 + 2^-11), and c the negated rounded product (in lane 2 that less 2^-23 of it), so that the fused sum keeps 2^(i+j-24) (lane 2,
+// 2^(i+j-23) more) and the other does not. Every expected result is a normal single. The operands pass through black_box, so that neither the compiler nor
+// wasm-opt folds the instructions away. With this function in the module, the module validates only in an engine with relaxed SIMD.
+#[cfg(feature = "wasm-relaxed-simd")]
+mod relaxed {
+    #[cfg(target_arch = "wasm32")]
+    use core::arch::wasm32::*;
+    #[cfg(target_arch = "wasm64")]
+    use core::arch::wasm64::*;
+    use core::hint::black_box;
+
+    const X: [u32; 4] = [0x3f80_0800, 0xc480_0800, 0x3f80_0800, 0x2b80_0800];
+    const Y: [u32; 4] = [0x3f80_0800, 0x3580_0800, 0x4e80_0800, 0xbf80_0800];
+    const C_MADD: [u32; 4] = [0xbf80_1000, 0x3a80_1000, 0xce80_0fff, 0x2b80_1000];
+    const C_NMADD: [u32; 4] = [0x3f80_1000, 0xba80_1000, 0x4e80_0fff, 0xab80_1000];
+    // x * y + c and -(x * y) + c rounded once.
+    const MADD: [u32; 4] = [0x3380_0000, 0xae80_0000, 0x4340_0000, 0x9f80_0000];
+    const NMADD: [u32; 4] = [0xb380_0000, 0x2e80_0000, 0xc340_0000, 0x1f80_0000];
+
+    #[inline(always)]
+    fn v(a: [u32; 4]) -> v128 {
+        u32x4(a[0], a[1], a[2], a[3])
+    }
+    // True when both instructions gave the results of one rounding in every lane. skew, 0 but in a test (jit/relaxed.rs), is xored into the expected
+    // results, so that the check fails in an engine that fuses.
+    #[target_feature(enable = "simd128,relaxed-simd")]
+    pub(crate) fn relaxed_fused(skew: u32) -> bool {
+        let (x, y) = (black_box(v(X)), black_box(v(Y)));
+        let madd = f32x4_relaxed_madd(x, y, black_box(v(C_MADD)));
+        let nmadd = f32x4_relaxed_nmadd(x, y, black_box(v(C_NMADD)));
+        let s = u32x4_splat(skew);
+        i32x4_all_true(v128_and(i32x4_eq(madd, v128_xor(v(MADD), s)), i32x4_eq(nmadd, v128_xor(v(NMADD), s))))
+    }
+}
 #[cfg(target_arch = "wasm32")]
 pub(super) use simd::{fma_lanes, mul_lanes};
 

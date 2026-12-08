@@ -66,7 +66,7 @@ describe('the errors of the package', () => {
   });
 
   test('the package exports no table of numeric codes', () => {
-    expect(Object.keys(exported).sort()).toEqual(['ArmuserError', 'loadCore']);
+    expect(Object.keys(exported).sort()).toEqual(['ArmuserError', 'aotEntries', 'loadCore', 'packAot', 'readAot']);
   });
 
   test('a loaded core has no strerror: the message of an error is its text', async () => {

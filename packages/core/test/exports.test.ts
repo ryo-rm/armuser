@@ -8,7 +8,7 @@ const manifestUrl = new URL(import.meta.resolve('@armuser/core/package.json'));
 describe('the exports map', () => {
   test('has the entries of the package and no other', () => {
     const { exports } = JSON.parse(fs.readFileSync(manifestUrl, 'utf8')) as { exports: Record<string, unknown> };
-    expect(Object.keys(exports)).toEqual(['.', './cpu_state', './module_version', './armuser_core.wasm', './package.json']);
+    expect(Object.keys(exports)).toEqual(['.', './cpu_state', './module_version', './armuser_core.wasm', './armuser_core_jit.wasm', './armuser_core_aot.wasm', './package.json']);
   });
 
   test('exports the manifest of the package under its own name', async () => {

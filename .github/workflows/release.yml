@@ -164,12 +164,17 @@ jobs:
           preset: wasm32
           cache: 'false'
 
+      # With ARMUSER_COMPILED_MODULES the packages also ship the modules with compiled code (cmake/compiled_modules.cmake). The packed test runs those it installed from
+      # the tarballs against the interpreter. CI on this commit ran the label jit on a build of it with the same preset and option (check), not on these bytes.
       - name: Build the WebAssembly modules, test and pack the npm packages
         shell: bash
+        env:
+          ARMUSER_COMPILED_MODULES: 'ON'
+          ARMUSER_JIT_DIR: ${{ github.workspace }}/build/wasm32/jit
         run: |
           set -euo pipefail
           source emsdk/emsdk_env.sh
-          emcmake cmake --preset wasm32
+          emcmake cmake --preset wasm32 -DARMUSER_COMPILED_MODULES=ON
           cmake --build --preset wasm32
           ctest --preset wasm32 -L release --no-tests=error
           pnpm --filter @armuser/node-api exec vitest run test/packed.test.ts

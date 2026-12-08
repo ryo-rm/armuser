@@ -12,10 +12,12 @@
     "./cpu_state": { "types": "./dist/cpu_state.d.ts", "default": "./dist/cpu_state.js" },
     "./module_version": { "types": "./dist/module_version.d.ts", "default": "./dist/module_version.js" },
     "./armuser_core.wasm": "./dist/armuser_core.wasm",
+    "./armuser_core_jit.wasm": "./dist/armuser_core_jit.wasm",
+    "./armuser_core_aot.wasm": "./dist/armuser_core_aot.wasm",
     "./package.json": "./package.json"
   },
   "types": "./dist/core.d.ts",
   "files": ["dist"],
-  "scripts": { "build": "node ../../tools/build_js.ts", "test": "tsc -p test --noEmit && vitest run", "lint": "node ../../tools/build_js.ts --check && publint --strict && attw --pack . --profile esm-only --exclude-entrypoints ./armuser_core.wasm" },
+  "scripts": { "build": "node ../../tools/build_js.ts", "test": "tsc -p test --noEmit && vitest run", "lint": "node ../../tools/build_js.ts --check && node ../../tools/publint.ts && attw --pack . --profile esm-only --exclude-entrypoints ./armuser_core.wasm ./armuser_core_jit.wasm ./armuser_core_aot.wasm" },
   "publishConfig": { "access": "public" }
 }

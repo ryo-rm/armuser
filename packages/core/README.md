@@ -24,6 +24,8 @@ Map memory, write two instructions, set a register and run until the system call
 
 `loadCore` takes the module as bytes, a URL, a `Response` or a compiled `WebAssembly.Module`. The declarations document the engine, the cpu, its state and the events.
 
+`@armuser/core/armuser_core_jit.wasm` also compiles the pages an engine runs often to WebAssembly (`newEngine({ jit })`) and records them (`aotRecord`); `packAot` packs the records into bundle modules, which `@armuser/core/armuser_core_aot.wasm`, the core without the compiler, installs where nothing can be compiled (`newEngine({ aot })`). The repository's README, under "Compiled code", has the code and what it costs.
+
 The same core is the C library `libarmuser_core.a` (headers `armuser/cpu.h` and `armuser/mem.h`), built from the [repository](https://github.com/ryo-rm/armuser).
 
 ## Licence

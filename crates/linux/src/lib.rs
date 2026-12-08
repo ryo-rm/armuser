@@ -762,7 +762,7 @@ impl Proc {
             mem.set_recording();
         }
         let machine = Machine::new(&mut mem, code_chunk_insns, h.state().hostcall_region_size.get())?;
-        Ok(Box::new(Proc {
+        jit::made_proc(Box::new(Proc {
             pid: proc::FIRST_PID,
             ppid: proc::NO_PARENT,
             h,
@@ -2097,7 +2097,7 @@ pub unsafe extern "C" fn armu_linux_after_restore(p: *mut ArmuLinux) -> i32 {
     if shared.running.replace(true) {
         return ARMU_ERR_BUSY;
     }
-    let r = after_restore_held(p);
+    let r = jit::restoring(p, after_restore_held);
     shared.running.set(false);
     if r == ARMU_OK {
         // The host is another one: what the threads that wait for it were told is not what it would tell them.
@@ -2141,7 +2141,7 @@ unsafe fn after_restore_held(p: *mut ArmuLinux) -> i32 {
     }
     // The clients of the connections from outside are not restored with the run.
     sockets_state::inbound_state::after_restore(state);
-    ARMU_OK
+    jit::after_restore(p)
 }
 
 // Drops the decoded code of every process (linux.h, "Snapshot and restore"): armu_code_invalidate over the guest memory of each, the host's call that
@@ -2203,3 +2203,7 @@ pub unsafe extern "C" fn armu_linux_message(p: *const ArmuLinux) -> *const c_cha
     }
     (*p).msg.as_ptr() as *const c_char
 }
+
+// Compiled code (include/armuser/jit.h) in a build with the feature aot or jit. Declared last and hooked in on existing lines, so that the panic
+// locations of a build without the features stay where they were.
+mod jit;

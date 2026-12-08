@@ -161,7 +161,7 @@ describe('the command line', () => {
     test('its usage for --help', () => {
       const result = armuser(['--help']);
       expect(result.status).toBe(0);
-      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--core FILE\] ELF args\.\.\.\n$/);
+      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--jit THRESHOLD\] .*\[--jit-stats\] \[--core FILE\] ELF args\.\.\.\n$/);
     });
 
     test('what was wrong and then the usage for an unknown option', () => {

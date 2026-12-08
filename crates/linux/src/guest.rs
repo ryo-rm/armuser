@@ -3302,11 +3302,11 @@ pub struct FrameRegisters {
     pub v: [[u8; 16]; 32],
 }
 
-// An engine over one guest memory as its direct region, with the cpu of the first thread and the cpus of the threads made later. It owns the engine
-// and the cpus and frees them when it goes; the owner of the machine keeps the memory alive longer than the machine.
+// An engine over one guest memory as its direct region, with the cpus of its threads, which it owns and frees; its owner keeps the memory longer.
 pub struct Machine {
     core: Core,
-    extra: Vec<Core>, // the cpus of new_cpu that free_cpu has not taken back
+    extra: Vec<Core>,                // the cpus of new_cpu that free_cpu has not taken back
+    pub(crate) jit: crate::jit::Tie, // the run whose counters of compiled code get those of the engine when it goes (jit.rs)
 }
 
 #[allow(unsafe_code)]
@@ -3354,7 +3354,7 @@ impl Machine {
                 return Err(r);
             }
             mem.attach(eng);
-            Ok(Machine { core: Core::new(eng, cpu, armuser_core::ffi::armu_cpu_state_ptr(cpu)), extra: Vec::new() })
+            Ok(Machine { core: Core::new(eng, cpu, armuser_core::ffi::armu_cpu_state_ptr(cpu)), extra: Vec::new(), jit: crate::jit::Tie::NONE })
         }
     }
     // One more cpu on the engine, for a thread: zeroed registers, the same memory and decoded code. Err is the ARMU_ERR_* code.
@@ -3394,7 +3394,7 @@ impl Drop for Machine {
                 armuser_core::ffi::armu_cpu_free(c.cpu);
             }
             armuser_core::ffi::armu_cpu_free(self.core.cpu);
-            armuser_core::ffi::armu_engine_free(self.core.eng);
+            armuser_core::ffi::armu_engine_free(crate::jit::gone(self.core.eng, self.jit));
         }
     }
 }
