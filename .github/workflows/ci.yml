@@ -4,19 +4,22 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Run workflow: only the rust-proofs job. Every other job runs on push and on pull requests; the release gate requires the push run and this run of the same commit.
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A pull request is replaced by its next push; a push to main is never cancelled.
+# A pull request is replaced by its next push. Every other run has a group of its own (event and commit), so a run on main is never cancelled or queued behind another,
+# and the manual run of the proofs on a release commit starts at once, beside the push run of that commit.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   presets:
     name: ${{ matrix.preset }} on ${{ matrix.os }}
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -79,6 +82,7 @@ jobs:
   # preset run once more on the lowest Node the packages accept. The build is the one of the wasm32 job; only the Node of the test step differs. The C++ tests are not repeated.
   node-floor:
     name: wasm32 JavaScript tests on Node 24.19.0
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -114,6 +118,7 @@ jobs:
   # tests of the label jit compare the interpreter with the compiler and with code compiled ahead of time and installed.
   jit:
     name: compiled code ${{ matrix.preset }} on ${{ matrix.os }}
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -170,6 +175,7 @@ jobs:
   # Formatting and lints: the steps of hk.pkl (actionlint on the workflows among them), on the whole tree.
   lint:
     name: lint
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -190,6 +196,7 @@ jobs:
   # proofs.yml, when proofs/ changes.
   proofs:
     name: debug assertions on ${{ matrix.os }}
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -306,6 +313,7 @@ jobs:
   # The generated tables are what their generators derive from the pinned inputs (cmake/generated.cmake): regenerate them in the tree, then nothing may differ.
   generated:
     name: generated
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

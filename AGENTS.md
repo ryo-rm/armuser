@@ -60,5 +60,6 @@ mise exec -- hk check --all
 - Before release, run `ctest --preset proofs`, the `rust-proofs` CI job and the full hardware gate.
   Align Cargo and npm versions, `include/armuser/version.h`, example ranges and lockfiles. The [release workflow](.github/workflows/release.yml)
   requires an annotated tag on the commit that passed push CI on `main`. Run the manual
-  `ci.yml` workflow on that same commit to verify Rust proofs. GitHub must verify
+  `ci.yml` workflow on that same commit to verify Rust proofs. It runs only those proofs, so start it
+  when the commit lands on `main`, beside the push run. GitHub must verify
   the tag signature for every release except `v1.0.0`, which may also use an unsigned tag.
