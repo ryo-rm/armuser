@@ -89,4 +89,8 @@ addToLibrary({
   armu_host_recvfrom__deps: ['$armuBytes'],
   armu_host_recvfrom__sig: 'iipppp',
   armu_host_recvfrom: (fd, name, nameLen, buf, n) => (Module['host'].recvfrom ? Module['host'].recvfrom(fd, armuBytes(name, nameLen), armuBytes(buf, n)) : -38),
+  // Not of the host table: the sink of the core file a session writes (packages/linux, Session.writeCore), which it puts on the module as coreSink.
+  armu_core_sink__deps: ['$armuBytes'],
+  armu_core_sink__sig: 'ijpp',
+  armu_core_sink: (offset, bytes, n) => Module['coreSink'] ? Module['coreSink'](offset, armuBytes(bytes, n)) : -4106,
 });

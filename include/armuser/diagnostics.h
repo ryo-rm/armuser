@@ -1,8 +1,9 @@
-/* armuser linux: the memory report and the record of first touches of a run. linux.h has the run. */
+/* armuser linux: the memory report, the record of first touches and the core file of a run. linux.h has the run. */
 #ifndef ARMUSER_DIAGNOSTICS_H
 #define ARMUSER_DIAGNOSTICS_H
 #include <stddef.h>
 #include <stdint.h>
+#include "armuser/elf.h"
 #include "armuser/linux.h"
 
 #ifdef __cplusplus
@@ -130,6 +131,23 @@ typedef struct {
 } armu_first_touch_chain;
 int32_t armu_linux_first_touch_totals(const armu_linux *p, armu_first_touch_totals *out);
 int32_t armu_linux_first_touch_chain(const armu_linux *p, size_t index, armu_first_touch_chain *out, uint64_t *addresses, size_t cap);
+
+/* Core file. The state of a live process as an ELF core file that a debugger opens with the program (gdb, lldb): armu_elf_core_write of elf.h with
+   the threads of the process, its mappings and the notes a kernel writes. pid is a live process; the initial process stays one after the run
+   ended, so the core of a program killed by a signal is written after the step that returned ARMU_LINUX_SIGNAL, with its registers at the fault.
+   Call it between two calls of armu_linux_step, as for a snapshot.
+   Threads: each thread of the process, the one whose turn it was first: NT_PRSTATUS with its tid, the parent, group and session of the process, its
+   blocked signals and those pending for it or the process, and for the first thread the signal that ended the process (0 for a process that lives).
+   Notes of the process: NT_PRPSINFO (ids, user and group, the name of the thread with the pid, the first 79 bytes of the arguments), NT_SIGINFO
+   (si_signo) when a signal ended it, NT_AUXV (the auxiliary vector its program started with) and NT_FILE (the mappings of files with their paths).
+   Memory: one PT_LOAD segment for each mapping of the memory report (the program, the heap, the stack, mmap), with the protection the guest asked
+   for. A mapping that holds no page (diagnostics.h, "Memory report": rss_bytes 0) has no contents in the file, and a page that reads as zeros is a
+   hole. With a page source, a page in the source is asked of the source for the call and gets no frame: the core of a run adds nothing to what
+   the run keeps resident. The hostcall region (linux.h) is not in it.
+   Returns ARMU_OK; ARMU_ERR_ARG for NULL p or sink and a pid with no live process; ARMU_ERR_BUSY from a function of the host table or of the page
+   source; ARMU_ERR_UNIMPL when the page source answers ARMU_HOST_FETCH_FIRST for a page and ARMU_ERR_HOST when it fails (the run goes on either
+   way); the code of the sink. */
+int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn sink, void *user, uint64_t *size);
 
 #ifdef __cplusplus
 }

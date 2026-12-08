@@ -11,8 +11,8 @@ use armuser_linux::{
     ArmuLinux, ArmuLinuxConfig, ArmuMemoryMapping, ArmuMemoryProcess, ArmuMemoryRun,
 };
 use armuser_linux::{
-    armu_linux_hostcall, armu_linux_hostcall_hold, armu_linux_hostcall_resume, armu_linux_hostcall_state_ptr, armu_linux_mem_read,
-    armu_linux_mem_write, ArmuLinuxHostcallEvent,
+    armu_linux_core_write, armu_linux_hostcall, armu_linux_hostcall_hold, armu_linux_hostcall_resume, armu_linux_hostcall_state_ptr,
+    armu_linux_mem_read, armu_linux_mem_write, ArmuLinuxHostcallEvent,
 };
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
@@ -585,6 +585,19 @@ pub unsafe extern "C" fn armu_wasm_linux_hostcall_hold(p: *mut ArmuLinux, tid: i
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_hostcall_resume(p: *mut ArmuLinux, tid: i32) -> i32 {
     armu_linux_hostcall_resume(p, tid as i64)
+}
+// The core file of a process (diagnostics.h, armu_linux_core_write) goes to the import armu_core_sink, the sink without its user argument: n bytes
+// at bytes for the offset of the file, n 0 at the end with the size. Both modules have it. The size goes to *size.
+#[cfg_attr(target_os = "unknown", link(wasm_import_module = "armuser_host"))]
+extern "C" {
+    fn armu_core_sink(offset: u64, bytes: *const c_void, n: usize) -> i32;
+}
+unsafe extern "C" fn core_sink(_: *mut c_void, offset: u64, bytes: *const c_void, n: usize) -> i32 {
+    armu_core_sink(offset, bytes, n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_core_write(p: *mut ArmuLinux, pid: i32, size: *mut u64) -> i32 {
+    armu_linux_core_write(p, pid as i64, Some(core_sink), std::ptr::null_mut(), size)
 }
 // The two copies of guest memory. One call moves at most 2^30 bytes, so that the count fits the 32 bits of the result: the bytes copied, or an
 // ARMU_ERR_* code.

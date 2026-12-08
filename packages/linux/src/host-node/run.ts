@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE] ELF args...
+// node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE] [--core FILE] ELF args...
 // Runs an AArch64 Linux program, static or dynamically linked (its libraries are files of DIR). ELF is a file of this machine. DIR is the directory the guest sees as "/". Without --root the guest sees no files.
 // The exit status is the guest's. A guest that a signal killed exits with 128 plus the signal, as a shell reports it (a fault that the guest does not handle
 // is the kill by SIGSEGV and the like: 139). The statuses of docker run, env and timeout otherwise: 125 for a failure of armuser itself (a usage error, a root
@@ -12,6 +12,7 @@
 // --first-touch FILE records the first touch of every page of guest memory (the run is slower) and writes the pages per call chain to FILE as folded stacks,
 // the lines "frame;frame;frame bytes" that flame-graph viewers read; --first-touch-calls FILE writes the bytes that mmap, brk and mremap asked for the same way;
 // --first-touch-frames N sets the depth of a chain (default 32). Names come from the symbol tables of the ELF files the guest mapped.
+// --core FILE writes the ELF core file of the program to FILE when a signal whose default action dumps core kills it (Session.writeCore), which a debugger opens with ELF.
 // Options end at ELF: what follows is the guest's argument list, flags included. --opt=value is --opt value.
 // --module FILE (or the environment variable ARMUSER_MODULE) runs the module FILE, a plain armuser_linux.wasm. The default is
 // dist/armuser_linux.wasm of the package (the wasm32 build writes it in a checkout: cmake --build --preset wasm32 --target armuser_package).
@@ -23,11 +24,11 @@ import { ArmuserError, run, type RunOutcome, type Session } from '../armuser.js'
 import { foldedStacks, memoryReportText, symbolizer } from '../memory.js';
 import { moduleOptions, nodeHost } from './host.js';
 
-const USAGE = 'usage: armuser [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE] ELF args...\n';
+const USAGE = 'usage: armuser [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE] [--core FILE] ELF args...\n';
 const OPTIONS = {
   root: { type: 'string' }, env: { type: 'string', multiple: true, default: [] }, memory: { type: 'string', default: '64M' }, argv0: { type: 'string' },
   'memory-report': { type: 'boolean', default: false }, 'first-touch': { type: 'string' }, 'first-touch-calls': { type: 'string' },
-  'first-touch-frames': { type: 'string', default: '32' }, module: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+  'first-touch-frames': { type: 'string', default: '32' }, module: { type: 'string' }, core: { type: 'string' }, help: { type: 'boolean', short: 'h' },
 } satisfies ParseArgsOptionsConfig;
 // What a run ended with, as the exit status of this command. An outcome is the RunOutcome of the API (armuser.ts): the guest's own code, 128 plus the number of
 // the signal that killed it, and 125 for a stop (or a run that did not end). An ArmuserError that start throws for a program it cannot run is 126, any other error 125.
@@ -80,7 +81,7 @@ if (values.help) {
   process.exit(0);
 }
 const args = argv.slice(at);
-const { root, env, argv0, 'memory-report': report, 'first-touch': touchFile, 'first-touch-calls': callsFile } = values;
+const { root, env, argv0, 'memory-report': report, 'first-touch': touchFile, 'first-touch-calls': callsFile, core: coreFile } = values;
 const frames = Number(values['first-touch-frames']), memorySize = memoryBytes(values.memory);
 // A variable is NAME=VALUE with a name: the other forms are a typo that would give the guest nothing.
 if (!Number.isInteger(frames) || frames < 1 || frames > 128 || memorySize === null
@@ -127,7 +128,22 @@ const readFile = (name: string): Uint8Array | null => {
     if (fd !== undefined) fs.closeSync(fd);
   }
 };
-const ended = async (session: Session): Promise<void> => {
+// The core file of the process a signal killed, to the file of --core: the pieces at their offsets, so a file system with holes keeps the zeros as holes.
+// The signals whose default action dumps core (signal(7)); the layer itself dumps none, so the flag of wait(2) is not set (linux.h).
+const CORE_SIGNALS = new Set(['SIGQUIT', 'SIGILL', 'SIGTRAP', 'SIGABRT', 'SIGBUS', 'SIGFPE', 'SIGSEGV', 'SIGXCPU', 'SIGXFSZ', 'SIGSYS']);
+const dumps = (outcome: RunOutcome): outcome is Extract<RunOutcome, { kind: 'signal' }> => coreFile !== undefined && outcome.kind === 'signal' && CORE_SIGNALS.has(outcome.signal);
+const dumped = (session: Session, outcome: RunOutcome): void => {
+  if (coreFile === undefined || !dumps(outcome)) return;
+  const fd = fs.openSync(coreFile, 'w');
+  try {
+    const size = session.writeCore(outcome.pid, (offset, bytes) => void fs.writeSync(fd, bytes, 0, bytes.length, Number(offset)));
+    fs.ftruncateSync(fd, Number(size));
+  } finally {
+    fs.closeSync(fd);
+  }
+};
+const ended = async (session: Session, outcome: RunOutcome): Promise<void> => {
+  dumped(session, outcome);
   if (report) process.stderr.write(memoryReportText(session.memoryReport()));
   const touch = session.firstTouch();
   if (touch === null) return;
@@ -148,7 +164,7 @@ try {
 }
 let outcome;
 try {
-  outcome = await run({ ...loaded, elf, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env, memoryBytes: memorySize, host, firstTouchFrames: wanted ? frames : 0, ended: report || wanted ? ended : undefined });
+  outcome = await run({ ...loaded, elf, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env, memoryBytes: memorySize, host, firstTouchFrames: wanted ? frames : 0, ended: report || wanted || coreFile !== undefined ? ended : undefined });
 } catch (e) {
   // The guest loader and the host, including the output files written at the end of a run.
   host.dispose();
@@ -157,7 +173,7 @@ try {
 }
 host.dispose();   // what a run that a host failure ended left open would keep this process alive
 // Built from the fields of the outcome: the layer's text is for people and nothing parses it.
-if (outcome.kind === 'signal') process.stderr.write(`armuser: the program was killed by ${outcome.signal}\n`);
+if (outcome.kind === 'signal') process.stderr.write(`armuser: the program was killed by ${outcome.signal}${dumps(outcome) ? ` (core written to ${coreFile})` : ''}\n`);
 else if (outcome.kind === 'stop') process.stderr.write(`armuser: ${outcome.message}\n`);
 else if (outcome.kind !== 'exit') process.stderr.write('armuser: the run was not ended\n');
 process.exitCode = exitStatus(outcome);

@@ -19,6 +19,7 @@ const USAGE = /^(armuser: [^\n]*\n)?usage: /;
 const HELLO_EXIT_7 = tinyElf([movz(0, 1), 0x100000e1, movz(2, 3), movz(8, 64), SVC, movz(0, 7), movz(8, 94), SVC], 'hi\n');
 const PTRACE = tinyElf([movz(8, 117), SVC]);
 const KILL_SELF_WITH_SIGTERM = tinyElf([movz(8, 172), SVC, movz(1, 15), movz(8, 129), SVC]);   // kill(getpid(), SIGTERM)
+const STORE_TO_8 = tinyElf([movz(20, 0x1234), movz(9, 8), 0xf900013f]);   // x20 = 0x1234; str xzr, [x9]: SIGSEGV, whose default action dumps core
 const EXIT_GROUP_0 = [movz(0, 0), movz(8, 94), SVC];
 // Writes each string of the argument list, or of the environment, to descriptor 1, with its end: x9 walks the pointers that begin at the stack pointer.
 const strings = (environment: boolean): Buffer => tinyElf([
@@ -56,7 +57,7 @@ describe('the command line', () => {
     root = file('root');
     fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'file.txt'), 'one\ntwo\n');
-    const guests: Record<string, Uint8Array> = { hello: HELLO_EXIT_7, ptrace: PTRACE, kill: KILL_SELF_WITH_SIGTERM, argv: strings(false), env: strings(true), cat: CAT_FILE, touch: TOUCH_100_MIB };
+    const guests: Record<string, Uint8Array> = { hello: HELLO_EXIT_7, ptrace: PTRACE, kill: KILL_SELF_WITH_SIGTERM, fault: STORE_TO_8, argv: strings(false), env: strings(true), cat: CAT_FILE, touch: TOUCH_100_MIB };
     for (const [name, elf] of Object.entries(guests)) fs.writeFileSync(file(name), elf);
     fs.writeFileSync(file('not-an-elf'), 'hello\n');
   });
@@ -84,6 +85,17 @@ describe('the command line', () => {
 
     test('that a signal killed with 128 plus the number of the signal', () => {
       expect(armuser([file('kill')])).toEqual({ status: 143, stdout: '', stderr: 'armuser: the program was killed by SIGTERM\n' });
+    });
+
+    test('and writes the core file of --core when a signal that dumps core kills it, and no file for one that does not', () => {
+      const core = file('core');
+      expect(armuser(['--core', core, file('fault')])).toEqual({ status: 139, stdout: '', stderr: `armuser: the program was killed by SIGSEGV (core written to ${core})\n` });
+      const bytes = fs.readFileSync(core);
+      expect([bytes.subarray(0, 4).toString('latin1'), bytes.readUInt16LE(16), bytes.readUInt16LE(18)]).toEqual(['\x7fELF', 4, 183]);   // ET_CORE, EM_AARCH64
+      expect(bytes.includes(Buffer.from([0x34, 0x12, 0, 0, 0, 0, 0, 0]))).toBe(true);   // x20 in NT_PRSTATUS
+      fs.rmSync(core);
+      expect(armuser(['--core', core, file('kill')]).status).toBe(143);
+      expect(fs.existsSync(core)).toBe(false);
     });
   });
 
@@ -149,7 +161,7 @@ describe('the command line', () => {
     test('its usage for --help', () => {
       const result = armuser(['--help']);
       expect(result.status).toBe(0);
-      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] ELF args\.\.\.\n$/);
+      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--core FILE\] ELF args\.\.\.\n$/);
     });
 
     test('what was wrong and then the usage for an unknown option', () => {

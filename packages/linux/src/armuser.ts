@@ -441,6 +441,14 @@ export interface Session {
   memRead(pid: number, addr: number | bigint, bytes: Uint8Array): number;
   /** armu_linux_mem_write: the same from `bytes` into guest memory; decoded code under the bytes is dropped. */
   memWrite(pid: number, addr: number | bigint, bytes: Uint8Array): number;
+  /**
+   * armu_linux_core_write (include/armuser/diagnostics.h, "Core file"): writes the state of the process `pid` as an ELF core file, which a debugger
+   * opens with the program, and returns its size. The file goes to `sink` in pieces at increasing offsets; the bytes between two pieces are zeros, and
+   * the file ends at the size returned, past the last piece. Each piece is a copy. Between two steps, also of a process a signal killed until the next
+   * step. Pages a page source holds are read without bringing them in. Throws a RangeError for a pid that names no process of the run, an ArmuserError
+   * (ERR_ARMUSER_UNIMPL) for a page that a fetching page source does not give at once, and what `sink` throws, which ends the file there.
+   */
+  writeCore(pid: number, sink: (offset: bigint, bytes: Uint8Array) => void): bigint;
   /** Releases the process handle of the module. */
   free(): void;
   /**
@@ -532,6 +540,7 @@ interface Exports {
   armu_wasm_linux_hostcall_resume(p: Pointer, tid: number): number;
   armu_wasm_linux_mem_read(p: Pointer, pid: number, addr: bigint, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_mem_write(p: Pointer, pid: number, addr: bigint, buf: Pointer, n: Pointer): number;
+  armu_wasm_linux_core_write(p: Pointer, pid: number, size: Pointer): number;
 }
 // The same entries by the names the session calls them: underscore first, as Emscripten names them.
 type Underscored<T> = { [K in keyof T as K extends `armu_wasm_${infer R}` ? `_armu_wasm_${R}` : never]: T[K] };
@@ -542,6 +551,8 @@ interface ModBase extends Underscored<Exports> {
   fetched: { block: number; page: number; count: number; bytes: Uint8Array }[] | null;
   pageSource: PageSource | null;
   swapOut: SwapOut | null;
+  // The sink of the core file being written (Session.writeCore): 0, or an ARMU_ERR_* code that ends the file.
+  coreSink?: ((offset: bigint, bytes: Uint8Array) => number) | null;
   readonly HEAPU8: Uint8Array;
   _malloc(n: number): number;
   _free(ptr: number): void;
@@ -710,6 +721,8 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       view(dst, bytes.length).set(bytes);
       return 0;
     },
+    // Not of the host table either: the sink of the core file the session writes (Session.writeCore).
+    armu_core_sink: (offset: bigint, bytes: Pointer, n: Pointer): number => (m.coreSink ? m.coreSink(offset, view(bytes, n)) : ARMU_ERR_HOST),
     // Not of the host table either: the place a run with swap writes pages to (linux.h, "Swap"; armu_swap_out_fn without its user argument). The
     // store gets a copy of the pages [page, page + count) of the block and returns true once it holds them. Anything else, a throw included, is
     // a failure, which keeps the pages resident and loses nothing.
@@ -797,15 +810,15 @@ const FETCH = ['fetch_requests', 'fetch_path'];
 const FETCH_REQUESTS_MAX = 16, FETCH_REQUEST_BYTES = 48, FETCH_PAGES = 1;
 const PAGE_SOURCE = ['compact_reserve', 'kept_end', 'linux_block_read', 'linux_set_page_source', 'linux_set_resident_limit', 'linux_set_swap_out', 'linux_page_source_totals'];
 // The errors of cpu.h that the entry points of the compact snapshot return, by name; what an entry refuses with is an ArmuserError that says which entry and why.
-const ARMU_ERR_UNIMPL = -4101;
-const ERR_NAMES: Record<string, string> = { '-4097': 'ARMU_ERR_ARG', '-4099': 'ARMU_ERR_NOMEM', '-4100': 'ARMU_ERR_BUSY', '-4101': 'ARMU_ERR_UNIMPL', '-4105': 'ARMU_ERR_STATE' };
-const ERR_WORDS: Record<string, string> = { '-4097': 'bad argument', '-4099': 'no memory', '-4100': 'busy', '-4101': 'not implemented', '-4105': 'not now' };
+const ARMU_ERR_UNIMPL = -4101, ARMU_ERR_HOST = -4106;
+const ERR_NAMES: Record<string, string> = { '-4097': 'ARMU_ERR_ARG', '-4099': 'ARMU_ERR_NOMEM', '-4100': 'ARMU_ERR_BUSY', '-4101': 'ARMU_ERR_UNIMPL', '-4105': 'ARMU_ERR_STATE', '-4106': 'ARMU_ERR_HOST' };
+const ERR_WORDS: Record<string, string> = { '-4097': 'bad argument', '-4099': 'no memory', '-4100': 'busy', '-4101': 'not implemented', '-4105': 'not now', '-4106': 'a host function failed' };
 // The loader checks every value before these entries, so ARMU_ERR_ARG from one is the state of the run (linux.h: no reserve, a page source already, a run that ended).
-const ERR_CODES: Record<string, ArmuserErrorCode> = { '-4097': 'ERR_ARMUSER_STATE', '-4099': 'ERR_ARMUSER_NOMEM', '-4100': 'ERR_ARMUSER_BUSY', '-4101': 'ERR_ARMUSER_UNIMPL', '-4105': 'ERR_ARMUSER_STATE' };
+const ERR_CODES: Record<string, ArmuserErrorCode> = { '-4097': 'ERR_ARMUSER_STATE', '-4099': 'ERR_ARMUSER_NOMEM', '-4100': 'ERR_ARMUSER_BUSY', '-4101': 'ERR_ARMUSER_UNIMPL', '-4105': 'ERR_ARMUSER_STATE', '-4106': 'ERR_ARMUSER_HOST' };
 // What an entry of the module refuses with: the code of its status; a status without a code is a defect.
 const refused = (entry: string, r: number, more = ''): ArmuserError => new ArmuserError(ERR_CODES[r] ?? 'ERR_ARMUSER_INTERNAL', `${entry}: ${ERR_WORDS[r] ?? 'failed'} (${ERR_NAMES[r] ?? r})${more}`);
-// The entry points of the host calls and of guest memory by address (linux.h, "Host calls"): both modules have them.
-const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write'];
+// The entry points of the host calls and of guest memory by address (linux.h, "Host calls"), and of the core file (diagnostics.h): both modules have them.
+const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write'];
 const INBOUND = ['conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close'];
 const EAGAIN = 11, SHUT_RD = 0, SHUT_WR = 1, SHUT_RESET = 3;
 const ERRNO: Record<number, string> = { 9: 'EBADF', 12: 'ENOMEM', 24: 'EMFILE', 32: 'EPIPE', 104: 'ECONNRESET', 111: 'ECONNREFUSED' };
@@ -1040,6 +1053,38 @@ class SessionImpl implements Session {
       if (r < n) break;
     } while (done < bytes.length);
     return done;
+  }
+  // armu_linux_core_write: the sink is the import armu_core_sink, which calls the function put on the module for the call. A sink that throws ends the
+  // file with ARMU_ERR_HOST, and the call throws what it threw. The session counts as stepping meanwhile: the sink is called from inside the module.
+  writeCore(pid: number, sink: (offset: bigint, bytes: Uint8Array) => void): bigint {
+    this.idle('writeCore');
+    if (this.state === 'freed' || this.state === 'failed') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}`);
+    if (typeof sink !== 'function') throw new TypeError('the sink of a core file is a function');
+    this.memCopy(pid, 0, new Uint8Array(0), false);   // a pid the run does not have is a RangeError here; a later ARMU_ERR_ARG is the file's own
+    const m = this.m, at = this.scratch(), big = typeof this.p === 'bigint' ? BigInt : Number;
+    let thrown: { error: unknown } | null = null;
+    m.coreSink = (offset, bytes) => {
+      try {
+        sink(offset, bytes.slice());
+        return 0;
+      } catch (error) {
+        thrown = { error };
+        return ARMU_ERR_HOST;
+      }
+    };
+    this.stepping = true;
+    let r: number;
+    try {
+      r = m._armu_wasm_linux_core_write(this.p, pid, big(at));
+    } finally {
+      this.stepping = false;
+      m.coreSink = null;
+    }
+    if (thrown !== null) throw (thrown as { error: unknown }).error;
+    if (r === ARMU_ERR_UNIMPL) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'the page source did not give a page at once: a core file fetches nothing (diagnostics.h, "Core file")');
+    if (r !== 0) throw refused('armu_linux_core_write', r);
+    this.views();
+    return this.words!.getBigUint64(at, true);
   }
   // What enters the module, or reads its memory, is refused while a step runs: a host function runs inside the step, and the run it would free, copy
   // or step again is in the middle of a call (linux.h: between two calls of armu_linux_step). notify() and connect() are what a host function may call.

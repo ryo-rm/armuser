@@ -768,6 +768,34 @@ impl GuestMem {
     pub fn is_short(&self) -> bool {
         self.book.as_ref().is_some_and(|b| b.short)
     }
+    // The page at addr, a multiple of 4096, for a core file (dump.rs): Ok(true) with its bytes in out, Ok(false) for a page that reads as zeros
+    // (it has no memory, or is no memory of the guest), Err with an ARMU_ERR_* code when the page source does not give a page it holds. A page
+    // in the source is read into out and gets no frame: the core of a run that keeps little resident stays so.
+    #[allow(unsafe_code)]
+    pub fn dump_page(&self, addr: u64, out: &mut [u8]) -> Result<bool, i32> {
+        if out.len() != PAGE as usize || !addr.is_multiple_of(PAGE) {
+            return Err(armuser_core::ffi::ARMU_ERR_ARG);
+        }
+        let Some(fr) = self.frames.as_ref() else { return Ok(self.read(addr, out).is_some()) };
+        if self.fr_check(addr, PAGE).is_none() {
+            return Ok(false);
+        }
+        let Some((page, own)) = self.fr_slot(addr / PAGE) else { return Ok(false) };
+        let have = fr.at(page, own);
+        if !have.is_null() {
+            // A frame is a page, and out has the length of one.
+            unsafe { core::ptr::copy_nonoverlapping(have, out.as_mut_ptr(), PAGE as usize) };
+            return Ok(true);
+        }
+        if !fr.stored(page) {
+            return Ok(false);
+        }
+        match fr.h.state().source.peek(fr.key(page), page as u32, out.as_mut_ptr()) {
+            ARMU_OK => Ok(true),
+            crate::fetch::ARMU_HOST_FETCH_FIRST => Err(armuser_core::ffi::ARMU_ERR_UNIMPL),
+            _ => Err(armuser_core::ffi::ARMU_ERR_HOST),
+        }
+    }
     // Which of the pages from addr on have memory, a byte of 1 or 0 for each page of out: in the direct region a page that a mapping has taken
     // (a reservation that mprotect has not opened holds none, and neither does a page that a lazy area borrowed), or with recording one that was
     // touched; in a lazy area a page that was touched. This is what held_pages counts, so mincore and the memory report agree. The cost follows
@@ -3158,6 +3186,11 @@ impl Core {
     // The register file itself, for the embedder that answers a host call of the thread in place (linux.h, armu_linux_hostcall_state_ptr).
     pub fn state_ptr(&self) -> *mut armuser_core::CpuState {
         self.st
+    }
+    // The registers, to read while the cpu does not run, which is whenever the layer looks at them: between two steps.
+    #[allow(unsafe_code)]
+    pub fn state(&self) -> &armuser_core::CpuState {
+        unsafe { &*self.st }
     }
     pub fn x(&self, i: usize) -> u64 {
         unsafe { (*self.st).x.get(i).copied().unwrap_or(0) }

@@ -1,0 +1,390 @@
+// Tests of the core file of a process (include/armuser/diagnostics.h, "Core file"), read back by the reader of tests/unit/core_reader.h, which shares
+// no code with the writer: the headers, the notes and the memory must be what the run reports, also for pages that are not resident or never touched,
+// and shapes a guest gives its memory must not break the writer.
+#include "../linux_fixture.h"
+#include "../core_reader.h"
+#include "page_source.h"
+
+namespace {
+
+using core_reader::Core;
+using core_reader::File;
+using core_reader::Note;
+
+constexpr uint64_t kLazy = 1ull << 40;   // MAP_FIXED in the range of the lazy areas
+constexpr uint64_t kMapFixed = 0x32;     // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+
+// A program that maps 16 pages and writes two of them, maps 2 MiB of which it touches two pages, maps 2 MiB it never touches, and waits.
+Guest program() {
+  Guest c;
+  c.sys(NR_mmap, {0, 16 * 4096, 3, 0x22, ~0ull, 0}, 19);
+  put64_at(c, 19, 0, 0x1111222233334444ull);
+  put64_at(c, 19, 5 * 4096 + 8, 0x5555666677778888ull);
+  c.sys(NR_mmap, {kLazy, 2ull << 20, 3, kMapFixed, ~0ull, 0}, 20);
+  put64_at(c, 20, 0, 0x99990000aaaabbbbull);
+  put64_at(c, 20, 3 * 4096, 0xccccddddeeeeffffull);
+  c.sys(NR_mmap, {kLazy + (4ull << 20), 2ull << 20, 1, kMapFixed, ~0ull, 0}, 21);
+  return c.spin().finish();
+}
+
+File write_core(Proc &g, int32_t expect = ARMU_OK) {
+  File f;
+  uint64_t size = 0;
+  REQUIRE_EQ(armu_linux_core_write(g.p, 100, File::sink, &f, &size), expect);
+  if (expect == ARMU_OK) {
+    CHECK(f.ended);
+    CHECK(f.in_order);
+    CHECK_EQ(size, f.bytes.size());
+    CHECK_EQ(f.zero_pieces, 0u);   // a page of zeros is a hole, never a piece
+  }
+  return f;
+}
+
+std::vector<armu_memory_mapping> mappings_of(const Proc &g) {
+  size_t total = 0;
+  REQUIRE_EQ(armu_linux_memory_mappings(g.p, 0, 0, nullptr, 0, &total), ARMU_OK);
+  std::vector<armu_memory_mapping> m(total);
+  REQUIRE_EQ(armu_linux_memory_mappings(g.p, 0, 0, m.data(), total, &total), ARMU_OK);
+  return m;
+}
+
+// Every mapping of the report is a PT_LOAD segment with its protection; one that holds nothing has no contents, the others hold every byte the run
+// gives for them. Returns the number of segments.
+size_t check_memory(Proc &g, const Core &c) {
+  size_t loads = 0;
+  for (const auto &s : c.segments) loads += s.type == 1;
+  const auto maps = mappings_of(g);
+  CHECK_EQ(loads, maps.size());
+  for (const armu_memory_mapping &m : maps) {
+    const core_reader::Segment *s = c.load_at(m.start);
+    REQUIRE(s != nullptr);
+    CHECK_EQ(s->vaddr, m.start);
+    CHECK_EQ(s->memsz, m.end - m.start);
+    const uint32_t flags = (m.prot & 1 ? 4u : 0u) | (m.prot & 2 ? 2u : 0u) | (m.prot & 4 ? 1u : 0u);
+    CHECK_EQ(s->flags, flags);
+    if (m.rss_bytes == 0) {
+      CHECK_EQ(s->filesz, 0u);
+      continue;
+    }
+    REQUIRE_EQ(s->filesz, s->memsz);
+    std::vector<uint8_t> want(4096), have(4096);
+    for (uint64_t a = m.start; a < m.end; a += 4096) {
+      size_t len = 0;
+      REQUIRE_EQ(armu_linux_mem_read(g.p, 100, a, want.data(), 4096, &len), ARMU_OK);
+      REQUIRE_EQ(len, 4096u);
+      REQUIRE(c.read(a, have.data(), 4096));
+      CHECK_MESSAGE(want == have, "the page at ", a);
+    }
+  }
+  return loads;
+}
+
+const Note &only(const Core &c, uint32_t type) {
+  const auto v = c.of(type);
+  REQUIRE_EQ(v.size(), 1u);
+  return *v[0];
+}
+
+}  // namespace
+
+// The core of a process that waits: the header, the notes of its thread and of the process, and its memory as the run reports it.
+TEST_CASE("test_a_core_holds_the_registers_notes_and_memory_of_the_process") {
+  Proc g;
+  const Guest c = program();
+  g.start(c);
+  to_pause(g, c);
+  const uint64_t page = (uint64_t) g.x(19);
+  // Registers the reader can tell apart: what the engine reports is what the core must hold.
+  for (unsigned i = 0; i < 31; i++) g.p->st->x[i] += 0x0101010100000000ull * (i + 1);
+  for (unsigned i = 0; i < 32; i++)
+    for (unsigned b = 0; b < 16; b++) g.p->st->v[i][b] = (uint8_t) (i * 16 + b);
+  g.p->st->tpidr_el0 = 0x7000123456789000ull;
+  g.p->st->fpsr = 0x08000010;
+  g.p->st->fpcr = 0x01000000;
+  g.p->st->pstate = 0x60000000;
+  const File f = write_core(g);
+  const Core core(f.bytes);
+  REQUIRE_MESSAGE(core.ok, core.why);
+  CHECK_EQ(core.type, 4);       // ET_CORE
+  CHECK_EQ(core.machine, 183);  // EM_AARCH64
+  CHECK_EQ(core.segments[0].type, 4u);   // PT_NOTE first, as a kernel writes it
+
+  const Note &pr = only(core, core_reader::NT_PRSTATUS);
+  CHECK_EQ(pr.name, "CORE");
+  CHECK_EQ(pr.desc.size(), 392u);
+  CHECK_EQ(core_reader::prstatus_pid(pr), 100);
+  for (unsigned i = 0; i < 31; i++) CHECK_EQ(core_reader::prstatus_reg(pr, i), g.p->st->x[i]);
+  CHECK_EQ(core_reader::prstatus_reg(pr, 31), g.p->st->sp);
+  CHECK_EQ(core_reader::prstatus_reg(pr, 32), g.p->st->pc);
+  CHECK_EQ(core_reader::prstatus_reg(pr, 33), g.p->st->pstate);
+  const Note &fp = only(core, core_reader::NT_FPREGSET);
+  REQUIRE_EQ(fp.desc.size(), 528u);
+  CHECK_EQ(memcmp(fp.desc.data(), g.p->st->v, 512), 0);
+  CHECK_EQ(core_reader::le(fp.desc, 512, 4), g.p->st->fpsr);
+  CHECK_EQ(core_reader::le(fp.desc, 516, 4), g.p->st->fpcr);
+  const Note &tls = only(core, core_reader::NT_ARM_TLS);
+  CHECK_EQ(tls.name, "LINUX");
+  CHECK_EQ(core_reader::le(tls.desc, 0, 8), g.p->st->tpidr_el0);
+
+  const Note &ps = only(core, core_reader::NT_PRPSINFO);
+  REQUIRE_EQ(ps.desc.size(), 136u);
+  CHECK_EQ(core_reader::le(ps.desc, 24, 4), 100u);
+  CHECK_EQ(std::string((const char *) ps.desc.data() + 40), "guest");
+  CHECK_EQ(std::string((const char *) ps.desc.data() + 56), "guest");
+  CHECK(core.of(core_reader::NT_SIGINFO).empty());   // the process lives
+  const Note &aux = only(core, core_reader::NT_AUXV);
+  for (uint64_t type : {3ull, 6ull, 9ull, 25ull}) {   // AT_PHDR, AT_PAGESZ, AT_ENTRY, AT_RANDOM
+    uint64_t found = ~0ull;
+    for (size_t at = 0; at + 16 <= aux.desc.size(); at += 16)
+      if (core_reader::le(aux.desc, at, 8) == type) found = core_reader::le(aux.desc, at + 8, 8);
+    CHECK_EQ(found, auxv(g, type));
+  }
+  const Note &files = only(core, core_reader::NT_FILE);
+  CHECK_EQ(core_reader::le(files.desc, 0, 8), 1u);   // the program's one segment from the file
+  CHECK_EQ(core_reader::le(files.desc, 8, 8), 4096u);
+  CHECK_EQ(core_reader::le(files.desc, 16, 8), 0x400000u);
+  CHECK_EQ(std::string((const char *) files.desc.data() + 40), "guest");
+
+  check_memory(g, core);
+  uint64_t v = 0;
+  CHECK(core.read(page + 5 * 4096 + 8, &v, 8));
+  CHECK_EQ(v, 0x5555666677778888ull);
+  CHECK(core.read(kLazy + 3 * 4096, &v, 8));
+  CHECK_EQ(v, 0xccccddddeeeeffffull);
+  CHECK(core.read(kLazy + 100 * 4096, &v, 8));   // a page of the area that was never touched: a hole
+  CHECK_EQ(v, 0u);
+  const core_reader::Segment *untouched = core.load_at(kLazy + (4ull << 20));
+  REQUIRE(untouched != nullptr);
+  CHECK_EQ(untouched->filesz, 0u);
+  CHECK_EQ(untouched->flags, 4u);   // PROT_READ
+  // The file is small: the stack and the areas are mostly holes.
+  CHECK_LT(f.bytes.size() - std::count(f.bytes.begin(), f.bytes.end(), 0), 64 * 4096);
+  resume(g);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+}
+
+// With a page source and a small resident limit most pages are in the source: the core holds them all, and leaves the run as resident as it was.
+TEST_CASE("test_a_core_reads_pages_in_the_source_without_bringing_them_in") {
+  Proc g;
+  const Guest c = program();
+  g.start(c);
+  to_pause(g, c);
+  Store s;
+  REQUIRE_EQ(change(g, s), ARMU_OK);
+  REQUIRE_EQ(armu_linux_set_resident_limit(g.p, 8 * 4096), ARMU_OK);
+  const armu_page_source_totals before = totals_of(g);
+  REQUIRE_GT(before.source_bytes, 4096u);   // the pages the program wrote
+  const uint64_t asked = s.asked;
+  const File f = write_core(g);
+  const armu_page_source_totals after = totals_of(g);
+  CHECK_EQ(after.resident_bytes, before.resident_bytes);
+  CHECK_EQ(after.source_bytes, before.source_bytes);
+  CHECK_EQ(after.pages_brought_in, before.pages_brought_in);
+  CHECK_GT(s.asked, asked);   // the pages came from the source
+  const Core core(f.bytes);
+  REQUIRE_MESSAGE(core.ok, core.why);
+  check_memory(g, core);   // after the comparison of the core, which brings pages in to compare
+  // A source that fails or cannot give a page now fails the call and not the run.
+  REQUIRE_EQ(armu_linux_set_resident_limit(g.p, 4096), ARMU_OK);
+  s.fail = -7;
+  write_core(g, ARMU_ERR_HOST);
+  s.fail = ARMU_HOST_FETCH_FIRST;
+  write_core(g, ARMU_ERR_UNIMPL);
+  s.fail = 0;
+  resume(g);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+}
+
+// The core of a program killed by a signal names the signal and the address, and holds the registers at the fault.
+TEST_CASE("test_a_core_of_a_killed_process_holds_its_signal") {
+  Proc g;
+  Guest c;
+  c.mov(23, 0xfeedfacecafef00dull);
+  c.mov(9, 8);
+  c.raw({str(10, 9, 0)});   // a store to address 8: SIGSEGV, SEGV_MAPERR
+  g.start(c.finish());
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_SIGNAL);
+  const File f = write_core(g);
+  const Core core(f.bytes);
+  REQUIRE_MESSAGE(core.ok, core.why);
+  const Note &pr = only(core, core_reader::NT_PRSTATUS);
+  CHECK_EQ(core_reader::le(pr.desc, 0, 4), 11u);   // si_signo
+  CHECK_EQ(core_reader::le(pr.desc, 4, 4), 1u);    // si_code SEGV_MAPERR
+  CHECK_EQ(core_reader::le(pr.desc, 12, 2), 11u);  // pr_cursig
+  CHECK_EQ(core_reader::prstatus_reg(pr, 23), 0xfeedfacecafef00dull);
+  CHECK_EQ(core_reader::prstatus_reg(pr, 32), 0x400078 + 4 * (c.code.size() - 4));   // the store, before the exit_group the program never reached
+  const Note &si = only(core, core_reader::NT_SIGINFO);
+  CHECK_EQ(core_reader::le(si.desc, 0, 4), 11u);
+  CHECK_EQ(core_reader::le(si.desc, 8, 4), 1u);
+  CHECK_EQ(core_reader::le(si.desc, 16, 8), 8u);   // si_addr
+}
+
+// Thousands of mappings: each is a segment of its own.
+TEST_CASE("test_a_core_of_thousands_of_mappings") {
+  Proc g;
+  Guest c;
+  constexpr uint64_t kPages = 6000;
+  c.sys(NR_mmap, {kLazy, kPages * 4096, 3, kMapFixed, ~0ull, 0});
+  for (uint64_t i = 0; i < kPages; i += 2) c.sys(NR_mprotect, {kLazy + i * 4096, 4096, 1});
+  put64(c, kLazy + 4096, 0x1234);
+  c.spin().finish();
+  g.start(c);
+  to_pause(g, c);
+  const File f = write_core(g);
+  const Core core(f.bytes);
+  REQUIRE_MESSAGE(core.ok, core.why);
+  CHECK_GE(check_memory(g, core), kPages);
+  uint64_t v = 0;
+  CHECK(core.read(kLazy + 4096, &v, 8));
+  CHECK_EQ(v, 0x1234u);
+}
+
+// What the call refuses, and a sink that fails ends the call with its code.
+TEST_CASE("test_the_core_entry_refuses_what_it_cannot_take") {
+  Proc g;
+  const Guest c = program();
+  g.start(c);
+  to_pause(g, c);
+  File f;
+  CHECK_EQ(armu_linux_core_write(nullptr, 100, File::sink, &f, nullptr), ARMU_ERR_ARG);
+  CHECK_EQ(armu_linux_core_write(g.p, 100, nullptr, &f, nullptr), ARMU_ERR_ARG);
+  CHECK_EQ(armu_linux_core_write(g.p, 101, File::sink, &f, nullptr), ARMU_ERR_ARG);
+  CHECK_EQ(f.pieces, 0u);
+  f.fail_at = 3;
+  CHECK_EQ(armu_linux_core_write(g.p, 100, File::sink, &f, nullptr), ARMU_ERR_HOST);
+  CHECK_EQ(f.pieces, 3u);
+}
+
+// The writer of elf.h on an engine alone, with no Linux layer: the caller's threads, ranges and notes, and the memory of the engine.
+TEST_CASE("test_the_elf_writer_makes_a_core_of_an_engine_alone") {
+  armu_engine *e = nullptr;
+  const armu_config cfg = ARMU_CONFIG_INIT;
+  REQUIRE_EQ(armu_engine_new(&cfg, &e), ARMU_OK);
+  REQUIRE_EQ(armu_mem_map(e, 0x10000, 3 * 4096, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+  const uint64_t word = 0x0badc0ffee0ddf00ull;
+  REQUIRE_EQ(armu_mem_write(e, 0x10000 + 2 * 4096 + 16, &word, 8), ARMU_OK);
+  armu_cpu_state st[2] = {};
+  st[0].pc = 0x10000;
+  st[0].sp = 0x13000;
+  st[1].x[7] = 77;
+  armu_elf_core_thread threads[2] = {};
+  threads[0].state = &st[0];
+  threads[0].tid = 5;
+  threads[0].signal = 6;
+  threads[1].state = &st[1];
+  threads[1].tid = 6;
+  armu_elf_core_range ranges[] = {{0x10000, 3 * 4096, ARMU_PROT_R | ARMU_PROT_W, 0}, {0x20000, 4096, ARMU_PROT_R, ARMU_ELF_CORE_EMPTY}};
+  const char own[] = "armuser state";
+  armu_elf_core_note notes[] = {{"ARMUSER", own, sizeof own, 0x41, 0}};
+  armu_elf_core core = {sizeof(armu_elf_core), 0, threads, 2, ranges, 2, notes, 1, nullptr, nullptr};
+  File f;
+  uint64_t size = 0;
+  REQUIRE_EQ(armu_elf_core_write(e, &core, File::sink, &f, &size), ARMU_OK);
+  CHECK_EQ(size, f.bytes.size());
+  CHECK_EQ(f.zero_pieces, 0u);
+  const Core c(f.bytes);
+  REQUIRE_MESSAGE(c.ok, c.why);
+  const auto prs = c.of(core_reader::NT_PRSTATUS);
+  REQUIRE_EQ(prs.size(), 2u);
+  CHECK_EQ(core_reader::prstatus_pid(*prs[0]), 5);
+  CHECK_EQ(core_reader::le(prs[0]->desc, 12, 2), 6u);
+  CHECK_EQ(core_reader::prstatus_reg(*prs[0], 32), 0x10000u);
+  CHECK_EQ(core_reader::prstatus_pid(*prs[1]), 6);
+  CHECK_EQ(core_reader::prstatus_reg(*prs[1], 7), 77u);
+  // The caller's note follows the NT_PRSTATUS of the first thread.
+  CHECK_EQ(c.notes[1].name, "ARMUSER");
+  CHECK_EQ(std::string((const char *) c.notes[1].desc.data()), own);
+  uint64_t v = 1;
+  CHECK(c.read(0x10000 + 2 * 4096 + 16, &v, 8));
+  CHECK_EQ(v, word);
+  CHECK(c.read(0x10000, &v, 8));   // a hole
+  CHECK_EQ(v, 0u);
+  CHECK_FALSE(c.read(0x20000, &v, 8));   // no contents
+  CHECK_EQ(c.load_at(0x20000)->flags, 4u);
+
+  // A reader of the caller's: one page as zeros, the next from the reader, an error ends the call with it.
+  struct Reader {
+    int32_t at_error = 0;
+    static int32_t read(void *user, uint64_t addr, void *page) {
+      Reader &r = *(Reader *) user;
+      if (r.at_error && addr == 0x11000) return r.at_error;
+      if (addr == 0x10000) return ARMU_ELF_CORE_ZERO;
+      memset(page, (int) (addr >> 12), 4096);
+      return ARMU_OK;
+    }
+  } reader;
+  core.read = Reader::read;
+  core.read_user = &reader;
+  File g;
+  REQUIRE_EQ(armu_elf_core_write(nullptr, &core, File::sink, &g, nullptr), ARMU_OK);
+  const Core cg(g.bytes);
+  REQUIRE(cg.ok);
+  uint8_t b = 0;
+  CHECK(cg.read(0x11000, &b, 1));
+  CHECK_EQ(b, 0x11);
+  reader.at_error = -77;
+  File h;
+  CHECK_EQ(armu_elf_core_write(nullptr, &core, File::sink, &h, nullptr), -77);
+  reader.at_error = 3;   // no code a reader has: refused
+  CHECK_EQ(armu_elf_core_write(nullptr, &core, File::sink, &h, nullptr), ARMU_ERR_ARG);
+  core.read = nullptr;
+
+  // What the format cannot hold is refused before a byte is written.
+  const auto refused = [&](armu_elf_core bad, int32_t code = ARMU_ERR_ARG) {
+    File x;
+    CHECK_EQ(armu_elf_core_write(e, &bad, File::sink, &x, nullptr), code);
+    CHECK_EQ(x.pieces, 0u);
+  };
+  armu_elf_core bad = core;
+  bad.thread_count = 0;
+  refused(bad);
+  armu_elf_core_range out_of_order[] = {ranges[1], ranges[0]};
+  bad = core;
+  bad.ranges = out_of_order;
+  refused(bad);
+  armu_elf_core_range odd[] = {{0x10000, 100, 1, 0}};
+  bad = core;
+  bad.ranges = odd;
+  bad.range_count = 1;
+  refused(bad);
+  armu_elf_core_range wraps[] = {{~0xfffull, 0x2000, 1, 0}};
+  bad.ranges = wraps;
+  refused(bad);
+  armu_elf_core_range prot[] = {{0x10000, 4096, 8, 0}};
+  bad.ranges = prot;
+  refused(bad);
+  armu_elf_core_note long_name[] = {{"a name that is much longer than sixty-four bytes, which no reader of notes expects", own, 1, 1, 0}};
+  bad = core;
+  bad.notes = long_name;
+  refused(bad);
+  bad = core;
+  bad.size = 8;
+  refused(bad, ARMU_ERR_SIZE);
+  CHECK_EQ(armu_elf_core_write(nullptr, &core, File::sink, &h, nullptr), ARMU_ERR_ARG);   // no engine and no reader
+  CHECK_EQ(armu_elf_core_write(e, &core, nullptr, &h, nullptr), ARMU_ERR_ARG);
+  armu_engine_free(e);
+}
+
+// With 65535 program headers or more the file counts them in section header 0 (PN_XNUM), as the reader expects.
+TEST_CASE("test_the_elf_writer_counts_many_segments_with_extended_numbering") {
+  armu_cpu_state st = {};
+  armu_elf_core_thread thread = {};
+  thread.state = &st;
+  std::vector<armu_elf_core_range> ranges;
+  for (uint64_t i = 0; i < 70000; i++) ranges.push_back({0x100000 + i * 0x2000, 4096, ARMU_PROT_R, ARMU_ELF_CORE_EMPTY});
+  armu_elf_core core = {sizeof(armu_elf_core), 0, &thread, 1, ranges.data(), ranges.size(), nullptr, 0, nullptr, nullptr};
+  armu_engine *e = nullptr;
+  const armu_config cfg = ARMU_CONFIG_INIT;
+  REQUIRE_EQ(armu_engine_new(&cfg, &e), ARMU_OK);
+  File f;
+  REQUIRE_EQ(armu_elf_core_write(e, &core, File::sink, &f, nullptr), ARMU_OK);
+  armu_engine_free(e);
+  const Core c(f.bytes);
+  REQUIRE_MESSAGE(c.ok, c.why);
+  CHECK_EQ(core_reader::le(f.bytes, 56, 2), 0xffffu);
+  CHECK_EQ(c.phnum, 70001u);
+  CHECK_EQ(c.segments.back().vaddr, 0x100000 + 69999 * 0x2000ull);
+}

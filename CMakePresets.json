@@ -50,7 +50,8 @@
   ],
   "testPresets": [
     { "name": "base", "hidden": true, "output": { "outputOnFailure": true } },
-    { "name": "native", "inherits": "base", "configurePreset": "native" },
+    { "name": "native", "inherits": "base", "configurePreset": "native", "filter": { "exclude": { "label": "lldb" } } },
+    { "name": "lldb", "inherits": "base", "configurePreset": "native", "filter": { "include": { "label": "lldb" } } },
     { "name": "wasm32", "inherits": "base", "configurePreset": "wasm32" },
     { "name": "wasm64", "inherits": "base", "configurePreset": "wasm64" },
     { "name": "proofs", "inherits": "base", "configurePreset": "proofs", "filter": { "include": { "label": "proofs" } }, "execution": { "jobs": 8 } }
