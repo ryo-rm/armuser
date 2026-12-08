@@ -197,7 +197,16 @@ static int32_t host_open(void *user, const char *path, size_t len, uint32_t flag
   if (flags & ARMU_HOST_O_NOFOLLOW) f |= O_NOFOLLOW;
   struct stat before;
   const int existed = lstat(full, &before) == 0;
-  const int fd = open(full, f, (mode_t) mode);
+  int fd = open(full, f, (mode_t) mode);
+  /* A file of this user is root's, whom its permission bits do not stop: one made with mode 0 opens, and so does a cut that opens it again by its
+     path. The owner's read and write bits are lent for the call. */
+  if (fd < 0 && errno == EACCES && existed && S_ISREG(before.st_mode) && before.st_uid == getuid()
+      && chmod(full, before.st_mode | S_IRUSR | S_IWUSR) == 0) {
+    fd = open(full, f, (mode_t) mode);
+    const int saved = errno;
+    chmod(full, before.st_mode & 07777);
+    errno = saved;
+  }
   if (fd < 0) return lx();
   if ((flags & ARMU_HOST_O_CREAT) && !existed) {
     forget_previous_owner(full);

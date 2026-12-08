@@ -648,8 +648,8 @@ if(ARMU_SO_DIR AND NOT EMSCRIPTEN)
   endforeach()
   # The same programs cut every N instructions: at each cut the core file of the program is written and a new run started from it goes on, so the
   # output must still be the recorded one (diagnostics.h, "Starting from a core file"). The programs are those that have no child process, no
-  # POSIX timer, no file of a kind a core does not carry and no file they unlink or make unreadable while it is open, which a run started from a
-  # core cannot open again by its path.
+  # POSIX timer, no file of a kind a core does not carry and no file they unlink while it is open, which a run started from a core cannot open
+  # again by its path.
   set(ARMU_LINUX_CORE_CUTS auxv:20000 cxx:200000 file:20000 filemap:20000 files:20000 idreg:20000 mem:20000 sigpipe:20000)
   foreach(cut IN LISTS ARMU_LINUX_CORE_CUTS)
     string(REPLACE ":" ";" cut ${cut})
