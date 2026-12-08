@@ -114,6 +114,20 @@ int32_t armu_mem_protect(armu_engine *e, uint64_t addr, uint64_t size, uint32_t 
    into its own memory; or it is in the bytes of a frame before the frame is given (armu_mem_map_frames). */
 int32_t armu_mem_read(armu_engine *e, uint64_t addr, void *buf, size_t n);
 int32_t armu_mem_write(armu_engine *e, uint64_t addr, const void *buf, size_t n);
+/* The host address of the guest bytes [addr, addr + size), for a host that reads or writes them in place: ARMU_OK and *host when the range lies wholly in one
+   range of host memory, which is the direct region, one page of a frame region, or one range of the page map as armu_mem_map defines it (maps of one
+   object whose guest and host addresses both continue, whatever their prot; memory of the engine from one call of armu_mem_map). A range that is mapped
+   but lies in two of them (the direct region and the page map, two ranges of the page map, two pages of a frame region, even with frames that touch) is
+   ARMU_ERR_ARG; so are size 0, a NULL e or host and a range beyond 2^64. Otherwise the code is that of armu_mem_read for the range, which the call
+   checks first: ARMU_ERR_UNMAPPED, or ARMU_ERR_NO_FRAME for a page of the frame region without a frame. *host is NULL after a failure, if host is not NULL.
+   It ignores prot, as armu_mem_read does. The pointer stays valid until an unmap or a replacing map of a byte of the range, or armu_engine_free, for
+   memory of the engine (host NULL of armu_mem_map) too; in a frame region, while the page keeps its frame. Access through it follows the rules of
+   armu_mem_read and armu_mem_write for running cpus, as for the caller's own pointer. A write through it invalidates no decoded code: the caller calls
+   armu_code_invalidate, as for any write through its own pointer. In a region made with ARMU_FRAMES_CLEAN_BIT the call clears the clean bit of the
+   page, as armu_mem_write does before it copies, because the engine does not see a store through the pointer; an embedder that sets the bit again
+   calls armu_mem_host_ptr again before it stores through the pointer. A failed call changes no bit. It may be called where armu_mem_read may,
+   a hook callback included: it takes the engine's lock as armu_mem_read does, and changes nothing but the clean bit, which running cpus also clear. */
+int32_t armu_mem_host_ptr(armu_engine *e, uint64_t addr, uint64_t size, void **host);
 /* Drops the decoded code of [addr, addr + size), for a host that wrote guest memory through its own pointer; a range that holds none costs a lock and no cpu anything. Decoded code that is dropped (here, by
    armu_mem_write, a guest write to a page of the page map, ic ivau, or because its mapping went) is freed when no cpu can still be running it: at once
    when no cpu runs, else when every running cpu has passed its next check point or ended its run.

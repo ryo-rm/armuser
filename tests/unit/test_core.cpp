@@ -4417,6 +4417,199 @@ TEST_CASE("test_an_atomic_needs_a_readable_and_writable_direct_region") {
   }
 }
 
+// ---- armu_mem_host_ptr: the host address of guest memory ----
+
+// The guest addresses the tests take: low ones, and ones above 2^36, beyond any host address of a WebAssembly build.
+static const uint64_t kHpLow = 0x400000, kHpHigh = 0x1000000000ULL;
+static void *const kHpUnset = (void *) 0x1;  // what *host holds before a call, to see a failure set it to NULL
+
+static armu_engine *hp_engine(void) {
+  armu_config cfg = ARMU_CONFIG_INIT; cfg.code_chunk_insns = g_code_chunk;
+  armu_engine *e = NULL;
+  REQUIRE_EQ(armu_engine_new(&cfg, &e), ARMU_OK);
+  return e;
+}
+// The code of armu_mem_host_ptr; *host is NULL after a failure.
+static int32_t hp(armu_engine *e, uint64_t addr, uint64_t size, void **host) {
+  *host = kHpUnset;
+  const int32_t rc = armu_mem_host_ptr(e, addr, size, host);
+  if (rc != ARMU_OK) CHECK_EQ(*host, (void *) NULL);
+  return rc;
+}
+
+TEST_CASE("test_host_ptr_refuses_a_null_argument_size_0_and_an_overflowing_range") {
+  armu_engine *e = hp_engine();
+  REQUIRE_EQ(armu_mem_map(e, kHpLow, 4096, kRW, NULL), ARMU_OK);
+  void *host = kHpUnset;
+  CHECK_EQ(armu_mem_host_ptr(NULL, kHpLow, 8, &host), ARMU_ERR_ARG);
+  CHECK_EQ(host, (void *) NULL);
+  CHECK_EQ(armu_mem_host_ptr(e, kHpLow, 8, NULL), ARMU_ERR_ARG);
+  CHECK_EQ(hp(e, kHpLow, 0, &host), ARMU_ERR_ARG);
+  CHECK_EQ(hp(e, ~0ULL - 7, 16, &host), ARMU_ERR_ARG);
+  CHECK_EQ(hp(e, 4096, ~0ULL, &host), ARMU_ERR_ARG);
+  // A range may end at 2^64.
+  REQUIRE_EQ(armu_mem_map(e, 0ULL - 4096, 4096, 0, NULL), ARMU_OK);
+  CHECK_EQ(hp(e, 0ULL - 4096, 4096, &host), ARMU_OK);
+  CHECK_NE(host, (void *) NULL);
+  armu_engine_free(e);
+}
+
+// The direct region is one range: a range inside it has the host address that the region's host memory gives it; a range that leaves it is
+// unmapped where nothing follows and spans two ranges where a page of the page map follows.
+TEST_CASE("test_host_ptr_of_the_direct_region") {
+  for (const uint64_t lo : {kHpLow, kHpHigh}) {
+    CAPTURE(lo);
+    armu_engine *e = hp_engine();
+    const uint64_t size = 0x10000;
+    uint8_t *mem = (uint8_t *) aligned_alloc(4096, size);
+    memset(mem, 0, size);
+    REQUIRE_EQ(armu_mem_map_direct(e, lo, size, mem, ARMU_PROT_R | ARMU_PROT_X), ARMU_OK);
+    void *host = NULL;
+    CHECK_EQ(hp(e, lo + 0x10, 16, &host), ARMU_OK);
+    CHECK_EQ(host, (void *) (mem + 0x10));
+    CHECK_EQ(hp(e, lo, size, &host), ARMU_OK);
+    CHECK_EQ(host, (void *) mem);
+    CHECK_EQ(hp(e, lo + size - 1, 1, &host), ARMU_OK);
+    CHECK_EQ(host, (void *) (mem + size - 1));
+    // It ignores prot: the region is not writable, and a store through the pointer is read back.
+    const uint64_t v = 0x1122334455667788ULL;
+    CHECK_EQ(hp(e, lo + 0x100, 8, &host), ARMU_OK);
+    memcpy(host, &v, 8);
+    uint64_t back = 0;
+    CHECK_EQ(armu_mem_read(e, lo + 0x100, &back, 8), ARMU_OK);
+    CHECK_EQ(back, v);
+    CHECK_EQ(hp(e, lo + size - 8, 16, &host), ARMU_ERR_UNMAPPED);
+    CHECK_EQ(hp(e, lo - 8, 16, &host), ARMU_ERR_UNMAPPED);
+    REQUIRE_EQ(armu_mem_map(e, lo + size, 4096, kRW, NULL), ARMU_OK);
+    CHECK_EQ(hp(e, lo + size - 8, 16, &host), ARMU_ERR_ARG);
+    CHECK_EQ(hp(e, lo + size - 8, 8 + 4096 + 1, &host), ARMU_ERR_UNMAPPED);
+    armu_engine_free(e);
+    free(mem);
+  }
+}
+
+// Maps of the caller's memory whose guest and host addresses both continue are one range, whatever their prot; memory that does not
+// continue, and memory of the engine of another map, is another range.
+TEST_CASE("test_host_ptr_of_the_page_map") {
+  for (const uint64_t at : {kHpLow, kHpHigh}) {
+    CAPTURE(at);
+    armu_engine *e = hp_engine();
+    uint8_t *mem = (uint8_t *) aligned_alloc(4096, 3 * 4096);
+    uint8_t *other = (uint8_t *) aligned_alloc(4096, 4096);
+    memset(mem, 0, 3 * 4096);
+    REQUIRE_EQ(armu_mem_map(e, at, 4096, kRW, mem), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(e, at + 4096, 4096, ARMU_PROT_R, mem + 4096), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(e, at + 2 * 4096, 4096, kRW, other), ARMU_OK);
+    void *host = NULL;
+    CHECK_EQ(hp(e, at + 8, 8, &host), ARMU_OK);
+    CHECK_EQ(host, (void *) (mem + 8));
+    CHECK_EQ(hp(e, at + 4000, 200, &host), ARMU_OK);
+    CHECK_EQ(host, (void *) (mem + 4000));
+    CHECK_EQ(hp(e, at, 2 * 4096, &host), ARMU_OK);
+    CHECK_EQ(host, (void *) mem);
+    CHECK_EQ(hp(e, at + 2 * 4096 - 8, 16, &host), ARMU_ERR_ARG);
+    CHECK_EQ(hp(e, at + 2 * 4096, 4096, &host), ARMU_OK);
+    CHECK_EQ(host, (void *) other);
+    CHECK_EQ(hp(e, at + 3 * 4096 - 8, 16, &host), ARMU_ERR_UNMAPPED);
+    CHECK_EQ(hp(e, at - 1, 2, &host), ARMU_ERR_UNMAPPED);
+    // Memory of the engine, also without permissions: one range per map, which a store through the pointer reaches.
+    const uint64_t own = at + 0x10000;
+    REQUIRE_EQ(armu_mem_map(e, own, 2 * 4096, 0, NULL), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(e, own + 2 * 4096, 4096, 0, NULL), ARMU_OK);
+    CHECK_EQ(hp(e, own, 2 * 4096, &host), ARMU_OK);
+    REQUIRE_NE(host, (void *) NULL);
+    const uint64_t v = 0x0102030405060708ULL;
+    memcpy((uint8_t *) host + 4092, &v, 8);
+    uint64_t back = 0;
+    CHECK_EQ(armu_mem_read(e, own + 4092, &back, 8), ARMU_OK);
+    CHECK_EQ(back, v);
+    CHECK_EQ(hp(e, own + 2 * 4096 - 8, 16, &host), ARMU_ERR_ARG);
+    // A protect splits the engine's map in two of one allocation, which are still one range.
+    REQUIRE_EQ(armu_mem_protect(e, own + 4096, 4096, ARMU_PROT_R), ARMU_OK);
+    void *whole = NULL;
+    CHECK_EQ(hp(e, own, 2 * 4096, &whole), ARMU_OK);
+    CHECK_EQ(hp(e, own + 4092, 8, &host), ARMU_OK);
+    CHECK_EQ(host, (void *) ((uint8_t *) whole + 4092));
+    REQUIRE_EQ(armu_mem_unmap(e, at + 4096, 4096), ARMU_OK);
+    CHECK_EQ(hp(e, at, 2 * 4096, &host), ARMU_ERR_UNMAPPED);
+    armu_engine_free(e);
+    free(mem);
+    free(other);
+  }
+}
+
+// A frame region: a range lies in one page with a frame. With the clean bit, the call clears the bit of the page, as a store would.
+TEST_CASE("test_host_ptr_of_the_frame_region") {
+  for (const uint64_t lo : {kHpLow, kHpHigh}) {
+    for (const bool clean : {false, true}) {
+      CAPTURE(lo);
+      CAPTURE(clean);
+      armu_engine *e = hp_engine();
+      void *table[4] = {NULL, NULL, NULL, NULL};
+      void *frames[2];
+      for (int k = 0; k < 2; k++) {
+        frames[k] = aligned_alloc(4096, 4096);
+        memset(frames[k], 0, 4096);
+        table[k] = clean ? (void *) ((uintptr_t) frames[k] | 1) : frames[k];
+      }
+      REQUIRE_EQ(armu_mem_map_frames(e, lo, 4 * 4096, table, kRW | (clean ? ARMU_FRAMES_CLEAN_BIT : 0)), ARMU_OK);
+      void *host = NULL;
+      // Two pages, both with frames, refused; a failure leaves the clean bits.
+      CHECK_EQ(hp(e, lo + 4096 - 8, 16, &host), ARMU_ERR_ARG);
+      CHECK_EQ(hp(e, lo + 2 * 4096, 8, &host), ARMU_ERR_NO_FRAME);
+      CHECK_EQ(hp(e, lo + 4096 - 8, 16 + 4096, &host), ARMU_ERR_NO_FRAME);
+      CHECK_EQ(hp(e, lo + 4 * 4096 - 8, 16, &host), ARMU_ERR_NO_FRAME);
+      CHECK_EQ(hp(e, lo - 8, 16, &host), ARMU_ERR_UNMAPPED);
+      CHECK_EQ(table[0], clean ? (void *) ((uintptr_t) frames[0] | 1) : frames[0]);
+      CHECK_EQ(table[1], clean ? (void *) ((uintptr_t) frames[1] | 1) : frames[1]);
+      CHECK_EQ(hp(e, lo + 16, 32, &host), ARMU_OK);
+      CHECK_EQ(host, (void *) ((uint8_t *) frames[0] + 16));
+      CHECK_EQ(hp(e, lo + 4096, 4096, &host), ARMU_OK);
+      CHECK_EQ(host, frames[1]);
+      CHECK_EQ(table[0], frames[0]);
+      CHECK_EQ(table[1], frames[1]);
+      // A page given its frame later.
+      void *late = aligned_alloc(4096, 4096);
+      memset(late, 0, 4096);
+      __atomic_store_n(&table[3], late, __ATOMIC_RELEASE);
+      CHECK_EQ(hp(e, lo + 4 * 4096 - 8, 8, &host), ARMU_OK);
+      CHECK_EQ(host, (void *) ((uint8_t *) late + 4096 - 8));
+      armu_engine_free(e);
+      free(frames[0]);
+      free(frames[1]);
+      free(late);
+    }
+  }
+}
+
+// A memory hook may take the host address of the access it is told of, as it may read it.
+struct HpSeen {
+  armu_engine *e;
+  int32_t rc;
+  void *host;
+};
+static void hp_hook(void *user, armu_cpu *, uint32_t, uint64_t addr, uint32_t size, uint64_t) {
+  HpSeen *w = (HpSeen *) user;
+  w->rc = armu_mem_host_ptr(w->e, addr, size, &w->host);
+}
+TEST_CASE("test_host_ptr_from_a_memory_hook") {
+  Fx f; fx_new(&f);
+  uint8_t *mem = (uint8_t *) aligned_alloc(4096, 4096);
+  memset(mem, 0, 4096);
+  REQUIRE_EQ(armu_mem_map(f.e, kHpHigh, 4096, kRW, mem), ARMU_OK);
+  HpSeen w = {f.e, -1, NULL};
+  REQUIRE_EQ(armu_mem_set_hook(f.e, hp_hook, &w), ARMU_OK);
+  put(&f, kBase, 0xf9400422);  // ldr x2, [x1, #8]
+  f.st->x[1] = kHpHigh;
+  CHECK_EQ(armu_cpu_run(f.c, 1, ARMU_RUN_MEM_HOOK | ARMU_RUN_EXACT, &f.ev), ARMU_OK);
+  CHECK_EQ(f.ev.kind, ARMU_EV_YIELD);
+  CHECK_EQ(w.rc, ARMU_OK);
+  CHECK_EQ(w.host, (void *) (mem + 8));
+  REQUIRE_EQ(armu_mem_set_hook(f.e, NULL, NULL), ARMU_OK);
+  fx_free(&f);
+  free(mem);
+}
+
 // ---- instruction forms no other test runs, and what the event text, the memory hook and the exclusive monitor show at their edges ----
 
 // ldr (literal) in each of its forms: a word, a doubleword, a sign-extended word, the three SIMD&FP sizes, a target before the instruction,

@@ -182,8 +182,8 @@ pub mod ffi {
         armu_level_count, armu_level_features, armu_level_missing, armu_level_name, armu_strerror, armu_sysreg_read, armu_sysreg_write, armu_version,
     };
     pub use crate::api::{
-        armu_mem_map, armu_mem_map_direct, armu_mem_map_frames, armu_mem_protect, armu_mem_read, armu_mem_region_set_exec, armu_mem_set_hook,
-        armu_mem_unmap, armu_mem_write,
+        armu_mem_host_ptr, armu_mem_map, armu_mem_map_direct, armu_mem_map_frames, armu_mem_protect, armu_mem_read, armu_mem_region_set_exec,
+        armu_mem_set_hook, armu_mem_unmap, armu_mem_write,
     };
     pub use crate::engine::{RawCpu, RawEngine};
     pub use crate::state::{RawConfig, RawEvent};

@@ -5,8 +5,8 @@
 // waits until every running cpu has loaded the new one (quiesce) before the caller may free the memory (read-copy update: McKenney and Slingwine, PDCS 1998).
 use crate::api::MemHook;
 pub use crate::api::{
-    armu_code_invalidate, armu_mem_map, armu_mem_map_direct, armu_mem_map_frames, armu_mem_protect, armu_mem_read, armu_mem_region_set_exec,
-    armu_mem_set_hook, armu_mem_unmap, armu_mem_write,
+    armu_code_invalidate, armu_mem_host_ptr, armu_mem_map, armu_mem_map_direct, armu_mem_map_frames, armu_mem_protect, armu_mem_read,
+    armu_mem_region_set_exec, armu_mem_set_hook, armu_mem_unmap, armu_mem_write,
 };
 use crate::decode::{decode_for, Insn, Op, EMPTY};
 use crate::engine::{Change, HostAlloc, Layout, MuGuard, NewLayout, Owner, Page, PageRef, Pages, RawEngine, Table};
@@ -1288,6 +1288,38 @@ pub fn read(e: &RawEngine, addr: u64, buf: Vol<'_>) -> i32 {
     copy_range(l, addr, buf, false);
     ARMU_OK
 }
+// armu_mem_host_ptr: the host address of [addr, addr + size) when it lies in one range of host memory (mem.h). The range is checked as
+// armu_mem_read checks it, then it must lie in the segment of addr (the direct region or the page of a frame region), or in extents of the
+// page map each of which continues the host memory of the one before within one owner, as push would join them but for prot.
+pub fn host_ptr(e: &RawEngine, addr: u64, size: u64) -> Result<*mut u8, i32> {
+    let last = size.checked_sub(1).and_then(|n| addr.checked_add(n)).ok_or(ARMU_ERR_ARG)?;
+    let g = e.lock();
+    let l = g.current();
+    let code = host_range(l, addr, size);
+    if code != ARMU_OK {
+        return Err(code);
+    }
+    if addr.wrapping_sub(l.dlo) < l.dsize {
+        let s = seg_at(l, addr, false).map_err(|_| ARMU_ERR_UNMAPPED)?;
+        if size - 1 > s.span {
+            return Err(ARMU_ERR_ARG);
+        }
+        // The caller may store through the pointer, which the engine does not see: a clean page is not clean any more.
+        return seg_at(l, addr, true).map(|s| s.host.host_addr()).map_err(|_| ARMU_ERR_UNMAPPED);
+    }
+    let first = find_extent(l, addr).ok_or(ARMU_ERR_UNMAPPED)?;
+    let mut x = first;
+    while x.last < last {
+        // x.last < last <= u64::MAX, and the byte after x is mapped (host_range): in an extent, or in the direct region.
+        let next = find_extent(l, x.last + 1).ok_or(ARMU_ERR_ARG)?;
+        if next.own != x.own || x.host.join(&next.host).is_none() {
+            return Err(ARMU_ERR_ARG);
+        }
+        x = next;
+    }
+    first.host.held(l).sub(addr - first.lo, 0).map(|v| v.host_addr()).ok_or(ARMU_ERR_UNMAPPED)
+}
+
 pub fn write(e: &RawEngine, addr: u64, buf: Vol<'_>) -> i32 {
     if buf.len() == 0 {
         return ARMU_OK;

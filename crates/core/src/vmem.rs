@@ -215,6 +215,10 @@ impl<'a> Vol<'a> {
     pub fn sub(&self, off: u64, len: u64) -> Option<Vol<'a>> {
         Some(Vol { s: self.s.sub(off, len)?, held: PhantomData })
     }
+    // The host address of the first byte, for armu_mem_host_ptr to hand to its caller (mem.h); never accessed here.
+    pub fn host_addr(&self) -> *mut u8 {
+        self.s.p
+    }
     // Everything from off on.
     #[inline(always)]
     pub fn from(&self, off: u64) -> Option<Vol<'a>> {

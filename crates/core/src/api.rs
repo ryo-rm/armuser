@@ -414,6 +414,25 @@ pub unsafe extern "C" fn armu_mem_write(e: *mut RawEngine, addr: u64, buf: *cons
     memory::write(&*e, addr, Vol::from_raw(buf as *mut u8, n))
 }
 
+/// `armu_mem_host_ptr`: the host address of guest memory that lies in one range of host memory.
+#[no_mangle]
+pub unsafe extern "C" fn armu_mem_host_ptr(e: *mut RawEngine, addr: u64, size: u64, host: *mut *mut c_void) -> i32 {
+    if host.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    *host = null_mut();
+    if e.is_null() || size == 0 {
+        return ARMU_ERR_ARG;
+    }
+    match memory::host_ptr(&*e, addr, size) {
+        Ok(p) => {
+            *host = p as *mut c_void;
+            ARMU_OK
+        }
+        Err(code) => code,
+    }
+}
+
 /// `armu_code_invalidate`: drops the decoded code of an address range.
 #[no_mangle]
 pub unsafe extern "C" fn armu_code_invalidate(e: *mut RawEngine, addr: u64, size: u64) -> i32 {
