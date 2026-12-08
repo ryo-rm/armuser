@@ -195,8 +195,8 @@ TEST_CASE("test_a_note_of_armuser_reopens_its_files_as_their_open_gave_them") {
   const std::vector<Case> cases = {
       {"open for writing", flags(1, 1), ARMU_OK},
       {"open for reading and writing", flags(2, 2), ARMU_OK},
-      {"O_PATH alone", flags(0o10000000, 0), ARMU_OK},
-      {"O_PATH with O_APPEND of the host", flags(0o10000000, ARMU_HOST_O_APPEND), ARMU_ERR_FORMAT},
+      {"O_PATH alone", flags(010000000, 0), ARMU_OK},
+      {"O_PATH with O_APPEND of the host", flags(010000000, ARMU_HOST_O_APPEND), ARMU_ERR_FORMAT},
       {"an access mode the host flags do not have", flags(1, 0), ARMU_ERR_FORMAT},
   };
   check_cases(core, cases);

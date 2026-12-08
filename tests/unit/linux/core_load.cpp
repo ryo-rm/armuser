@@ -660,8 +660,8 @@ TEST_CASE("test_a_note_of_armuser_with_hostile_files_is_refused") {
       {"a file that is not there", file_with(host_at, path("/g")), ARMU_ERR_FORMAT},
       // The status flags of a file are those its open or pipe2 gave, changed only as F_SETFL changes them.
       {"a pipe end of the access mode 2, which pipe2 never gives", file_with(pipe_at, [](Bytes &p) { put_le(p, 4, 2, 4); }), ARMU_ERR_FORMAT},
-      {"a host file with O_APPEND that it was opened without", file_with(host_at, [](Bytes &p) { put_le(p, 4, core_reader::le(p, 4, 4) | 0o2000, 4); }), ARMU_ERR_FORMAT},
-      {"a host file with O_PATH and an access mode", file_with(host_at, [](Bytes &p) { put_le(p, 4, 0o10000002, 4); put_le(p, 8, 2, 4); }), ARMU_ERR_FORMAT},
+      {"a host file with O_APPEND that it was opened without", file_with(host_at, [](Bytes &p) { put_le(p, 4, core_reader::le(p, 4, 4) | 02000, 4); }), ARMU_ERR_FORMAT},
+      {"a host file with O_PATH and an access mode", file_with(host_at, [](Bytes &p) { put_le(p, 4, 010000002, 4); put_le(p, 8, 2, 4); }), ARMU_ERR_FORMAT},
       // What the note lists is bounded by what a process has, before the start makes anything of it: no more open files or descriptors than 1024.
       {"more open files than a process has descriptors", [&](Bytes &d) {
          Bytes end(88, 0);   // the read end of the first pipe, again
@@ -884,8 +884,8 @@ TEST_CASE("test_a_note_of_armuser_with_state_a_process_cannot_have_is_refused") 
   for (int i = 0; i < 64 * 257 + 1; i++) { Bytes e(40, 0); put_le(e, 4, 1, 4); infos.insert(infos.end(), e.begin(), e.end()); }
   const std::vector<Case> cases = {
       {"a stream whose access mode is not the run's", status_flipped, ARMU_ERR_FORMAT},
-      {"a stream with O_PATH, which F_SETFL cannot set", stream_status(0o10000000), ARMU_ERR_FORMAT},
-      {"a stream with O_DIRECT, which F_SETFL of the layer does not set", stream_status(0o200000), ARMU_ERR_FORMAT},
+      {"a stream with O_PATH, which F_SETFL cannot set", stream_status(010000000), ARMU_ERR_FORMAT},
+      {"a stream with O_DIRECT, which F_SETFL of the layer does not set", stream_status(0200000), ARMU_ERR_FORMAT},
       {"more signal information than a process has", [&](Bytes &d) { d = with_appended(d, 3, infos); }, ARMU_ERR_FORMAT},
       {"a lent page number whose address passes 2^64", replace(kTagLent, pairs_of({{0x000fffffffffffffull, 0}})), ARMU_ERR_FORMAT},
       {"a cpu time that is negative as a clock", replace(kTagClock, pairs_of({{1000, 1ull << 63}, {0, 0}, {0, 0}, {0, 0}, {0, 0}})), ARMU_ERR_FORMAT},
@@ -1151,7 +1151,7 @@ TEST_CASE("test_a_start_from_a_core_that_fails_leaves_the_status_of_the_standard
     for (size_t nth = 0; nth < 3; nth++) {
       Bytes p = payload_of(d, kTagFile, nth);
       if (core_reader::le(p, 0, 4) != 1) continue;
-      put_le(p, 4, core_reader::le(p, 4, 4) | 0o4000 | 0o2000, 4);   // O_NONBLOCK and O_APPEND, which F_SETFL sets
+      put_le(p, 4, core_reader::le(p, 4, 4) | 04000 | 02000, 4);   // O_NONBLOCK and O_APPEND, which F_SETFL sets
       d = with_record(d, kTagFile, nth, p);
     }
     Bytes fd(16, 0);
