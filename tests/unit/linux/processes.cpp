@@ -460,3 +460,124 @@ TEST_CASE("test_a_thread_in_the_child_of_a_vfork_stops_by_name") {
   CHECK_EQ(g.result, ARMU_LINUX_STOP);
   CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented clone of a thread in the child of a vfork");
 }
+
+// waitid(2): an options value with none of WEXITED, WSTOPPED and WCONTINUED waits for nothing, which is EINVAL whatever else it holds (WNOHANG).
+TEST_CASE("test_waitid_without_an_event_to_wait_for_is_einval") {
+  Proc g;
+  Guest c;
+  c.sys(NR_waitid, {0, 0, kBuf + 0x100, 0, 0}, 19)       // P_ALL, no options
+      .sys(NR_waitid, {0, 0, kBuf + 0x100, 1, 0}, 20)    // WNOHANG alone
+      .sys(NR_waitid, {1, 5, kBuf + 0x100, 1, 0}, 21)    // P_PID of no child
+      .sys(NR_waitid, {2, 5, kBuf + 0x100, 0, 0}, 22)    // P_PGID, which the layer does not wait for, is judged after the options
+      .finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEinval);
+  CHECK_EQ(g.x(20), -kEinval);
+  CHECK_EQ(g.x(21), -kEinval);
+  CHECK_EQ(g.x(22), -kEinval);
+}
+
+// kill, tkill and tgkill look for the target before they judge the number of the signal: a target that is not there is ESRCH, one that is there takes
+// EINVAL for a number above 64.
+TEST_CASE("test_a_signal_above_64_is_esrch_for_a_target_that_does_not_exist_and_einval_for_one_that_does") {
+  Proc g;
+  Guest c;
+  c.fork()
+      .sys(NR_exit_group, {0})
+      .parent()
+      .sys(NR_sched_yield, {}).sys(NR_sched_yield, {}).sys(NR_sched_yield, {})
+      .sys(NR_kill, {99999, 65}, 19)
+      .sys(NR_tkill, {99999, 65}, 20)
+      .sys(NR_tgkill, {100, 99999, 65}, 21)
+      .sys(NR_tgkill, {99999, 100, 65}, 22)
+      .sys(NR_kill, {100, 65}, 23)
+      .sys(NR_tkill, {100, 65}, 24)
+      .sys(NR_tgkill, {100, 100, 65}, 25)
+      .sys(NR_kill, {101, 65}, 26)                         // a child that exited and was not waited for is still there
+      .sys(NR_tkill, {0, 65}, 27)                          // the ids come first
+      .finish();
+  g.start(c, kSmallMem);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEsrch);
+  CHECK_EQ(g.x(20), -kEsrch);
+  CHECK_EQ(g.x(21), -kEsrch);
+  CHECK_EQ(g.x(22), -kEsrch);
+  CHECK_EQ(g.x(23), -kEinval);
+  CHECK_EQ(g.x(24), -kEinval);
+  CHECK_EQ(g.x(25), -kEinval);
+  CHECK_EQ(g.x(26), -kEinval);
+  CHECK_EQ(g.x(27), -kEinval);
+}
+
+// A child that exited stays in the table of a kernel until it is waited for, so getpgid and getsid still answer for it, and say ESRCH once it is gone.
+TEST_CASE("test_getpgid_and_getsid_answer_for_a_child_that_exited_until_it_is_waited_for") {
+  Proc g;
+  Guest c;
+  c.fork()
+      .sys(NR_exit_group, {0})
+      .parent()
+      .sys(NR_sched_yield, {}).sys(NR_sched_yield, {}).sys(NR_sched_yield, {})
+      .sys(NR_getpgid, {101}, 19)
+      .sys(NR_getsid, {101}, 20)
+      .sys(NR_getpgid, {0}, 21)
+      .sys(NR_getsid, {0}, 22)
+      .sys(NR_wait4, {101, 0, 0, 0}, 23)
+      .sys(NR_getpgid, {101}, 24)
+      .sys(NR_getsid, {101}, 25)
+      .finish();
+  g.start(c, kSmallMem);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(23), 101);
+  CHECK_LT(0, g.x(21));
+  CHECK_LT(0, g.x(22));
+  CHECK_EQ(g.x(19), g.x(21));
+  CHECK_EQ(g.x(20), g.x(22));
+  CHECK_EQ(g.x(24), -kEsrch);
+  CHECK_EQ(g.x(25), -kEsrch);
+}
+
+// The wait for the child of a vfork is killable: a signal whose default action ends the parent ends it, without the child having to exec or exit. Here the
+// child holds what the parent would wake it with, so a parent that waits on stalls the run (a deadlock) where a kernel's ends.
+TEST_CASE("test_a_signal_that_ends_the_process_ends_the_parent_that_waits_for_the_child_of_a_vfork") {
+  uint64_t sig = 0;
+  SUBCASE("SIGKILL") { sig = 9; }
+  SUBCASE("SIGTERM") { sig = 15; }
+  Proc g;
+  Guest c;
+  c.fork(19, kVfork)
+      .sys(NR_kill, {100, sig})
+      .sys(NR_futex, {kBuf + 0x500, kFutexWait, 0})
+      .spin()
+      .parent()
+      .sys(NR_exit_group, {0});
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, (int32_t) sig);
+}
+
+// The same for a parent that is not the initial process: the process ends as killed, its parent waits for it, and the child of the vfork, which holds
+// its memory, is left behind.
+TEST_CASE("test_the_parent_of_a_vfork_that_is_killed_is_waited_for_with_the_signal") {
+  Proc g;
+  Guest c;
+  c.fork(19)
+      .fork(20, kVfork)
+      .sys(NR_kill, {101, 9})
+      .sys(NR_futex, {kBuf + 0x500, kFutexWait, 0})
+      .spin()
+      .parent()
+      .sys(NR_exit_group, {0})
+      .parent()
+      .sys(NR_wait4, {101, kBuf + 0x400, 0, 0}, 21)
+      .finish();
+  g.start(c, kSmallMem);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(21), 101);
+  CHECK_EQ(g.get32(kBuf + 0x400), 9);
+}

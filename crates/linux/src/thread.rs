@@ -66,7 +66,7 @@ pub(crate) enum Wait {
     // Parked in a host call (hostcall.rs): the thread entered the hostcall region, pc is its return address and the registers are the embedder's.
     // Not held, it is the thread of an event that was reported and goes on at its next turn; held, it stays until the embedder resumes it.
     Hostcall { held: bool },
-    // Parked until the child of a vfork has execed or exited (ArmuLinux::vfork_done). No signal is acted on meanwhile.
+    // Parked until the child of a vfork has execed or exited (ArmuLinux::vfork_done). Only a signal that ends the process is acted on meanwhile (ArmuLinux::vfork_wait_turn).
     Vfork { child: i64 },
 }
 
@@ -599,12 +599,16 @@ impl ArmuLinux {
     // tkill and tgkill: a signal for one thread. tgid is the process the thread must belong to, or -1 for any.
     pub(crate) fn thread_kill(&mut self, tgid: i64, tid: i64, sig: u64) -> i64 {
         let me = self.procs.get(self.cur).map_or(0, |p| p.pid);
-        if tid <= 0 || tgid == 0 || tgid < -1 || sig > 64 {
+        if tid <= 0 || tgid == 0 || tgid < -1 {
             return err(ARMU_ERRNO_EINVAL);
         }
         let Some(i) = self.procs.iter().position(|p| (tgid == -1 || p.pid == tgid) && p.each_thread().any(|t| t.tid == tid)) else {
             return err(ESRCH);
         };
+        // The signal number is checked once the thread is found, as the permission is (check_kill_permission): a thread that does not exist is ESRCH.
+        if sig > 64 {
+            return err(ARMU_ERRNO_EINVAL);
+        }
         let Some(sender) = self.procs.get(self.cur) else { return err(ESRCH) };
         let uid = identity_state::creds(sender)[0].real;
         if !self.procs.get(i).is_some_and(|t| identity_state::may_signal(sender, t)) {

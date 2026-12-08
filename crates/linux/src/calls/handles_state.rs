@@ -539,11 +539,18 @@ fn pidfd_getfd(k: &mut ArmuLinux, a: [u64; 6]) -> i64 {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let (caller_uid, pid) = (caller.uid, state.pid);
+    let pid = state.pid;
     // A process that exited has no files to take, whether or not it was waited for (the recording says ESRCH for both).
     let Some(target) = k.procs.iter().find(|p| p.pid == pid) else { return err(ESRCH) };
-    // As the kernel asks of a process that reads the descriptors of another: the same user, or the superuser.
-    if caller_uid != 0 && caller_uid != target.uid {
+    // As the kernel asks of a process that reads the descriptors of another (ptrace_may_access with the real ids of the caller): the privilege, or the
+    // real user of the caller is the real, effective and saved user of the target, and the same for the group.
+    use crate::syscall::calls::identity_state::{creds, privileged, Cred};
+    let allowed = k.procs.get(k.cur).is_some_and(|caller| {
+        let (c, t) = (creds(caller), creds(target));
+        let same = |c: Cred, t: Cred| t.real == c.real && t.eff == c.real && t.saved == c.real;
+        privileged(caller) || caller.pid == pid || (same(c[0], t[0]) && same(c[1], t[1]))
+    });
+    if !allowed {
         return err(ARMU_ERRNO_EPERM);
     }
     let Some(file) = target.file(target_fd as u64).cloned() else { return err(ARMU_ERRNO_EBADF) };

@@ -396,3 +396,46 @@ TEST_CASE("test_the_stop_of_a_deadlock_names_the_calls_the_threads_wait_in") {
     CHECK_EQ(std::string(armu_linux_message(g.p)), "deadlock: every thread waits in a system call that nothing in the run can end: epoll_pwait");
   }
 }
+
+// rt_sigqueueinfo and rt_tgsigqueueinfo give a code that only the kernel may give (zero or above, SI_TKILL) to the calling thread alone: the id they compare
+// is that of the thread, the pid argument of the first and the tid argument of the second. The ids of rt_tgsigqueueinfo are checked before that.
+TEST_CASE("test_a_code_of_the_kernel_goes_to_the_calling_thread_alone") {
+  Proc g;
+  SigInfo user, queued;
+  user.code = 0;   // SI_USER
+  Guest c;
+  thread(c, 21, kStacks);
+  c.sys(NR_rt_sigqueueinfo, {100, 0, kBuf + 0x100}, 19);                  // the thread 101 is not the thread 100
+  store(c, 19, kBuf + 0x400);
+  c.sys(NR_rt_tgsigqueueinfo, {101, 100, 0, kBuf + 0x100}, 19);
+  store(c, 19, kBuf + 0x408);
+  c.sys(NR_rt_tgsigqueueinfo, {100, 101, 0, kBuf + 0x100}, 19);           // itself
+  store(c, 19, kBuf + 0x410);
+  c.sys(NR_futex, {kBuf + 0x800, kFutexWait, 0}).parent();
+  c.sys(NR_rt_tgsigqueueinfo, {100, 101, 0, kBuf + 0x100}, 19)            // the sibling
+      .sys(NR_rt_tgsigqueueinfo, {100, 100, 0, kBuf + 0x100}, 20)         // itself
+      .sys(NR_rt_tgsigqueueinfo, {~0ull, 5, 0, kBuf + 0x100}, 22)         // the ids come first
+      .sys(NR_rt_tgsigqueueinfo, {100, 0, 0, kBuf + 0x100}, 23)
+      .sys(NR_rt_tgsigqueueinfo, {0, 100, 0, kBuf + 0x100}, 24)
+      .sys(NR_rt_sigqueueinfo, {100, 0, kBuf + 0x100}, 25)                // itself
+      .sys(NR_rt_sigqueueinfo, {101, 0, kBuf + 0x100}, 26)                // the other thread
+      .sys(NR_rt_tgsigqueueinfo, {100, 101, 0, kBuf + 0x200}, 27);        // SI_QUEUE goes to any thread
+  for (int i = 0; i < 6; i++) c.sys(NR_sched_yield, {});
+  c.finish();
+  g.start(c);
+  g.put(kBuf + 0x100, &user, sizeof user);
+  g.put(kBuf + 0x200, &queued, sizeof queued);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEperm);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(22), -kEinval);
+  CHECK_EQ(g.x(23), -kEinval);
+  CHECK_EQ(g.x(24), -kEinval);
+  CHECK_EQ(g.x(25), 0);
+  CHECK_EQ(g.x(26), -kEperm);
+  CHECK_EQ(g.x(27), 0);
+  CHECK_EQ((int64_t) g.get64(kBuf + 0x400), -kEperm);
+  CHECK_EQ((int64_t) g.get64(kBuf + 0x408), -kEperm);
+  CHECK_EQ((int64_t) g.get64(kBuf + 0x410), 0);
+}
