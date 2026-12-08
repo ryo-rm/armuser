@@ -2,7 +2,7 @@
 // registers of the thread at its fault, a process the call does not know is refused, and what the sink throws is what the call throws.
 // tests/unit/linux/core_file.cpp has the rules of the format.
 import { beforeAll, describe, expect, test } from 'vitest';
-import { run, start, type RunOptions, type Session } from '@armuser/linux';
+import { drive, run, start, type CoreFile, type RunOptions, type Session } from '@armuser/linux';
 import { moduleFingerprint } from '@armuser/linux/fingerprint';
 import { memoryHost } from '@armuser/linux/host-memory';
 import { movz, tinyElf } from '../../../tests/support/guest.ts';
@@ -73,5 +73,41 @@ describe('writeCore', () => {
     } finally {
       session.free();
     }
+  });
+});
+
+// x20 = 42; x1 = 0x80000; loop: subs x1, x1, #1; b.ne loop; exit_group(x20).
+const COUNT_DOWN = tinyElf([movz(20, 42), 0xd2a00101, 0xf1000421, 0x54ffffe1, 0xaa1403e0, movz(8, 94), 0xd4000001]);
+// A core file in memory, read as `start` asks, with the bytes it was asked for.
+function inMemory(file: Uint8Array): CoreFile & { asked: number } {
+  const core = { size: file.length, asked: 0, read: (offset: bigint, length: number) => {
+    core.asked += length;
+    return file.slice(Number(offset), Number(offset) + length);
+  } };
+  return core;
+}
+
+describe('start with core', () => {
+  test('goes on from the core of a run where it was written', async () => {
+    const session = await start(options({ elf: COUNT_DOWN }));
+    expect(await drive(session, { budget: 10000 })).toEqual({ kind: 'yield' });
+    const { file } = collect(session, 100);
+    session.free();
+    const core = inMemory(file);
+    const resumed = await start({ module, fingerprint: moduleFingerprint, core, host: memoryHost() });
+    expect(core.asked).toBeLessThan(65536);   // the headers and the notes: the pages come when the guest touches them
+    expect(await drive(resumed)).toEqual({ kind: 'exit', code: 42 });
+    expect(core.asked).toBeLessThan(file.length);
+    resumed.free();
+  });
+
+  test('refuses a file that is no core, and a core whose reads fail, by name', async () => {
+    await expect(start({ module, fingerprint: moduleFingerprint, core: inMemory(new Uint8Array(100)), host: memoryHost() })).rejects.toMatchObject({ code: 'ERR_ARMUSER_FORMAT' });
+    const session = await start(options({ elf: COUNT_DOWN }));
+    const { file } = collect(session, 100);
+    session.free();
+    const failing = { size: file.length, read: () => { throw new Error('the disk is gone'); } };
+    await expect(start({ module, fingerprint: moduleFingerprint, core: failing, host: memoryHost() })).rejects.toMatchObject({ code: 'ERR_ARMUSER_HOST' });
+    await expect(start({ module, fingerprint: moduleFingerprint, core: { size: -1, read: failing.read }, host: memoryHost() })).rejects.toThrow(TypeError);
   });
 });

@@ -390,6 +390,11 @@ pub(crate) fn next(p: &Proc) -> Option<i64> {
     files.chain(p.timers.list.iter().filter_map(|t| t.alarm.at)).min()
 }
 
+// Whether the process has a POSIX timer, armed or not (a core file of armuser says so: core_note.rs).
+pub(crate) fn any(p: &Proc) -> bool {
+    !p.timers.list.is_empty()
+}
+
 // Whether next(p) has a time: it stops at the first timer that is armed, where next reads every descriptor to find the earliest. The scheduler asks
 // this between two stretches of every process, so the descriptors are read only while some process of the run has a timerfd open.
 pub(crate) fn armed(p: &Proc) -> bool {

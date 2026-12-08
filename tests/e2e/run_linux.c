@@ -1,6 +1,6 @@
 /* The runner of the system-call test programs on the Linux layer from C (the native CTest entries of tests/e2e/linux).
 
-   Usage: run_linux ROOT PROGRAM EXPECTED [--virtual-time]
+   Usage: run_linux ROOT PROGRAM EXPECTED [--virtual-time] [--core-every N | --stop-at N CORE | --from-core CORE]
    ROOT is a directory the guest sees as "/" (root.cmake makes one); PROGRAM is the name of a program in its bin/, run as /bin/PROGRAM with no environment
    and an empty standard input; EXPECTED is the file recorded from a Linux kernel (tests/e2e/linux/expected): what the program printed on the standard output
    and the standard error, then "exit STATUS". The exit status of the runner is 0 when the layer printed the same, 1 when it did not (the first difference
@@ -8,7 +8,12 @@
 
    The host table serves the files of ROOT, which the run changes: it is a copy that the test makes and removes. The host keeps no owner of its own, so
    the owners that chown gives are kept in memory, and the files that belong to the user of this process are root's. With --virtual-time a reading of
-   a clock costs a microsecond and a sleep passes at once, as under the JavaScript hosts of timers.c. */
+   a clock costs a microsecond and a sleep passes at once, as under the JavaScript hosts of timers.c.
+   With --core-every N the run is cut after every step of N instructions: the core file of the program is written (armu_linux_core_write), the run is
+   freed, and a new run started from the core (armu_linux_exec_core) goes on, so the output must be that of the run without cuts.
+   The other two hand a run to another build (tests/e2e/core/across.mjs): --stop-at N CORE writes the core file CORE at the first cut after N
+   instructions, the output so far to CORE.out, and succeeds when that output begins the recorded one; --from-core CORE starts from CORE in place of
+   PROGRAM, with the output of CORE.out before what it prints. */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,12 +29,14 @@
 #include <sys/random.h>
 #endif
 #include "armuser/linux.h"
+#include "armuser/diagnostics.h"
 
 #define MAX_FDS 4096
 #define MAX_OWNERS 4096
 
 static const char *root;
 static int virtual_time;
+static uint64_t cut_every;   /* not 0 for a run that a core file cuts or starts: its files are opened again by their paths */
 static int64_t elapsed_ns;
 static char *output;
 static size_t output_len, output_cap;
@@ -218,6 +225,8 @@ static int32_t host_fstat(void *user, int32_t fd, armu_host_stat *out) {
   }
   if (fstat(fd, &st) < 0) return lx();
   describe(&st, out);
+  /* The root is a copy that only this run changes, so a cut that opens a file again finds the same file by its path (host.h, file_identity). */
+  if (cut_every && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) out->file_identity = UINT64_MAX;
   return 0;
 }
 static int32_t host_readdir(void *user, int32_t fd, void *buf, size_t n) {
@@ -429,10 +438,74 @@ static unsigned char *slurp(const char *file, size_t *size) {
   return data;
 }
 
+/* The core file of a cut, in memory: the pieces at their offsets, and the read function of a run started from it. */
+static unsigned char *core;
+static size_t core_len, core_cap;
+static int32_t core_sink(void *user, uint64_t offset, const void *bytes, size_t n) {
+  (void) user;
+  if (offset + n > core_cap) {
+    size_t cap = core_cap ? core_cap : 1 << 20;
+    while (cap < offset + n) cap *= 2;
+    unsigned char *grown = realloc(core, cap);
+    if (!grown) return ARMU_ERR_NOMEM;
+    memset(grown + core_cap, 0, cap - core_cap);
+    core = grown;
+    core_cap = cap;
+  }
+  memcpy(core + offset, bytes, n);
+  if (offset + n > core_len) core_len = (size_t) (offset + n);
+  return ARMU_OK;
+}
+struct kept_core { size_t len; unsigned char bytes[]; };
+static int32_t core_read(void *user, uint64_t offset, void *dst, size_t n) {
+  const struct kept_core *file = user;
+  if (offset > file->len || n > file->len - offset) return ARMU_ERR_ARG;
+  memcpy(dst, file->bytes + offset, n);
+  return ARMU_OK;
+}
+/* Writes the core of the initial process of *run, frees the run and starts a new one from the core in its place. The core of the run before is kept
+   until the new run is freed, as the read function of a run is. */
+static int cut(armu_linux **run, const armu_linux_config *cfg, struct kept_core **kept) {
+  memset(core, 0, core_cap);
+  core_len = 0;
+  int32_t r = armu_linux_core_write(*run, 100, core_sink, NULL, NULL);
+  if (r != ARMU_OK) { fprintf(stderr, "armu_linux_core_write: %d: %s\n", r, armu_linux_message(*run)); return 0; }
+  struct kept_core *file = malloc(sizeof *file + core_len);
+  if (!file) return 0;
+  file->len = core_len;
+  memcpy(file->bytes, core, core_len);
+  armu_linux *next;
+  if (armu_linux_new(cfg, &next) != 0) return 0;
+  r = armu_linux_exec_core(next, file->len, core_read, file);
+  if (r != ARMU_OK) { fprintf(stderr, "armu_linux_exec_core: %d: %s\n", r, armu_linux_message(next)); armu_linux_free(next); free(file); return 0; }
+  armu_linux_free(*run);
+  free(*kept);
+  *kept = file;
+  *run = next;
+  return 1;
+}
+
+/* Writes the n bytes at bytes to the file path, or returns 0. */
+static int put_file(const char *path, const void *bytes, size_t n) {
+  FILE *f = fopen(path, "wb");
+  if (!f) return 0;
+  const int ok = fwrite(bytes, 1, n, f) == n;
+  return fclose(f) == 0 && ok;
+}
+
 int main(int argc, char **argv) {
-  if (argc < 4 || (argc == 5 && strcmp(argv[4], "--virtual-time")) || argc > 5) { fprintf(stderr, "usage: %s ROOT PROGRAM EXPECTED [--virtual-time]\n", argv[0]); return 2; }
+  uint64_t every = 0;
+  const char *stop_core = NULL, *from_core = NULL;
+  int bad_use = argc < 4;
+  for (int i = 4; i < argc; i++) {
+    if (!strcmp(argv[i], "--virtual-time")) virtual_time = 1;
+    else if (!strcmp(argv[i], "--core-every") && i + 1 < argc) every = cut_every = strtoull(argv[++i], NULL, 10);
+    else if (!strcmp(argv[i], "--stop-at") && i + 2 < argc) { every = cut_every = strtoull(argv[++i], NULL, 10); stop_core = argv[++i]; }
+    else if (!strcmp(argv[i], "--from-core") && i + 1 < argc) { from_core = argv[++i]; cut_every = 1; }
+    else bad_use = 1;
+  }
+  if (bad_use) { fprintf(stderr, "usage: %s ROOT PROGRAM EXPECTED [--virtual-time] [--core-every N | --stop-at N CORE | --from-core CORE]\n", argv[0]); return 2; }
   root = argv[1];
-  virtual_time = argc == 5;
   umask(0);   /* the layer applies the umask of the guest: the host makes what it is told to */
   char file[4096], name[4096];
   snprintf(file, sizeof file, "%s/bin/%s", root, argv[2]);
@@ -448,12 +521,43 @@ int main(int argc, char **argv) {
   if (armu_linux_new(&cfg, &run) != 0) { fprintf(stderr, "armu_linux_new failed\n"); return 2; }
   const char *const args[] = { name, NULL };
   const char *const envp[] = { NULL };
-  if (armu_linux_exec(run, program, size, args, envp) != 0) { fprintf(stderr, "%s\n", armu_linux_message(run)); return 2; }
+  struct kept_core *kept = NULL;
+  if (from_core) {
+    char before[4096];
+    size_t core_size, before_size;
+    unsigned char *bytes = slurp(from_core, &core_size);
+    snprintf(before, sizeof before, "%s.out", from_core);
+    unsigned char *printed = slurp(before, &before_size);
+    if (!bytes || !printed || !(kept = malloc(sizeof *kept + core_size))) return 2;
+    kept->len = core_size;
+    memcpy(kept->bytes, bytes, core_size);
+    free(bytes);
+    emit(printed, before_size);
+    free(printed);
+    if (armu_linux_exec_core(run, kept->len, core_read, kept) != 0) { fprintf(stderr, "%s\n", armu_linux_message(run)); return 2; }
+  } else if (armu_linux_exec(run, program, size, args, envp) != 0) { fprintf(stderr, "%s\n", armu_linux_message(run)); return 2; }
 
   armu_linux_outcome outcome;
   char ending[512];
+  uint64_t cuts = 0;
   for (;;) {
-    const int32_t stepped = armu_linux_step(run, 0, &outcome);
+    const int32_t stepped = armu_linux_step(run, every, &outcome);
+    if (stop_core && stepped == ARMU_OK && (outcome.kind == ARMU_LINUX_YIELD || outcome.kind == ARMU_LINUX_WAIT)) {
+      char printed[4096];
+      snprintf(printed, sizeof printed, "%s.out", stop_core);
+      memset(core, 0, core_cap);
+      core_len = 0;
+      const int32_t r = armu_linux_core_write(run, 100, core_sink, NULL, NULL);
+      armu_linux_free(run);
+      if (r != ARMU_OK || !put_file(stop_core, core, core_len) || !put_file(printed, output, output_len)) { fprintf(stderr, "cannot write %s: %d\n", stop_core, r); return 2; }
+      if (output_len > want_size || memcmp(output, want, output_len) != 0) { fprintf(stderr, "%s: the output before the core is not the recorded one\n", argv[2]); return 1; }
+      return 0;
+    }
+    if (stepped == ARMU_OK && every && (outcome.kind == ARMU_LINUX_YIELD || outcome.kind == ARMU_LINUX_WAIT)) {
+      if (!cut(&run, &cfg, &kept)) { snprintf(ending, sizeof ending, "stopped: cut %llu failed\n", (unsigned long long) cuts); break; }
+      cuts++;
+      if (outcome.kind == ARMU_LINUX_YIELD) continue;
+    }
     if (stepped != ARMU_OK) { snprintf(ending, sizeof ending, "stopped: step failed with %d\n", stepped); break; }
     if (outcome.kind == ARMU_LINUX_WAIT) {   /* a sleep the host declined: wait for it as the host does */
       host_sleep(NULL, outcome.timeout_ns > 0 ? outcome.timeout_ns : 1000000);
@@ -466,6 +570,13 @@ int main(int argc, char **argv) {
   }
   emit(ending, strlen(ending));
   armu_linux_free(run);
+  free(kept);
+  if (every && !stop_core) fprintf(stderr, "%s: %llu cuts\n", argv[2], (unsigned long long) cuts);
+  /* A cut test that never cut tests nothing: the program ended before the first cut, or the interval was ignored. */
+  if (every && !stop_core && cuts == 0) {
+    fprintf(stderr, "%s: no cut was made\n", argv[2]);
+    return 1;
+  }
 
   size_t at = 0;
   while (at < output_len && at < want_size && output[at] == (char) want[at]) at++;

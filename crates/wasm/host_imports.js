@@ -93,4 +93,8 @@ addToLibrary({
   armu_core_sink__deps: ['$armuBytes'],
   armu_core_sink__sig: 'ijpp',
   armu_core_sink: (offset, bytes, n) => Module['coreSink'] ? Module['coreSink'](offset, armuBytes(bytes, n)) : -4106,
+  // The read function of the core file a session started from (packages/linux, start with core), which it puts on the module as coreSource.
+  armu_core_source__deps: ['$armuBytes'],
+  armu_core_source__sig: 'ijpp',
+  armu_core_source: (offset, dst, n) => Module['coreSource'] ? Module['coreSource'](offset, armuBytes(dst, n)) : -4106,
 });

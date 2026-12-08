@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { drive, start } from '@armuser/linux';
+import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
 import { SVC, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
 
 const manifestUrl = new URL(import.meta.resolve('@armuser/linux/package.json'));
@@ -47,6 +49,44 @@ const TOUCH_100_MIB = tinyElf([movz(0, 0), movz(1, 0), movk(1, 0x640, 1), movz(2
   0xaa0003e2, 0x8b010003,                                              // x2 = the mapping; x3 = its end
   0x3900005f, 0x91400442, 0xeb03005f, 0x54ffffa3,                      // loop: strb wzr, [x2]; add x2, x2, #4096; cmp x2, x3; b.lo loop
   ...EXIT_GROUP_0]);
+// mmap of the first page of "/file.txt" for reading, a count of 2^20 down to 0, then write(1, the mapping, 8); exit_group(0). The path is the text
+// after the last word, 25 words after the adr.
+const PRINT_MAPPED_FILE = tinyElf([
+  0x92800c60, 0x10000321, movz(2, 0), movz(8, 56), SVC,                // openat(AT_FDCWD, "/file.txt", O_RDONLY)
+  0xaa0003e4, movz(0, 0), movz(1, 0x1000), movz(2, 1), movz(3, 2), movz(5, 0), movz(8, 222), SVC,   // mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0)
+  0xaa0003f3, movz(10, 0), movk(10, 0x10, 1),                          // x19 = the mapping; x10 = 2^20
+  0xf100054a, 0x54ffffe1,                                              // loop: subs x10, x10, #1; b.ne loop
+  0xaa1303e1, movz(0, 1), movz(2, 8), movz(8, 64), SVC,                // write(1, x19, 8)
+  ...EXIT_GROUP_0,
+], '/file.txt\0');
+
+// The core as a kernel of Linux writes it: the note ARMUSER renamed, which other readers skip, and the pages of the mapping of path left out (p_filesz 0),
+// as a kernel leaves out the pages a process only read from a file.
+function asLinuxWrites(core: Uint8Array, path: string): Uint8Array {
+  const out = core.slice(), v = new DataView(out.buffer), phoff = Number(v.getBigUint64(32, true)), mapped: bigint[] = [];
+  for (let i = 0; i < v.getUint16(56, true); i++) {
+    const ph = phoff + 56 * i;
+    if (v.getUint32(ph, true) !== 4) continue;
+    const start = Number(v.getBigUint64(ph + 8, true)), end = start + Number(v.getBigUint64(ph + 32, true));
+    for (let at = start; at < end;) {
+      const namesz = v.getUint32(at, true), descsz = v.getUint32(at + 4, true), desc = at + 12 + ((namesz + 3) & ~3);
+      const name = Buffer.from(out.subarray(at + 12, at + 12 + namesz)).toString('latin1');
+      if (name === 'ARMUSER\0') out[at + 12] = 'X'.charCodeAt(0);
+      if (name === 'CORE\0' && v.getUint32(at + 8, true) === 0x46494c45) {   // NT_FILE
+        const count = Number(v.getBigUint64(desc, true));
+        const names = Buffer.from(out.subarray(desc + 16 + 24 * count, desc + descsz)).toString('latin1').split('\0');
+        for (let k = 0; k < count; k++) if (names[k] === path) mapped.push(v.getBigUint64(desc + 16 + 24 * k, true));
+      }
+      at = desc + ((descsz + 3) & ~3);
+    }
+  }
+  expect(mapped.length).toBe(1);
+  for (let i = 0; i < v.getUint16(56, true); i++) {
+    const ph = phoff + 56 * i;
+    if (v.getUint32(ph, true) === 1 && v.getBigUint64(ph + 16, true) === mapped[0]) v.setBigUint64(ph + 32, 0n, true);
+  }
+  return out;
+}
 
 describe('the command line', () => {
   let work: string, root: string;
@@ -96,6 +136,40 @@ describe('the command line', () => {
       fs.rmSync(core);
       expect(armuser(['--core', core, file('kill')]).status).toBe(143);
       expect(fs.existsSync(core)).toBe(false);
+    });
+
+    test('from the core file of --from-core in place of ELF, which goes on where the core was written', () => {
+      const core = file('fault.core');
+      expect(armuser(['--core', core, file('fault')]).status).toBe(139);
+      // The core is of the store that faulted: the run starts at it, with x20 as it was, and faults again.
+      const again = file('again.core');
+      expect(armuser(['--core', again, '--from-core', core])).toEqual({ status: 139, stdout: '', stderr: `armuser: the program was killed by SIGSEGV (core written to ${again})\n` });
+      expect(fs.readFileSync(again).includes(Buffer.from([0x34, 0x12, 0, 0, 0, 0, 0, 0]))).toBe(true);
+      expect(armuser(['--from-core', core, file('fault')]).status).toBe(125);   // ELF and a core: a usage error
+      expect(armuser(['--from-core', file('hello')])).toMatchObject({ status: 126 });   // no core file
+      // --core naming the file of --from-core, by its name or by another link, would empty the file the run reads its pages from: refused, the file kept.
+      const before = fs.readFileSync(core);
+      const link = file('fault-link.core');
+      fs.linkSync(core, link);
+      for (const name of [core, link]) {
+        expect(armuser(['--core', name, '--from-core', core])).toEqual({ status: 125, stdout: '', stderr: `armuser: --core ${name} names the file of --from-core\n` });
+        expect(fs.readFileSync(core).equals(before)).toBe(true);
+      }
+    });
+
+    test('from a core of Linux, whose pages of a mapped file are read from the file of --root that the core names', async () => {
+      const host = nodeHost({ root });
+      const session = await start({ ...moduleOptions(), elf: PRINT_MAPPED_FILE, argv: ['guest'], host });
+      expect(await drive(session, { budget: 10000 })).toMatchObject({ kind: 'yield' });
+      const pieces: Buffer[] = [];
+      const size = Number(session.writeCore(100, (offset, bytes) => void (pieces[Number(offset)] = Buffer.from(bytes))));
+      const whole = Buffer.alloc(size);
+      pieces.forEach((bytes, offset) => bytes.copy(whole, offset));
+      session.free();
+      host.dispose();
+      const core = file('linux.core');
+      fs.writeFileSync(core, asLinuxWrites(whole, '/file.txt'));
+      expect(armuser(['--root', root, '--from-core', core])).toEqual({ status: 0, stdout: 'one\ntwo\n', stderr: '' });
     });
   });
 
@@ -161,7 +235,7 @@ describe('the command line', () => {
     test('its usage for --help', () => {
       const result = armuser(['--help']);
       expect(result.status).toBe(0);
-      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--jit THRESHOLD\] .*\[--jit-stats\] \[--core FILE\] ELF args\.\.\.\n$/);
+      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--jit THRESHOLD\] .*\[--jit-stats\] \[--core FILE\] \(ELF args\.\.\. \| --from-core FILE\)\n$/);
     });
 
     test('what was wrong and then the usage for an unknown option', () => {

@@ -1,7 +1,7 @@
 {
   "supportEntry": [
     "tests/e2e/*.test.mjs", "tests/consume_jit/driver.mjs", "tests/unit/standalone.mjs",
-    "tests/e2e/linux/oracle.mjs",
+    "tests/e2e/linux/oracle.mjs", "tests/e2e/core/across.mjs",
     "tests/difftest/*.ts", "tools/*.ts",
     // The scripts of the benchmarks of compiled code, run by hand (bench/jit/build.sh, run.mjs, linux.ts and real/bench.mjs, which preloads real/preload.mjs or real/count.mjs).
     "bench/jit/*.mjs", "bench/jit/linux.ts", "bench/jit/real/*.mjs", "bench/jit/real/*.cjs",

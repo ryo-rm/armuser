@@ -599,6 +599,32 @@ unsafe extern "C" fn core_sink(_: *mut c_void, offset: u64, bytes: *const c_void
 pub unsafe extern "C" fn armu_wasm_linux_core_write(p: *mut ArmuLinux, pid: i32, size: *mut u64) -> i32 {
     armu_linux_core_write(p, pid as i64, Some(core_sink), std::ptr::null_mut(), size)
 }
+// A run started from a core file (diagnostics.h, armu_linux_exec_core) of size bytes, read through the import armu_core_source, the read function
+// without its user argument: the n bytes at offset of the file to dst, and 0 or an ARMU_ERR_* code. The run reads pages through it whenever the
+// guest touches them, so the embedder keeps it answering for as long as the run lives. Both modules have it. Returns 0 or the ids of armu_wasm_linux_exec.
+#[cfg_attr(target_os = "unknown", link(wasm_import_module = "armuser_host"))]
+extern "C" {
+    fn armu_core_source(offset: u64, dst: *mut c_void, n: usize) -> i32;
+}
+unsafe extern "C" fn core_source(_: *mut c_void, offset: u64, dst: *mut c_void, n: usize) -> i32 {
+    armu_core_source(offset, dst, n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_exec_core(p: *mut ArmuLinux, size: u64) -> i32 {
+    let code = armuser_linux::armu_linux_exec_core(p, size, Some(core_source), std::ptr::null_mut());
+    if code == ARMU_OK {
+        return 0;
+    }
+    set_message("cannot start from the core file: ", armu_linux_message(p));
+    match code {
+        ARMU_ERR_FORMAT => 1,
+        ARMU_ERR_UNIMPL => 2,
+        ARMU_ERR_NOMEM => 3,
+        ARMU_ERR_HOST => 4,
+        ARMU_ERR_STATE => 5,
+        _ => 6,
+    }
+}
 // The two copies of guest memory. One call moves at most 2^30 bytes, so that the count fits the 32 bits of the result: the bytes copied, or an
 // ARMU_ERR_* code.
 #[no_mangle]

@@ -263,7 +263,7 @@ jobs:
           cmake -DFILE="build/ext/$bundle" -DSHA256="$sha" -DURL="https://github.com/model-checking/kani/releases/download/kani-0.68.0/$bundle" -P cmake/fetch.cmake
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup --use-local-bundle "build/ext/$bundle"
-          for crate in core linux; do
+          for crate in core linux elf; do
             # The two guest-memory solvers together exceed the memory of a standard runner.
             cargo kani -p "armuser-$crate" -Z stubbing -j 1 --output-format terse | tee kani.log
             # Every harness is verified: the count of the source is the count of the log.

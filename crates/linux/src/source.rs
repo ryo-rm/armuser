@@ -98,6 +98,8 @@ pub(crate) struct State {
     swap_away: Cell<u64>, // pages written out that have no frame
     swapped_out: Cell<u64>,
     swap_failures: Cell<u64>,
+    // A run started from a core file (resume.rs): the source that reads the core, which the function and its user pointer above name.
+    core: RefCell<Option<Box<crate::resume::CoreSource>>>,
 }
 
 impl Default for State {
@@ -128,6 +130,7 @@ impl Default for State {
             swap_away: Cell::new(0),
             swapped_out: Cell::new(0),
             swap_failures: Cell::new(0),
+            core: RefCell::new(None),
         }
     }
 }
@@ -140,6 +143,37 @@ fn sub(c: &Cell<u64>, n: u64) {
 }
 
 impl State {
+    // A run starts from a core file (resume.rs): its pages are those of one block, which the source of the core gives. The box stays with the
+    // run, and its address is the user pointer of the function. False if the run has a page source already.
+    pub(crate) fn take_core(&self, func: ArmuPageSourceFn, source: Box<crate::resume::CoreSource>) -> bool {
+        let Ok(mut core) = self.core.try_borrow_mut() else { return false };
+        if self.on() || core.is_some() {
+            return false;
+        }
+        self.user.set(&*source as *const crate::resume::CoreSource as *mut c_void);
+        *core = Some(source);
+        self.func.set(Some(func));
+        self.blocks.set(1);
+        true
+    }
+    // Takes the source of a core back off a run whose start failed: the run has no page source again.
+    pub(crate) fn drop_core(&self) {
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            *core = None;
+        }
+        self.func.set(None);
+        self.user.set(core::ptr::null_mut());
+        self.blocks.set(0);
+        self.away.set(0);
+    }
+    // Whether the run started from a core file.
+    pub(crate) fn has_core(&self) -> bool {
+        self.core.try_borrow().is_ok_and(|c| c.is_some())
+    }
+    // The source of the core, to finish while the run is made.
+    pub(crate) fn with_core<R>(&self, f: impl FnOnce(&mut crate::resume::CoreSource) -> R) -> Option<R> {
+        self.core.try_borrow_mut().ok()?.as_deref_mut().map(f)
+    }
     // Whether the run has a page source: the memory of a new process is then one of frames.
     pub(crate) fn on(&self) -> bool {
         self.func.get().is_some()
@@ -534,7 +568,8 @@ pub unsafe extern "C" fn armu_linux_set_swap_out(p: *mut ArmuLinux, swap_out: Op
     }
     let k = &*p;
     let st = &k.state.source;
-    if !st.on() {
+    // The source of a run started from a core serves the core and no store of the embedder's.
+    if !st.on() || st.has_core() {
         return ARMU_ERR_STATE;
     }
     st.swap_func.set(swap_out);

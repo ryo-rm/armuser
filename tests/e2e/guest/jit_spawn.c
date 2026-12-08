@@ -2,6 +2,7 @@
 // or in a forked child that executes this program again ("exec"). The parent of a child runs nothing often: it forks, waits and prints, so
 // what an engine compiles at a threshold of some hundreds is the child's. With "wait" the loop waits first for a line on standard input,
 // which is where a snapshot is taken. With "two" the process also runs a second loop that is alone in its page of code. Prints the checksum of each loop and "done".
+// With "fault" the process stores the checksum of its loop to address 8 instead, which kills it with SIGSEGV: the point at which a core is written.
 #include "../linux/sys.h"
 
 enum { ROUNDS = 200000 };
@@ -31,6 +32,7 @@ int main(int argc, char **argv, char **envp) {
     end();
     return 0;
   }
+  if (same(mode, "fault")) *(volatile u64 *) 8 = loop(7);
   if (same(mode, "two")) {
     out(loop(7));
     out(loop_apart(5));

@@ -78,6 +78,29 @@ struct Fake {
   void *outside = nullptr;       // the world outside the run that the stream functions of linux/sockets.cpp play
   void *datagrams = nullptr;     // the same for the datagram functions of linux/datagrams.cpp
 
+  // A host that serves any path, as one with a real file system does: open, stat and readlink take a path with empty, "." or ".." components, or a
+  // relative one, as the same path from the root without them, and record each path they are asked about, as given. A test of a check the layer
+  // makes before it asks the host sees from `asked` that the host was never asked. Its open follows a link at the end of the path unless
+  // ARMU_HOST_O_NOFOLLOW (ELOOP then), and its stat reports the identity of a file as fstat does, which host.h lets a host do.
+  bool any_path = false;
+  std::vector<std::string> asked;
+  std::string served(const std::string &p) {
+    if (!any_path) return p;
+    asked.push_back(p);
+    std::vector<std::string> parts;
+    size_t at = 0;
+    while (at <= p.size()) {
+      const size_t end = std::min(p.find('/', at), p.size());
+      const std::string c = p.substr(at, end - at);
+      if (c == "..") { if (!parts.empty()) parts.pop_back(); }
+      else if (!c.empty() && c != ".") parts.push_back(c);
+      at = end + 1;
+    }
+    std::string out;
+    for (const std::string &c : parts) out += "/" + c;
+    return out.empty() ? "/" : out;
+  }
+
   void add(const std::string &path, bool dir, std::string data = "") { files[path] = Node{dir, std::move(data), inos++}; }
   std::vector<std::string> children(const std::string &dir) const {
     std::vector<std::string> names;
@@ -164,10 +187,16 @@ const armu_host kTable = {
   [](void *u, int32_t fd) -> int32_t { fk(u).closed.push_back(fd); fk(u).opens.erase(fd); return 0; },
   [](void *u, const char *path, size_t len, uint32_t flags, uint32_t) -> int32_t {
     Fake &f = fk(u);
-    const std::string p(path, len);
+    std::string p = f.served(std::string(path, len));
     f.last_open_flags = flags;
     if (!f.broken_open.empty() && p == f.broken_open) return f.broken_error;
     auto it = f.files.find(p);
+    for (int hops = 0; f.any_path && it != f.files.end() && it->second.link && hops < 8; hops++) {
+      if (flags & ARMU_HOST_O_NOFOLLOW) return -ARMU_ERRNO_ELOOP;
+      const std::string &target = it->second.data;
+      p = f.served(!target.empty() && target[0] == '/' ? target : p.substr(0, p.rfind('/') + 1) + target);
+      it = f.files.find(p);
+    }
     if (it == f.files.end()) {
       if (!(flags & ARMU_HOST_O_CREAT)) return -ARMU_ERRNO_ENOENT;
       f.add(p, false);
@@ -179,7 +208,7 @@ const armu_host kTable = {
   [](void *u, const char *path, size_t len, uint32_t flags, armu_host_stat *out) -> int32_t {
     Fake &f = fk(u);
     f.stats++;
-    std::string p(path, len);
+    std::string p = f.served(std::string(path, len));
     if (!f.broken_stat.empty() && p == f.broken_stat) return f.broken_error;
     auto it = f.files.find(p);
     // Without ARMU_HOST_AT_SYMLINK_NOFOLLOW a link at the end is followed (a relative target from the directory of the link), and a link to nothing is not there.
@@ -190,6 +219,7 @@ const armu_host kTable = {
     }
     if (it == f.files.end()) return -ARMU_ERRNO_ENOENT;
     Fake::fill(it->second, out);
+    if (!f.any_path) out->file_identity = 0;   // only fstat of an open file must report it (host.h)
     return 0;
   },
   [](void *u, int32_t fd, armu_host_stat *out) -> int32_t {
@@ -261,7 +291,7 @@ const armu_host kTable = {
   [](void *u, const char *path, size_t len, void *buf, size_t n) -> int32_t {
     Fake &f = fk(u);
     f.readlinks++;
-    const auto it = f.files.find(std::string(path, len));
+    const auto it = f.files.find(f.served(std::string(path, len)));
     if (it == f.files.end()) return -ARMU_ERRNO_ENOENT;
     if (!it->second.link) return -ARMU_ERRNO_EINVAL;
     const size_t k = it->second.data.size() < n ? it->second.data.size() : n;

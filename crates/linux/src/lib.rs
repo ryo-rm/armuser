@@ -27,6 +27,7 @@
 #![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 #![deny(unsafe_code)]
 
+mod core_note;
 mod dump;
 mod events;
 mod fetch;
@@ -38,6 +39,7 @@ mod mm;
 mod proc;
 mod procfs;
 mod report;
+mod resume;
 mod source;
 mod syscall;
 mod table;
@@ -55,6 +57,7 @@ pub use report::{
     armu_linux_memory_mapping_name, armu_linux_memory_mappings, armu_linux_memory_process, armu_linux_memory_run, ArmuMemoryMapping,
     ArmuMemoryProcess, ArmuMemoryRun,
 };
+pub use resume::armu_linux_exec_core;
 pub use source::{
     armu_linux_block_read, armu_linux_page_source_totals, armu_linux_set_page_source, armu_linux_set_resident_limit, armu_linux_set_swap_out,
     ArmuPageSourceFn, ArmuPageSourceTotals, ArmuSwapOutFn, ARMU_PAGE_SOURCE_COUNT_MAX,
@@ -745,7 +748,7 @@ fn program_base(elf: &[u8], size: u64) -> Result<u64, (i32, &'static str)> {
 
 impl Proc {
     // A process with empty guest memory, no program, and the host's standard streams as fds 0, 1 and 2. Err is the ARMU_ERR_* code.
-    fn new(h: Host, size: u64, uid: u32, gid: u32, code_chunk_insns: u32) -> Result<Box<Proc>, i32> {
+    pub(crate) fn new(h: Host, size: u64, uid: u32, gid: u32, code_chunk_insns: u32) -> Result<Box<Proc>, i32> {
         let fds = (0..3).map(|fd| Fd { file: Some(Rc::new(File::new(h, fd, if fd == 0 { 0 } else { 1 }))), cloexec: false }).collect();
         let mut p = Proc::bare(h, size, uid, gid, code_chunk_insns)?;
         p.fds = fds;

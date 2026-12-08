@@ -86,6 +86,11 @@ pub(crate) struct Process {
     posted: u64,
 }
 
+// Whether instances of real-time signals wait in the queue behind a pending one (a core file of armuser says so: core_note.rs).
+pub(crate) fn queued(p: &Proc) -> bool {
+    !p.sigevents.queued.is_empty()
+}
+
 // The count of the signals that arrived for the process and its threads so far.
 pub(crate) fn posted(p: &Proc) -> u64 {
     p.sigevents.posted

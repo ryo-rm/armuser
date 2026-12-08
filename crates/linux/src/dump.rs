@@ -123,6 +123,9 @@ fn write(run: &ArmuLinux, q: &Proc, sink: &mut dyn CoreSink) -> Result<u64, i32>
     }
     notes.push(CoreNote { name: b"CORE", kind: NT_AUXV, desc: &q.auxv });
     notes.push(CoreNote { name: b"CORE", kind: NT_FILE, desc: &files });
+    // What a standard core does not hold, under a name of armuser's own that other readers skip (core_note.rs).
+    let run_note = crate::core_note::encode(run, q);
+    notes.push(CoreNote { name: crate::core_note::NOTE_NAME, kind: crate::core_note::NOTE_TYPE, desc: &run_note });
     armuser_elf::write_core(&threads, &ranges, &notes, &mut Pages(&q.mem), sink)
 }
 

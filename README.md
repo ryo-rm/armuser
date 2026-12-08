@@ -57,7 +57,7 @@ This reduces what is brought into the instance, not what the program needs. WebA
 
 To see it for your program: `armuser --memory-report` prints the mappings of every process in the layout of `/proc/PID/smaps`, `armuser --first-touch FILE` writes the pages each call chain touched first as folded stacks, and from code `session.memoryReport()` and `session.firstTouch()` give the same, which `@armuser/linux/diagnostics` turns into text, and `session.pageSourceTotals()` counts what the page source brought in and evicted. To measure the table again, run `pnpm --filter armuser-worker-server exec vitest run test/memory.test.ts` and read the line that begins with `measured:`.
 
-To debug a crash, `armuser --core FILE` writes an ELF core file when a signal that dumps core kills the program, and `session.writeCore(pid, sink)` writes one between two steps. `lldb program -c FILE` opens it with the registers, the memory and a backtrace. From C, `armu_linux_core_write` (`diagnostics.h`) writes the core of a process, and `armu_elf_core_write` (`elf.h`) that of an engine without the Linux layer.
+To debug a crash, `armuser --core FILE` writes an ELF core file when a signal that dumps core kills the program, and `session.writeCore(pid, sink)` writes one between two steps. `lldb program -c FILE` opens it with the registers, the memory and a backtrace. From C, `armu_linux_core_write` (`diagnostics.h`) writes the core of a process, and `armu_elf_core_write` (`elf.h`) that of an engine without the Linux layer. A run can also start from a core file: `armuser --from-core FILE`, `start({ core })`, or `armu_linux_exec_core`. It brings pages in from the file as the program touches them. A core written by armuser, from any build, carries on from where it was written. `armu_elf_core_load` (`elf.h`) loads a core into an engine.
 
 ## Workers
 
@@ -82,9 +82,9 @@ Two more modules in each package run guest code compiled to WebAssembly. The mod
 
 | Module | Import specifiers | Holds | Size (wasm32) |
 |---|---|---|---|
-| default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter | 341 KiB, 1122 KiB |
-| jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code | 567 KiB, 1350 KiB |
-| aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code | 415 KiB, 1198 KiB |
+| default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter | 341 KiB, 1219 KiB |
+| jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code | 567 KiB, 1445 KiB |
+| aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code | 415 KiB, 1292 KiB |
 
 jit compiles a guest page of 4 KiB into a WebAssembly module once the page has been entered `threshold` times (option `jit: { threshold, maxCodeBytes }`, command line `--jit` and `--jit-max-code-bytes`; 0 compiles at the first entry), and compiles no more pages once the live ones hold `maxCodeBytes` emitted bytes (0, the default, is no limit). The limit is per engine (per process in `@armuser/linux`); no page is evicted for it, and a page refused for it stays interpreted until it is decoded again. jit needs a runtime that lets a program compile WebAssembly, such as Node; elsewhere `loadCore` refuses the core's jit module, and the Linux layer the option `jit`, with `ERR_ARMUSER_NO_COMPILE`; use the aot module there.
 
@@ -218,7 +218,7 @@ A CMake project gets the targets `armuser::core`, `armuser::elf`, `armuser::linu
 - Kernel: `tests/e2e/linux/` holds system-call programs whose output on the layer must equal the output recorded on a Linux kernel booted under qemu (`tests/e2e/linux/expected/`, recorded again by `oracle.mjs`). The ID registers a program can read are recorded the same way.
 - Real programs: the programs above check their own results.
 - Compiled code: the tests of label `jit` run their guests interpreted, compiled and from installed bundles, and compare the results, the floating-point forms with an interpreter built with integer arithmetic only.
-- Checks beyond the tests: TLA+ models of two concurrent algorithms of the core (the page map with the decoded pages, and the lock of doubleword pairs) and of the scheduler's count of waiting turns, written from the code and kept in step with it by review, with no mechanical link to the code; Kani harnesses for the guest-memory accessors, the page and frame bookkeeping and the floating-point fast paths; the safe API of the core under Miri; and a test of all 2^32 instruction words through the decoder (`proofs/` with `ctest --preset proofs`, and the `rust-proofs` job of `.github/workflows/ci.yml`).
+- Checks beyond the tests: TLA+ models of two concurrent algorithms of the core (the page map with the decoded pages, and the lock of doubleword pairs) and of the scheduler's count of waiting turns, written from the code and kept in step with it by review, with no mechanical link to the code; Kani harnesses for the guest-memory accessors, the page and frame bookkeeping, the floating-point fast paths, and, for a start from a core file, the walk of its notes, the reads of the note of armuser and the order of the memory runs its check accepts, each within a stated bound; the safe API of the core under Miri; and a test of all 2^32 instruction words through the decoder (`proofs/` with `ctest --preset proofs`, and the `rust-proofs` job of `.github/workflows/ci.yml`).
 
 ## Build and test
 

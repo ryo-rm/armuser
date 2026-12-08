@@ -29,3 +29,4 @@ _armu_wasm_linux_hostcall_resume
 _armu_wasm_linux_mem_read
 _armu_wasm_linux_mem_write
 _armu_wasm_linux_core_write
+_armu_wasm_linux_exec_core

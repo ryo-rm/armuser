@@ -139,7 +139,8 @@ int32_t armu_linux_first_touch_chain(const armu_linux *p, size_t index, armu_fir
    Threads: each thread of the process, the one whose turn it was first: NT_PRSTATUS with its tid, the parent, group and session of the process, its
    blocked signals and those pending for it or the process, and for the first thread the signal that ended the process (0 for a process that lives).
    Notes of the process: NT_PRPSINFO (ids, user and group, the name of the thread with the pid, the first 79 bytes of the arguments), NT_SIGINFO
-   (si_signo) when a signal ended it, NT_AUXV (the auxiliary vector its program started with) and NT_FILE (the mappings of files with their paths).
+   (si_signo) when a signal ended it, NT_AUXV (the auxiliary vector its program started with), NT_FILE (the mappings of files with their paths)
+   and ARMU_LINUX_CORE_NOTE (below), which a debugger skips.
    Memory: one PT_LOAD segment for each mapping of the memory report (the program, the heap, the stack, mmap), with the protection the guest asked
    for. A mapping that holds no page (diagnostics.h, "Memory report": rss_bytes 0) has no contents in the file, and a page that reads as zeros is a
    hole. With a page source, a page in the source is asked of the source for the call and gets no frame: the core of a run adds nothing to what
@@ -148,6 +149,59 @@ int32_t armu_linux_first_touch_chain(const armu_linux *p, size_t index, armu_fir
    source; ARMU_ERR_UNIMPL when the page source answers ARMU_HOST_FETCH_FIRST for a page and ARMU_ERR_HOST when it fails (the run goes on either
    way); the code of the sink. */
 int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn sink, void *user, uint64_t *size);
+
+/* The note of armuser in a core file: name "ARMUSER", type ARMU_LINUX_CORE_NOTE. It holds what a standard core does not and a run started from the
+   core needs to go on as the run that wrote it: the memory size of the process, its ids and the next id of the run, user, group and umask, the
+   program break, the stack, the program (armu_elf_image), the turn of the scheduler, the monotonic clock, the cpu time and the interval timers, for each thread its tid, blocked and pending signals,
+   alternate signal stack, set_tid_address and robust list words, name and whether it waits in a way a start cannot redo, the signal actions,
+   the information of pending signals, the working directory, the mappings as the guest made them (protection, file, offset, the ranges of
+   madvise), the pages of the memory that are taken and the pages of the lazy areas that have memory, and the descriptor table with each open
+   file: a stream of the host by its number, a file the layer opened by its path, flags, position and identity, or an end of a pipe with the bytes
+   the pipe holds; any other file is named by kind only. And flags for what the process had that a start does not carry. A record, little
+   endian: a header (u32 size, u32 version, then the members above that have a fixed size) and tagged records (u32 tag, u32 length, payload
+   padded to 8). A later version adds members at the end of the header and new tags; a reader skips what it does not know. */
+#define ARMU_LINUX_CORE_NOTE 0x41524d55   /* "ARMU" */
+
+/* Starting from a core file. armu_linux_exec_core takes the place of armu_linux_exec: the process of a core file becomes the initial process of a
+   run that has no program yet, and armu_linux_step runs it on from the registers of the core. The core is read through read (elf.h,
+   armu_elf_core_file_fn, with the checks of "Reading a core file"); the function and its user pointer must stay valid for the life of the run,
+   and are called on the thread that calls the layer, inside armu_linux_step too. The memory is not read here: the pages the core holds are a
+   page source of the run (paging.h) that the layer gives itself, read through read when the run first touches them, and evicted as that
+   section says under a resident limit, which the caller sets with armu_linux_set_resident_limit; a page the core leaves out reads as zeros.
+   armu_linux_page_source_totals counts as for any source. The run has that page source and no other, so armu_linux_set_page_source and
+   armu_linux_set_swap_out return ARMU_ERR_STATE, and a snapshot of the run needs the same function at the same place, as for any source.
+   A core armuser wrote (any build) has the note ARMU_LINUX_CORE_NOTE, and the run goes on as the run that wrote it would have: the memory size
+   of the note in place of memory_bytes (the note's size may not be above memory_bytes of the configuration, else ARMU_ERR_FORMAT; a smaller one is taken), its pages at their places in the block
+   (a segment that lies neither in that memory nor in the range of the lazy areas is ARMU_ERR_FORMAT), the threads in their order with their registers and state,
+   the scheduler's turn, the signal actions and pending signals, the descriptors: a stream of the host as the same number of this host, a file
+   opened again by its path at its first use and refused there as after a restore when the path names another file than it named at the start
+   (linux.h, "Snapshot and restore"), a pipe with its bytes. The monotonic clock goes on from where the core was written, as after a restore, and with it the interval
+   timers. A thread that waited in a system call runs the call again: the layer leaves pc at the svc of a call that waits. A core is of one
+   process, whose ppid then names no process of the run. Not carried, and refused with ARMU_ERR_UNIMPL by name: child processes (running, or
+   exited and not waited for), POSIX timers, a shared mapping, a vfork in progress, queued real-time signals, an eventfd, epoll set,
+   socket or other file of a kind of its own, and a thread waiting in a host call, a vfork, a write it had begun or with the result of a wait to
+   return. The user and group of the note must be those of the configuration, the access mode of a stream the one the run gave it, and the status flags of
+   each file those its open or pipe2 gave as F_SETFL changes them, else ARMU_ERR_FORMAT: a core gives the run nothing that a guest could not have reached by running. Credentials beyond the effective user and group, the
+   supplementary groups and resource limits start anew.
+   A core without the note, as Linux writes it (gcore, core(5)), gives what it holds: the registers of each thread (pstate kept as elf.h says),
+   its tid and its blocked and pending signals (with no information of the sender), the ids and the name of NT_PRPSINFO, the auxiliary vector
+   of NT_AUXV, and the segments as mappings with their protection and the files NT_FILE names. memory_bytes of the configuration is the memory
+   of the process, and every segment must lie in it or in the range of the lazy areas (linux.h, "Memory"), which a core of a Linux process whose
+   addresses are above 2^47, or above the memory in the region below 2^40, does not: it is refused with ARMU_ERR_UNIMPL. The program is the file
+   that holds AT_PHDR of the auxiliary vector, the stack is the segment that holds sp of the first thread, and the heap is the first anonymous
+   writable segment above the program, without a file segment between them; the program break is its end, or the end of the program. Pages of
+   a file mapping that the core leaves out (a kernel leaves out what a process only read from a file) are read from the file of that path in
+   the run's file system when they are touched, and read as zeros where the file system has no such regular file; a file the process may not
+   read is refused with ARMU_ERR_FORMAT, and a path that names another file when a page is touched, or a file whose identity fstat of the host
+   does not give (host.h), fails the read (ARMU_STOP_HOST). The descriptors are the
+   standard streams of the host, the signal actions are the defaults, and nothing else of the process is known. What the program then needs
+   that the layer lacks, an instruction or a system call, stops the run as for any program.
+   Returns ARMU_OK; ARMU_ERR_ARG for NULL p or read; ARMU_ERR_BUSY from a function of the host table; ARMU_ERR_STATE for a run that has its
+   program, has ended or has a page source; ARMU_ERR_UNIMPL and ARMU_ERR_FORMAT as elf.h says for the file, and ARMU_ERR_FORMAT for a note of
+   armuser that does not parse and for an id (pid, parent, group, session, tid) that is negative or 2^22, the largest pid_max of Linux, or more; ARMU_ERR_UNIMPL for what the layer does not carry (above), for registers no cpu of the engine holds (as elf.h says), for more than 256 threads, more segments than a
+   process maps, more NT_FILE entries than that, an auxiliary vector longer than 1024 bytes, a note longer than 64 MiB and a run that records first touches; ARMU_ERR_NOMEM; the code of read. On an error the run has no
+   program and takes armu_linux_exec or this call again, and armu_linux_message says why. */
+int32_t armu_linux_exec_core(armu_linux *p, uint64_t size, armu_elf_core_file_fn read, void *user);
 
 #ifdef __cplusplus
 }

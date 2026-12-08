@@ -72,6 +72,20 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
 }
 
 /**
+ * An ELF core file to start from (include/armuser/diagnostics.h, "Starting from a core file"): its size in bytes, and `read`, which returns the `length`
+ * bytes at `offset` of the file in a Uint8Array of that length, synchronously. The run reads the headers and the notes when it starts and a page when
+ * the guest first touches it, so `read` must answer for as long as the session lives; a throw or a wrong length is a failure of the host.
+ */
+export interface CoreFile {
+  size: number | bigint;
+  read(offset: bigint, length: number): Uint8Array;
+}
+/** What `start` takes to start from a core file instead of a program: `core` in place of `elf`, `argv` and `env`, which the core holds. */
+export interface CoreStartOptions extends Omit<StartOptions, 'elf' | 'argv' | 'env'> {
+  core: CoreFile;
+}
+
+/**
  * The registers of a thread that is parked in a host call, read and written in place: the members of `CpuState` of `@armuser/core`, and `bytes`, the 1024 bytes of
  * armu_cpu_state themselves for an embedder that reads many registers of a call (cpu.h has the layout: x[n] at 8 * n, sp at 248, pc at 256,
  * v[n] at 304 + 16 * n, little-endian), a new view at each read. Good until the next `step`; `memRead` and `memWrite` keep it good, though they may grow the memory of the module.
@@ -549,6 +563,7 @@ interface Exports {
   armu_wasm_linux_mem_read(p: Pointer, pid: number, addr: bigint, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_mem_write(p: Pointer, pid: number, addr: bigint, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_core_write(p: Pointer, pid: number, size: Pointer): number;
+  armu_wasm_linux_exec_core(p: Pointer, size: bigint): number;
 }
 // The same entries by the names the session calls them: underscore first, as Emscripten names them.
 type Underscored<T> = { [K in keyof T as K extends `armu_wasm_${infer R}` ? `_armu_wasm_${R}` : never]: T[K] };
@@ -561,6 +576,8 @@ interface ModBase extends Underscored<Exports> {
   swapOut: SwapOut | null;
   // The sink of the core file being written (Session.writeCore): 0, or an ARMU_ERR_* code that ends the file.
   coreSink?: ((offset: bigint, bytes: Uint8Array) => number) | null;
+  // The read function of the core file the session started from (start with core): 0, or an ARMU_ERR_* code.
+  coreSource?: ((offset: bigint, dst: Uint8Array) => number) | null;
   readonly HEAPU8: Uint8Array;
   _malloc(n: number): number;
   _free(ptr: number): void;
@@ -734,6 +751,8 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
     },
     // Not of the host table either: the sink of the core file the session writes (Session.writeCore).
     armu_core_sink: (offset: bigint, bytes: Pointer, n: Pointer): number => (m.coreSink ? m.coreSink(offset, view(bytes, n)) : ARMU_ERR_HOST),
+    // Nor is the read function of the core file the session started from (start with core).
+    armu_core_source: (offset: bigint, dst: Pointer, n: Pointer): number => (m.coreSource ? m.coreSource(offset, view(dst, n)) : ARMU_ERR_HOST),
     // Not of the host table either: the place a run with swap writes pages to (linux.h, "Swap"; armu_swap_out_fn without its user argument). The
     // store gets a copy of the pages [page, page + count) of the block and returns true once it holds them. Anything else, a throw included, is
     // a failure, which keeps the pages resident and loses nothing.
@@ -834,7 +853,7 @@ const ERR_CODES: Record<string, ArmuserErrorCode> = { '-4097': 'ERR_ARMUSER_STAT
 // What an entry of the module refuses with: the code of its status; a status without a code is a defect.
 const refused = (entry: string, r: number, more = ''): ArmuserError => new ArmuserError(ERR_CODES[r] ?? 'ERR_ARMUSER_INTERNAL', `${entry}: ${ERR_WORDS[r] ?? 'failed'} (${ERR_NAMES[r] ?? r})${more}`);
 // The entry points of the host calls and of guest memory by address (linux.h, "Host calls"), and of the core file (diagnostics.h): both modules have them.
-const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write'];
+const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write', 'exec_core'];
 const INBOUND = ['conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close'];
 const EAGAIN = 11, SHUT_RD = 0, SHUT_WR = 1, SHUT_RESET = 3;
 const ERRNO: Record<number, string> = { 9: 'EBADF', 12: 'ENOMEM', 24: 'EMFILE', 32: 'EPIPE', 104: 'ECONNRESET', 111: 'ECONNREFUSED' };
@@ -1682,8 +1701,12 @@ class SessionImpl implements Session {
  * Rejects with an ArmuserError whose `code` says why a program could not be loaded (ERR_ARMUSER_FORMAT, _UNIMPL, _NOMEM, _HOST); the session is freed then. Before any other call, a module that does not export `armu_version`, or is of another major version than this loader or older than it, is refused with an ArmuserError whose code is ERR_ARMUSER_MODULE.
  * A module that cannot be fetched or read is refused with the same code.
  */
-export function start(options: Starting<StartOptions>): Promise<Session>;
-export async function start({ module, glue, fingerprint: given, elf, argv, env = [], host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, jit, aot, aotRecord, compile }: Starting<StartOptions>): Promise<Session> {
+export function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session>;
+export async function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session> {
+  const { module, glue, fingerprint: given, host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, jit, aot, aotRecord, compile } = options;
+  const core = 'core' in options ? options.core : undefined;
+  const { elf = new Uint8Array(0), argv = [], env = [] } = 'core' in options ? {} : options;
+  if (core !== undefined && (typeof core?.read !== 'function' || !(typeof core.size === 'bigint' ? core.size >= 0n : Number.isSafeInteger(core.size) && core.size >= 0))) throw new TypeError('core is { size, read } with a size of whole bytes');
   // The layer takes the strings one after the other, each ended by a NUL: one that holds a NUL would be two, and the last string would be dropped.
   for (const x of [...argv, ...env]) if (String(x).includes('\0')) throw new TypeError('an argument or an environment string holds a NUL');
   // A number the layer would refuse as a bad argument is one here, before the module is touched (an ARMU_ERR_ARG is a RangeError).
@@ -1709,6 +1732,7 @@ export async function start({ module, glue, fingerprint: given, elf, argv, env =
   };
   if (!p) throw new ArmuserError('ERR_ARMUSER_NOMEM', messageOf(s) || 'the module could not make a run');
   applyCompiled(s, code);
+  if (core !== undefined) return startCore(s, core, refuse);
   const strings = new TextEncoder().encode([...argv, ...env].map((x) => x + '\0').join(''));
   const elfPtr = m._malloc(elf.length), stringsPtr = m._malloc(strings.length);
   // malloc answers 0 when the module has no memory for the program: address 0 is the module's own data, so nothing is written there.
@@ -1734,6 +1758,26 @@ export async function start({ module, glue, fingerprint: given, elf, argv, env =
   // Id 6 is a bad argument, which the checks above rule out: a TypeError names it should one get through.
   if (loaded === 6) throw new TypeError(messageOf(s));
   if (loaded !== 0) throw refuse(EXEC_CODES[loaded] ?? 'ERR_ARMUSER_HOST', messageOf(s));
+  return s;
+}
+
+// The start from a core file: the read function goes on the module for the life of the session, since the run reads pages through it when the guest
+// touches them. A read that throws or answers another length is a failure of the host, which the layer reports by name.
+function startCore(s: SessionImpl, core: CoreFile, refuse: (code: ArmuserErrorCode | (string & {}), message: string) => ArmuserError): SessionImpl {
+  const m = s.m;
+  m.coreSource = (offset, dst) => {
+    try {
+      const bytes = core.read(offset, dst.length);
+      if (!(bytes instanceof Uint8Array) || bytes.length !== dst.length) return ARMU_ERR_HOST;
+      dst.set(bytes);
+      return 0;
+    } catch {
+      return ARMU_ERR_HOST;
+    }
+  };
+  const r = m._armu_wasm_linux_exec_core(s.p, BigInt(core.size));
+  if (r === 6) throw new TypeError(messageOf(s));
+  if (r !== 0) throw refuse(EXEC_CODES[r] ?? 'ERR_ARMUSER_HOST', messageOf(s));
   return s;
 }
 
@@ -1905,7 +1949,7 @@ function restoreCompact({ m, print, why, host, parsed, head, pageSource, residen
 // Starts, drives to the end and frees. Resolves to the outcome that ends the run (RunOutcome above): an exit, a signal, a stop by name
 // (a system call, a flag or an instruction that is not implemented, a deadlock, a host failure with no errno), or a yield when the budget ends it. An abort
 // rejects with the reason of the signal, and a program that cannot be loaded with an ArmuserError (start).
-export async function run(options: Starting<RunOptions>): Promise<RunOutcome> {
+export async function run(options: Starting<RunOptions> | Starting<CoreStartOptions & DriveOptions & Pick<RunOptions, 'ended'>>): Promise<RunOutcome> {
   const { budget, signal, hostcall, ended, ...rest } = options;
   const session = (await start(rest)) as SessionImpl;
   try {

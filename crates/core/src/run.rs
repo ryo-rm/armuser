@@ -704,6 +704,16 @@ pub fn enter<'a>(gate: &Gate<'a>, flags: u32) -> Result<Running<'a>, i32> {
     gate.enter().ok_or(ARMU_ERR_BUSY)
 }
 
+/// Whether a cpu of an engine with the features can hold the state, as a run asks before it starts (cpu.h): no FPCR or FPSR bit outside the
+/// implemented ones (FZ16 is RES0 in an engine without FEAT_FP16, as for msr, sys.rs), and zero what the state does not define: the pstate bits
+/// other than N, Z, C, V and, in an engine with FEAT_DIT, DIT; pad and reserved. A later version gives such a bit a meaning, and must not find
+/// one that an embedder left there. The readers of a core file ask it of the registers they read.
+pub fn state_defined(features: u64, st: &CpuState) -> bool {
+    let fpcr_bits = FPCR_BITS & if features & crate::features::Feat::FP16.id() != 0 { !0 } else { !FPCR_FZ16 };
+    let pstate_bits = 0xf000_0000 | if features & crate::features::Feat::DIT.id() != 0 { 1 << 24 } else { 0 };
+    (st.fpcr & !fpcr_bits) == 0 && (st.fpsr & !FPSR_BITS) == 0 && (st.pstate & !pstate_bits) == 0 && st.pad == [0; 3] && st.reserved == [0; 26]
+}
+
 // The rest of cpu_run, for a cpu whose running flag this thread holds.
 pub fn cpu_run_entered(regs: &mut Regs, cx: &mut Ctx, gate: Gate, mut running: Running, budget: u64, flags: u32) -> Result<RawEvent, i32> {
     // The hook is read as a pair under mu and after the running flag is up: armu_mem_set_hook writes the pair under mu once it has seen
@@ -715,16 +725,7 @@ pub fn cpu_run_entered(regs: &mut Regs, cx: &mut Ctx, gate: Gate, mut running: R
             return Err(ARMU_ERR_ARG); // set one with armu_mem_set_hook first
         }
     }
-    // FZ16 is RES0 in an engine without FEAT_FP16, as for msr (sys.rs).
-    let st = regs.get();
-    let fpcr_bits = FPCR_BITS & if gate.engine().features() & crate::features::Feat::FP16.id() != 0 { !0 } else { !FPCR_FZ16 };
-    if (st.fpcr & !fpcr_bits) != 0 || (st.fpsr & !FPSR_BITS) != 0 {
-        return Err(ARMU_ERR_ARG); // FPCR and FPSR bits outside the implemented ones (cpu.h)
-    }
-    // What the state does not define is zero (cpu.h): the pstate bits other than N, Z, C, V and, in an engine with FEAT_DIT, DIT; pad and
-    // reserved. A later version gives such a bit a meaning, and must not find one that an embedder left there.
-    let pstate_bits = 0xf000_0000 | if gate.engine().features() & crate::features::Feat::DIT.id() != 0 { 1 << 24 } else { 0 };
-    if (st.pstate & !pstate_bits) != 0 || st.pad != [0; 3] || st.reserved != [0; 26] {
+    if !state_defined(gate.engine().features(), regs.get()) {
         return Err(ARMU_ERR_ARG);
     }
     cx.flags = flags;

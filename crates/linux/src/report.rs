@@ -33,6 +33,10 @@ impl Vm {
     pub fn clear(&mut self) {
         self.segs.clear();
     }
+    // Every mapping by its start, in address order.
+    pub fn each(&self) -> impl Iterator<Item = (u64, &Seg)> + '_ {
+        self.segs.iter().map(|(&k, s)| (k, s))
+    }
     // The name of the mapping that starts at `start`: None if none does (an anonymous one gives an empty name).
     pub fn name_at(&self, start: u64) -> Option<&[u8]> {
         self.segs.get(&start).map(|s| s.name.as_deref().unwrap_or(b""))

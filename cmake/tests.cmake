@@ -138,7 +138,8 @@ target_link_libraries(armuser_linux_unit PRIVATE armuser_linux doctest::doctest)
 # linux/process.h and the table of system-call numbers: what only the tests read of the layer.
 target_include_directories(armuser_linux_unit PRIVATE tests/include)
 if(EMSCRIPTEN)
-  target_link_options(armuser_linux_unit PRIVATE -sINITIAL_MEMORY=268435456 -sEXIT_RUNTIME=1)
+  # The memory grows to 512 MiB: a test of core_hostile.cpp starts a run of 256 MiB, whose block the linear memory holds besides the test's own.
+  target_link_options(armuser_linux_unit PRIVATE -sINITIAL_MEMORY=268435456 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=536870912 -sEXIT_RUNTIME=1)
 endif()
 armu_unit_tests(linux_unit armuser_linux_unit ${ARMU_LINUX_UNIT_LABELS})
 
@@ -645,6 +646,32 @@ if(ARMU_SO_DIR AND NOT EMSCRIPTEN)
       -DROOT=${ARMU_LINUX_BUILD_DIR}/root-${name} -DBUILD=${ARMU_LINUX_BUILD_DIR} -DEXT=${ARMU_EXT} -DPROGRAMS=${ARMU_LINUX_PROGRAM_LIST} -P ${ARMU_LINUX_PROGRAM_DIR}/native.cmake)
     set_tests_properties(linux_oracle_${name} PROPERTIES LABELS linux_oracle FIXTURES_REQUIRED "built;linux_programs_built;so_fetched" TIMEOUT 300)
   endforeach()
+  # The same programs cut every N instructions: at each cut the core file of the program is written and a new run started from it goes on, so the
+  # output must still be the recorded one (diagnostics.h, "Starting from a core file"). The programs are those that have no child process, no
+  # POSIX timer, no file of a kind a core does not carry and no file they unlink or make unreadable while it is open, which a run started from a
+  # core cannot open again by its path.
+  set(ARMU_LINUX_CORE_CUTS auxv:20000 cxx:200000 file:20000 filemap:20000 files:20000 idreg:20000 mem:20000 sigpipe:20000)
+  foreach(cut IN LISTS ARMU_LINUX_CORE_CUTS)
+    string(REPLACE ":" ";" cut ${cut})
+    list(GET cut 0 name)
+    list(GET cut 1 every)
+    add_test(NAME linux_core_cut_${name} COMMAND ${CMAKE_COMMAND} -DRUN=$<TARGET_FILE:run_linux> -DNAME=${name} -DEXPECTED=${ARMU_LINUX_PROGRAM_DIR}/expected/${name}.txt
+      -DCUT=${every} -DROOT=${ARMU_LINUX_BUILD_DIR}/root-cut-${name} -DBUILD=${ARMU_LINUX_BUILD_DIR} -DEXT=${ARMU_EXT} -DPROGRAMS=${ARMU_LINUX_PROGRAM_LIST}
+      -P ${ARMU_LINUX_PROGRAM_DIR}/native.cmake)
+    set_tests_properties(linux_core_cut_${name} PROPERTIES LABELS linux_oracle FIXTURES_REQUIRED "built;linux_programs_built;so_fetched" TIMEOUT 300)
+  endforeach()
+  # The same handed between builds (tests/e2e/core/across.mjs): the native layer writes the core and the plain 32-bit module goes on from it, then the
+  # other way round. The module is the one the wasm32 build writes into packages/linux/dist, so the tests have the label across_builds, which the test
+  # preset native leaves out and the test preset across runs: ctest --preset across, after cmake --build --preset wasm32. Without the module they fail.
+  if(ARMU_NODE)
+    foreach(name mem sigpipe idreg)
+      add_test(NAME linux_core_across_${name} COMMAND ${CMAKE_COMMAND} -DRUN=$<TARGET_FILE:run_linux> -DNAME=${name} -DEXPECTED=${ARMU_LINUX_PROGRAM_DIR}/expected/${name}.txt
+        -DCUT=50000 -DMODULE=${PROJECT_SOURCE_DIR}/packages/linux/dist/armuser_linux.wasm -DDIR=${ARMU_LINUX_BUILD_DIR}/across-${name}
+        -DROOT=${ARMU_LINUX_BUILD_DIR}/root-across-${name} -DBUILD=${ARMU_LINUX_BUILD_DIR} -DEXT=${ARMU_EXT} -DPROGRAMS=${ARMU_LINUX_PROGRAM_LIST}
+        -P ${PROJECT_SOURCE_DIR}/tests/e2e/core/across.cmake)
+      set_tests_properties(linux_core_across_${name} PROPERTIES LABELS "across_builds;javascript" FIXTURES_REQUIRED "built;linux_programs_built;so_fetched" TIMEOUT 300)
+    endforeach()
+  endif()
 endif()
 
 # Core files (include/armuser/diagnostics.h, "Core file") opened by an unmodified lldb (tests/e2e/core): a guest built with debug information dies of
@@ -695,12 +722,14 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_safe_api COMMAND ${ARMU_RUST_TEST} test -p armuser-core --test safe_api ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_notify COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --test notify ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_lock COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib lock:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # Each field the decoders of a core read has a hostile case in tests/unit/linux/core_fields.inc.
+  add_test(NAME rust_core_fields COMMAND ${ARMU_RUST_TEST} test -p armuser-elf -p armuser-linux --lib every_field ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # The areas of the plain module's allocator on memory of this process (crates/wasm/tests/areas.rs) and of its large path (crates/wasm/tests/large.rs).
   add_test(NAME rust_wasm_areas COMMAND ${ARMU_RUST_TEST} test -p armuser-wasm --test areas --test large ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_doctests COMMAND ${ARMU_RUST_TEST} test --doc -p armuser-core -p armuser-elf -p armuser-linux ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set_tests_properties(rust_safe_api rust_linux_notify rust_linux_lock rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
+  set_tests_properties(rust_safe_api rust_linux_notify rust_linux_lock rust_core_fields rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
 
 # The public headers also work directly from a source checkout or archive. Use only its include directory.
