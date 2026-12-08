@@ -4,25 +4,25 @@ version = 4
 
 [[package]]
 name = "armuser-core"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "armuser-elf"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "armuser-core",
 ]
 
 [[package]]
 name = "armuser-example-core-rust"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "armuser-core",
 ]
 
 [[package]]
 name = "armuser-linux"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "armuser-core",
  "armuser-elf",
@@ -30,14 +30,14 @@ dependencies = [
 
 [[package]]
 name = "armuser-unicorn-compat"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "armuser-core",
 ]
 
 [[package]]
 name = "armuser-wasm"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "armuser-core",
  "armuser-linux",

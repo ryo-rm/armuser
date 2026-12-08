@@ -1,6 +1,6 @@
 {
   "name": "@armuser/linux",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Run unmodified arm64 Linux programs in Node and in workers: an AArch64 user-mode emulator with a Linux user-mode layer as WebAssembly, with files, time and randomness from a host you supply",
   "keywords": ["aarch64", "arm64", "emulator", "webassembly", "wasm", "linux", "user-mode", "interpreter"],
   "license": "MIT",
