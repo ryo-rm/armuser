@@ -1256,6 +1256,104 @@ TEST_CASE("test_code_runs_from_a_mapped_page") {
   fx_free(&f);
 }
 
+// Beside a direct region, pages of the page map at addresses above any host address of a WebAssembly build (16 GiB and more) and just below 2^47,
+// where a language runtime reserves its heap: loads, stores, exclusives, atomics and a fetch, the data in the caller's memory.
+TEST_CASE("test_pages_far_above_the_direct_region_take_every_access") {
+  for (const uint64_t at : {0x1000000000ULL, 0x7fffffffe000ULL}) {
+    CAPTURE(at);
+    Fx f; fx_new(&f);
+    void *data = aligned_alloc(4096, 4096);
+    memset(data, 0, 4096);
+    REQUIRE_EQ(armu_mem_map(f.e, at, 4096, kRW, data), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(f.e, at + 4096, 4096, ARMU_PROT_R | ARMU_PROT_X, NULL), ARMU_OK);
+    const uint32_t callee[2] = {0x91000400, 0xd65f03c0};  // add x0, x0, #1 ; ret
+    REQUIRE_EQ(armu_mem_write(f.e, at + 4096, callee, 8), ARMU_OK);
+    const uint32_t code[] = {
+      0xf9000020,  // str x0, [x1]
+      0xf9400023,  // ldr x3, [x1]
+      0xc85f7c24,  // ldxr x4, [x1]
+      0xc8057c22,  // stxr w5, x2, [x1]
+      0xf8200026,  // ldadd x0, x6, [x1]
+      0xc8a77c20,  // cas x7, x0, [x1]
+      0xc87fa428,  // ldaxp x8, x9, [x1]
+      0xc82aa029,  // stlxp w10, x9, x8, [x1]
+      0xd63f0160,  // blr x11
+      0xd4200000,  // brk #0
+    };
+    for (size_t i = 0; i < sizeof code / 4; i++) put(&f, kBase + 4 * i, code[i]);
+    f.st->x[0] = 0x1111; f.st->x[1] = at; f.st->x[2] = 0x2222; f.st->x[5] = 7; f.st->x[7] = 0x3333; f.st->x[10] = 7; f.st->x[11] = at + 4096;
+    CHECK_EQ(armu_cpu_run(f.c, 0, 0, &f.ev), ARMU_OK);
+    CHECK_EQ(f.ev.kind, ARMU_EV_FAULT);
+    CHECK_EQ(f.ev.code, ARMU_FAULT_BRK);
+    CHECK_EQ(f.st->pc, kBase + 4 * (sizeof code / 4 - 1));
+    CHECK_EQ(f.st->x[3], 0x1111);
+    CHECK_EQ(f.st->x[4], 0x1111);
+    CHECK_EQ(f.st->x[5], 0);       // the store-exclusive stored 0x2222
+    CHECK_EQ(f.st->x[6], 0x2222);  // ldadd: 0x2222 + 0x1111
+    CHECK_EQ(f.st->x[7], 0x3333);  // cas found 0x3333 and stored 0x1111
+    CHECK_EQ(f.st->x[8], 0x1111);
+    CHECK_EQ(f.st->x[9], 0);
+    CHECK_EQ(f.st->x[10], 0);      // the pair stored swapped
+    CHECK_EQ(f.st->x[0], 0x1112);  // the call ran on the page above
+    uint64_t w[2];
+    memcpy(w, data, 16);
+    CHECK_EQ(w[0], 0);
+    CHECK_EQ(w[1], 0x1111);
+    fx_free(&f);
+    free(data);
+  }
+}
+
+// An embedder that keeps a reservation in its own table commits a page when an access faults there and runs again: the run goes on at the
+// faulting instruction, as if the page had been there. A store that crosses into an uncommitted page reports its first byte, so the embedder
+// commits every page of [addr, addr + size).
+TEST_CASE("test_a_page_committed_on_its_fault_resumes_the_run_exactly") {
+  Fx f; fx_new(&f);
+  const uint64_t res = 0x1000000000ULL, len = 0x11fffff000ULL;  // 72 GB
+  const uint32_t code[] = {
+    0xf9000020,  // l: str x0, [x1]
+    0xf9400023,  // ldr x3, [x1]
+    0x8b030000,  // add x0, x0, x3
+    0x8b0c0021,  // add x1, x1, x12
+    0xf1000442,  // subs x2, x2, #1
+    0x54ffff61,  // b.ne l
+    0xf81f4020,  // stur x0, [x1, #-12]: across the page before the next one
+    0xd63f0160,  // blr x11
+    0xd4200000,  // brk #0
+  };
+  for (size_t i = 0; i < sizeof code / 4; i++) put(&f, kBase + 4 * i, code[i]);
+  const uint64_t stride = 0x123456000ULL;
+  f.st->x[0] = 1; f.st->x[1] = res + 8; f.st->x[2] = 8; f.st->x[12] = stride; f.st->x[11] = res + len - 4096;
+  int faults = 0;
+  for (;;) {
+    REQUIRE_EQ(armu_cpu_run(f.c, 0, 0, &f.ev), ARMU_OK);
+    if (f.ev.kind != ARMU_EV_FAULT || f.ev.code == ARMU_FAULT_BRK) break;
+    const uint32_t kind = f.ev.code & ARMU_FAULT_KIND_MASK;
+    REQUIRE(f.ev.code == kind);  // unmapped, not a permission
+    REQUIRE(f.ev.addr >= res);
+    REQUIRE(f.ev.addr < res + len);
+    faults++;
+    if (kind == ARMU_FAULT_FETCH) {
+      REQUIRE_EQ(armu_mem_map(f.e, f.ev.addr & ~4095ULL, 4096, ARMU_PROT_R | ARMU_PROT_X, NULL), ARMU_OK);
+      const uint32_t callee[2] = {0x91000400, 0xd65f03c0};  // add x0, x0, #1 ; ret
+      REQUIRE_EQ(armu_mem_write(f.e, f.ev.addr, callee, 8), ARMU_OK);
+      continue;
+    }
+    const uint64_t first = f.ev.addr & ~4095ULL, last = (f.ev.addr + f.ev.size - 1) & ~4095ULL;
+    for (uint64_t p = first; p <= last; p += 4096) {
+      uint8_t b;
+      if (armu_mem_read(f.e, p, &b, 1) == ARMU_ERR_UNMAPPED) REQUIRE_EQ(armu_mem_map(f.e, p, 4096, kRW, NULL), ARMU_OK);
+    }
+  }
+  CHECK_EQ(f.ev.code, ARMU_FAULT_BRK);
+  CHECK_EQ(faults, 8 + 1 + 1);  // the eight pages of the loop, the two pages of the stur at once, the code
+  // The value doubles at every page: x0 = 2^8, then the call adds 1.
+  CHECK_EQ(f.st->x[0], 257);
+  for (uint64_t k = 0; k < 8; k++) CHECK_EQ(rd64(&f, res + 8 + k * stride), 1ULL << k);
+  CHECK_EQ(rd64(&f, res + 8 * stride - 4), 256);
+  fx_free(&f);
+}
+
 TEST_CASE("test_host_write_invalidates_code_in_a_mapped_page") {
   Fx f; fx_new(&f);
   REQUIRE_EQ(armu_mem_map(f.e, kPg, 4096, kRWX, NULL), ARMU_OK);
