@@ -66,6 +66,15 @@ jobs:
           test "$(node --version)" = "v$(mise current node)"
           ctest --preset "$PRESET" --no-tests=error
 
+      # The native preset leaves out the label lldb (CMakePresets.json): an unmodified lldb opens a core file the layer wrote (tests/e2e/core). The package of the runner image is the lldb.
+      - name: Test with lldb
+        if: matrix.preset == 'native'
+        shell: bash
+        run: |
+          sudo apt-get install --yes --no-install-recommends lldb
+          source emsdk/emsdk_env.sh
+          ctest --preset lldb --no-tests=error
+
   # The packages say "engines": ">=24.19.0" and the tools run on the Node of mise.toml, so the tests of the label javascript (every test that starts Node, set in cmake/tests.cmake) of the wasm32
   # preset run once more on the lowest Node the packages accept. The build is the one of the wasm32 job; only the Node of the test step differs. The C++ tests are not repeated.
   node-floor:

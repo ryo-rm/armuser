@@ -56,6 +56,8 @@ This reduces what is brought into the instance, not what the program needs. WebA
 
 To see it for your program: `armuser --memory-report` prints the mappings of every process in the layout of `/proc/PID/smaps`, `armuser --first-touch FILE` writes the pages each call chain touched first as folded stacks, and from code `session.memoryReport()` and `session.firstTouch()` give the same, which `@armuser/linux/diagnostics` turns into text, and `session.pageSourceTotals()` counts what the page source brought in and evicted. To measure the table again, run `pnpm --filter armuser-worker-server exec vitest run test/memory.test.ts` and read the line that begins with `measured:`.
 
+To debug a crash, `armuser --core FILE` writes an ELF core file when a signal that dumps core kills the program, and `session.writeCore(pid, sink)` writes one between two steps. `lldb program -c FILE` opens it with the registers, the memory and a backtrace. From C, `armu_linux_core_write` (`diagnostics.h`) writes the core of a process, and `armu_elf_core_write` (`elf.h`) that of an engine without the Linux layer.
+
 ## Workers
 
 Two projects to copy for Cloudflare Workers, each a `src/index.ts` that states its limits at its top:

@@ -5,7 +5,8 @@
 //! `include/armuser/so.h`, whose `armu_so_*` functions this crate defines for the linker and does not name in Rust. The headers hold the contract; they are in `include/armuser/` of the armuser repository, not in this package.
 //!
 //! The one piece with a Rust form is the static loader, which the Linux layer uses: [`load`] places a file in the memory of an engine
-//! ([`EngineMem`]) and returns its [`ArmuElfImage`]; [`extent`], [`segments`] and [`interpreter`] read a file without loading it.
+//! ([`EngineMem`]) and returns its [`ArmuElfImage`]; [`extent`], [`segments`] and [`interpreter`] read a file without loading it. The writer of
+//! core files, `armu_elf_core_write`, has a Rust form too: [`write_core`] writes the threads and the memory ranges of a guest as an ELF core file.
 //!
 //! ```
 //! // An ELF header alone names no interpreter, has no segment to load and is refused by name.
@@ -26,8 +27,13 @@
 #![no_std]
 #![deny(unsafe_code)]
 
+mod core_file;
 mod so;
 mod so_api;
+
+pub use core_file::{
+    write_core, CoreMemory, CoreNote, CoreRange, CoreSink, CoreThread, ARMU_ELF_CORE_EMPTY, ARMU_ELF_CORE_ZERO, NT_ARM_TLS, NT_FPREGSET, NT_PRSTATUS,
+};
 mod so_link;
 
 use armuser_core::ffi::{RawEngine, ARMU_ERR_ARG, ARMU_ERR_FORMAT, ARMU_ERR_UNIMPL, ARMU_ERR_UNMAPPED, ARMU_OK};

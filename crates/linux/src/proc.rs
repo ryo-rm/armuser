@@ -384,6 +384,7 @@ impl Proc {
         p.umask = self.umask;
         p.no_new_privs = self.no_new_privs;
         p.thp_disable = self.thp_disable;
+        (p.auxv, p.psargs) = (self.auxv.clone(), self.psargs.clone());
         p.th.comm = self.th.comm;
         (p.pgid, p.sid) = (self.pgid, self.sid);
         if memory {

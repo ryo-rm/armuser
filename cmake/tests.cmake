@@ -630,6 +630,26 @@ if(ARMU_SO_DIR AND NOT EMSCRIPTEN)
   endforeach()
 endif()
 
+# Core files (include/armuser/diagnostics.h, "Core file") opened by an unmodified lldb (tests/e2e/core): a guest built with debug information dies of
+# SIGSEGV on the layer, tests/e2e/core/write_core.c writes its core, and lldb.cmake checks what lldb shows. The test needs lldb and fails without it,
+# so it has the label lldb, which the test preset native leaves out and the test preset lldb runs: ctest --preset lldb, on a machine that has lldb.
+if(ARMU_LLVM_BIN AND NOT EMSCRIPTEN)
+  set(ARMU_CORE_DIR ${PROJECT_BINARY_DIR}/core-files)
+  add_custom_command(OUTPUT ${ARMU_CORE_DIR}/crash
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${ARMU_CORE_DIR}
+    COMMAND ${ARMU_LLVM_BIN}/clang --target=aarch64-linux-gnu -march=armv8-a -O0 -g -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -fno-optimize-sibling-calls
+      -ffreestanding -fno-builtin -fno-stack-protector -mno-outline-atomics -nostdlib -Wall -Wextra -Werror -c ${PROJECT_SOURCE_DIR}/tests/e2e/core/crash.c -o ${ARMU_CORE_DIR}/crash.o
+    COMMAND ${ARMU_LLVM_BIN}/lld -flavor gnu -static -o ${ARMU_CORE_DIR}/crash ${ARMU_CORE_DIR}/crash.o
+    DEPENDS ${PROJECT_SOURCE_DIR}/tests/e2e/core/crash.c
+    VERBATIM)
+  add_custom_target(armuser_core_guest ALL DEPENDS ${ARMU_CORE_DIR}/crash)
+  add_executable(write_core tests/e2e/core/write_core.c)
+  target_link_libraries(write_core PRIVATE armuser_linux)
+  add_test(NAME core_lldb COMMAND ${CMAKE_COMMAND} -DWRITE=$<TARGET_FILE:write_core> -DGUEST=${ARMU_CORE_DIR}/crash -DCORE=${ARMU_CORE_DIR}/crash.core
+    -P ${PROJECT_SOURCE_DIR}/tests/e2e/core/lldb.cmake)
+  set_tests_properties(core_lldb PROPERTIES LABELS lldb FIXTURES_REQUIRED built TIMEOUT 300)
+endif()
+
 if(ARMU_TESTS)
   set_tests_properties(${ARMU_TESTS} PROPERTIES FIXTURES_REQUIRED built)
 endif()

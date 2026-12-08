@@ -285,6 +285,10 @@ impl State {
         }
         true
     }
+    // Asks the source for one page for a core file (dump.rs): its answer as it is, which neither stops the run nor gives the page a frame.
+    pub(crate) fn peek(&self, block: u32, page: u32, dst: *mut u8) -> i32 {
+        self.call(block, page, 1, dst)
+    }
     // Asks the source for pages to compare resident ones with. Any answer but ARMU_OK, ARMU_HOST_FETCH_FIRST too, leaves the pages resident and
     // is no failure of the run: an eviction asks the embedder for nothing (linux.h, "Eviction").
     pub(crate) fn compare(&self, block: u32, page: u32, count: u32, dst: *mut u8) -> bool {

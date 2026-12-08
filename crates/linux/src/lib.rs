@@ -27,6 +27,7 @@
 #![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 #![deny(unsafe_code)]
 
+mod dump;
 mod events;
 mod fetch;
 mod guest;
@@ -44,6 +45,7 @@ mod thread;
 mod touch;
 pub use inbound::*;
 mod hostcall;
+pub use dump::armu_linux_core_write;
 pub use fetch::{
     armu_linux_fetch_path, armu_linux_fetch_requests, ArmuFetchRequest, ARMU_FETCH_FILE, ARMU_FETCH_PAGES, ARMU_FETCH_REQUESTS_MAX,
     ARMU_HOST_FETCH_FIRST, ARMU_LINUX_FETCH,
@@ -556,6 +558,9 @@ pub(crate) struct Proc {
     pub lent: Option<Box<Proc>>, // the address space a child that borrowed gave up at execve, until the scheduler hands it back
     pub vfork_over: bool,        // the child of a vfork has execed: the scheduler tells the parent after the call
     pub image: ArmuElfImage,
+    pub auxv: Vec<u8>,   // the auxiliary vector the program started with, as on its stack: NT_AUXV of a core file (dump.rs)
+    pub psargs: Vec<u8>, // its arguments joined by spaces, at most 80 bytes: pr_psargs of NT_PRPSINFO
+    pub fault: Option<(i32, i32, u64)>, // the signal, si_code and si_addr of the fault that killed the process: NT_SIGINFO
     // Address space, low to high: the image, the brk heap growing up, free space, mmap areas allocated downward from stack_lo, the stack.
     pub brk_lo: u64,
     pub brk: u64,
@@ -786,6 +791,9 @@ impl Proc {
             lent: None,
             vfork_over: false,
             image: ArmuElfImage::default(),
+            auxv: Vec::new(),
+            psargs: Vec::new(),
+            fault: None,
             brk_lo: 0,
             brk: 0,
             stack_lo: 0,
@@ -1005,6 +1013,9 @@ impl Proc {
             words.push(a[0]);
             words.push(a[1]);
         }
+        self.auxv = aux.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        self.psargs = argv.iter().map(|a| a.as_slice()).collect::<Vec<_>>().join(&b' ');
+        self.psargs.truncate(80);
         // AAPCS64: sp is a multiple of 16 at the entry point. The table is not bounded by the strings pushed above (each one takes a byte, its word 8), so
         // the subtraction can run out of stack.
         let no_room = || (ARMU_ERR_UNMAPPED, "the arguments and the environment do not fit on the stack".to_string());
@@ -1554,6 +1565,7 @@ impl ArmuLinux {
                 return true;
             }
             Ok(Some(by)) => {
+                p.fault = Some((by as i32, if by == sig { code } else { 0 }, if by == sig { at } else { 0 }));
                 self.detail = Some(what);
                 self.exit(self.cur, by as i32);
             }
