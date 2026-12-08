@@ -12,7 +12,7 @@
     "test": "npm run typecheck && tsc -p test && vitest run"
   },
   "dependencies": {
-    "@armuser/linux": "^1.0.1"
+    "@armuser/linux": "^1.1.0"
   },
   "overrides": {
     "miniflare@5.20261127.1-beta": { "ws": "8.23.1" }
