@@ -85,11 +85,11 @@ const ARMU_ERRNO_ENODATA: i32 = 61;
 const ARMU_ERRNO_EAFNOSUPPORT: i32 = 97;
 const ARMU_ERRNO_EPROTONOSUPPORT: i32 = 93;
 const TIOCGWINSZ: u64 = 0x5413;
-const PATH_MAX: u64 = 4096;
+pub(crate) const PATH_MAX: u64 = 4096;
 const ENFILE: i32 = 23;
 // What an open host file takes of the budget of host memory besides its path (the record of the file), and what a directory keeps of the host's records.
-const FILE_BYTES: u64 = 256;
-const DIR_BYTES: u64 = 4096;
+pub(crate) const FILE_BYTES: u64 = 256;
+pub(crate) const DIR_BYTES: u64 = 4096;
 // The most host calls (a stat or a readlink) that the walk of one path makes: a path of PATH_MAX bytes has half as many names, and the working directory or a
 // descriptor's directory, which a walk may go through first, as many. A link costs two calls and a ".." in a path of a process without the privilege one
 // more, to ask the host what the directory it leaves allows.
@@ -316,6 +316,30 @@ impl Proc {
     }
     pub(crate) fn permits_fs(&self, s: &ArmuHostStat, want: u32) -> bool {
         self.permits(s, want, creds(self)[0].fs, creds(self)[1].fs)
+    }
+    // Whether the process could open the file at the normalized absolute path for want (4 read, 2 write): a path shorter than PATH_MAX, the search
+    // permission of every directory on the way, as the walk of an open asks it, and the permission of the file, which must be there. A run started
+    // from a core asks it of the files the core names. Err is the negative errno.
+    pub(crate) fn may_reopen(&self, path: &[u8], want: u32) -> Result<(), i64> {
+        if path.len() as u64 >= PATH_MAX {
+            return Err(err(ARMU_ERRNO_ENAMETOOLONG));
+        }
+        let parts: Vec<&[u8]> = path.split(|&c| c == b'/').collect();
+        let last = parts.iter().rposition(|p| !p.is_empty());
+        let todo = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Step { part: p.to_vec(), kind: if Some(i) == last { Kind::Last } else { Kind::Middle }, check: true })
+            .collect();
+        let mut walked = self.walk_from(Vec::new(), todo, false)?;
+        if walked.is_empty() {
+            walked.push(b'/');
+        }
+        match self.stat_of(&walked, true) {
+            None => Err(err(ARMU_ERRNO_ENOENT)),
+            Some(s) if !self.permits_fs(&s, want) => Err(err(ARMU_ERRNO_EACCES)),
+            Some(_) => Ok(()),
+        }
     }
     fn stat_of(&self, path: &[u8], follow: bool) -> Option<ArmuHostStat> {
         let mut s = ArmuHostStat::default();
@@ -2203,29 +2227,35 @@ impl Proc {
     }
 
     fn chdir(&mut self, path_addr: u64) -> i64 {
-        let path = match self.resolve_following(AT_FDCWD as i64, path_addr, true) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let mut s = ArmuHostStat::default();
-        let r = self.h.stat(&path, 0, &mut s);
-        if r < 0 {
-            return r as i64;
-        }
-        if s.mode & 0o170000 != 0o040000 {
-            return err(ARMU_ERRNO_ENOTDIR);
-        }
-        if !self.permits_fs(&s, 1) {
-            return err(ARMU_ERRNO_EACCES);
-        }
-        // getcwd reports the directory itself, whatever links the path went through.
-        match self.canonical(&path) {
+        match self.string(path_addr).and_then(|rel| self.chdir_target(&rel)) {
             Ok(real) => {
-                self.cwd = if real.is_empty() { b"/".to_vec() } else { real };
+                self.cwd = real;
                 0
             }
             Err(e) => e,
         }
+    }
+    // The working directory that chdir of the path rel makes: a directory the process may reach and search, named without the links the path went
+    // through, as getcwd reports it. A run started from a core asks it of the working directory the core names. Err is the negative errno.
+    pub(crate) fn chdir_target(&self, rel: &[u8]) -> Result<Vec<u8>, i64> {
+        if rel.len() as u64 >= PATH_MAX {
+            return Err(err(ARMU_ERRNO_ENAMETOOLONG));
+        }
+        let path = self.resolve_name(AT_FDCWD as i64, rel)?;
+        self.follows(&path, true)?;
+        let mut s = ArmuHostStat::default();
+        let r = self.h.stat(&path, 0, &mut s);
+        if r < 0 {
+            return Err(r as i64);
+        }
+        if s.mode & 0o170000 != 0o040000 {
+            return Err(err(ARMU_ERRNO_ENOTDIR));
+        }
+        if !self.permits_fs(&s, 1) {
+            return Err(err(ARMU_ERRNO_EACCES));
+        }
+        let real = self.canonical(&path)?;
+        Ok(if real.is_empty() { b"/".to_vec() } else { real })
     }
 
     // fchdir: the directory of an open descriptor, an O_PATH one included. getcwd names the directory, whatever links the open went through.

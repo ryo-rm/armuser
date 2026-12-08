@@ -76,10 +76,10 @@ endfunction()
 
 # Each instruction class brings its tests as one file in tests/unit/classes/.
 file(GLOB ARMU_CLASS_TESTS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/unit/classes/*.cpp)
-add_executable(armuser_unit tests/unit/test_core.cpp ${ARMU_CLASS_TESTS})
+add_executable(armuser_unit tests/unit/test_core.cpp tests/unit/test_signals.cpp ${ARMU_CLASS_TESTS})
 target_link_libraries(armuser_unit PRIVATE doctest::doctest)
 # core/decode.h: the decoder entry and the word of each feature that the feature tests run (what only the tests read of the core). The two C entries are in the
-# core of the test build alone, with cfg(armuser_test_entries) (crates/core/Cargo.toml): the libraries that cmake installs do not export them.
+# core of the test build alone, with cfg(armuser_test_entries) (crates/core/Cargo.toml; cmake/compiled_modules.cmake sets it for the relaxed kinds, which add two more): the libraries that cmake installs do not export them.
 set(ARMU_TEST_ENTRIES --cfg=armuser_test_entries)
 target_include_directories(armuser_unit PRIVATE tests/include)
 if(EMSCRIPTEN)
@@ -138,7 +138,8 @@ target_link_libraries(armuser_linux_unit PRIVATE armuser_linux doctest::doctest)
 # linux/process.h and the table of system-call numbers: what only the tests read of the layer.
 target_include_directories(armuser_linux_unit PRIVATE tests/include)
 if(EMSCRIPTEN)
-  target_link_options(armuser_linux_unit PRIVATE -sINITIAL_MEMORY=268435456 -sEXIT_RUNTIME=1)
+  # The memory grows to 512 MiB: a test of core_hostile.cpp starts a run of 256 MiB, whose block the linear memory holds besides the test's own.
+  target_link_options(armuser_linux_unit PRIVATE -sINITIAL_MEMORY=268435456 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=536870912 -sEXIT_RUNTIME=1)
 endif()
 armu_unit_tests(linux_unit armuser_linux_unit ${ARMU_LINUX_UNIT_LABELS})
 
@@ -378,10 +379,17 @@ if(EMSCRIPTEN)
   # packages/NAME takes dist, the one entry of its "files".
   # @armuser/linux ships the plain 32-bit module, its fingerprint and the stand-in program of its ffi entry, @armuser/core the core alone, @armuser/node-api the
   # library that stands for the node executable in the guest. The memory64 builds are not shipped: they need a runtime with memory64, and a snapshot is
-  # tied to one build, so a second width would double what an install carries; they stay a build option.
+  # tied to one build, so a second width would double what an install carries; they stay a build option. With ARMUSER_COMPILED_MODULES, @armuser/core and
+  # @armuser/linux also ship their modules with compiled code (cmake/compiled_modules.cmake); without it, none is left in dist from an earlier build.
   if(NOT ARMU_MEMORY64)
     set(ARMU_PACKAGES ${PROJECT_SOURCE_DIR}/packages)
+    set(ARMU_PACKAGE_STALE "")
+    if(NOT ARMUSER_COMPILED_MODULES)
+      set(ARMU_PACKAGE_STALE COMMAND ${CMAKE_COMMAND} -E rm -f ${ARMU_PACKAGES}/core/dist/armuser_core_jit.wasm ${ARMU_PACKAGES}/core/dist/armuser_core_aot.wasm
+        ${ARMU_PACKAGES}/linux/dist/armuser_linux_jit.wasm ${ARMU_PACKAGES}/linux/dist/armuser_linux_aot.wasm)
+    endif()
     add_custom_target(armuser_package ALL
+      ${ARMU_PACKAGE_STALE}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${ARMU_PACKAGES}/core/dist ${ARMU_PACKAGES}/linux/dist ${ARMU_PACKAGES}/node-api/dist
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_STANDALONE} ${ARMU_PACKAGES}/core/dist
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_PLAIN} ${PROJECT_BINARY_DIR}/ffi/armuser_ffi_musl.elf ${ARMU_PACKAGES}/linux/dist
@@ -487,6 +495,9 @@ if(EMSCRIPTEN)
       COMMAND ${CMAKE_COMMAND} -E create_symlink ${ARMU_LLVM_BIN} ${ARMU_BUILT_DIR}/llvm-bin
       COMMENT "build/guests: the guests and the tools that the tests find" VERBATIM)
   endif()
+  if(ARMUSER_COMPILED_MODULES)
+    include(${PROJECT_SOURCE_DIR}/cmake/compiled_modules.cmake)
+  endif()
   # The packages the e2e tests unpack beyond those of busybox_fetched and so_fetched, and Arm's feature description: tests/e2e/inputs.cmake.
   include(${PROJECT_SOURCE_DIR}/tests/e2e/inputs.cmake)
   # One test list, run on the Emscripten module and on the plain one, and on each host: packages/linux/src/host-node (files of a directory) and packages/linux/src/host-memory (files in memory).
@@ -526,9 +537,16 @@ if(EMSCRIPTEN)
     # The tests that live with what they test: packages/NAME/test of each npm package and the test of each example that is a member of the workspace,
     # written for vitest. turbo runs the `test` script of each after the `build` scripts it needs (turbo.json), all in this one entry; a test takes the
     # modules from the packages' exports, which armuser_package filled, and a pinned download from build/ext (tests/support/pinned.ts).
+    # Whether the packages have the modules with compiled code (cmake/compiled_modules.cmake): packages/node-api/test/packed.test.ts and tools/publint.ts
+    # take their absence from dist only from a build without them, and the packed test compares them with the files of ARMUSER_JIT_DIR, the directory of that build.
+    if(ARMUSER_COMPILED_MODULES)
+      set(ARMU_COMPILED_STATE ON)
+    else()
+      set(ARMU_COMPILED_STATE OFF)
+    endif()
     # --force: the entry runs the tests each time and takes no result from turbo's record of an earlier run, which does not know the Node that ran it.
     add_test(NAME turbo_test COMMAND ${ARMU_TURBO} test --force WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(turbo_test PROPERTIES LABELS javascript TIMEOUT 3600 PROCESSORS 4 FIXTURES_REQUIRED "built;e2e_fetched;busybox_fetched;so_fetched;node_api_fetched;musl_source_fetched;node_api_tests_built")
+    set_tests_properties(turbo_test PROPERTIES LABELS javascript TIMEOUT 3600 PROCESSORS 4 FIXTURES_REQUIRED "built;e2e_fetched;busybox_fetched;so_fetched;node_api_fetched;musl_source_fetched;node_api_tests_built" ENVIRONMENT "ARMUSER_COMPILED_MODULES=${ARMU_COMPILED_STATE};ARMUSER_JIT_DIR=${ARMU_JIT_DIR}")
     # The add-ons of Node's own Node-API tests (packages/node-api/test/node_tests.test.ts), built for AArch64 musl from the pinned release into build/guests/node-api-tests
     # by the AArch64 guest compiler and linker, before turbo_test runs.
     add_test(NAME node_api_tests_build COMMAND node ${PROJECT_SOURCE_DIR}/packages/node-api/test/guests/build_node_tests.ts ${ARMU_BUILT_DIR}/node-api-tests ${ARMU_LLVM_BIN}
@@ -537,7 +555,7 @@ if(EMSCRIPTEN)
     set_property(TEST node_api_tests_build APPEND PROPERTY LABELS javascript)
     # The packaging checks of the packages, their `lint` scripts: publint on the manifest, and Are the Types Wrong on the declarations of what npm packs.
     add_test(NAME turbo_lint COMMAND ${ARMU_TURBO} lint --force WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(turbo_lint PROPERTIES LABELS "package;javascript;release" TIMEOUT 600 FIXTURES_REQUIRED built)
+    set_tests_properties(turbo_lint PROPERTIES LABELS "package;javascript;release" TIMEOUT 600 FIXTURES_REQUIRED built ENVIRONMENT ARMUSER_COMPILED_MODULES=${ARMU_COMPILED_STATE})
   endif()
   add_test(NAME e2e_memory COMMAND node --test --test-concurrency=2 ${ARMU_E2E_LIST})
   set_tests_properties(e2e_memory PROPERTIES TIMEOUT 900 ENVIRONMENT "ARMUSER_MODULE=${ARMU_PLAIN};ARMUSER_E2E_DIR=${PROJECT_BINARY_DIR}/e2e-memory;ARMUSER_HOST=memory;${ARMU_E2E_ENV}")
@@ -628,6 +646,32 @@ if(ARMU_SO_DIR AND NOT EMSCRIPTEN)
       -DROOT=${ARMU_LINUX_BUILD_DIR}/root-${name} -DBUILD=${ARMU_LINUX_BUILD_DIR} -DEXT=${ARMU_EXT} -DPROGRAMS=${ARMU_LINUX_PROGRAM_LIST} -P ${ARMU_LINUX_PROGRAM_DIR}/native.cmake)
     set_tests_properties(linux_oracle_${name} PROPERTIES LABELS linux_oracle FIXTURES_REQUIRED "built;linux_programs_built;so_fetched" TIMEOUT 300)
   endforeach()
+  # The same programs cut every N instructions: at each cut the core file of the program is written and a new run started from it goes on, so the
+  # output must still be the recorded one (diagnostics.h, "Starting from a core file"). The programs are those that have no child process, no
+  # POSIX timer, no file of a kind a core does not carry and no file they unlink while it is open, which a run started from a core cannot open
+  # again by its path.
+  set(ARMU_LINUX_CORE_CUTS auxv:20000 cxx:200000 file:20000 filemap:20000 files:20000 idreg:20000 mem:20000 sigpipe:20000)
+  foreach(cut IN LISTS ARMU_LINUX_CORE_CUTS)
+    string(REPLACE ":" ";" cut ${cut})
+    list(GET cut 0 name)
+    list(GET cut 1 every)
+    add_test(NAME linux_core_cut_${name} COMMAND ${CMAKE_COMMAND} -DRUN=$<TARGET_FILE:run_linux> -DNAME=${name} -DEXPECTED=${ARMU_LINUX_PROGRAM_DIR}/expected/${name}.txt
+      -DCUT=${every} -DROOT=${ARMU_LINUX_BUILD_DIR}/root-cut-${name} -DBUILD=${ARMU_LINUX_BUILD_DIR} -DEXT=${ARMU_EXT} -DPROGRAMS=${ARMU_LINUX_PROGRAM_LIST}
+      -P ${ARMU_LINUX_PROGRAM_DIR}/native.cmake)
+    set_tests_properties(linux_core_cut_${name} PROPERTIES LABELS linux_oracle FIXTURES_REQUIRED "built;linux_programs_built;so_fetched" TIMEOUT 300)
+  endforeach()
+  # The same handed between builds (tests/e2e/core/across.mjs): the native layer writes the core and the plain 32-bit module goes on from it, then the
+  # other way round. The module is the one the wasm32 build writes into packages/linux/dist, so the tests have the label across_builds, which the test
+  # preset native leaves out and the test preset across runs: ctest --preset across, after cmake --build --preset wasm32. Without the module they fail.
+  if(ARMU_NODE)
+    foreach(name mem sigpipe idreg)
+      add_test(NAME linux_core_across_${name} COMMAND ${CMAKE_COMMAND} -DRUN=$<TARGET_FILE:run_linux> -DNAME=${name} -DEXPECTED=${ARMU_LINUX_PROGRAM_DIR}/expected/${name}.txt
+        -DCUT=50000 -DMODULE=${PROJECT_SOURCE_DIR}/packages/linux/dist/armuser_linux.wasm -DDIR=${ARMU_LINUX_BUILD_DIR}/across-${name}
+        -DROOT=${ARMU_LINUX_BUILD_DIR}/root-across-${name} -DBUILD=${ARMU_LINUX_BUILD_DIR} -DEXT=${ARMU_EXT} -DPROGRAMS=${ARMU_LINUX_PROGRAM_LIST}
+        -P ${PROJECT_SOURCE_DIR}/tests/e2e/core/across.cmake)
+      set_tests_properties(linux_core_across_${name} PROPERTIES LABELS "across_builds;javascript" FIXTURES_REQUIRED "built;linux_programs_built;so_fetched" TIMEOUT 300)
+    endforeach()
+  endif()
 endif()
 
 # Core files (include/armuser/diagnostics.h, "Core file") opened by an unmodified lldb (tests/e2e/core): a guest built with debug information dies of
@@ -678,12 +722,14 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_safe_api COMMAND ${ARMU_RUST_TEST} test -p armuser-core --test safe_api ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_notify COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --test notify ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_lock COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib lock:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # Each field the decoders of a core read has a hostile case in tests/unit/linux/core_fields.inc.
+  add_test(NAME rust_core_fields COMMAND ${ARMU_RUST_TEST} test -p armuser-elf -p armuser-linux --lib every_field ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # The areas of the plain module's allocator on memory of this process (crates/wasm/tests/areas.rs) and of its large path (crates/wasm/tests/large.rs).
   add_test(NAME rust_wasm_areas COMMAND ${ARMU_RUST_TEST} test -p armuser-wasm --test areas --test large ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_doctests COMMAND ${ARMU_RUST_TEST} test --doc -p armuser-core -p armuser-elf -p armuser-linux ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set_tests_properties(rust_safe_api rust_linux_notify rust_linux_lock rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
+  set_tests_properties(rust_safe_api rust_linux_notify rust_linux_lock rust_core_fields rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
 
 # The public headers also work directly from a source checkout or archive. Use only its include directory.

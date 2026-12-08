@@ -7,5 +7,5 @@ export const ENTRY_NAMES = {
   '@armuser/linux/host-node': ['HostError', 'coreOptions', 'errnoOf', 'moduleOptions', 'nodeHost'],
   '@armuser/linux/host-memory': ['HostError', 'MemoryFs', 'memoryHost'],
   '@armuser/linux/ffi': ['GuestEnded', 'SNAPSHOT_FORMAT', 'restore', 'start'],
-  '@armuser/linux/fingerprint': ['moduleFingerprint'],
+  '@armuser/linux/fingerprint': ['aotModuleFingerprint', 'jitModuleFingerprint', 'moduleFingerprint'],
 } as const;

@@ -26,7 +26,7 @@ const RMIF: u8 = 4;
 const SETF: u8 = 5;
 const SB: u8 = 6;
 // MRS and MSR (register): rd = Xt, imm = the encoding of sys.rs. MSR DIT (immediate): imm = the new bit.
-const MRS: u8 = 7;
+pub(crate) const MRS: u8 = 7;
 const MSR: u8 = 8;
 const MSR_DIT_IMM: u8 = 9;
 

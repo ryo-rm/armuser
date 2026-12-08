@@ -655,6 +655,8 @@ fn fma_fast<const D: bool>(n: u64, m: u64, a: u64, fl: &mut u32) -> Option<u64> 
 // computed with the target's floating-point instructions. The scalar fast paths are integer on every target.
 #[cfg(all(feature = "wasm-float", target_family = "wasm"))]
 mod float;
+#[cfg(all(feature = "wasm-relaxed-simd", target_family = "wasm"))]
+pub(crate) use float::relaxed_fused;
 #[cfg(all(feature = "wasm-float", target_family = "wasm"))]
 use float::{fma_lanes, mul_lanes};
 

@@ -39,6 +39,7 @@ set(ARMU_BUILD_TESTS OFF)
 if(PROJECT_IS_TOP_LEVEL)
   include(CTest)
   option(ARMUSER_BUILD_PROOFS "Add the machine-checked models of proofs/ to the tests (needs BUILD_TESTING and Java)" OFF)
+  option(ARMUSER_COMPILED_MODULES "wasm32 or wasm64 with tests: also build the WebAssembly modules with compiled code (features jit and aot of the core and of the Linux layer), which the wasm32 build also writes into the npm packages, and add their tests (label jit)" OFF)
   set(ARMU_BUILD_TESTS ${BUILD_TESTING})
   if(ARMUSER_BUILD_PROOFS AND NOT BUILD_TESTING)
     message(FATAL_ERROR "ARMUSER_BUILD_PROOFS needs BUILD_TESTING")
@@ -48,6 +49,10 @@ endif()
 # wasm64 (memory64) is built with the nightly that ARMU_NIGHTLY names (cacheVariables of the preset wasm64, the one place that holds the date) and a standard library built from its
 # source: the stable toolchain has no standard library for it. native and wasm32 stay on the toolchain of rust-toolchain.toml.
 option(ARMUSER_WASM_FLOAT "On WebAssembly, compute the common case of single-precision arithmetic with WebAssembly's floating-point instructions (feature wasm-float of the core)" OFF)
+# Compiled code (include/armuser/jit.h) in the libraries: a configuration of its own, whose libraries keep their names and define for their users
+# what they hold (ARMU_COMPILED_DEFINITIONS below). ARMUSER_JIT builds the compiler with the installer of code compiled ahead of time (feature jit), ARMUSER_AOT the installer alone (feature aot).
+option(ARMUSER_JIT "On WebAssembly, build the libraries with the compiler to WebAssembly (feature jit of the core and of the Linux layer, include/armuser/jit.h)" OFF)
+option(ARMUSER_AOT "On WebAssembly, build the libraries with the installer of code compiled ahead of time alone (feature aot, include/armuser/jit.h)" OFF)
 # memory64 is the pointer size of the C compiler: the preset wasm64 passes -sMEMORY64=1 in the flags of C, C++ and the link.
 set(ARMU_MEMORY64 OFF)
 if(EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -88,7 +93,33 @@ set(ARMU_FEATURES "")
 if(ARMUSER_WASM_FLOAT)
   set(ARMU_FEATURES --features armuser-core/wasm-float)
 endif()
-set(ARMU_CARGO_ARGS --release --target-dir ${ARMU_CARGO_DIR} ${ARMU_FEATURES})
+# The libraries with compiled code are built in a directory of their own under the target directory, so that they never replace the others there.
+set(ARMU_LIB_CARGO_DIR ${ARMU_CARGO_DIR})
+set(ARMU_LINUX_FEATURES "")
+set(ARMU_COMPILED "")
+set(ARMU_COMPILED_DEFINITIONS "")
+if(ARMUSER_JIT)
+  set(ARMU_COMPILED jit)
+elseif(ARMUSER_AOT)
+  set(ARMU_COMPILED aot)
+endif()
+if(ARMU_COMPILED)
+  if(NOT EMSCRIPTEN)
+    message(FATAL_ERROR "ARMUSER_JIT and ARMUSER_AOT are for WebAssembly: configure under Emscripten's toolchain (emcmake)")
+  endif()
+  if(ARMU_BUILD_TESTS)
+    message(FATAL_ERROR "the tests link the libraries without compiled code: configure ARMUSER_JIT or ARMUSER_AOT with -DBUILD_TESTING=OFF")
+  endif()
+  set(ARMU_LIB_CARGO_DIR ${ARMU_CARGO_DIR}/${ARMU_COMPILED})
+  list(APPEND ARMU_FEATURES --features armuser-core/${ARMU_COMPILED})
+  set(ARMU_LINUX_FEATURES --features armuser-linux/${ARMU_COMPILED})
+  # The macros of jit.h, which every library defines for the programs that link it: its target (and so the installed package) and its pkg-config file.
+  set(ARMU_COMPILED_DEFINITIONS ARMU_HAS_AOT)
+  if(ARMUSER_JIT)
+    list(APPEND ARMU_COMPILED_DEFINITIONS ARMU_HAS_JIT)
+  endif()
+endif()
+set(ARMU_CARGO_ARGS --release --target-dir ${ARMU_LIB_CARGO_DIR} ${ARMU_FEATURES})
 # The proofs preset: the models of proofs/ run as tests (they need Java; the other presets never do), and the core and the Linux layer are built
 # with their debug assertions, which state invariants of the models in the code.
 if(ARMUSER_BUILD_PROOFS)
@@ -101,7 +132,7 @@ set(ARMU_FREESTANDING -- --cfg=armuser_freestanding)
 if(EMSCRIPTEN)
   set(ARMU_RUST_TARGET ${ARMU_EM_TARGET})
   list(APPEND ARMU_CARGO_ARGS --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD})
-  set(ARMU_LIB_DIR ${ARMU_CARGO_DIR}/${ARMU_EM_TARGET}/release)
+  set(ARMU_LIB_DIR ${ARMU_LIB_CARGO_DIR}/${ARMU_EM_TARGET}/release)
   # The libraries are built without atomics, so a program links them without a shared memory. The core unit tests start a thread: cmake/tests.cmake
   # builds the core for them again with atomics (ARMU_ATOMICS_ENV), in target directories of their own.
   set(ARMU_CORE_LIB ${ARMU_LIB_DIR}/libarmuser_core.a)
@@ -188,7 +219,7 @@ add_custom_target(armuser_rust ALL
   ${ARMU_DROP_CORE}
   COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO} rustc -p armuser-elf --crate-type staticlib ${ARMU_CARGO_ARGS} ${ARMU_FREESTANDING}
   ${ARMU_DROP_ELF}
-  COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO} rustc -p armuser-linux --crate-type staticlib ${ARMU_CARGO_ARGS}
+  COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO} rustc -p armuser-linux --crate-type staticlib ${ARMU_CARGO_ARGS} ${ARMU_LINUX_FEATURES}
   ${ARMU_DROP_LINUX}
   COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO} rustc -p armuser-unicorn-compat --crate-type staticlib ${ARMU_CARGO_ARGS}
   ${ARMU_DROP_UNICORN}
@@ -215,6 +246,7 @@ foreach(short IN LISTS ARMU_LIBRARIES)
   add_dependencies(armuser_${short} armuser_rust)
   target_include_directories(armuser_${short} INTERFACE "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
   target_link_libraries(armuser_${short} INTERFACE "$<BUILD_INTERFACE:${file}>" "$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libarmuser_${short}.a>")
+  target_compile_definitions(armuser_${short} INTERFACE ${ARMU_COMPILED_DEFINITIONS})
 endforeach()
 if(NOT EMSCRIPTEN)
   find_package(Threads REQUIRED)

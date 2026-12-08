@@ -17,13 +17,18 @@ include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 name = "armuser_core"
 
 [features]
-# On WebAssembly targets, the common case of single-precision arithmetic computes with the target's floating-point instructions, whose results
-# WebAssembly fixes for every host (src/fp/float.rs). No effect on other targets.
+# On WebAssembly, common floating-point cases use its float instructions where results equal the integer kernels' (src/fp/float.rs, src/jit/fp.rs).
 wasm-float = []
+# Compiled code fuses single-precision vector FMLA and FMLS with relaxed SIMD after a check in the running engine (src/jit/relaxed.rs); in no shipped module. A module built with it needs an engine with relaxed SIMD.
+wasm-relaxed-simd = ["wasm-float"]
+# The compiler of decoded pages to WebAssembly (src/jit/, include/armuser/jit.h), off for an engine until armu_jit_enable; WebAssembly without shared memory.
+jit = ["aot"]
+# Runs code compiled ahead of time (armu_aot_install), with no compiler; WebAssembly without shared memory.
+aot = []
 
 # cfg(armuser_code_allocator), set for the whole build (RUSTFLAGS=--cfg=armuser_code_allocator): the blocks of decoded code come from armu_code_calloc and go back to
 # armu_code_free, which the program that links the core defines (include/armuser/mem.h). A cfg and not a feature: only the program that links can decide it.
-# cfg(armuser_test_entries), set for this crate alone by the test build (cmake/tests.cmake): the two C entries of tests/include/core/decode.h, which no released library exports.
+# cfg(armuser_test_entries), set for this crate alone by the test build (cmake/tests.cmake): the two C entries of tests/include/core/decode.h and, with wasm-relaxed-simd, armu_test_jit_relaxed_skew and armu_test_jit_installed (cmake/compiled_modules.cmake sets it for the relaxed kinds), which no released library exports.
 # cfg(armuser_freestanding), set for this crate alone: it is the whole Rust part of the link and supplies the panic handler. Leave it off when a crate
 # that uses std links the core.   cargo rustc --release -p armuser-core --crate-type staticlib -- --cfg=armuser_freestanding
 

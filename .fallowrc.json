@@ -1,15 +1,18 @@
 {
   "supportEntry": [
-    "tests/e2e/*.test.mjs", "tests/unit/standalone.mjs",
-    "tests/e2e/linux/oracle.mjs",
+    "tests/e2e/*.test.mjs", "tests/consume_jit/driver.mjs", "tests/unit/standalone.mjs",
+    "tests/e2e/linux/oracle.mjs", "tests/e2e/core/across.mjs",
     "tests/difftest/*.ts", "tools/*.ts",
+    // The scripts of the benchmarks of compiled code, run by hand (bench/jit/build.sh, run.mjs, linux.ts and real/bench.mjs, which preloads real/preload.mjs or real/count.mjs).
+    "bench/jit/*.mjs", "bench/jit/linux.ts", "bench/jit/real/*.mjs", "bench/jit/real/*.cjs",
     "examples/worker-*/scripts/*.mjs", "examples/worker-*/*.config.ts", "examples/worker-*/test/*",
     "examples/node-program/*.config.ts", "examples/node-program/test/*.test.ts",
-    "packages/*/test/*.test-d.ts", "packages/linux/test/readme_code.ts", "packages/node-api/test/node_tests_preload.ts", "packages/node-api/test/guests/build_node_tests.ts"
+    "packages/*/test/*.test-d.ts", "packages/*/vitest.jit.config.ts", "packages/linux/test/readme_code.ts", "packages/node-api/test/node_tests_preload.ts", "packages/node-api/test/guests/build_node_tests.ts",
+    // The workers that the tests of compiled code run in workerd (tests/support/workerd.ts), from the files they read.
+    "packages/core/test/jit/fp_worker.ts", "packages/linux/test/jit/linux_worker.ts"
   ],
-  "ignorePatterns": ["crates/wasm/host_imports.js"],
+  "ignorePatterns": ["crates/wasm/host_imports.js", "crates/core/armuser_jit.js"],
   "ignoreDependencies": [
-    "workerd",
     // cf builds a project with Wrangler, its npm build tool, and finds it in the dependencies of the project: examples/worker-addon names it and imports nothing from it.
     "wrangler"
   ],
@@ -34,7 +37,12 @@
       // The datagram receive of packages/linux/src/host-memory and of packages/linux/src/host-node: AGENTS.md has the two hosts share no code but the device files.
       "dup:5f66416c:2",
       // mkdir and symlink of packages/linux/src/host-memory (walked), and the prologues of unlink, rename, symlink and link of packages/linux/src/host-node (locate): each call checks its own paths and claimed names before its own action.
-      "dup:6b599196:2", "dup:0e147814:2", "dup:e80e41fa:2"
+      "dup:6b599196:2", "dup:0e147814:2", "dup:e80e41fa:2",
+      // The entries of armu_aot_install (crates/core/src/api.rs) that the installers of code compiled ahead of time write, one in packages/core/src/core.ts and one in packages/linux/src/compiled.ts: each package installs into its own module.
+      "dup:b1409433:2",
+      // The check of the slots armu_jit_load fills (include/armuser/jit.h), and of those an installed module's element segments write (fitsSlots), in the host of
+      // packages/core/src/core.ts and of packages/linux/src/compiled.ts: each package fills the table of its own module.
+      "dup:170949a8:2", "dup:988e2f64:2"
     ]
   }
 }

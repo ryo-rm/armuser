@@ -1,0 +1,7 @@
+CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c TEXT);
+WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 200000)
+INSERT INTO t SELECT i, (i * 7919) % 10007, printf('%08x', (i * 2654435761) % 4294967296) FROM r;
+CREATE INDEX tb ON t(b);
+SELECT count(*), sum(b), count(DISTINCT substr(c, 1, 3)) FROM t;
+SELECT b, count(*) FROM t WHERE c LIKE '%ab%' GROUP BY b ORDER BY 2 DESC, 1 LIMIT 3;
+SELECT sum(x.a) FROM t x JOIN t y ON x.b = y.b WHERE y.a < 3000;

@@ -31,7 +31,7 @@ The title of an issue or a pull request is in English. Its body is in the natura
 
 - A test that fails without the change. C API tests live in `tests/unit/`, end-to-end guest tests in `tests/e2e/`, and JavaScript API and example tests in the corresponding package or example's `test/` directory.
 - The checks for the change listed in the [repository rules](AGENTS.md#rules) and [build instructions](AGENTS.md#build-and-test).
-- A clean `mise exec -- hk check --all` for rustfmt, oxlint, actionlint, clippy and fallow.
+- A clean `mise exec -- hk check --all` for rustfmt, oxlint, actionlint, clippy (also on the core with the compiled-code features) and fallow.
 - A hardware comparison (`tests/difftest/`) when the change alters the result of an instruction.
 
 ## Rejected outright

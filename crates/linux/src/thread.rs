@@ -47,7 +47,7 @@ const ROBUST_LIST_LIMIT: usize = 2048; // entries the exit of a thread walks, th
 pub(crate) const SS_ONSTACK: u32 = 1;
 pub(crate) const SS_DISABLE: u32 = 2;
 const SS_AUTODISARM: u32 = 1 << 31;
-const MINSIGSTKSZ: u64 = 5120;
+pub(crate) const MINSIGSTKSZ: u64 = 5120;
 
 // What a thread waits for. Proc::wait_for starts every wait of a system call; the scheduler ends it (ArmuLinux::run and unpark in lib.rs) or a signal
 // does (Proc::enter_handler). While a thread waits in a system call its pc is at the svc of the call that waits.

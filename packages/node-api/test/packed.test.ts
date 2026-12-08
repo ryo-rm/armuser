@@ -1,13 +1,15 @@
 // The three packages as a consumer outside this workspace gets them: `pnpm pack` writes the tarballs, a new directory with a package.json of its own installs them
 // by their file names, and the project there is compiled under node16 and under bundler with the strict settings of a consumer (no skipLibCheck, no ambient types,
 // the DOM library), and run on Node: the command through npx, and the code of each README (which names Node, so it is run and not compiled here). What each package packs, and what the build adds to it, is checked on
-// what was installed.
-import { execFileSync } from 'node:child_process';
+// what was installed. ARMUSER_COMPILED_MODULES=OFF (CMake, cmake/tests.cmake, for a build without ARMUSER_COMPILED_MODULES) is a build whose packages lack the
+// modules with compiled code; with any other value, or none, they ship them (cmake/compiled_modules.cmake), and the modules installed run against the interpreter.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { built } from '../../../tests/support/built.ts';
 
@@ -16,9 +18,11 @@ const PACKAGES = ['core', 'linux', 'node-api'] as const;
 // pnpm adds package.json, README.md and LICENSE; every other file is in dist/, the one entry of "files": what the compiler writes for a TypeScript source of src/
 // (X.js and X.d.ts), a file of src/ that is JavaScript or hand-written declarations as it is, and what the build writes.
 const ALWAYS = ['LICENSE', 'README.md', 'package.json'];
+const COMPILED = process.env.ARMUSER_COMPILED_MODULES !== 'OFF';
+const compiledFiles = (name: string): string[] => COMPILED ? [`dist/armuser_${name}_aot.wasm`, `dist/armuser_${name}_jit.wasm`] : [];
 const BUILT: Record<(typeof PACKAGES)[number], string[]> = {
-  core: ['dist/armuser_core.wasm', 'dist/version.js'],
-  linux: ['dist/armuser_ffi_musl.elf', 'dist/armuser_linux.wasm', 'dist/fingerprint.js', 'dist/version.js'],
+  core: ['dist/armuser_core.wasm', ...compiledFiles('core'), 'dist/version.js'],
+  linux: ['dist/armuser_ffi_musl.elf', 'dist/armuser_linux.wasm', ...compiledFiles('linux'), 'dist/fingerprint.js', 'dist/version.js'],
   'node-api': ['dist/armuser_ffi_musl.elf.bin', 'dist/ld-musl-aarch64.so.1.COPYRIGHT', 'dist/ld-musl-aarch64.so.1.bin', 'dist/libnode_api.so', 'dist/libnode_api.so.bin'],
 };
 const manifest = (name: string): { version: string; dependencies?: Record<string, string> } => JSON.parse(fs.readFileSync(path.join(repo, 'packages', name, 'package.json'), 'utf8'));
@@ -52,6 +56,7 @@ beforeAll(() => {
   fs.mkdirSync(consumer);
   fs.writeFileSync(path.join(consumer, 'package.json'), JSON.stringify({ private: true, type: 'module', dependencies: Object.fromEntries(PACKAGES.map((name) => [`@armuser/${name}`, `file:${tarballs[name]}`])) }));
   fs.copyFileSync(new URL('./packed/consumer.ts', import.meta.url), path.join(consumer, 'consumer.ts'));
+  fs.copyFileSync(new URL('./packed/compiled_core.ts', import.meta.url), path.join(consumer, 'compiled_core.ts'));
   // Nothing is fetched: the three tarballs hold every package that one of them names.
   execFileSync('npm', ['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', '--cache', path.join(work, 'npm-cache')], { cwd: consumer, stdio: 'pipe' });
   // The code of each README, as the installed package carries it, with a line that prints what it made.
@@ -105,5 +110,62 @@ describe('the project of the consumer', () => {
     ['readme_node_api.ts', /^\$argon2id\$v=19\$m=1024,t=2,p=1\$/],
   ])('runs the code of the README in %s', { timeout: 120000 }, (file, expected) => {
     expect(run(process.execPath, [file]).trimEnd().split('\n').at(-1)).toMatch(expected);
+  });
+});
+
+// The modules with compiled code, by the specifiers a consumer writes, against the interpreter of the default module of the same package.
+describe.runIf(COMPILED)('the modules with compiled code as installed', () => {
+  type Stats = { pagesCompiled: number; aotMatches: number; aotMismatches: number };
+  test('@armuser/core: the compiler gives the interpreter\'s state, and its pages, packed by packAot, run on the installer alone', { timeout: 120000 }, () => {
+    const r = JSON.parse(run(process.execPath, ['compiled_core.ts']).trimEnd().split('\n').at(-1) as string) as Record<'interp' | 'jit' | 'aot', { event: unknown; x0: string; state: string; stats: Stats | null }> & { pages: number; bundles: number };
+    expect(r.interp.event).toEqual({ kind: 'syscall', imm: 0 });
+    expect(r.interp.x0).toBe('500500');
+    expect([r.jit.event, r.jit.state], 'the compiler').toEqual([r.interp.event, r.interp.state]);
+    expect([r.aot.event, r.aot.state], 'the installer').toEqual([r.interp.event, r.interp.state]);
+    expect(r.jit.stats?.pagesCompiled, 'pages were compiled').toBeGreaterThan(0);
+    expect(r.pages, 'pages were recorded').toBeGreaterThan(0);
+    expect(r.bundles, 'packed into one bundle').toBe(1);
+    expect(r.aot.stats?.aotMatches, 'installed code ran').toBeGreaterThan(0);
+    expect(r.aot.stats?.aotMismatches, 'every installed page matched').toBe(0);
+  });
+
+  // The files of the label jit's modules built with wasm-float (cmake/compiled_modules.cmake), which the comparisons of that label ran on: in the directory
+  // ARMUSER_JIT_DIR names (CTest and the release workflow give the one of the build that filled dist), never one this test guesses.
+  test.each(['core', 'linux'])('@armuser/%s ships the modules built with wasm-float', (name) => {
+    const jitDir = process.env.ARMUSER_JIT_DIR;
+    expect(jitDir, 'ARMUSER_JIT_DIR names the directory of the modules of the build that packed these files').toBeTruthy();
+    for (const base of ['jit', 'aot']) {
+      const shipped = fs.readFileSync(path.join(consumer, 'node_modules/@armuser', name, `dist/armuser_${name}_${base}.wasm`));
+      expect(shipped.equals(fs.readFileSync(path.join(jitDir as string, `armuser_${name}_${base}_float.wasm`))), `armuser_${name}_${base}.wasm`).toBe(true);
+    }
+  });
+
+  // dist/fingerprint.js stands for the bytes of the modules of @armuser/linux, for a worker that is given them compiled.
+  test('@armuser/linux exports the fingerprints of the files it ships', async () => {
+    const dist = path.join(consumer, 'node_modules/@armuser/linux/dist');
+    const names = await import(pathToFileURL(path.join(dist, 'fingerprint.js')).href) as Record<string, string>;
+    const sha = (file: string): string => createHash('sha256').update(fs.readFileSync(path.join(dist, file))).digest('hex');
+    expect(names.moduleFingerprint).toBe(sha('armuser_linux.wasm'));
+    expect(names.jitModuleFingerprint).toBe(sha('armuser_linux_jit.wasm'));
+    expect(names.aotModuleFingerprint).toBe(sha('armuser_linux_aot.wasm'));
+  });
+
+  // The command with --module FILE, the file of the export, as a consumer finds it with import.meta.resolve.
+  const resolved = (specifier: string): string => fileURLToPath(execFileSync(process.execPath, ['--input-type=module', '-e', `console.log(import.meta.resolve(${JSON.stringify(specifier)}))`], { cwd: consumer, env, encoding: 'utf8' }).trim());
+  const command = (args: string[]): { out: string; stats: Stats } => {
+    const r = spawnSync('npx', ['--no-install', '@armuser/linux', ...args, '--jit-stats', '--root', 'DIR', './program'], { cwd: consumer, env, encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+    return { out: r.stdout, stats: JSON.parse(r.stderr.trimEnd().split('\n').at(-1) as string) as Stats };
+  };
+  test('@armuser/linux: the command runs the program on the compiler and on the installer alone, with the output of the interpreter', { timeout: 240000 }, () => {
+    const interp = run('npx', ['--no-install', '@armuser/linux', '--root', 'DIR', './program']);
+    const record = path.join(consumer, 'program.aot.wasm');
+    const jit = command(['--module', resolved('@armuser/linux/armuser_linux_jit.wasm'), '--jit', '0', '--aot-record', record]);
+    expect(jit.out, 'the compiler').toBe(interp);
+    expect(jit.stats.pagesCompiled, 'pages were compiled').toBeGreaterThan(0);
+    const aot = command(['--module', resolved('@armuser/linux/armuser_linux_aot.wasm'), '--aot', record]);
+    expect(aot.out, 'the installer').toBe(interp);
+    expect(aot.stats.aotMatches, 'installed code ran').toBeGreaterThan(0);
+    expect(aot.stats.pagesCompiled, 'the installer compiles nothing').toBe(0);
   });
 });

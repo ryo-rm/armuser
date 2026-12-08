@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE] [--core FILE] ELF args...
+// node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE] [--jit THRESHOLD] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)
 // Runs an AArch64 Linux program, static or dynamically linked (its libraries are files of DIR). ELF is a file of this machine. DIR is the directory the guest sees as "/". Without --root the guest sees no files.
 // The exit status is the guest's. A guest that a signal killed exits with 128 plus the signal, as a shell reports it (a fault that the guest does not handle
 // is the kill by SIGSEGV and the like: 139). The statuses of docker run, env and timeout otherwise: 125 for a failure of armuser itself (a usage error, a root
@@ -12,23 +12,36 @@
 // --first-touch FILE records the first touch of every page of guest memory (the run is slower) and writes the pages per call chain to FILE as folded stacks,
 // the lines "frame;frame;frame bytes" that flame-graph viewers read; --first-touch-calls FILE writes the bytes that mmap, brk and mremap asked for the same way;
 // --first-touch-frames N sets the depth of a chain (default 32). Names come from the symbol tables of the ELF files the guest mapped.
-// --core FILE writes the ELF core file of the program to FILE when a signal whose default action dumps core kills it (Session.writeCore), which a debugger opens with ELF.
+// Compiled code needs a module built with it (--module; linux.h, "Compiled code"). --jit THRESHOLD compiles a page into WebAssembly after THRESHOLD entries
+// (0: at the first), and --jit-max-code-bytes N stops compiling once the live compiled pages of a process hold N bytes. --aot-record FILE writes the pages
+// compiled, when the run is over, to FILE as one bundle module (packAot of @armuser/core); it needs --jit. --aot-max-pages N and --aot-max-bytes N bound each
+// module; when that makes more than one, they are the files FILE with -0, -1, ... before the extension. --aot FILE runs the code of the bundle module FILE,
+// with or without --jit, and may be repeated; a file that is no bundle, or one made for another build, is refused. A page that two files hold runs from the
+// first. A run with --aot and --aot-record records only the pages the files given lack, so runs of several programs gather as files. --jit-stats prints
+// the counters of compiled code (Session.jitStats) to stderr as one JSON line when the run is over. --core FILE writes the ELF core file of the program
+// to FILE when a signal whose default action dumps core kills it (Session.writeCore), which a debugger opens with ELF.
+// --from-core FILE starts the program from the ELF core file FILE in place of ELF and its arguments, which the core holds (start with core; diagnostics.h,
+// "Starting from a core file"): a core that armuser wrote goes on where it was written, and the pages of the file are read when the guest touches them.
 // Options end at ELF: what follows is the guest's argument list, flags included. --opt=value is --opt value.
 // --module FILE (or the environment variable ARMUSER_MODULE) runs the module FILE, a plain armuser_linux.wasm. The default is
 // dist/armuser_linux.wasm of the package (the wasm32 build writes it in a checkout: cmake --build --preset wasm32 --target armuser_package).
 // @armuser/linux has this script as its one command, "armuser", which npx @armuser/linux runs. --help prints the usage.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
+import { packAot, type AotPage } from '@armuser/core';
 import { ArmuserError, run, type RunOutcome, type Session } from '../armuser.js';
 import { foldedStacks, memoryReportText, symbolizer } from '../memory.js';
 import { moduleOptions, nodeHost } from './host.js';
 
-const USAGE = 'usage: armuser [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE] [--core FILE] ELF args...\n';
+const USAGE = 'usage: armuser [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE]'
+  + ' [--jit THRESHOLD] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)\n';
 const OPTIONS = {
   root: { type: 'string' }, env: { type: 'string', multiple: true, default: [] }, memory: { type: 'string', default: '64M' }, argv0: { type: 'string' },
   'memory-report': { type: 'boolean', default: false }, 'first-touch': { type: 'string' }, 'first-touch-calls': { type: 'string' },
-  'first-touch-frames': { type: 'string', default: '32' }, module: { type: 'string' }, core: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+  'first-touch-frames': { type: 'string', default: '32' }, module: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+  jit: { type: 'string' }, 'jit-max-code-bytes': { type: 'string' }, aot: { type: 'string', multiple: true, default: [] }, 'aot-record': { type: 'string' }, 'aot-max-pages': { type: 'string' }, 'aot-max-bytes': { type: 'string' }, 'jit-stats': { type: 'boolean', default: false }, core: { type: 'string' }, 'from-core': { type: 'string' },
 } satisfies ParseArgsOptionsConfig;
 // What a run ended with, as the exit status of this command. An outcome is the RunOutcome of the API (armuser.ts): the guest's own code, 128 plus the number of
 // the signal that killed it, and 125 for a stop (or a run that did not end). An ArmuserError that start throws for a program it cannot run is 126, any other error 125.
@@ -81,11 +94,19 @@ if (values.help) {
   process.exit(0);
 }
 const args = argv.slice(at);
-const { root, env, argv0, 'memory-report': report, 'first-touch': touchFile, 'first-touch-calls': callsFile, core: coreFile } = values;
+const { root, env, argv0, 'memory-report': report, 'first-touch': touchFile, 'first-touch-calls': callsFile } = values;
 const frames = Number(values['first-touch-frames']), memorySize = memoryBytes(values.memory);
+const { aot: aotFiles, 'aot-record': recordFile, 'jit-stats': jitStats, core: coreFile, 'from-core': fromCore } = values;
+// A whole number written in decimal digits, at most max, or null.
+const whole = (text: string | undefined, max: number): number | null => (text !== undefined && /^\d+$/.test(text) && Number(text) <= max ? Number(text) : null);
+const maxPages = whole(values['aot-max-pages'], Number.MAX_SAFE_INTEGER), maxBytes = whole(values['aot-max-bytes'], Number.MAX_SAFE_INTEGER);
+const threshold = whole(values.jit, 0xffffffff), maxCodeBytes = whole(values['jit-max-code-bytes'], Number.MAX_SAFE_INTEGER);
 // A variable is NAME=VALUE with a name: the other forms are a typo that would give the guest nothing.
 if (!Number.isInteger(frames) || frames < 1 || frames > 128 || memorySize === null
-  || env.some((e) => !/^[^=]+=/.test(e)) || args.length === 0) usage();
+  || (values.jit !== undefined && threshold === null) || (recordFile !== undefined && values.jit === undefined)
+  || (maxPages !== null ? maxPages < 1 : values['aot-max-pages'] !== undefined) || (maxBytes !== null ? maxBytes < 1 : values['aot-max-bytes'] !== undefined)
+  || (recordFile === undefined && (values['aot-max-pages'] !== undefined || values['aot-max-bytes'] !== undefined)) || (values['jit-max-code-bytes'] !== undefined && (maxCodeBytes === null || values.jit === undefined))
+  || env.some((e) => !/^[^=]+=/.test(e)) || (fromCore === undefined ? args.length === 0 : args.length !== 0 || env.length !== 0 || argv0 !== undefined)) usage();
 // A file or a directory the command line names that is not there is the user's mistake, not a failure of the program: one line and a status, no stack.
 const missing: (what: string, e: unknown, status?: number) => never = (what, e, status = STATUS_OWN_FAILURE) => {
   process.stderr.write(`armuser: ${what}: ${(e as NodeJS.ErrnoException).code === 'ENOENT' ? 'no such file or directory' : (e as NodeJS.ErrnoException).code === 'ENOTDIR' ? 'not a directory' : (e as NodeJS.ErrnoException).message}\n`);
@@ -93,7 +114,7 @@ const missing: (what: string, e: unknown, status?: number) => never = (what, e, 
 };
 let elf;
 try {
-  elf = fs.readFileSync(args[0]);
+  elf = fromCore === undefined ? fs.readFileSync(args[0]) : undefined;
 } catch (e) {
   const code = (e as NodeJS.ErrnoException).code;
   let status = STATUS_OWN_FAILURE;
@@ -112,7 +133,7 @@ try {
 // The guest chose the name and may have put anything there since: only a regular file of the root, of a size an ELF file has, is read.
 const SYMBOL_FILE_MAX = 1 << 30;
 const readFile = (name: string): Uint8Array | null => {
-  if (name === args[0]) return elf;
+  if (elf !== undefined && name === args[0]) return elf;
   if (realRoot === undefined || !name.startsWith('/')) return null;
   let fd;
   try {
@@ -127,6 +148,24 @@ const readFile = (name: string): Uint8Array | null => {
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+};
+// The bundle modules of --aot, compiled here: the run reads their indices and refuses one of another build.
+const aot = aotFiles.length === 0 ? undefined : aotFiles.map((file) => {
+  try {
+    return new WebAssembly.Module(fs.readFileSync(file));
+  } catch (e) {
+    return missing(`--aot ${file}`, e instanceof WebAssembly.CompileError ? new Error(`not a WebAssembly module: ${e.message}`) : e);
+  }
+});
+const pages: AotPage[] = [];
+const aotRecord = recordFile === undefined ? undefined : (page: AotPage): void => void pages.push(page);
+// The pages the run compiled, as one bundle module, to the file of --aot-record.
+const packed = (): void => {
+  if (recordFile === undefined) return;
+  const bundles = packAot(pages, { maxPages: maxPages ?? undefined, maxBytes: maxBytes ?? undefined });
+  if (bundles.length === 0) process.stderr.write(`armuser: --aot-record ${recordFile}: no page was compiled\n`);
+  const { dir, name, ext } = path.parse(recordFile);
+  bundles.forEach((bundle, i) => fs.writeFileSync(bundles.length === 1 ? recordFile : path.join(dir, `${name}-${i}${ext}`), bundle));
 };
 // The core file of the process a signal killed, to the file of --core: the pieces at their offsets, so a file system with holes keeps the zeros as holes.
 // The signals whose default action dumps core (signal(7)); the layer itself dumps none, so the flag of wait(2) is not set (linux.h).
@@ -144,6 +183,8 @@ const dumped = (session: Session, outcome: RunOutcome): void => {
 };
 const ended = async (session: Session, outcome: RunOutcome): Promise<void> => {
   dumped(session, outcome);
+  packed();
+  if (jitStats) process.stderr.write(JSON.stringify(session.jitStats()) + '\n');
   if (report) process.stderr.write(memoryReportText(session.memoryReport()));
   const touch = session.firstTouch();
   if (touch === null) return;
@@ -153,7 +194,15 @@ const ended = async (session: Session, outcome: RunOutcome): Promise<void> => {
   if (touch.droppedEvents !== 0) process.stderr.write(`armuser: the record of first touches is full: ${touch.droppedEvents} events (${touch.droppedBytes} bytes) are in no chain\n`);
 };
 const wanted = touchFile !== undefined || callsFile !== undefined;
-const host = nodeHost({ root });
+// The identity of a file the guest opened (NodeHostOptions.fileIdentity): its device, its inode and its time of birth, where the file system keeps one,
+// hashed into 1 through 2^64 - 2. It tells another file at the same path from the one a core named (a file of another device with the same inode number,
+// or one made after it was removed), so that a run started from a core reads its pages from the file it mapped or stops.
+const fileIdentity = (fd: number): bigint => {
+  const st = fs.fstatSync(fd, { bigint: true });
+  const digest = createHash('sha256').update(`${st.dev}:${st.ino}:${st.birthtimeNs}`).digest();
+  return 1n + (digest.readBigUInt64LE(0) % 0xffff_ffff_ffff_fffen);
+};
+const host = nodeHost({ root, fileIdentity });
 // The loader takes the bytes of a plain module or the URL of the Emscripten glue; fetch reads no file path.
 const moduleFile = values.module ?? process.env.ARMUSER_MODULE;
 let loaded;
@@ -162,9 +211,37 @@ try {
 } catch (e) {
   missing(moduleFile === undefined ? 'the module' : `the module ${moduleFile}`, e);
 }
+// The core file of --from-core, read where the run asks: it stays open for as long as the run reads pages from it.
+let core;
+if (fromCore !== undefined) {
+  try {
+    const fd = fs.openSync(fromCore, 'r');
+    const st = fs.fstatSync(fd);
+    // The dump of --core truncates its file: the file of --from-core, by any of its names, would lose the pages the run has yet to read from it.
+    let out;
+    try {
+      out = coreFile === undefined ? undefined : fs.statSync(coreFile, { throwIfNoEntry: false });
+    } catch (e) {
+      missing(`--core ${coreFile}`, e);
+    }
+    if (out !== undefined && out.dev === st.dev && out.ino === st.ino) {
+      process.stderr.write(`armuser: --core ${coreFile} names the file of --from-core\n`);
+      process.exit(STATUS_OWN_FAILURE);
+    }
+    core = { size: st.size, read: (offset: bigint, length: number): Uint8Array => {
+      const bytes = new Uint8Array(length);
+      if (fs.readSync(fd, bytes, 0, length, offset) !== length) throw new Error(`--from-core ${fromCore}: the file ends early`);
+      return bytes;
+    } };
+  } catch (e) {
+    missing(`--from-core ${fromCore}`, e);
+  }
+}
 let outcome;
 try {
-  outcome = await run({ ...loaded, elf, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env, memoryBytes: memorySize, host, firstTouchFrames: wanted ? frames : 0, ended: report || wanted || coreFile !== undefined ? ended : undefined });
+  const common = { ...loaded, memoryBytes: memorySize, host, firstTouchFrames: wanted ? frames : 0,
+    jit: threshold === null ? undefined : { threshold, maxCodeBytes: maxCodeBytes ?? 0 }, aot, aotRecord, ended: report || wanted || jitStats || recordFile !== undefined || coreFile !== undefined ? ended : undefined };
+  outcome = await run(core !== undefined ? { ...common, core } : { ...common, elf: elf!, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env });
 } catch (e) {
   // The guest loader and the host, including the output files written at the end of a run.
   host.dispose();

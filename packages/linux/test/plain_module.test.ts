@@ -25,10 +25,10 @@ const allZero = (bytes: Uint8Array): boolean => Buffer.from(bytes.buffer, bytes.
 const MiB = 1 << 20, ARG = -4097, NOMEM = -4099;
 
 describe('the shape of the module', () => {
-  test('it imports only the host table, the page source of a compact snapshot and its place to write pages to, and the sink of a core file', () => {
+  test('it imports only the host table, the page source of a compact snapshot and its place to write pages to, and the sink and the source of a core file', () => {
     const names = WebAssembly.Module.imports(module).map((i) => `${i.module}.${i.name}:${i.kind}`).sort();
     expect(names).toEqual(['close', 'clock', 'fstat', 'mkdir', 'open', 'random', 'read', 'readdir', 'readlink', 'rename', 'seek', 'sleep', 'stat_path', 'unlink', 'utimens', 'write', 'chmod', 'fchmod', 'chown', 'fchown', 'symlink', 'link', 'ftruncate', 'statfs', 'poll', 'connect', 'connect_status', 'shutdown', 'open_datagram', 'sendto', 'recvfrom']
-      .map((f) => `armuser_host.armu_host_${f}:function`).concat('armuser_host.armu_page_source:function', 'armuser_host.armu_swap_out:function', 'armuser_host.armu_core_sink:function').sort());
+      .map((f) => `armuser_host.armu_host_${f}:function`).concat('armuser_host.armu_page_source:function', 'armuser_host.armu_swap_out:function', 'armuser_host.armu_core_sink:function', 'armuser_host.armu_core_source:function').sort());
   });
 
   test('it exports the stepped entry, the connections from outside, the host calls, the compact snapshot, its memory and its allocator, and no global', () => {
@@ -36,7 +36,7 @@ describe('the shape of the module', () => {
     expect(names).toEqual(['memory:memory', 'calloc:function', 'armu_version:function', 'free:function', 'armu_wasm_compact_reserve:function', 'armu_wasm_kept_end:function',
       ...['block_read', 'set_page_source', 'set_resident_limit', 'set_swap_out', 'page_source_totals'].map((f) => `armu_wasm_linux_${f}:function`), ...['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'drop_code_cache', 'memory_run', 'memory_process', 'memory_mappings', 'memory_mapping_name', 'first_touch_totals', 'first_touch_chain', 'fetch_requests', 'fetch_path',
         'conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close',
-        'hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write'].map((f) => `armu_wasm_linux_${f}:function`)].sort());
+        'hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write', 'exec_core'].map((f) => `armu_wasm_linux_${f}:function`)].sort());
   });
 });
 

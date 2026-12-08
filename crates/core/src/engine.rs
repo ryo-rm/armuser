@@ -21,6 +21,8 @@
 use crate::api::MemHook;
 use crate::api::SET_WORDS;
 use crate::decode::{Insn, Op, EMPTY};
+#[cfg(feature = "aot")]
+use crate::jit::{AotEntry, JitStats};
 use crate::memory::{CodeEntry, Extent};
 use crate::safe::{Error, Event, Features, Hwcaps, Prot, RunFlags};
 use crate::state::*;
@@ -58,6 +60,12 @@ unsafe impl Zeroed for u8 {}
 unsafe impl Zeroed for u64 {}
 unsafe impl Zeroed for Extent {}
 unsafe impl Zeroed for CodeEntry {}
+#[cfg(feature = "aot")]
+unsafe impl Zeroed for u32 {}
+#[cfg(feature = "aot")]
+unsafe impl Zeroed for crate::jit::AotEntry {}
+#[cfg(feature = "aot")]
+unsafe impl Zeroed for crate::jit::Module {}
 
 // n zeroed elements from calloc, freed on drop. Indexing goes through the slice, so it is checked.
 #[cfg(not(kani))]
@@ -374,6 +382,34 @@ impl<'a> Page<'a> {
         }
         Some(Chunk { recs: c, nmask: g.nmask(), _p: PhantomData })
     }
+    // The slot of the page's compiled code, its hotness counter and the words the run loop asked to enter at (jit/mod.rs).
+    #[cfg(feature = "aot")]
+    #[inline(always)]
+    pub fn jit(self) -> (&'a AtomicU32, &'a AtomicU32, &'a [AtomicU32; PAGE_WORDS / 32]) {
+        unsafe { (&(*self.0.as_ptr()).jit, &(*self.0.as_ptr()).heat, &(*self.0.as_ptr()).want) }
+    }
+    // The emitted bytes of the page's own compiled code, whose slot the engine releases with the page; 0 when its slot is one of an
+    // installed module or none.
+    #[cfg(feature = "aot")]
+    #[inline(always)]
+    pub fn jit_bytes(self) -> &'a AtomicU32 {
+        unsafe { &(*self.0.as_ptr()).jit_bytes }
+    }
+    #[cfg(feature = "aot")]
+    pub fn addr(self) -> usize {
+        self.0.as_ptr() as usize
+    }
+    // jit/: the page enters the code table as the page with the number page (memory.rs, fetch_slow).
+    #[cfg(feature = "aot")]
+    pub(crate) fn set_map_page(self, page: u64) {
+        unsafe { (*self.0.as_ptr()).mpage.store(page + 1, Relaxed) }
+    }
+    // jit/: the page at the address that addr gave, which the caller holds as it held that page (jit/: the page of the running
+    // compiled code, or one of the table of vmem.rs, JitCode).
+    #[cfg(feature = "aot")]
+    pub(crate) fn at_addr(p: usize) -> Option<Page<'a>> {
+        NonNull::new(p as *mut PageBox).map(|p| Page(p, PhantomData))
+    }
     // The record of the word k of the page as it is now: empty also where the page has no chunk.
     #[inline(always)]
     pub fn load(self, k: usize) -> Seen<'a> {
@@ -516,7 +552,20 @@ struct PageBox {
     prev: *mut PageBox,
     at: usize, // the index of that slot
     geo: Geo,  // the form of the engine, written before the page is sealed and never again
+    #[cfg(feature = "aot")]
+    jit: AtomicU32, // jit/: the table index of the page's compiled code, 0 none, u32::MAX refused; dies with the page
+    #[cfg(feature = "aot")]
+    heat: AtomicU32, // jit/: entries at block boundaries while the page has no compiled code, then entries that missed
+    #[cfg(feature = "aot")]
+    want: [AtomicU32; PAGE_WORDS / 32], // jit/: a bit for each word the run loop asked to enter at
+    #[cfg(feature = "aot")]
+    mpage: AtomicU64, // jit/: of a page of the code table, its page number + 1 (Table::filter); 0 for a page of a slot
+    #[cfg(feature = "aot")]
+    jit_bytes: AtomicU32, // Page::jit_bytes
 }
+// jit/: where compiled code reads the table index of a page's compiled code, from the page a slot holds (jit/emit.rs, E::link).
+#[cfg(feature = "aot")]
+pub(crate) const JIT_OFF: u32 = core::mem::offset_of!(PageBox, jit) as u32;
 const _: () = assert!(
     core::mem::align_of::<PageBox>() >= core::mem::align_of::<Rec>() && core::mem::align_of::<PageBox>() >= core::mem::align_of::<AtomicPtr<Rec>>()
 );
@@ -538,16 +587,34 @@ const _: () = {
 
 // p is the header of a block of this file that nothing can reach any more; slabs is Shared::slabs of its engine. The bytes of
 // decoded code that went back to the allocator with it.
-unsafe fn free_retired(p: *mut Retired, slabs: *mut *mut Slab) -> usize {
+unsafe fn free_retired(
+    p: *mut Retired,
+    slabs: *mut *mut Slab,
+    #[cfg(feature = "aot")] eng: &RawEngine,
+    #[cfg(feature = "aot")] filter: &mut Block<u32>,
+) -> usize {
     if (*p).page {
-        return free_page(p as *mut PageBox, slabs);
+        return free_page(
+            p as *mut PageBox,
+            slabs,
+            #[cfg(feature = "aot")]
+            eng,
+            #[cfg(feature = "aot")]
+            filter,
+        );
     }
     free(p as *mut c_void);
     0
 }
 // p is a decoded page that nothing can reach any more: its chunks go back to their slabs. The bytes that went back to the allocator
 // (Pages::new_page and Pages::chunk count what came from it).
-unsafe fn free_page(p: *mut PageBox, slabs: *mut *mut Slab) -> usize {
+// With the compiler, the page's compiled code goes with it (jit/mod.rs, freed).
+unsafe fn free_page(
+    p: *mut PageBox,
+    slabs: *mut *mut Slab,
+    #[cfg(feature = "aot")] eng: &RawEngine,
+    #[cfg(feature = "aot")] filter: &mut Block<u32>,
+) -> usize {
     let g = (*p).geo;
     let mut bytes = g.page_bytes();
     if !g.whole() {
@@ -559,6 +626,8 @@ unsafe fn free_page(p: *mut PageBox, slabs: *mut *mut Slab) -> usize {
             }
         }
     }
+    #[cfg(feature = "aot")]
+    crate::jit::freed(eng, filter, (*p).jit.load(Relaxed), (*p).mpage.load(Relaxed), (*p).jit_bytes.load(Relaxed));
     armu_code_free(p as *mut c_void);
     bytes
 }
@@ -597,6 +666,7 @@ impl Drop for PageBuf<'_> {
 // without the lock, with SeqCst as the stores that clear it (the note on reclaiming above). A slot holds a page only while the current
 // layout makes its page executable: page_install fills it under mu after that test, and the change that takes the right away clears it
 // in the hold of mu that publishes the layout (memory.rs, region_set_exec), so a cpu that finds a page in a slot needs no test of its own.
+#[repr(transparent)]
 pub struct Slot(AtomicPtr<PageBox>);
 impl Slot {
     #[inline(always)]
@@ -859,6 +929,10 @@ impl Drop for HostAlloc {
 pub struct Table {
     pub code: Block<CodeEntry>,
     pub ncode: u32,
+    // With the compiler: the decoded pages of the table counted by page number (jit/mod.rs, FILTER_SIZE), for the stores of compiled code;
+    // empty until the engine first enters compiled code.
+    #[cfg(feature = "aot")]
+    pub filter: Block<u32>,
 }
 
 // What mu guards.
@@ -875,6 +949,8 @@ pub struct Shared {
     retired: *mut Retired, // the retired pages and slot tables, oldest first
     retired_tail: *mut Retired,
     slabs: *mut Slab, // the slabs of chunks that have a free chunk
+    #[cfg(feature = "aot")]
+    installed: crate::jit::Installed, // the modules made ahead of time (jit.h, armu_aot_install)
 }
 
 /// The C object behind an [`Engine`] (`armu_engine`): the functions of [`crate::ffi`] take its address.
@@ -890,6 +966,8 @@ pub struct RawEngine {
     geo: Geo,                    // the form of the decoded pages, fixed at creation
     features: u64,               // the feature set of the engine (features.rs), fixed at creation
     features_off: u64,           // the features the core reports and this engine leaves out: what its decoder refuses. 0 for the default set
+    #[cfg(feature = "aot")]
+    pub(crate) jit: crate::jit::EngineJit, // the settings and counters of compiled code (jit.h)
 }
 // Everything behind the shared reference is atomic, or reached under one of the two locks.
 unsafe impl Sync for RawEngine {}
@@ -999,7 +1077,14 @@ impl<'e> MuGuard<'e> {
             while !(*sh).retired.is_null() && (*(*sh).retired).stamp <= safe {
                 let p = (*sh).retired;
                 (*sh).retired = (*p).next;
-                bytes += free_retired(p, &raw mut (*sh).slabs);
+                bytes += free_retired(
+                    p,
+                    &raw mut (*sh).slabs,
+                    #[cfg(feature = "aot")]
+                    self.eng,
+                    #[cfg(feature = "aot")]
+                    &mut (*sh).table.filter,
+                );
                 n = n.saturating_sub(1);
             }
             self.eng.code_cache_bytes.fetch_sub(bytes, Relaxed);
@@ -1322,6 +1407,134 @@ impl<'g> Pages<'g> {
     }
 }
 
+// ---- compiled code ----
+
+// For the compiler (jit/): the code table with its filter and the installed modules, and every decoded page, under mu.
+#[cfg(feature = "aot")]
+impl MuGuard<'_> {
+    pub(crate) fn jit_parts(&mut self) -> (&mut Table, &mut crate::jit::Installed) {
+        unsafe { (&mut (*self.sh()).table, &mut (*self.sh()).installed) }
+    }
+    // f for every decoded page of the engine: those the slots of the current layout hold, those of the code table, and the retired ones,
+    // whose records no cpu reads any more but whose slot of compiled code the page still owns until it is freed.
+    pub(crate) fn each_page(&mut self, mut f: impl FnMut(Page<'_>)) {
+        unsafe {
+            let sh = self.sh();
+            let mut p = (*sh).live;
+            while let Some(pg) = NonNull::new(p) {
+                f(Page(pg, PhantomData));
+                p = (*p).next;
+            }
+            for c in (*sh).table.code.iter().take((*sh).table.ncode as usize) {
+                if let Some(pg) = NonNull::new(c.code.0) {
+                    f(Page(pg, PhantomData));
+                }
+            }
+            let mut r = (*sh).retired;
+            while !r.is_null() {
+                if (*r).page {
+                    if let Some(pg) = NonNull::new(r as *mut PageBox) {
+                        f(Page(pg, PhantomData));
+                    }
+                }
+                r = (*r).next;
+            }
+        }
+    }
+}
+
+// The slots of compiled code (jit.h, armu_jit_load, armu_jit_slots): indices of the function table of the module instance, which every engine of
+// the instance shares; so the range the host reserved for them and the map of the slots in use are the instance's too, not an engine's. They
+// live in the module's memory, so a slot number means the same in every worker that shares that memory. A bit per slot of the range.
+#[cfg(feature = "aot")]
+const SLOTS_MAX: u32 = 1 << 24;
+#[cfg(feature = "aot")]
+struct SlotMap {
+    lock: Lock,
+    range: UnsafeCell<SlotRange>, // under lock
+}
+// [first, first + count) and its map; count 0 before armu_jit_slots and after a restore.
+#[cfg(feature = "aot")]
+struct SlotRange {
+    first: u32,
+    count: u32,
+    words: Block<u64>,
+}
+#[cfg(feature = "aot")]
+unsafe impl Sync for SlotMap {}
+#[cfg(feature = "aot")]
+static SLOTS: SlotMap = SlotMap { lock: Lock::new(), range: UnsafeCell::new(SlotRange { first: 0, count: 0, words: Block::empty() }) };
+
+/// `armu_jit_slots`: the range of slots of the instance, once.
+#[cfg(feature = "aot")]
+pub(crate) fn slots_set(first: u32, count: u32) -> i32 {
+    // Slot 0 and u32::MAX mean no slot to a page (Page::jit).
+    if first == 0 || count == 0 || count > SLOTS_MAX || first.checked_add(count).is_none() {
+        return ARMU_ERR_ARG;
+    }
+    let _g = SLOTS.lock.lock();
+    let r = unsafe { &mut *SLOTS.range.get() };
+    if r.count != 0 {
+        return ARMU_ERR_BUSY;
+    }
+    let Some(words) = Block::<u64>::zeroed(count.div_ceil(64) as usize) else { return ARMU_ERR_NOMEM };
+    *r = SlotRange { first, count, words };
+    ARMU_OK
+}
+
+// Whether the instance has its range.
+#[cfg(feature = "aot")]
+pub(crate) fn slots_ready() -> bool {
+    let _g = SLOTS.lock.lock();
+    unsafe { &*SLOTS.range.get() }.count != 0
+}
+
+// After a restore: the range and the map are those of the instance that wrote the snapshot, and go.
+#[cfg(feature = "aot")]
+pub(crate) fn slots_forget() {
+    let _g = SLOTS.lock.lock();
+    let r = unsafe { &mut *SLOTS.range.get() };
+    *r = SlotRange { first: 0, count: 0, words: Block::empty() };
+}
+
+// n free slots of the range in a row, now in use: the first. None when n is 0 or no n are free in a row.
+#[cfg(feature = "aot")]
+pub(crate) fn slots_take(n: u32) -> Option<u32> {
+    let _g = SLOTS.lock.lock();
+    let r = unsafe { &mut *SLOTS.range.get() };
+    if n == 0 || n > r.count {
+        return None;
+    }
+    let mut run = 0u32;
+    for k in 0..r.count {
+        let used = r.words.get(k as usize / 64).is_some_and(|w| w >> (k % 64) & 1 != 0);
+        run = if used { 0 } else { run + 1 };
+        if run == n {
+            let at = k + 1 - n;
+            for j in at..=k {
+                if let Some(w) = r.words.get_mut(j as usize / 64) {
+                    *w |= 1 << (j % 64);
+                }
+            }
+            return r.first.checked_add(at);
+        }
+    }
+    None
+}
+
+// The n slots from first, which slots_take gave, are free again. Slots outside the range (of an instance before a restore) are no one's.
+#[cfg(feature = "aot")]
+pub(crate) fn slots_give(first: u32, n: u32) {
+    let _g = SLOTS.lock.lock();
+    let r = unsafe { &mut *SLOTS.range.get() };
+    for s in first..first.saturating_add(n) {
+        let Some(k) = s.checked_sub(r.first).filter(|&k| k < r.count) else { continue };
+        if let Some(w) = r.words.get_mut(k as usize / 64) {
+            *w &= !(1 << (k % 64));
+        }
+    }
+}
+
 // ---- cpus ----
 
 // The part of a cpu other threads reach: all atomic.
@@ -1515,6 +1728,9 @@ impl<'r> Pin<'r> {
             if attn & ATTN_CODE != 0 || (*code).gen != gen {
                 (*code).page = null_mut();
                 (*code).gen = gen;
+                // jit/: the pages compiled code continues in are kept as the cursor's page is (vmem.rs, JitCode).
+                #[cfg(feature = "aot")]
+                (*kept).near.forget_code();
             }
         }
         (Pin { sh: run.sh, eng: run.eng, kept, cl, _run: PhantomData }, Cursor { code, _run: PhantomData }, attn)
@@ -1562,6 +1778,11 @@ impl<'r> Pin<'r> {
     #[inline(always)]
     pub(crate) fn near(&mut self) -> &mut Remembered {
         unsafe { &mut (*self.kept).near }
+    }
+    // jit/: the address of the attention word, which compiled code polls.
+    #[cfg(feature = "aot")]
+    pub fn attn_addr(&self) -> usize {
+        self.sh.attn.as_ptr() as usize
     }
     // Whether a check point is due: another thread raised a bit of the attention word.
     #[inline(always)]
@@ -1657,12 +1878,19 @@ pub fn engine_new(features: u64, geo: Geo) -> *mut RawEngine {
                 live: null_mut(),
                 nlive: 0,
                 allocs: null_mut(),
-                table: Table { code: Block::empty(), ncode: 0 },
+                table: Table {
+                    code: Block::empty(),
+                    ncode: 0,
+                    #[cfg(feature = "aot")]
+                    filter: Block::empty(),
+                },
                 hook: None,
                 epoch: 0,
                 retired: null_mut(),
                 retired_tail: null_mut(),
                 slabs: null_mut(),
+                #[cfg(feature = "aot")]
+                installed: crate::jit::Installed::NONE,
             }),
             layout: AtomicPtr::new(n),
             nlive: AtomicU32::new(0),
@@ -1672,6 +1900,8 @@ pub fn engine_new(features: u64, geo: Geo) -> *mut RawEngine {
             features,
             // Under the Kani verifier the model engine leaves nothing out: no harness depends on the set, and the walk of the feature table has no bound it could unwind.
             features_off: if cfg!(kani) { 0 } else { crate::features::all() & !features },
+            #[cfg(feature = "aot")]
+            jit: crate::jit::EngineJit::new(),
         });
         e
     }
@@ -1692,25 +1922,58 @@ pub unsafe fn engine_free(e: *mut RawEngine) {
     }
     // The decoded pages that the code table and the slots hold, the slot table of the current layout (an older layout names the same
     // one or a retired one), and what is retired.
+    #[cfg(feature = "aot")]
+    let eng = &*e;
     for c in (*sh).table.code.iter().take((*sh).table.ncode as usize) {
-        free_page(c.code.0, &raw mut (*sh).slabs);
+        free_page(
+            c.code.0,
+            &raw mut (*sh).slabs,
+            #[cfg(feature = "aot")]
+            eng,
+            #[cfg(feature = "aot")]
+            &mut (*sh).table.filter,
+        );
     }
     let mut p = (*sh).live;
     while !p.is_null() {
         let n = (*p).next;
-        free_page(p, &raw mut (*sh).slabs);
+        free_page(
+            p,
+            &raw mut (*sh).slabs,
+            #[cfg(feature = "aot")]
+            eng,
+            #[cfg(feature = "aot")]
+            &mut (*sh).table.filter,
+        );
         p = n;
     }
     let slots = (*(*sh).cur).l.slots.p;
     if !slots.is_null() {
-        free_retired((slots as *mut Retired).sub(1), &raw mut (*sh).slabs);
+        free_retired(
+            (slots as *mut Retired).sub(1),
+            &raw mut (*sh).slabs,
+            #[cfg(feature = "aot")]
+            eng,
+            #[cfg(feature = "aot")]
+            &mut (*sh).table.filter,
+        );
     }
     let mut r = (*sh).retired;
     while !r.is_null() {
         let n = (*r).next;
-        free_retired(r, &raw mut (*sh).slabs);
+        free_retired(
+            r,
+            &raw mut (*sh).slabs,
+            #[cfg(feature = "aot")]
+            eng,
+            #[cfg(feature = "aot")]
+            &mut (*sh).table.filter,
+        );
         r = n;
     }
+    // The instances of installed modules, which no page holds any more.
+    #[cfg(feature = "aot")]
+    crate::jit::engine_freed(eng, &mut (*sh).installed);
     let mut p = (*sh).cur;
     while !p.is_null() {
         let n = (*p).prev;
@@ -1903,6 +2166,60 @@ impl Engine {
     pub fn code_cache_bytes(&self) -> u64 {
         self.raw().code_cache_bytes()
     }
+    /// `armu_jit_enable`: the engine compiles the pages it runs often to WebAssembly from now on, with these settings; `ARMU_ERR_BUSY` while a cpu
+    /// of it runs.
+    #[cfg(feature = "jit")]
+    pub fn jit_enable(&self, config: &JitConfig) -> Result<(), Error> {
+        Error::check(crate::jit::enable(self.raw(), config.threshold, config.max_code_bytes))
+    }
+    /// `armu_jit_disable`: the engine compiles no more pages and forgets those it compiled; `ARMU_ERR_BUSY` while a cpu of it runs.
+    #[cfg(feature = "jit")]
+    pub fn jit_disable(&self) -> Result<(), Error> {
+        Error::check(crate::jit::disable(self.raw()))
+    }
+    /// `armu_jit_record`: the host gets each page the engine compiles from now on, with its key (`armu_jit_recorded`), or no more.
+    #[cfg(feature = "jit")]
+    pub fn jit_record(&self, on: bool) {
+        crate::jit::record(self.raw(), on)
+    }
+    /// `armu_aot_install`: the engine runs the code of the installed modules where a page's key is in `entries`, which are in increasing order of key and module.
+    #[cfg(feature = "aot")]
+    pub fn aot_install(&self, entries: &[AotEntry]) -> Result<(), Error> {
+        Error::check(crate::jit::install(self.raw(), entries.iter().copied()))
+    }
+    /// `armu_aot_header`: what the key of a page of this engine holds besides its words and the frame region.
+    #[cfg(feature = "aot")]
+    pub fn aot_header(&self) -> crate::jit::AotHeader {
+        crate::jit::header(self.raw().features_off())
+    }
+    /// `armu_aot_clear`: the engine runs no installed module any more.
+    #[cfg(feature = "aot")]
+    pub fn aot_clear(&self) -> Result<(), Error> {
+        Error::check(crate::jit::clear(self.raw()))
+    }
+    /// `armu_jit_stats`: the counters of the engine's compiled code.
+    #[cfg(feature = "aot")]
+    pub fn jit_stats(&self) -> JitStats {
+        crate::jit::stats(self.raw())
+    }
+    /// `armu_jit_after_restore`: the engine was written back into a new instance of the module, and forgets every slot of the old one and its
+    /// range (`armu_jit_slots`).
+    #[cfg(feature = "aot")]
+    pub fn jit_after_restore(&self) -> Result<(), Error> {
+        Error::check(crate::jit::after_restore(self.raw()))
+    }
+}
+
+/// The settings of compiled code for an engine ([`Engine::jit_enable`], `armu_jit_config`); [`JitConfig::default`] compiles a page at its
+/// first entry and sets no limit on the code.
+#[cfg(feature = "jit")]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitConfig {
+    /// The entries of the run loop into a decoded page before the page is compiled: 0 compiles it at the first.
+    pub threshold: u32,
+    /// The emitted bytes of the live compiled pages past which no page is compiled; 0 is no limit.
+    pub max_code_bytes: u64,
 }
 impl Drop for Engine {
     fn drop(&mut self) {

@@ -80,12 +80,12 @@ macro_rules! features {
                 match self { $(Feat::$id => 1u64 << $bit,)* }
             }
         }
-        // No two features share a bit, and every bit fits the set.
+        // No two features share a bit, and every bit fits the set below bit 63, which AotHeader::features keeps for ARMU_AOT_RELAXED_MADD (jit/key.rs).
         const _: () = {
             let bits = [$($bit as u32,)*];
             let (mut seen, mut k) = (0u64, 0);
             while k < bits.len() {
-                assert!(bits[k] < 64 && seen & (1 << bits[k]) == 0);
+                assert!(bits[k] < 63 && seen & (1 << bits[k]) == 0);
                 seen |= 1 << bits[k];
                 k += 1;
             }

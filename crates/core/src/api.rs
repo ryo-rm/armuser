@@ -414,6 +414,25 @@ pub unsafe extern "C" fn armu_mem_write(e: *mut RawEngine, addr: u64, buf: *cons
     memory::write(&*e, addr, Vol::from_raw(buf as *mut u8, n))
 }
 
+/// `armu_mem_host_ptr`: the host address of guest memory that lies in one range of host memory.
+#[no_mangle]
+pub unsafe extern "C" fn armu_mem_host_ptr(e: *mut RawEngine, addr: u64, size: u64, host: *mut *mut c_void) -> i32 {
+    if host.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    *host = null_mut();
+    if e.is_null() || size == 0 {
+        return ARMU_ERR_ARG;
+    }
+    match memory::host_ptr(&*e, addr, size) {
+        Ok(p) => {
+            *host = p as *mut c_void;
+            ARMU_OK
+        }
+        Err(code) => code,
+    }
+}
+
 /// `armu_code_invalidate`: drops the decoded code of an address range.
 #[no_mangle]
 pub unsafe extern "C" fn armu_code_invalidate(e: *mut RawEngine, addr: u64, size: u64) -> i32 {
@@ -569,7 +588,7 @@ pub unsafe extern "C" fn armu_engine_hwcaps(e: *const RawEngine, words: *mut u64
 }
 
 // ---- tests/include/core/decode.h ----
-// Built only with cfg(armuser_test_entries), which the test build of cmake/tests.cmake sets: the released libraries do not export these two.
+// Built only with cfg(armuser_test_entries), which the test build of cmake/tests.cmake sets: the released libraries do not export these two (the entries of wasm-relaxed-simd below add two more).
 
 // The decoder for a C caller that judges it directly (the differential test's corpus filter and reject gate). out receives the 32-byte Insn.
 // Returns null on success, else the NUL-terminated name of the unsupported form.
@@ -598,4 +617,253 @@ pub unsafe extern "C" fn armu_core_decode(out: *mut Insn, w: u32, pc: u64) -> *c
 #[no_mangle]
 pub extern "C" fn armu_core_feature_word(k: u32) -> u32 {
     features::sample_word(k as usize).unwrap_or(0)
+}
+
+// For packages/core/test/jit/relaxed.test.ts, with cfg(armuser_test_entries) as well (cmake/compiled_modules.cmake): the checks of wasm-relaxed-simd (jit/relaxed.rs)
+// that run from now on compare the results of the engine with the expected ones xored with skew, so that they fail when skew is not 0.
+#[cfg(all(armuser_test_entries, feature = "aot", feature = "wasm-relaxed-simd"))]
+#[no_mangle]
+pub extern "C" fn armu_test_jit_relaxed_skew(skew: u32) {
+    crate::jit::relaxed_skew(skew);
+}
+
+// Whether the engine has modules installed (armu_aot_install), which armu_jit_after_restore drops where the check of wasm-relaxed-simd fails.
+#[cfg(all(armuser_test_entries, feature = "aot", feature = "wasm-relaxed-simd"))]
+#[no_mangle]
+pub unsafe extern "C" fn armu_test_jit_installed(e: *mut RawEngine) -> u32 {
+    crate::jit::has_installed(&*e) as u32
+}
+
+// ---- compiled code (include/armuser/jit.h) ----
+
+#[cfg(feature = "aot")]
+use crate::jit::{AotEntry, AotHeader, JitCtx};
+
+// The host functions of jit.h, which the program defines. The engine is the handle the program has (armu_engine *).
+#[cfg(feature = "aot")]
+#[link(wasm_import_module = "env")]
+extern "C" {
+    fn armu_jit_load(e: *mut c_void, slot: u32, count: u32, code: *const u8, size: usize, module: u32) -> i32;
+    fn armu_jit_release(e: *mut c_void, slot: u32, count: u32);
+    fn armu_aot_compare(e: *mut c_void, module: u32, function: u32, words: *const u32) -> i32;
+}
+#[cfg(feature = "jit")]
+#[link(wasm_import_module = "env")]
+extern "C" {
+    fn armu_jit_recorded(e: *mut c_void, key0: u64, key1: u64, base: u64, code: *const u8, size: usize, words: *const u32);
+}
+
+// The host fills count slots from slot with the module of code (a page's), or with the instance of the installed module `module` when code is
+// empty: whether it did.
+#[cfg(feature = "aot")]
+pub(crate) fn jit_load(e: &RawEngine, slot: u32, count: u32, code: &[u8], module: u32) -> bool {
+    let p = if code.is_empty() { core::ptr::null() } else { code.as_ptr() };
+    unsafe { armu_jit_load(e as *const RawEngine as *mut c_void, slot, count, p, code.len(), module) == ARMU_OK }
+}
+#[cfg(feature = "aot")]
+pub(crate) fn jit_release(e: &RawEngine, slot: u32, count: u32) {
+    unsafe { armu_jit_release(e as *const RawEngine as *mut c_void, slot, count) }
+}
+// Whether the words of a page are those the host recorded for the function `function` of the installed module `module`.
+#[cfg(feature = "aot")]
+pub(crate) fn aot_compare(e: &RawEngine, module: u32, function: u32, words: &[u32; PAGE_WORDS]) -> bool {
+    unsafe { armu_aot_compare(e as *const RawEngine as *mut c_void, module, function, words.as_ptr()) == ARMU_OK }
+}
+#[cfg(feature = "jit")]
+pub(crate) fn jit_recorded(e: &RawEngine, key0: u64, key1: u64, base: u64, code: &[u8], words: &[u32; PAGE_WORDS]) {
+    unsafe { armu_jit_recorded(e as *const RawEngine as *mut c_void, key0, key1, base, code.as_ptr(), code.len(), words.as_ptr()) }
+}
+
+// The compiled function in the slot idx, entered at the word k of its page.
+#[cfg(feature = "aot")]
+pub(crate) fn jit_call(idx: u32, st: &mut CpuState, ctx: &mut JitCtx, k: u32) -> u32 {
+    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(*mut CpuState, *mut JitCtx, u32) -> u32>(idx as usize) };
+    f(st as *mut CpuState, ctx as *mut JitCtx, k)
+}
+
+/// `armu_jit_step`: compiled code calls this for one instruction it does not handle, the word k of its page at the address pc.
+/// # Safety
+/// Only compiled code calls it, with the state and the context of the run that entered it.
+#[cfg(feature = "aot")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_jit_step(st: *mut CpuState, ctx: *mut JitCtx, k: u32, pc: u64) -> u32 {
+    let ctx = &mut *ctx;
+    let m = &mut *(ctx.mem as *mut crate::vmem::Mem<'static>);
+    crate::jit::step(k, &mut *st, m, ctx, pc)
+}
+
+/// The settings of compiled code for an engine (`armu_jit_config`): a structure the caller fills, which grows at its end (cpu.h, armu_config).
+#[cfg(feature = "jit")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawJitConfig {
+    pub size: u32,
+    pub threshold: u32,
+    pub max_code_bytes: u64,
+}
+#[cfg(feature = "jit")]
+/// The sizes a shorter `RawJitConfig` may have: the end of a member.
+pub const JIT_CONFIG_MEMBER_ENDS: [usize; 3] = [4, 8, core::mem::size_of::<RawJitConfig>()];
+
+/// `armu_jit_enable`: the engine compiles its hot pages from now on, with the settings of cfg.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_jit_enable(e: *mut RawEngine, cfg: *const RawJitConfig) -> i32 {
+    if e.is_null() || cfg.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    // As armu_engine_new reads armu_config: the size first, the members a shorter structure lacks as 0, a longer one only with zeros past ours.
+    let size = (cfg as *const u32).read_unaligned() as usize;
+    let ours = core::mem::size_of::<RawJitConfig>();
+    if size < core::mem::size_of::<u32>() || size > 65536 || (size < ours && !JIT_CONFIG_MEMBER_ENDS.contains(&size)) {
+        return ARMU_ERR_SIZE;
+    }
+    let mut c = RawJitConfig::default();
+    core::ptr::copy_nonoverlapping(cfg as *const u8, &mut c as *mut RawJitConfig as *mut u8, size.min(ours));
+    for at in ours..size {
+        if (cfg as *const u8).add(at).read() != 0 {
+            return ARMU_ERR_SIZE;
+        }
+    }
+    crate::jit::enable(&*e, c.threshold, c.max_code_bytes)
+}
+
+/// `armu_jit_disable`: the engine compiles no more pages and forgets the pages it compiled.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_jit_disable(e: *mut RawEngine) -> i32 {
+    if e.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    crate::jit::disable(&*e)
+}
+
+/// `armu_jit_record`: on = 1 hands the host each page the engine compiles, with its key (armu_jit_recorded); 0 stops.
+#[cfg(feature = "jit")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_jit_record(e: *mut RawEngine, on: u32) -> i32 {
+    if e.is_null() || on > 1 {
+        return ARMU_ERR_ARG;
+    }
+    crate::jit::record(&*e, on != 0);
+    ARMU_OK
+}
+
+/// `armu_aot_install`: the index of the modules made ahead of time that the engine runs, n entries, copied.
+#[cfg(feature = "aot")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_aot_install(e: *mut RawEngine, entries: *const AotEntry, n: u32) -> i32 {
+    if e.is_null() || (entries.is_null() && n != 0) {
+        return ARMU_ERR_ARG;
+    }
+    crate::jit::install(&*e, (0..n as usize).map(|k| entries.add(k).read_unaligned()))
+}
+
+/// `armu_aot_header`: what the key of a page of the engine holds besides its words and the frame region, into out.
+#[cfg(feature = "aot")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_aot_header(e: *const RawEngine, out: *mut AotHeader) -> i32 {
+    if e.is_null() || out.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    out.write_unaligned(crate::jit::header((*e).features_off()));
+    ARMU_OK
+}
+
+/// `armu_aot_clear`: the engine runs no installed module any more.
+#[cfg(feature = "aot")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_aot_clear(e: *mut RawEngine) -> i32 {
+    if e.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    crate::jit::clear(&*e)
+}
+
+/// `armu_jit_after_restore`: the engine was written back into a new instance of the module; it forgets every slot of the one that wrote it,
+/// and the instance its range.
+#[cfg(feature = "aot")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_jit_after_restore(e: *mut RawEngine) -> i32 {
+    if e.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    crate::jit::after_restore(&*e)
+}
+
+/// `armu_jit_slots`: the range of the function table the host reserved for the slots of compiled code, for every engine of the instance.
+#[cfg(feature = "aot")]
+#[no_mangle]
+pub extern "C" fn armu_jit_slots(first: u32, count: u32) -> i32 {
+    crate::jit::slots(first, count)
+}
+
+/// `armu_jit_forget_slots`: the instance forgets the range of slots it holds, which after a restore is the writer's.
+#[cfg(feature = "aot")]
+#[no_mangle]
+pub extern "C" fn armu_jit_forget_slots() {
+    crate::jit::forget_slots();
+}
+
+/// The counters of an engine's compiled code (`armu_jit_stats`): a structure the library fills, which begins with its size.
+#[cfg(feature = "aot")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawJitStats {
+    pub size: u32,
+    pub reserved0: u32,
+    pub pages_compiled: u64,
+    pub pages_refused: u64,
+    pub pages_over_budget: u64,
+    pub pages_released: u64,
+    pub live_pages: u64,
+    pub code_bytes: u64,
+    pub entries: u64,
+    pub insns: u64,
+    pub links: u64,
+    pub misses: u64,
+    pub aot_lookups: u64,
+    pub aot_matches: u64,
+    pub aot_loads: u64,
+    pub aot_mismatches: u64,
+    pub pages_no_slot: u64,
+    pub reserved: [u64; 6],
+}
+
+/// `armu_jit_stats`: the counters of the engine into out, whose size member the caller set.
+#[cfg(feature = "aot")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_jit_stats(e: *const RawEngine, out: *mut RawJitStats) -> i32 {
+    if e.is_null() || out.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    let size = (out as *const u32).read_unaligned() as usize;
+    let ours = core::mem::size_of::<RawJitStats>();
+    if !(8..=65536).contains(&size) || !size.is_multiple_of(8) {
+        return ARMU_ERR_SIZE;
+    }
+    let s = crate::jit::stats(&*e);
+    let r = RawJitStats {
+        size: size as u32,
+        reserved0: 0,
+        pages_compiled: s.pages_compiled,
+        pages_refused: s.pages_refused,
+        pages_over_budget: s.pages_over_budget,
+        pages_released: s.pages_released,
+        live_pages: s.live_pages,
+        code_bytes: s.code_bytes,
+        entries: s.entries,
+        insns: s.insns,
+        links: s.links,
+        misses: s.misses,
+        aot_lookups: s.aot_lookups,
+        aot_matches: s.aot_matches,
+        aot_loads: s.aot_loads,
+        aot_mismatches: s.aot_mismatches,
+        pages_no_slot: s.pages_no_slot,
+        reserved: [0; 6],
+    };
+    core::ptr::copy_nonoverlapping(&r as *const RawJitStats as *const u8, out as *mut u8, size.min(ours));
+    core::ptr::write_bytes((out as *mut u8).add(size.min(ours)), 0, size - size.min(ours));
+    ARMU_OK
 }

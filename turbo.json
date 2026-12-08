@@ -14,12 +14,16 @@
     // and the modules CMake built. A pinned download of build/ext (cmake/fetch.cmake checks its SHA-256) is named in the test that reads it, with its version.
     "test": {
       "dependsOn": ["build"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/*/dist/**", "$TURBO_ROOT$/tests/support/**", "$TURBO_ROOT$/tools/features_ast.ts", "$TURBO_ROOT$/packages/tsconfig.test.json"]
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/*/dist/**", "$TURBO_ROOT$/tests/support/**", "$TURBO_ROOT$/tools/features_ast.ts", "$TURBO_ROOT$/packages/tsconfig.test.json"],
+      // Whether dist/ has the modules with compiled code, and where the build that packed them left its own (packages/node-api/test/packed.test.ts).
+      "env": ["ARMUSER_COMPILED_MODULES", "ARMUSER_JIT_DIR"]
     },
-    // The packaging checks: the manifest and the declarations of the package as `npm pack` takes them.
+    // The packaging checks: the manifest and the declarations of the package as `npm pack` takes them. ARMUSER_COMPILED_MODULES says whether the build
+    // wrote the modules with compiled code into dist/ (tools/publint.ts).
     "lint": {
       "dependsOn": ["build"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/*/dist/**"]
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/*/dist/**", "$TURBO_ROOT$/tools/publint.ts"],
+      "env": ["ARMUSER_COMPILED_MODULES"]
     }
   }
 }

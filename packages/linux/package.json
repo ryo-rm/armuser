@@ -1,6 +1,6 @@
 {
   "name": "@armuser/linux",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Run unmodified arm64 Linux programs in Node and in workers: an AArch64 user-mode emulator with a Linux user-mode layer as WebAssembly, with files, time and randomness from a host you supply",
   "keywords": ["aarch64", "arm64", "emulator", "webassembly", "wasm", "linux", "user-mode", "interpreter"],
   "license": "MIT",
@@ -15,6 +15,8 @@
     "./host-memory": { "types": "./dist/host-memory/host.d.ts", "default": "./dist/host-memory/host.js" },
     "./ffi": { "types": "./dist/ffi.d.ts", "default": "./dist/ffi.js" },
     "./armuser_linux.wasm": { "types": "./dist/wasm.d.ts", "default": "./dist/armuser_linux.wasm" },
+    "./armuser_linux_jit.wasm": { "types": "./dist/wasm.d.ts", "default": "./dist/armuser_linux_jit.wasm" },
+    "./armuser_linux_aot.wasm": { "types": "./dist/wasm.d.ts", "default": "./dist/armuser_linux_aot.wasm" },
     "./armuser_ffi_musl.elf": "./dist/armuser_ffi_musl.elf",
     "./fingerprint": { "types": "./dist/fingerprint.d.ts", "default": "./dist/fingerprint.js" },
     "./package.json": "./package.json"
@@ -22,7 +24,7 @@
   "types": "./dist/armuser.d.ts",
   "bin": { "armuser": "./dist/host-node/run.js" },
   "files": ["dist"],
-  "scripts": { "build": "node ../../tools/build_js.ts", "test": "tsc -p test --noEmit && vitest run", "lint": "node ../../tools/build_js.ts --check && publint --strict && attw --pack . --profile esm-only --exclude-entrypoints ./armuser_ffi_musl.elf" },
+  "scripts": { "build": "node ../../tools/build_js.ts", "test": "tsc -p test --noEmit && vitest run", "lint": "node ../../tools/build_js.ts --check && node ../../tools/publint.ts && attw --pack . --profile esm-only --exclude-entrypoints ./armuser_ffi_musl.elf" },
   "dependencies": { "@armuser/core": "workspace:^" },
   "publishConfig": { "access": "public" }
 }

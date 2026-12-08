@@ -21,8 +21,8 @@ Start with [checkout setup](CONTRIBUTING.md#set-up-a-checkout) and the
 - Validate guest-controlled values and return the specified errno or a named stop.
   Keep core `no_std` and panic-free. Confine its unsafe code to `api.rs`, `engine.rs` and `vmem.rs`.
   In ELF and Linux, keep unsafe code at the existing FFI and checked guest-memory boundaries.
-- Compute floating-point results and flags with integer arithmetic. The opt-in WebAssembly
-  path in `fp/float.rs` is the exception. Compare new fast paths against the integer kernels.
+- Compute floating-point results and flags with integer arithmetic, except under the feature `wasm-float`
+  (`fp/float.rs`, `jit/fp.rs`). Compare each fast path with the integer kernels, as the `jit_*_float` tests do.
 - Keep published names, signatures, values and layouts stable. Document C contracts on their
   declarations. Extend sized Linux configuration and host structs at the end, keeping new hooks optional.
 - A new instruction class has decoder and execution code, a registration in `classes.rs` and
@@ -49,6 +49,8 @@ mise exec -- hk check --all
 - For instruction changes, run `ctest --preset native -L difftest-smoke` on AArch64.
   The [full hardware comparison](CONTRIBUTING.md#rejected-outright) needs the pinned
   assembler or a matching corpus and manifest. Ask a reviewer if you lack those inputs.
+- For compiled code, configure a WebAssembly preset with `-DARMUSER_COMPILED_MODULES=ON` and run
+  `ctest --preset wasm32 -L jit`, and the same on `wasm64`. `hk` lints the features `jit` and `wasm-relaxed-simd`.
 - For core or `crates/linux/src/guest.rs` changes, run `proofs-core` and the Kani, Miri
   and decoder checks in [ci.yml](.github/workflows/ci.yml). For scheduler, host-call or
   notification changes, run `proofs-sched` and the notification Miri check. Update the
@@ -58,5 +60,6 @@ mise exec -- hk check --all
 - Before release, run `ctest --preset proofs`, the `rust-proofs` CI job and the full hardware gate.
   Align Cargo and npm versions, `include/armuser/version.h`, example ranges and lockfiles. The [release workflow](.github/workflows/release.yml)
   requires an annotated tag on the commit that passed push CI on `main`. Run the manual
-  `ci.yml` workflow on that same commit to verify Rust proofs. GitHub must verify
+  `ci.yml` workflow on that same commit to verify Rust proofs. It runs only those proofs, so start it
+  when the commit lands on `main`, beside the push run. GitHub must verify
   the tag signature for every release except `v1.0.0`, which may also use an unsigned tag.

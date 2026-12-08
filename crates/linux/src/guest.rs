@@ -1795,6 +1795,71 @@ impl GuestMem {
         pool::forget();
     }
 
+    // What a core file of armuser keeps of the books (resume.rs): the runs [address, bytes) of the direct region that are taken, and the pages of
+    // the lazy areas that have a place in the block, as (page number, page of the block).
+    pub(crate) fn taken_runs(&self) -> Vec<(u64, u64)> {
+        let Some(b) = self.book.as_ref() else { return Vec::new() };
+        let pages = (self.size / PAGE) as usize;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for page in (0..pages).filter(|&p| b.own_bit(p)) {
+            let at = self.lo + page as u64 * PAGE;
+            match runs.last_mut() {
+                Some(r) if r.0 + r.1 == at => r.1 += PAGE,
+                _ => runs.push((at, PAGE)),
+            }
+        }
+        runs
+    }
+    // A page of the block for the page number v of a lazy area, without a frame: None if none is free or v has one already.
+    pub(crate) fn lend_page(&mut self, v: u64) -> Option<u32> {
+        if self.frames.is_none() || self.book.as_ref()?.lent.contains_key(&v) {
+            return None;
+        }
+        self.lend(v)
+    }
+    // The page of the block that the page number v of a lazy area has, if it has one.
+    pub(crate) fn lent_at(&self, v: u64) -> Option<u32> {
+        self.book.as_ref()?.lent.get(&v).copied()
+    }
+    // The page of the block of the taken page at addr of the direct region.
+    pub(crate) fn taken_page(&self, addr: u64) -> Option<usize> {
+        let off = self.offset(addr, 1)?;
+        let page = off / PAGE as usize;
+        self.book.as_ref().filter(|b| b.own_bit(page)).map(|_| page)
+    }
+    pub(crate) fn lent_pages(&self) -> Vec<(u64, u32)> {
+        self.book.as_ref().map(|b| b.lent.iter().map(|(&v, &p)| (v, p)).collect()).unwrap_or_default()
+    }
+    // A run started from a core (resume.rs), in the frame form: the page number v of a lazy area gets the page `page` of the block, which must be
+    // free, without a frame. False if v lies in no lazy area or has a place already, or the page is not free.
+    pub(crate) fn restore_lent(&mut self, v: u64, page: u32) -> bool {
+        let lazy = v.checked_mul(PAGE).and_then(|a| Some((a, a.checked_add(PAGE)?))).is_some_and(|(a, end)| self.lazy_covers(a, end));
+        let Some(b) = self.book.as_mut().filter(|_| lazy && self.frames.is_some()) else { return false };
+        if (page as u64) >= self.size / PAGE || b.bit(page as usize) || b.lent.contains_key(&v) {
+            return false;
+        }
+        b.set(page as usize, true);
+        b.free = b.free.saturating_sub(1);
+        b.count();
+        b.lent.insert(v, page);
+        b.owner.insert(page, v);
+        true
+    }
+    // The same: page `page` of the block, taken or lent and without a frame, is in the source. False in the block form or for a page outside it.
+    pub(crate) fn mark_stored(&mut self, page: usize) -> bool {
+        let held = self.book.as_ref().is_some_and(|b| b.bit(page));
+        let Some(fr) = self.frames.as_mut().filter(|_| held) else { return false };
+        if !fr.at(page, true).is_null() || !fr.at(page, false).is_null() {
+            return false;
+        }
+        let Some(w) = fr.stored.get_mut(page / 64) else { return false };
+        if *w >> (page % 64) & 1 == 0 {
+            *w |= 1 << (page % 64);
+            fr.h.state().source.remembered(1);
+        }
+        true
+    }
+
     // The page of the block that holds the page number v (address / 4096), and whether it is a taken page of the region (else a lent
     // one). None for a page of a lazy area that has no place in the block yet. The callers have checked that v is guest memory.
     fn fr_slot(&self, v: u64) -> Option<(usize, bool)> {
@@ -3282,6 +3347,19 @@ impl Core {
             armuser_core::ffi::armu_cpu_clear_exclusive(self.cpu);
         }
     }
+    // Whether a cpu of the engine can hold the registers, as a run asks before it starts (cpu.h).
+    pub fn holds(&self, st: &armuser_core::CpuState) -> bool {
+        let mut features = 0u64;
+        let r = unsafe { armuser_core::ffi::armu_engine_features(self.eng, &mut features, 1) };
+        r == armuser_core::ffi::ARMU_OK && armuser_core::__private::run::state_defined(features, st)
+    }
+    // Sets every register, as a run started from a core file does (resume.rs), and clears the exclusive monitor.
+    pub fn set_state(&self, from: &armuser_core::CpuState) {
+        unsafe {
+            core::ptr::copy_nonoverlapping(from, self.st, 1);
+            armuser_core::ffi::armu_cpu_clear_exclusive(self.cpu);
+        }
+    }
     // Copies the whole register file of from. The exclusive monitor is not part of it and stays clear.
     pub fn copy_registers(&self, from: &Core) {
         unsafe {
@@ -3302,11 +3380,11 @@ pub struct FrameRegisters {
     pub v: [[u8; 16]; 32],
 }
 
-// An engine over one guest memory as its direct region, with the cpu of the first thread and the cpus of the threads made later. It owns the engine
-// and the cpus and frees them when it goes; the owner of the machine keeps the memory alive longer than the machine.
+// An engine over one guest memory as its direct region, with the cpus of its threads, which it owns and frees; its owner keeps the memory longer.
 pub struct Machine {
     core: Core,
-    extra: Vec<Core>, // the cpus of new_cpu that free_cpu has not taken back
+    extra: Vec<Core>,                // the cpus of new_cpu that free_cpu has not taken back
+    pub(crate) jit: crate::jit::Tie, // the run whose counters of compiled code get those of the engine when it goes (jit.rs)
 }
 
 #[allow(unsafe_code)]
@@ -3354,7 +3432,7 @@ impl Machine {
                 return Err(r);
             }
             mem.attach(eng);
-            Ok(Machine { core: Core::new(eng, cpu, armuser_core::ffi::armu_cpu_state_ptr(cpu)), extra: Vec::new() })
+            Ok(Machine { core: Core::new(eng, cpu, armuser_core::ffi::armu_cpu_state_ptr(cpu)), extra: Vec::new(), jit: crate::jit::Tie::NONE })
         }
     }
     // One more cpu on the engine, for a thread: zeroed registers, the same memory and decoded code. Err is the ARMU_ERR_* code.
@@ -3394,7 +3472,7 @@ impl Drop for Machine {
                 armuser_core::ffi::armu_cpu_free(c.cpu);
             }
             armuser_core::ffi::armu_cpu_free(self.core.cpu);
-            armuser_core::ffi::armu_engine_free(self.core.eng);
+            armuser_core::ffi::armu_engine_free(crate::jit::gone(self.core.eng, self.jit));
         }
     }
 }

@@ -54,10 +54,13 @@ describe('mapped memory', () => {
   });
 
   // The engine owns only memory the allocator gave: the memory of the module, a wasm32 one that can grow to 4 GiB, really grew by the 2 GiB of the pages.
-  test('a request for 2 GiB is granted with the memory grown by 2 GiB', () => {
-    const before = core.memory.buffer.byteLength;
-    engine.map(0x100000000n, 0x80000000n, { read: true, write: true });
-    expect(core.memory.buffer.byteLength - before).toBeGreaterThanOrEqual(0x80000000);
+  // A fresh core, as the allocator serves blocks from the memory the engines of the earlier tests gave back.
+  test('a request for 2 GiB is granted with the memory grown by 2 GiB', async () => {
+    const fresh = await loadCore({ module: moduleBytes() });
+    const loaded = fresh.memory.buffer.byteLength, target = fresh.newEngine();
+    target.map(0x100000000n, 0x80000000n, { read: true, write: true });
+    expect(fresh.memory.buffer.byteLength - loaded).toBeGreaterThanOrEqual(0x80000000);
+    target.free();
   });
 
   // The module of the package is a wasm32 one, which counts sizes in 32 bits: the block is never a wrapped, smaller one.

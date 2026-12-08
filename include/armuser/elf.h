@@ -97,6 +97,29 @@ typedef struct {
 /* e is the engine whose memory read NULL reads, and may be NULL with a read function. Threads: as armu_elf_load, with the engine's cpus stopped. */
 int32_t armu_elf_core_write(armu_engine *e, const armu_elf_core *core, armu_elf_core_sink_fn sink, void *user, uint64_t *size);
 
+/* Reading a core file. The file is the caller's and is read through armu_elf_core_file_fn: it writes the n bytes at offset of the file to dst
+   and returns ARMU_OK, or a negative code that ends the call with it. The reader asks only for bytes inside the size the caller gives, a header,
+   a note or a page at a time, and keeps none of them, so a host can back the function with a file, a blob or a range request; the function is
+   called on the calling thread and its answer is awaited.
+   The file is untrusted: before anything else the reader checks its whole structure, and a file that fails is refused with nothing done. It takes
+   an ELF64 core (ET_CORE) for AArch64, little endian, as armu_elf_core_write and Linux on arm64 write it: the program header table and every
+   PT_LOAD and PT_NOTE segment inside the file, PT_LOAD segments page aligned, not empty, in increasing address order without overlap and with
+   p_filesz at most p_memsz, every note inside its segment, at most 2^24 program headers (extended numbering as in elf(5)) and 2^20 notes, and at
+   least one thread: a note NT_PRSTATUS named "CORE", which is 392 bytes. Thread i is the i-th NT_PRSTATUS in the order of the file with the
+   NT_FPREGSET ("CORE", at least 528 bytes) and NT_ARM_TLS ("LINUX", at least 8 bytes) that follow it before the next one; a register without
+   its note is 0, and of pstate the flags of armu_cpu_state (N, Z, C, V and DIT) are kept. A segment reads as its p_filesz bytes from p_offset
+   and zeros after them. Other program headers and notes are skipped. */
+typedef int32_t (*armu_elf_core_file_fn)(void *user, uint64_t offset, void *dst, size_t n);
+/* A core used alone: maps each PT_LOAD segment of the core of size bytes in the engine with armu_mem_map (zeroed memory of the engine, the
+   protections of p_flags), copies the bytes the file holds for it, and stores the registers of thread `thread` (counted from 0) to *state, every
+   member written; the caller puts them in a cpu of the engine. The contents are copied during the call: the run of a Linux process that brings
+   pages in when they are touched is armu_linux_exec_core (diagnostics.h). Threads: as armu_elf_load.
+   Returns ARMU_OK; ARMU_ERR_ARG for a NULL engine, read or state and for a thread the core does not have; ARMU_ERR_UNIMPL for an ELF file that is
+   no little-endian AArch64 ELF64 core and, before any segment is mapped, for registers no cpu of the engine holds (an FPCR or FPSR bit it does
+   not implement, DIT without FEAT_DIT: cpu.h); ARMU_ERR_FORMAT for a file that fails the checks above; the code of read or of armu_mem_map (a segment
+   that overlaps the direct region is its ARMU_ERR_ARG) or armu_mem_write. After an error the engine may have some of the segments mapped. */
+int32_t armu_elf_core_load(armu_engine *e, uint64_t size, armu_elf_core_file_fn read, void *user, uint32_t thread, armu_cpu_state *state);
+
 #ifdef __cplusplus
 }
 #endif

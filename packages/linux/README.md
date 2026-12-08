@@ -2,7 +2,7 @@
 
 Run unmodified arm64 Linux programs, static or dynamically linked, from JavaScript. This is the Linux user-mode layer of [armuser](https://github.com/ryo-rm/armuser), an AArch64 user-mode emulator, as one WebAssembly module (32-bit memory). The guest reaches files, time and randomness only through a host object: the package has a Node host (one directory of this machine is the guest's `/`) and an in-memory host (no Node API, virtual time).
 
-Install [@armuser/linux from npm](https://www.npmjs.com/package/@armuser/linux) with `npm install @armuser/linux`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The module interprets the instructions. It is not a whole Linux system: there is no kernel, and a system call it does not implement stops the run and names itself.
+Install [@armuser/linux from npm](https://www.npmjs.com/package/@armuser/linux) with `npm install @armuser/linux`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The default module interprets the instructions; two others also run guest code compiled to WebAssembly. It is not a whole Linux system: there is no kernel, and a system call it does not implement stops the run and names itself.
 
 ## Command
 
@@ -42,7 +42,9 @@ Each size and count is an upper bound that the tests of the repository assert; t
 - `@armuser/linux/host-memory`: `memoryHost` and `MemoryFs`, files in memory and virtual time, so that a run is reproducible.
 - `@armuser/linux/ffi`: functions of an arm64 Linux shared library called from JavaScript, through the stand-in program `@armuser/linux/armuser_ffi_musl.elf`.
 - `@armuser/linux/armuser_linux.wasm`: the module, for a bundler or a worker that imports it.
-- `@armuser/linux/fingerprint`: the fingerprint of that module, which a snapshot records.
+- `@armuser/linux/armuser_linux_jit.wasm`: the module with the compiler (the options `jit`, `aot` and `aotRecord` of `start`, `run` and `restore`, `session.jitStats()`, the command's `--jit` and `--aot-record`), for a runtime that lets a program compile WebAssembly.
+- `@armuser/linux/armuser_linux_aot.wasm`: the module that runs code compiled ahead of time alone (the option `aot`, the command's `--aot`), for a runtime that does not, such as a worker.
+- `@armuser/linux/fingerprint`: the fingerprint of each module, which a snapshot records (`moduleFingerprint`, `jitModuleFingerprint`, `aotModuleFingerprint`).
 
 The declarations (`.d.ts`) document each function. The host table a host of your own implements is the `Host` type.
 

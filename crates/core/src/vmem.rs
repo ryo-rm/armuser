@@ -215,6 +215,10 @@ impl<'a> Vol<'a> {
     pub fn sub(&self, off: u64, len: u64) -> Option<Vol<'a>> {
         Some(Vol { s: self.s.sub(off, len)?, held: PhantomData })
     }
+    // The host address of the first byte, for armu_mem_host_ptr to hand to its caller (mem.h); never accessed here.
+    pub fn host_addr(&self) -> *mut u8 {
+        self.s.p
+    }
     // Everything from off on.
     #[inline(always)]
     pub fn from(&self, off: u64) -> Option<Vol<'a>> {
@@ -468,12 +472,19 @@ impl FrameView {
 // One page of the page map as a running cpu remembers it: the page number (guest address >> 12) and the PAGE bytes of host memory that the
 // extent of a layout had for it, with the permission of the table that holds the entry. NO_PAGE: nothing; no address has that page number.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct NearPage {
     page: u64,
     host: *mut u8,
 }
 const NO_PAGE: u64 = u64::MAX;
-const NEAR: usize = 64;
+pub(crate) const NEAR: usize = 64;
+// jit/: compiled code reads the tables as the interpreter does, an entry of NEAR_ENTRY bytes with the page number at 0 and
+// the host address at 8.
+#[cfg(feature = "aot")]
+pub(crate) const NEAR_ENTRY: usize = core::mem::size_of::<NearPage>();
+#[cfg(feature = "aot")]
+const _: () = assert!(core::mem::offset_of!(NearPage, page) == 0 && core::mem::offset_of!(NearPage, host) == 8 && NEAR_ENTRY == 16);
 
 // The pages remembered for one kind of access, one slot per page number modulo NEAR.
 //
@@ -492,6 +503,7 @@ const NEAR: usize = 64;
 // proofs/core/CoreMap.tla has the tables as th[c].nr and th[c].nw with the generation th[c].ng: SLay keeps or empties them, Check fills
 // them, CA2 empties them; the mutations keep_near (tables that survive the check point), kept_any_layout (tables taken over on any
 // layout) and near_unwatched (tables taken over by a run with a hook) show what goes wrong otherwise.
+#[repr(transparent)]
 struct Near([NearPage; NEAR]);
 impl Near {
     const EMPTY: Near = Near([NearPage { page: NO_PAGE, host: core::ptr::null_mut() }; NEAR]);
@@ -524,9 +536,59 @@ pub struct Remembered {
     wr: Near,
     gen: u64,
     used: bool,
+    #[cfg(feature = "aot")]
+    code: JitCode,
+    #[cfg(feature = "aot")]
+    code_used: bool,
 }
+
+// jit/: the decoded pages of the page map that compiled code may continue in without the run loop, one slot per page number
+// modulo JIT_CODE, an entry of NEAR_ENTRY bytes with the page number at 0 and the address of the decoded page at 8. Only the page the cursor
+// of the run loop is in enters it (jit/mod.rs, enter), so it holds pages that the code table held when this cpu read them from it, after the
+// test of the right to execute (memory.rs, fetch_slow), since its last check point. It is emptied where the cursor's page is given up:
+// at every check point, which takes the attention bits that announce a retired page or a lost right to execute, and at the start of a
+// run that does not keep the page its last run ended in (engine.rs, Pin::new). So a page it holds is not freed while it holds it, and
+// compiled code, which polls the attention word before each transfer, never continues in a page after the change that dropped it
+// or took its right to execute away has been noted.
+#[cfg(feature = "aot")]
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CodePage {
+    page: u64,
+    pg: usize,
+}
+#[cfg(feature = "aot")]
+const _: () =
+    assert!(core::mem::offset_of!(CodePage, page) == 0 && core::mem::offset_of!(CodePage, pg) == 8 && core::mem::size_of::<CodePage>() == NEAR_ENTRY);
+#[cfg(feature = "aot")]
+pub(crate) const JIT_CODE: usize = 1024;
+#[cfg(feature = "aot")]
+#[repr(transparent)]
+struct JitCode([CodePage; JIT_CODE]);
+#[cfg(feature = "aot")]
+impl JitCode {
+    const EMPTY: JitCode = JitCode([CodePage { page: NO_PAGE, pg: 0 }; JIT_CODE]);
+}
+
 impl Remembered {
-    pub const NONE: Remembered = Remembered { rd: Near::EMPTY, wr: Near::EMPTY, gen: 0, used: false };
+    pub const NONE: Remembered = Remembered {
+        rd: Near::EMPTY,
+        wr: Near::EMPTY,
+        gen: 0,
+        used: false,
+        #[cfg(feature = "aot")]
+        code: JitCode::EMPTY,
+        #[cfg(feature = "aot")]
+        code_used: false,
+    };
+    // jit/: the run gives up the page its cursor was in (Pin::new, and every check point through forget).
+    #[cfg(feature = "aot")]
+    pub(crate) fn forget_code(&mut self) {
+        if self.code_used {
+            self.code = JitCode::EMPTY;
+            self.code_used = false;
+        }
+    }
     // A run starts on the layout of generation gen: the tables stay if they were filled under that layout, and a run with a hook
     // starts with none, because the hook is told of every access to the page map.
     #[inline(always)]
@@ -544,6 +606,8 @@ impl Remembered {
             self.wr = Near::EMPTY;
             self.used = false;
         }
+        #[cfg(feature = "aot")]
+        self.forget_code();
     }
 }
 
@@ -650,6 +714,46 @@ impl<'r> Mem<'r> {
     #[inline(always)]
     pub fn engine(&self) -> &'r RawEngine {
         self.pin.engine()
+    }
+    // jit/: the view of the direct region as (lo, size, host address, prot), and the address of the attention word.
+    #[cfg(feature = "aot")]
+    pub fn direct_view(&self) -> (u64, u64, usize, u32) {
+        (self.d.lo, self.d.size, self.d.host as usize, self.d.prot)
+    }
+    // jit/: the view of the frame region as (lo, size, address of the table, clean bit).
+    #[cfg(feature = "aot")]
+    pub fn frame_view(&self) -> (u64, u64, usize, usize) {
+        (self.f.lo, self.f.size, self.f.table as usize, self.f.clean)
+    }
+    #[cfg(feature = "aot")]
+    pub fn attn_addr(&self) -> usize {
+        self.pin.attn_addr()
+    }
+    // jit/: the addresses of the remembered pages for loads and for stores, and of the engine's count of decoded pages of the page map,
+    // which a store through a remembered page tests (stored).
+    #[cfg(feature = "aot")]
+    pub fn near_addrs(&mut self) -> (usize, usize, usize, usize) {
+        let nlive = &self.pin.engine().nlive as *const AtomicU32 as usize;
+        let kept = self.pin.near();
+        (&kept.rd as *const Near as usize, &kept.wr as *const Near as usize, nlive, &kept.code as *const JitCode as usize)
+    }
+    // jit/: the page the cursor of the run loop is in now, a page of the page map with the number page, enters the table of
+    // Remembered::code. pg is its address (engine.rs, Page::addr).
+    #[cfg(feature = "aot")]
+    pub fn jit_code_put(&mut self, page: u64, pg: usize) {
+        let kept = self.pin.near();
+        kept.code_used = true;
+        kept.code.0[page as usize & (JIT_CODE - 1)] = CodePage { page, pg };
+    }
+    // jit/: the address of the decoded page with the number page in that table, or 0.
+    #[cfg(feature = "aot")]
+    pub fn jit_code_at(&mut self, page: u64) -> usize {
+        let e = self.pin.near().code.0[page as usize & (JIT_CODE - 1)];
+        if e.page == page {
+            e.pg
+        } else {
+            0
+        }
     }
     // Whether a check point is due (Pin::attention).
     #[inline(always)]

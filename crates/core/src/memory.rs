@@ -5,8 +5,8 @@
 // waits until every running cpu has loaded the new one (quiesce) before the caller may free the memory (read-copy update: McKenney and Slingwine, PDCS 1998).
 use crate::api::MemHook;
 pub use crate::api::{
-    armu_code_invalidate, armu_mem_map, armu_mem_map_direct, armu_mem_map_frames, armu_mem_protect, armu_mem_read, armu_mem_region_set_exec,
-    armu_mem_set_hook, armu_mem_unmap, armu_mem_write,
+    armu_code_invalidate, armu_mem_host_ptr, armu_mem_map, armu_mem_map_direct, armu_mem_map_frames, armu_mem_protect, armu_mem_read,
+    armu_mem_region_set_exec, armu_mem_set_hook, armu_mem_unmap, armu_mem_write,
 };
 use crate::decode::{decode_for, Insn, Op, EMPTY};
 use crate::engine::{Change, HostAlloc, Layout, MuGuard, NewLayout, Owner, Page, PageRef, Pages, RawEngine, Table};
@@ -829,6 +829,9 @@ pub(crate) fn fetch_slow<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64) -> Result<
         t.code = grown;
     }
     let Some(pg) = pages.new_page() else { return fail(FAULT_NOMEM, "") };
+    // And the filter of compiled stores (jit/mod.rs, FILTER).
+    #[cfg(feature = "aot")]
+    crate::jit::code_map_add(t, base >> 12);
     // Writers must see the page before its bytes are read (invalidate_pages).
     e.nlive.store(t.ncode + 1, SeqCst);
     fence(SeqCst);
@@ -847,6 +850,8 @@ pub(crate) fn fetch_slow<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64) -> Result<
     }
     t.ncode += 1;
     let Some(pg) = e.page(code) else { return fail(FAULT_NOMEM, "") }; // never: the page was sealed above
+    #[cfg(feature = "aot")]
+    pg.set_map_page(base >> 12);
     if !fill(&pages, pg, host, base, from, e.features_off(), region) {
         return fail(FAULT_NOMEM, "");
     }
@@ -899,6 +904,66 @@ fn direct_page<'e>(e: &'e RawEngine, l: &Layout, pages: &Pages, idx: u64, host: 
     };
     // The hostcall region and the direct region never meet (set_hostcall_region, direct_layout): no word here is in it.
     fill(pages, pg, host, l.dlo + idx * PAGE, from, e.features_off(), (l.hlo, l.hsize)).then_some(pg)
+}
+
+// jit/: decode every word of the page at base that the slot of the direct region or the code table still holds as pg, so that a
+// compiled code of the page sees all of it, and put the words into words. None when they hold another page or none, or the page has no bytes
+// or, on the page map, no right to execute; Some(false) when a word of the page lies in the hostcall region, which no record covers, so that
+// the words do not say what runs there (jit/key.rs, key). A page of the code table has been counted by nlive since it entered the table, as
+// fetch_slow fills it. Some(false) too when a word was decoded from other bytes than it holds now (a store to the direct region or a frame drops no
+// decoded code): code made from those words is not that of the words read, and is neither recorded nor installed under their key.
+#[cfg(feature = "aot")]
+pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_>, base: u64, words: &mut [u32; PAGE_WORDS]) -> Option<bool> {
+    let mut g = e.lock();
+    let (l, t, pages) = g.parts();
+    let off = base.wrapping_sub(l.dlo);
+    if off >= l.dsize {
+        let at = code_lower(t, base >> 12);
+        let held = t.code.get(at as usize).filter(|c| at < t.ncode && c.page == base >> 12).and_then(|c| e.page(c.code));
+        if held.map(|p| p.addr()) != Some(pg.addr()) {
+            return None;
+        }
+        let x = find_extent(l, base)?;
+        if x.prot & ARMU_PROT_X == 0 {
+            return None;
+        }
+        let host = x.host.held(l).sub(base - x.lo, PAGE)?;
+        for k in 0..PAGE_WORDS {
+            if pg.load(k).is_empty() {
+                fill(&pages, pg, host, base, k, e.features_off(), (l.hlo, l.hsize));
+            }
+        }
+        return Some(page_words(host, base, (l.hlo, l.hsize), words) && decoded_from(pg, base, words, e.features_off()));
+    }
+    let idx = off >> 12;
+    let slot = usize::try_from(idx).ok().and_then(|k| l.slots().get(k))?;
+    if e.page(slot.get()).map(|p| p.addr()) != Some(pg.addr()) {
+        return None;
+    }
+    let host = region_page(l, idx, false).ok()?;
+    let host = host.held(l);
+    for k in 0..PAGE_WORDS {
+        if pg.load(k).is_empty() {
+            fill(&pages, pg, host, base, k, e.features_off(), (l.hlo, l.hsize));
+        }
+    }
+    Some(page_words(host, base, (l.hlo, l.hsize), words) && decoded_from(pg, base, words, e.features_off()))
+}
+// Every decoded word of the page is what fill decodes from words now.
+#[cfg(feature = "aot")]
+fn decoded_from(pg: Page<'_>, base: u64, words: &[u32; PAGE_WORDS], off: u64) -> bool {
+    words.iter().enumerate().all(|(k, &w)| {
+        pg.load(k)
+            .insn()
+            .is_none_or(|i| *i == decode_for(w, base.wrapping_add(4 * k as u64), off).unwrap_or(Insn { op: Op::BAD, imm: w as i64, ..EMPTY }))
+    })
+}
+#[cfg(feature = "aot")]
+fn page_words(host: Vol<'_>, base: u64, (hlo, hsize): (u64, u64), words: &mut [u32; PAGE_WORDS]) -> bool {
+    for (k, w) in words.iter_mut().enumerate() {
+        *w = host.load::<u32>(4 * k as u64).unwrap_or(0);
+    }
+    hsize == 0 || base.wrapping_add(PAGE) <= hlo || base >= hlo.wrapping_add(hsize)
 }
 
 // Drop the decoded pages overlapping [addr, addr + size) and, if one went, tell every cpu (ATTN_CODE): armu_code_invalidate, for a caller
@@ -1223,6 +1288,38 @@ pub fn read(e: &RawEngine, addr: u64, buf: Vol<'_>) -> i32 {
     copy_range(l, addr, buf, false);
     ARMU_OK
 }
+// armu_mem_host_ptr: the host address of [addr, addr + size) when it lies in one range of host memory (mem.h). The range is checked as
+// armu_mem_read checks it, then it must lie in the segment of addr (the direct region or the page of a frame region), or in extents of the
+// page map each of which continues the host memory of the one before within one owner, as push would join them but for prot.
+pub fn host_ptr(e: &RawEngine, addr: u64, size: u64) -> Result<*mut u8, i32> {
+    let last = size.checked_sub(1).and_then(|n| addr.checked_add(n)).ok_or(ARMU_ERR_ARG)?;
+    let g = e.lock();
+    let l = g.current();
+    let code = host_range(l, addr, size);
+    if code != ARMU_OK {
+        return Err(code);
+    }
+    if addr.wrapping_sub(l.dlo) < l.dsize {
+        let s = seg_at(l, addr, false).map_err(|_| ARMU_ERR_UNMAPPED)?;
+        if size - 1 > s.span {
+            return Err(ARMU_ERR_ARG);
+        }
+        // The caller may store through the pointer, which the engine does not see: a clean page is not clean any more.
+        return seg_at(l, addr, true).map(|s| s.host.host_addr()).map_err(|_| ARMU_ERR_UNMAPPED);
+    }
+    let first = find_extent(l, addr).ok_or(ARMU_ERR_UNMAPPED)?;
+    let mut x = first;
+    while x.last < last {
+        // x.last < last <= u64::MAX, and the byte after x is mapped (host_range): in an extent, or in the direct region.
+        let next = find_extent(l, x.last + 1).ok_or(ARMU_ERR_ARG)?;
+        if next.own != x.own || x.host.join(&next.host).is_none() {
+            return Err(ARMU_ERR_ARG);
+        }
+        x = next;
+    }
+    first.host.held(l).sub(addr - first.lo, 0).map(|v| v.host_addr()).ok_or(ARMU_ERR_UNMAPPED)
+}
+
 pub fn write(e: &RawEngine, addr: u64, buf: Vol<'_>) -> i32 {
     if buf.len() == 0 {
         return ARMU_OK;

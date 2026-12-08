@@ -27,6 +27,7 @@
 #![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 #![deny(unsafe_code)]
 
+mod core_note;
 mod dump;
 mod events;
 mod fetch;
@@ -38,6 +39,7 @@ mod mm;
 mod proc;
 mod procfs;
 mod report;
+mod resume;
 mod source;
 mod syscall;
 mod table;
@@ -55,6 +57,7 @@ pub use report::{
     armu_linux_memory_mapping_name, armu_linux_memory_mappings, armu_linux_memory_process, armu_linux_memory_run, ArmuMemoryMapping,
     ArmuMemoryProcess, ArmuMemoryRun,
 };
+pub use resume::armu_linux_exec_core;
 pub use source::{
     armu_linux_block_read, armu_linux_page_source_totals, armu_linux_set_page_source, armu_linux_set_resident_limit, armu_linux_set_swap_out,
     ArmuPageSourceFn, ArmuPageSourceTotals, ArmuSwapOutFn, ARMU_PAGE_SOURCE_COUNT_MAX,
@@ -745,7 +748,7 @@ fn program_base(elf: &[u8], size: u64) -> Result<u64, (i32, &'static str)> {
 
 impl Proc {
     // A process with empty guest memory, no program, and the host's standard streams as fds 0, 1 and 2. Err is the ARMU_ERR_* code.
-    fn new(h: Host, size: u64, uid: u32, gid: u32, code_chunk_insns: u32) -> Result<Box<Proc>, i32> {
+    pub(crate) fn new(h: Host, size: u64, uid: u32, gid: u32, code_chunk_insns: u32) -> Result<Box<Proc>, i32> {
         let fds = (0..3).map(|fd| Fd { file: Some(Rc::new(File::new(h, fd, if fd == 0 { 0 } else { 1 }))), cloexec: false }).collect();
         let mut p = Proc::bare(h, size, uid, gid, code_chunk_insns)?;
         p.fds = fds;
@@ -762,7 +765,7 @@ impl Proc {
             mem.set_recording();
         }
         let machine = Machine::new(&mut mem, code_chunk_insns, h.state().hostcall_region_size.get())?;
-        Ok(Box::new(Proc {
+        jit::made_proc(Box::new(Proc {
             pid: proc::FIRST_PID,
             ppid: proc::NO_PARENT,
             h,
@@ -2097,7 +2100,7 @@ pub unsafe extern "C" fn armu_linux_after_restore(p: *mut ArmuLinux) -> i32 {
     if shared.running.replace(true) {
         return ARMU_ERR_BUSY;
     }
-    let r = after_restore_held(p);
+    let r = jit::restoring(p, after_restore_held);
     shared.running.set(false);
     if r == ARMU_OK {
         // The host is another one: what the threads that wait for it were told is not what it would tell them.
@@ -2141,7 +2144,7 @@ unsafe fn after_restore_held(p: *mut ArmuLinux) -> i32 {
     }
     // The clients of the connections from outside are not restored with the run.
     sockets_state::inbound_state::after_restore(state);
-    ARMU_OK
+    jit::after_restore(p)
 }
 
 // Drops the decoded code of every process (linux.h, "Snapshot and restore"): armu_code_invalidate over the guest memory of each, the host's call that
@@ -2203,3 +2206,7 @@ pub unsafe extern "C" fn armu_linux_message(p: *const ArmuLinux) -> *const c_cha
     }
     (*p).msg.as_ptr() as *const c_char
 }
+
+// Compiled code (include/armuser/jit.h) in a build with the feature aot or jit. Declared last and hooked in on existing lines, so that the panic
+// locations of a build without the features stay where they were.
+mod jit;

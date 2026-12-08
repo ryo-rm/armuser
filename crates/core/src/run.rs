@@ -243,6 +243,38 @@ macro_rules! check_attn {
     };
 }
 
+// With compiled code (jit/): at a block boundary of a run that is not exact, enter the compiled code of the cursor's page, if pc is in it. Then the
+// loop goes on at st.pc, after the boundary check when the function left at a boundary, or without it when the instruction at pc is left to
+// the interpreter (skip keeps the loop from entering again before it ran).
+#[cfg(feature = "aot")]
+macro_rules! jit_enter {
+    ($st:ident, $m:ident, $cur:ident, $chunk:ident, $cbase:ident, $pc:ident, $used:ident, $bstart:ident, $limit:ident, $skip:ident, $budget:expr, $stop:expr) => {
+        if $m.engine().jit.on.load(core::sync::atomic::Ordering::Relaxed) && $pc != $skip {
+            let hit = match $cur.page() {
+                Some((page, base)) if $pc.wrapping_sub(base) < PAGE => crate::jit::enter($st, $m, page, base, $pc, &mut $used, $limit),
+                _ => None,
+            };
+            if let Some(interp) = hit {
+                $pc = $st.pc;
+                $bstart = $pc;
+                if interp {
+                    $skip = $pc;
+                } else {
+                    if $used >= $limit {
+                        $budget
+                    }
+                    check_attn!($m, $cur, $chunk, $cbase, $stop);
+                }
+                continue;
+            }
+        }
+    };
+}
+#[cfg(not(feature = "aot"))]
+macro_rules! jit_enter {
+    ($($t:tt)*) => {};
+}
+
 // hooks: the run has a breakpoint, ARMU_RUN_BLOCK_EVENTS or ARMU_RUN_MEM_HOOK. It runs as an exact run with a check per instruction; a run without hooks pays nothing.
 // shown: in a run with the memory hook, the cpu's registers, which the hook reads, while st is the run's copy of them (cpu_run_entered).
 #[allow(unused_assignments)] // the cursor reset of check_attn is dead where a fetch follows at once
@@ -264,6 +296,8 @@ fn run_loop<const EXACT: bool>(
                                              // page than Cursor::page.
     let mut chunk: Chunk = Chunk::NONE;
     let mut cbase = 0u64;
+    #[cfg(feature = "aot")]
+    let mut jit_skip = u64::MAX;
 
     let exit = 'run: {
         // A pending stop request is consumed by one YIELD before any instruction runs. attn is the word as the start of the run saw it
@@ -322,6 +356,22 @@ fn run_loop<const EXACT: bool>(
                     Near::Hit(c) => {
                         chunk = c;
                         cbase = c.base(pc);
+                        if !EXACT {
+                            jit_enter!(
+                                st,
+                                m,
+                                cur,
+                                chunk,
+                                cbase,
+                                pc,
+                                used,
+                                bstart,
+                                limit,
+                                jit_skip,
+                                break 'run Exit::YieldBudget,
+                                break 'run Exit::YieldStopRequest
+                            );
+                        }
                         continue;
                     }
                     Near::Hostcall => break 'run Exit::Hostcall,
@@ -331,6 +381,22 @@ fn run_loop<const EXACT: bool>(
                     Ok(c) => {
                         chunk = c;
                         cbase = c.base(pc);
+                        if !EXACT {
+                            jit_enter!(
+                                st,
+                                m,
+                                cur,
+                                chunk,
+                                cbase,
+                                pc,
+                                used,
+                                bstart,
+                                limit,
+                                jit_skip,
+                                break 'run Exit::YieldBudget,
+                                break 'run Exit::YieldStopRequest
+                            );
+                        }
                     }
                     Err(e) => break 'run e,
                 }
@@ -491,6 +557,20 @@ fn run_loop<const EXACT: bool>(
                         break 'run Exit::YieldBudget;
                     }
                     check_attn!(m, cur, chunk, cbase, break 'run Exit::YieldStopRequest);
+                    jit_enter!(
+                        st,
+                        m,
+                        cur,
+                        chunk,
+                        cbase,
+                        pc,
+                        used,
+                        bstart,
+                        limit,
+                        jit_skip,
+                        break 'run Exit::YieldBudget,
+                        break 'run Exit::YieldStopRequest
+                    );
                 }
                 Flow::MemFault => break 'run Exit::MemFault,
                 Flow::Syscall => break 'run Exit::Syscall,
@@ -624,6 +704,16 @@ pub fn enter<'a>(gate: &Gate<'a>, flags: u32) -> Result<Running<'a>, i32> {
     gate.enter().ok_or(ARMU_ERR_BUSY)
 }
 
+/// Whether a cpu of an engine with the features can hold the state, as a run asks before it starts (cpu.h): no FPCR or FPSR bit outside the
+/// implemented ones (FZ16 is RES0 in an engine without FEAT_FP16, as for msr, sys.rs), and zero what the state does not define: the pstate bits
+/// other than N, Z, C, V and, in an engine with FEAT_DIT, DIT; pad and reserved. A later version gives such a bit a meaning, and must not find
+/// one that an embedder left there. The readers of a core file ask it of the registers they read.
+pub fn state_defined(features: u64, st: &CpuState) -> bool {
+    let fpcr_bits = FPCR_BITS & if features & crate::features::Feat::FP16.id() != 0 { !0 } else { !FPCR_FZ16 };
+    let pstate_bits = 0xf000_0000 | if features & crate::features::Feat::DIT.id() != 0 { 1 << 24 } else { 0 };
+    (st.fpcr & !fpcr_bits) == 0 && (st.fpsr & !FPSR_BITS) == 0 && (st.pstate & !pstate_bits) == 0 && st.pad == [0; 3] && st.reserved == [0; 26]
+}
+
 // The rest of cpu_run, for a cpu whose running flag this thread holds.
 pub fn cpu_run_entered(regs: &mut Regs, cx: &mut Ctx, gate: Gate, mut running: Running, budget: u64, flags: u32) -> Result<RawEvent, i32> {
     // The hook is read as a pair under mu and after the running flag is up: armu_mem_set_hook writes the pair under mu once it has seen
@@ -635,16 +725,7 @@ pub fn cpu_run_entered(regs: &mut Regs, cx: &mut Ctx, gate: Gate, mut running: R
             return Err(ARMU_ERR_ARG); // set one with armu_mem_set_hook first
         }
     }
-    // FZ16 is RES0 in an engine without FEAT_FP16, as for msr (sys.rs).
-    let st = regs.get();
-    let fpcr_bits = FPCR_BITS & if gate.engine().features() & crate::features::Feat::FP16.id() != 0 { !0 } else { !FPCR_FZ16 };
-    if (st.fpcr & !fpcr_bits) != 0 || (st.fpsr & !FPSR_BITS) != 0 {
-        return Err(ARMU_ERR_ARG); // FPCR and FPSR bits outside the implemented ones (cpu.h)
-    }
-    // What the state does not define is zero (cpu.h): the pstate bits other than N, Z, C, V and, in an engine with FEAT_DIT, DIT; pad and
-    // reserved. A later version gives such a bit a meaning, and must not find one that an embedder left there.
-    let pstate_bits = 0xf000_0000 | if gate.engine().features() & crate::features::Feat::DIT.id() != 0 { 1 << 24 } else { 0 };
-    if (st.pstate & !pstate_bits) != 0 || st.pad != [0; 3] || st.reserved != [0; 26] {
+    if !state_defined(gate.engine().features(), regs.get()) {
         return Err(ARMU_ERR_ARG);
     }
     cx.flags = flags;

@@ -10,6 +10,8 @@ use crate::{ARMU_ERR_NOMEM, ARMU_STOP_MEMORY, ARMU_STOP_UNIMPLEMENTED};
 use std::rc::Rc;
 
 pub(crate) const FIRST_PID: i64 = 100;
+// The pid_max of Linux at its largest (PID_MAX_LIMIT): no process or thread of Linux has an id as large. A core names ids below it.
+pub(crate) const PID_LIMIT: i64 = 1 << 22;
 pub(crate) const NO_PARENT: i64 = 1; // the parent of the initial process and of an orphan
 const MAX_PROCS: usize = 64;
 // errno numbers only this file uses (the Linux values).
@@ -699,6 +701,8 @@ impl ArmuLinux {
         // An exit changes what the others wait for: pipe ends close and a zombie appears. Their turns count again from none.
         self.waiting = 0;
         let detail = self.detail.take();
+        // The initial process is the first, with the pid of its program or of the core the run started from.
+        let first = self.procs.first().map_or(FIRST_PID, |p| p.pid);
         if i == 0 {
             self.procs.truncate(1);
             self.zombies.clear();
@@ -708,7 +712,7 @@ impl ArmuLinux {
                 self.set_message(&format!("the program was killed by signal {}{}", wstatus & 0x7f, fault));
                 self.signal = wstatus & 0x7f;
                 self.core_dumped = wstatus & 0x80 != 0;
-                self.ended_pid = FIRST_PID;
+                self.ended_pid = first;
                 self.result = ARMU_LINUX_SIGNAL;
                 return;
             }
@@ -764,9 +768,9 @@ impl ArmuLinux {
         if handler != 1 && flags & SA_NOCLDWAIT == 0 {
             self.zombies.push(Zombie { pid, ppid, pgid, sid, wstatus, uid, cpu_ns: ran, peak });
         }
-        // Tree and InitFirst of proofs/sched: a zombie has a live parent and is no live process, and the initial process is the first.
+        // A zombie has a live parent and is no live process, and the initial process stays the first.
         debug_assert!(self.zombies.iter().all(|z| self.procs.iter().any(|p| p.pid == z.ppid) && self.procs.iter().all(|p| p.pid != z.pid)));
-        debug_assert!(self.procs.first().is_some_and(|p| p.pid == FIRST_PID));
+        debug_assert!(self.procs.first().is_some_and(|p| p.pid == first));
     }
 
     // Acts on one signal that is pending and not blocked for the current thread: one sent to the thread, or one sent to its process, which the first

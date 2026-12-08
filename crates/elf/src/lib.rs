@@ -28,11 +28,15 @@
 #![deny(unsafe_code)]
 
 mod core_file;
+mod core_read;
 mod so;
 mod so_api;
 
 pub use core_file::{
     write_core, CoreMemory, CoreNote, CoreRange, CoreSink, CoreThread, ARMU_ELF_CORE_EMPTY, ARMU_ELF_CORE_ZERO, NT_ARM_TLS, NT_FPREGSET, NT_PRSTATUS,
+};
+pub use core_read::{
+    zero_state, CFile, CoreFile, CoreNoteAt, CoreReader, CoreSegment, CoreThreadState, CORE_NAME_MAX, CORE_NOTES_MAX, CORE_SEGMENTS_MAX,
 };
 mod so_link;
 
@@ -91,6 +95,14 @@ impl EngineMem {
             Err(r)
         }
     }
+    /// `armu_mem_map`: zeroed memory of the engine at [addr, addr + size) with the protections `prot`; `Err` is its `ARMU_ERR_*` code.
+    #[allow(unsafe_code)]
+    pub fn map(&self, addr: u64, size: u64, prot: u32) -> Result<(), i32> {
+        match unsafe { armuser_core::ffi::armu_mem_map(self.eng, addr, size, prot, core::ptr::null_mut()) } {
+            ARMU_OK => Ok(()),
+            r => Err(r),
+        }
+    }
     /// `armu_mem_read`: fills `bytes` from the guest address; `Err` is its `ARMU_ERR_*` code.
     #[allow(unsafe_code)]
     pub fn read(&self, addr: u64, bytes: &mut [u8]) -> Result<(), i32> {
@@ -115,14 +127,21 @@ pub(crate) const EM_AARCH64: u16 = 183;
 pub(crate) const EHDR_SIZE: usize = 64;
 pub(crate) const PHDR_SIZE: usize = 56;
 
+// The n bytes at `at` of b: every field of a header or a note is read through here.
+pub(crate) fn bytes(b: &[u8], at: usize, n: usize) -> Option<&[u8]> {
+    let s = b.get(at..at.checked_add(n)?)?;
+    #[cfg(test)]
+    core_read::trace::read(at, n);
+    Some(s)
+}
 pub(crate) fn le16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at.checked_add(2)?)?.try_into().ok()?))
+    Some(u16::from_le_bytes(bytes(b, at, 2)?.try_into().ok()?))
 }
 pub(crate) fn le32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+    Some(u32::from_le_bytes(bytes(b, at, 4)?.try_into().ok()?))
 }
 pub(crate) fn le64(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at.checked_add(8)?)?.try_into().ok()?))
+    Some(u64::from_le_bytes(bytes(b, at, 8)?.try_into().ok()?))
 }
 
 // ELF64 program header (System V ABI, gABI chapter 5).
