@@ -287,11 +287,34 @@ const EVENT_SIZE = 64, PAGE = 4096;
 const address = (v: Pointer): number => (typeof v === 'bigint' ? Number(v) : v >>> 0);
 
 
-// calloc and free over the memory of the module, which grows when the blocks run out. Blocks are 16-byte aligned and sized in multiples of 16; a freed block
-// goes to the list of its size and is zeroed when it is handed out again. A request that cannot be met is NULL, which the core reports as ARMU_ERR_NOMEM.
+// calloc and free over the memory of the module, above the end it had when loaded, which grows when the blocks run out. Blocks are 16-byte aligned and sized in
+// multiples of 16. A freed block merges with the free blocks next to it, or lowers the top when it ends there, and goes to the class of its size (a power
+// of two); a request takes the first block that fits from its class or any block of a larger one, and the rest stays free. Memory at or above `clean`
+// has never been handed out and is still zero. A request that cannot be met is NULL, which the core reports as ARMU_ERR_NOMEM.
 function allocator(): Allocator {
-  let memory!: WebAssembly.Memory, top = 0;
-  const sizes = new Map<number, number>(), free = new Map<number, number[]>();
+  let memory!: WebAssembly.Memory, top = 0, clean = 0;
+  const used = new Map<number, number>(), freeAt = new Map<number, number>(), freeEnd = new Map<number, number>();
+  const classes: Set<number>[] = [];
+  const classOf = (size: number): number => Math.floor(Math.log2(size));
+  const add = (p: number, size: number): void => {
+    freeAt.set(p, size);
+    freeEnd.set(p + size, p);
+    (classes[classOf(size)] ??= new Set()).add(p);
+  };
+  const remove = (p: number): number => {
+    const size = freeAt.get(p)!;
+    freeAt.delete(p);
+    freeEnd.delete(p + size);
+    classes[classOf(size)].delete(p);
+    return size;
+  };
+  // A free block of at least size bytes: in its own class the first that fits, in a larger class any.
+  const fit = (size: number): number | undefined => {
+    const own = classOf(size);
+    for (const p of classes[own] ?? []) if (freeAt.get(p)! >= size) return p;
+    for (let c = own + 1; c < classes.length; c++) for (const p of classes[c] ?? []) return p;
+    return undefined;
+  };
   const calloc = (a: Pointer, b: Pointer): Pointer => {
     const wide = typeof a === 'bigint';
     // a size_t of wasm32 arrives as a signed i32: read it as unsigned
@@ -299,26 +322,33 @@ function allocator(): Allocator {
     const size = Math.max(16, Math.ceil(want / 16) * 16);
     const null_ = wide ? 0n : 0;
     if (!Number.isSafeInteger(size)) return null_;
-    let p = free.get(size)?.pop();
+    if (top === 0) top = clean = memory.buffer.byteLength;
+    let p = fit(size);
     if (p !== undefined) {
-      new Uint8Array(memory.buffer, p, size).fill(0);
+      const rest = remove(p) - size;
+      if (rest > 0) add(p + size, rest);
     } else {
-      if (top === 0) top = memory.buffer.byteLength;
       p = top;
       const need = p + size - memory.buffer.byteLength;
       if (need > 0) {
         try { memory.grow((wide ? BigInt(Math.ceil(need / 65536)) : Math.ceil(need / 65536)) as number); } catch { return null_; }
       }
       top += size;
-      sizes.set(p, size);
     }
+    if (p < clean) new Uint8Array(memory.buffer, p, Math.min(size, clean - p)).fill(0);
+    clean = Math.max(clean, p + size);
+    used.set(p, size);
     return wide ? BigInt(p) : p;
   };
   const release = (ptr: Pointer): void => {
-    const p = typeof ptr === 'bigint' ? Number(ptr) : ptr >>> 0, size = sizes.get(p);
+    let p = typeof ptr === 'bigint' ? Number(ptr) : ptr >>> 0, size = used.get(p);
     if (size === undefined) return;   // NULL, or not ours
-    if (!free.has(size)) free.set(size, []);
-    free.get(size)!.push(p);
+    used.delete(p);
+    const before = freeEnd.get(p);
+    if (before !== undefined) { size += remove(before); p = before; }
+    if (freeAt.has(p + size)) size += remove(p + size);
+    if (p + size === top) top = p;
+    else add(p, size);
   };
   return { calloc, free: release, attach: (m: WebAssembly.Memory) => { memory = m; } };
 }
