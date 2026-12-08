@@ -34,7 +34,9 @@ const CLONE_VFORK: u64 = 0x4000;
 const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
 const WNOHANG: u64 = 1;
+const WSTOPPED: u64 = 2;
 const WEXITED: u64 = 4;
+const WCONTINUED: u64 = 8;
 const MAX_ARG_STRLEN: u64 = 131072;
 
 // What the handler of a signal learns about it. A fault carries si_addr, the fault address of the sigcontext and the syndrome of the esr record (0 for none) in place of the sender.
@@ -721,7 +723,7 @@ impl ArmuLinux {
         if !gone.detach_all() {
             self.stop(ARMU_STOP_UNIMPLEMENTED, &table::limit("shmdt", SEGMENTS_OVER, ""));
         }
-        let (pid, ppid, pgid, ran) = (gone.pid, gone.ppid, gone.pgid, gone.cpu_ns.saturating_add(gone.children_cpu_ns));
+        let (pid, ppid, pgid, sid, ran) = (gone.pid, gone.ppid, gone.pgid, gone.sid, gone.cpu_ns.saturating_add(gone.children_cpu_ns));
         let uid = identity_state::creds(&gone)[0].real;
         let peak = gone.mem.peak_bytes().max(gone.children_peak);
         let freed = gone.h.state().locks.borrow_mut().release_process(pid);
@@ -759,7 +761,7 @@ impl ArmuLinux {
         // A parent that ignores SIGCHLD, or set SA_NOCLDWAIT, does not wait for its children.
         let [handler, flags, ..] = parent.sigaction(SIGCHLD);
         if handler != 1 && flags & SA_NOCLDWAIT == 0 {
-            self.zombies.push(Zombie { pid, ppid, pgid, wstatus, uid, cpu_ns: ran, peak });
+            self.zombies.push(Zombie { pid, ppid, pgid, sid, wstatus, uid, cpu_ns: ran, peak });
         }
         // Tree and InitFirst of proofs/sched: a zombie has a live parent and is no live process, and the initial process is the first.
         debug_assert!(self.zombies.iter().all(|z| self.procs.iter().any(|p| p.pid == z.ppid) && self.procs.iter().all(|p| p.pid != z.pid)));
@@ -957,7 +959,11 @@ impl ArmuLinux {
                 let target = if pid == 0 { Some(me) } else { Some(pid) };
                 match self.procs.iter().find(|p| Some(p.pid) == target) {
                     Some(p) => (if name == "getpgid" { p.pgid } else { p.sid }, After::Return),
-                    None => (err(ESRCH), After::Return),
+                    // A child that exited and was not waited for is in the table of a kernel until then.
+                    None => match self.zombies.iter().find(|z| Some(z.pid) == target) {
+                        Some(z) => (if name == "getpgid" { z.pgid } else { z.sid }, After::Return),
+                        None => (err(ESRCH), After::Return),
+                    },
                 }
             }
             "setsid" => {
@@ -1017,6 +1023,10 @@ impl ArmuLinux {
                 })
             }
             "waitid" => {
+                // An options value with none of WEXITED, WSTOPPED and WCONTINUED waits for nothing (waitid(2)), whatever the other arguments are.
+                if a[3] & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+                    return (err(ARMU_ERRNO_EINVAL), After::Return);
+                }
                 // P_ALL and P_PID, for children that exited.
                 let refused = [("idtype", a[0]), ("options", a[3])]
                     .into_iter()
@@ -1075,10 +1085,10 @@ impl ArmuLinux {
             }
             "kill" => {
                 let (pid, sig) = (a[0] as i32 as i64, a[1] as u32 as u64);
-                if sig > 64 {
-                    return (err(ARMU_ERRNO_EINVAL), After::Return);
-                }
                 if pid <= 0 {
+                    if sig > 64 {
+                        return (err(ARMU_ERRNO_EINVAL), After::Return);
+                    }
                     return stop(self, table::limit("kill", "of a process group", ""));
                 }
                 // The number of a thread that is not the leader names its process too: a kernel finds the thread and signals its thread group.
@@ -1086,9 +1096,15 @@ impl ArmuLinux {
                     self.procs.iter().position(|p| p.pid == pid).or_else(|| self.procs.iter().position(|p| p.each_thread().any(|t| t.tid == pid)))
                 else {
                     // A child that exited and was not waited for still takes signals, without effect.
-                    let zombie = self.zombies.iter().any(|z| z.pid == pid);
-                    return (if zombie { 0 } else { err(ESRCH) }, After::Return);
+                    if !self.zombies.iter().any(|z| z.pid == pid) {
+                        return (err(ESRCH), After::Return);
+                    }
+                    return (if sig > 64 { err(ARMU_ERRNO_EINVAL) } else { 0 }, After::Return);
                 };
+                // The signal number is checked once the target is found, before the permission: a target that does not exist is ESRCH.
+                if sig > 64 {
+                    return (err(ARMU_ERRNO_EINVAL), After::Return);
+                }
                 let sender = self.procs.get(self.cur).map_or(0, |p| identity_state::creds(p)[0].real);
                 if !self.procs.get(self.cur).zip(self.procs.get(i)).is_some_and(|(s, t)| identity_state::may_signal(s, t)) {
                     return (err(ARMU_ERRNO_EPERM), After::Return);

@@ -434,21 +434,23 @@ impl Hooks for Group {
 }
 
 // rt_sigqueueinfo (to the process pid) and rt_tgsigqueueinfo (to the thread tid of the process pid): sends a signal with the siginfo the caller gives.
-// The order of the checks is the kernel's: the siginfo is read, a code that only the kernel may give (zero or above, or SI_TKILL) goes to the caller's own
-// process alone, then the target is found, then the number is checked. The siginfo that arrives has the number of the call and the rest as given. The
-// layer keeps si_code and bytes 16 to 32 of it (Proc::post_tail): a siginfo with an errno or with bytes past them, or with a positive code on a signal
-// whose siginfo has a layout of its own, stops the run by name. A signal below SIGRTMIN is not queued twice; the instances of the others wait in order (post).
+// The order of the checks is the kernel's: the siginfo is read, ids of 0 or less are refused (rt_tgsigqueueinfo), a code that only the kernel may give
+// (zero or above, or SI_TKILL) goes to the calling thread alone, then the target is found, then the number is checked. The siginfo that arrives has the
+// number of the call and the rest as given. The layer keeps si_code
+// and bytes 16 to 32 of it (Proc::post_tail): a siginfo with an errno or with bytes past them, or with a positive code on a signal whose siginfo has a
+// layout of its own, stops the run by name. A signal below SIGRTMIN is not queued twice; the instances of the others wait in order (post).
 fn queue_info(k: &mut ArmuLinux, pid: i64, tid: Option<i64>, sig: u64, uinfo: u64) -> (i64, After) {
     let reply = |r: i64| (r, After::Return);
     let Some(me) = k.procs.get(k.cur) else { return reply(err(ESRCH)) };
     let Some(raw) = me.mem.read_vec(uinfo, SIGINFO_SIZE) else { return reply(err(ARMU_ERRNO_EFAULT)) };
     let raw = raw.as_slice();
     let (code, errno) = (i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]), [raw[4], raw[5], raw[6], raw[7]]);
-    if (code >= 0 || code == SI_TKILL) && pid != me.pid {
-        return reply(err(ARMU_ERRNO_EPERM));
-    }
+    // The ids are those of threads: rt_sigqueueinfo names the thread of the caller by its pid argument, rt_tgsigqueueinfo by its tid argument.
     if tid.is_some_and(|t| t <= 0) || (tid.is_some() && pid <= 0) {
         return reply(err(ARMU_ERRNO_EINVAL));
+    }
+    if (code >= 0 || code == SI_TKILL) && tid.unwrap_or(pid) != me.th.tid {
+        return reply(err(ARMU_ERRNO_EPERM));
     }
     let tid_of = tid.unwrap_or(0);
     let Some(i) = k.procs.iter().position(|p| p.pid == pid && (tid.is_none() || p.each_thread().any(|t| t.tid == tid_of))) else {

@@ -587,6 +587,7 @@ pub(crate) struct Zombie {
     pub pid: i64,
     pub ppid: i64,
     pub pgid: i64,
+    pub sid: i64, // its session: getsid still answers for a child that was not waited for
     pub wstatus: i32,
     pub uid: u32,    // the real user of the child when it exited: si_uid of waitid
     pub cpu_ns: u64, // what the child and its waited-for descendants ran: the parent adds it to its children's time when it waits
@@ -1293,12 +1294,28 @@ impl ArmuLinux {
             self.waiting = 0;
             return;
         }
-        // No signal is acted on while the child of a vfork runs.
-        if !matches!(p.th.wait, Wait::Vfork { .. }) && self.deliver() {
-            self.waiting = 0;
+        if self.vfork_wait_turn() {
             return;
         }
         self.pass(false);
+    }
+
+    // The signals of a thread that waits for the child of a vfork: one that ends the process ends it, as a kernel's wait for the child is killable, and
+    // any other waits until the thread goes on, since a handler would run on the space the child has. Any other thread: its signals are delivered. True
+    // when the turn is over.
+    fn vfork_wait_turn(&mut self) -> bool {
+        let Some(p) = self.procs.get(self.cur) else { return false };
+        if matches!(p.th.wait, Wait::Vfork { .. }) {
+            let Some(sig) = p.fatal_pending() else { return false };
+            self.exit(self.cur, sig as i32);
+            self.waiting = 0;
+            return true;
+        }
+        if self.deliver() {
+            self.waiting = 0;
+            return true;
+        }
+        false
     }
 
     // The current thread still waits and gives its turn away. moved says that the call made progress before it waited again. When every thread of the
@@ -1367,10 +1384,11 @@ impl ArmuLinux {
                 return self.pause(-1);
             }
             // DeadlockSound of proofs/sched: the turns counted are those of every thread, and each one is inside a wait that nothing has ended.
-            debug_assert!(self
-                .procs
-                .iter()
-                .all(|p| p.each_thread().all(|t| t.wait != Wait::None && t.done.is_none() && (t.pending | p.pending) & !t.sigmask == 0)));
+            // A thread that waits for the child of a vfork acts on no signal but one that ends the process (vfork_wait_turn), which is not here.
+            // The model has no vfork.
+            debug_assert!(self.procs.iter().all(|p| p.each_thread().all(|t| t.wait != Wait::None
+                && t.done.is_none()
+                && (matches!(t.wait, Wait::Vfork { .. }) || (t.pending | p.pending) & !t.sigmask == 0))));
             // Each thread waits inside a system call, whose number is in x8 while its pc is at the svc: the stop names them, so that a program stuck in
             // rt_sigsuspend or in epoll_pwait is not pointed at a pipe.
             let mut names: Vec<&str> = self.procs.iter().flat_map(|p| p.each_thread()).filter_map(|t| syscall::syscall_name(t.core.x(8))).collect();
@@ -1678,9 +1696,8 @@ impl ArmuLinux {
                     }
                 }
                 // A signal ends the wait: the process ends, or the call fails with EINTR or runs again after the handler. The thread that waits for
-                // the child of a vfork acts on none.
-                if !self.procs.get(self.cur).is_some_and(|p| matches!(p.th.wait, Wait::Vfork { .. })) && self.deliver() {
-                    self.waiting = 0;
+                // the child of a vfork is killable only.
+                if self.vfork_wait_turn() {
                     return;
                 }
                 self.pass(moved);

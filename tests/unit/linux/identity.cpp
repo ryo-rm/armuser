@@ -277,3 +277,59 @@ TEST_CASE("test_capget_follows_the_file_system_user") {
   CHECK_EQ(g.get32(kBuf + 0x300), 0x0800021fu);
   CHECK_EQ(g.get32(kBuf + 0x30c), 0x1u);
 }
+
+// pidfd_getfd needs the privilege, or a caller whose real user is the real, effective and saved user of the target, and the same for the group (ptrace
+// access with the real ids): a target that kept the saved user 0 is refused to a process that has dropped to 1000 altogether, and so is the root process.
+TEST_CASE("test_pidfd_getfd_refuses_a_target_that_kept_a_saved_user_the_caller_lacks") {
+  Proc g;
+  Guest c;
+  c.fork()                                                        // 101: effective and real user 1000, saved user 0
+      .sys(NR_setresuid, {1000, 1000, 0})
+      .sys(NR_futex, {kBuf + 0x800, 0, 0})
+      .parent()
+      .fork()                                                     // 102: the caller
+      .sys(NR_setresuid, {1000, 1000, 1000})
+      .sys(NR_sched_yield, {}).sys(NR_sched_yield, {})
+      .sys(NR_pidfd_open, {101, 0})                                // descriptor 3
+      .sys(NR_pidfd_getfd, {3, 1, 0}, 19)
+      .sys(NR_pidfd_open, {100, 0})                                // 4
+      .sys(NR_pidfd_getfd, {4, 1, 0}, 20);
+  c.mov(9, kBuf + 0x400);
+  c.raw({str(19, 9, 0), str(20, 9, 8)});
+  c.sys(NR_write, {1, kBuf + 0x400, 16}).finish();
+  c.parent().sys(NR_wait4, {102, 0, 0, 0}).finish();
+  g.start(c, kSmallMem);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out.size(), 16);
+  int64_t answers[2];
+  memcpy(answers, g.host.out.data(), 16);
+  CHECK_EQ(answers[0], -kEperm);
+  CHECK_EQ(answers[1], -kEperm);
+}
+
+// A target that never changed its ids is allowed to a caller of the same user. The run starts as the user 1000: a target that dropped from root would
+// have lost its dumpable attribute, which the layer does not model.
+TEST_CASE("test_pidfd_getfd_gives_a_descriptor_of_a_target_of_the_same_user") {
+  Proc g;
+  g.uid = 1000;
+  Guest c;
+  c.fork()                                                        // 101: the target
+      .sys(NR_futex, {kBuf + 0x800, 0, 0})
+      .parent()
+      .fork()                                                     // 102: the caller
+      .sys(NR_sched_yield, {}).sys(NR_sched_yield, {})
+      .sys(NR_pidfd_open, {101, 0})                                // descriptor 3
+      .sys(NR_pidfd_getfd, {3, 1, 0}, 19);
+  c.mov(9, kBuf + 0x400);
+  c.raw({str(19, 9, 0)});
+  c.sys(NR_write, {1, kBuf + 0x400, 8}).finish();
+  c.parent().sys(NR_wait4, {102, 0, 0, 0}).finish();
+  g.start(c, kSmallMem);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out.size(), 8);
+  int64_t answer;
+  memcpy(&answer, g.host.out.data(), 8);
+  CHECK_LE(0, answer);
+}

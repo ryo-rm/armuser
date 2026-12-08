@@ -2086,13 +2086,14 @@ impl Proc {
         if flags & !O_CLOEXEC != 0 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let Some(f) = self.file(from).cloned() else { return err(ARMU_ERRNO_EBADF) };
-        if to >= self.max_fds() as u64 {
-            return err(ARMU_ERRNO_EBADF);
-        }
+        // The kernel's order: the same descriptor twice (EINVAL), the limit of the table, then the open file.
         if from == to {
             return err(ARMU_ERRNO_EINVAL);
         }
+        if to >= self.max_fds() as u64 {
+            return err(ARMU_ERRNO_EBADF);
+        }
+        let Some(f) = self.file(from).cloned() else { return err(ARMU_ERRNO_EBADF) };
         let to = to as usize;
         if to >= self.fds.len() {
             self.fds.resize(to + 1, Fd::default());

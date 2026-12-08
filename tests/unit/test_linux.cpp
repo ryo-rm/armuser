@@ -185,6 +185,29 @@ TEST_CASE("test_openat_relative_to_a_directory_fd") {
   CHECK_EQ(memcmp(g.get(kBuf, 3).data(), "xyz", 3), 0);
 }
 
+// dup3 judges the two numbers before it looks at either descriptor: the same one twice is EINVAL, whether it is open, past the limit or neither; a new
+// number past the limit of the table is EBADF before the old one is looked up.
+TEST_CASE("test_dup3_of_one_descriptor_to_itself_is_einval_before_it_is_looked_up") {
+  Proc g;
+  Guest c;
+  c.sys(NR_dup3, {7, 7, 0}, 19)                    // not open
+      .sys(NR_dup3, {5000, 5000, 0}, 20)           // past the limit
+      .sys(NR_dup3, {1, 1, 0}, 21)                 // open
+      .sys(NR_dup3, {7, 7, 0x10}, 22)              // the flags come first
+      .sys(NR_dup3, {7, 8, 0}, 23)                 // not open
+      .sys(NR_dup3, {7, 5000, 0}, 24)              // the limit comes before the descriptor that is looked up
+      .finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEinval);
+  CHECK_EQ(g.x(20), -kEinval);
+  CHECK_EQ(g.x(21), -kEinval);
+  CHECK_EQ(g.x(22), -kEinval);
+  CHECK_EQ(g.x(23), -kEbadf);
+  CHECK_EQ(g.x(24), -kEbadf);
+}
+
 TEST_CASE("test_dup3_and_fcntl_share_the_file_and_set_close_on_exec") {
   Proc g;
   g.host.add("/f", false, "abcdef");
