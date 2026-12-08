@@ -1234,7 +1234,7 @@ TEST_CASE("test_a_run_started_from_a_core_ends_whatever_count_of_waiting_turns_i
   Started s;
   { const int32_t r = s.start(core); REQUIRE_MESSAGE(r == ARMU_OK, std::string(armu_linux_message(s.g.p))); }
   // The code and the words are brought in first, so that no page that comes in ends the count before the first thread waits.
-  for (uint64_t at : {svc & ~4095ull, kBuf}) {
+  for (uint64_t at : {uint64_t(svc & ~4095ull), kBuf}) {
     std::vector<uint8_t> page(4096);
     size_t len = 0;
     REQUIRE_EQ(armu_linux_mem_read(s.g.p, 100, at, page.data(), page.size(), &len), ARMU_OK);
