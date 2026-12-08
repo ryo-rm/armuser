@@ -12,7 +12,7 @@ import { packAot, readAot, type AotPage } from '@armuser/core';
 import { drive, fingerprint, restore, start, type CompiledCodeOptions, type JitStats, type Outcome, type Session, type Snapshot } from '@armuser/linux';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { aotSection, indexOf, withIndex, withoutIndex } from '../../../../tests/support/aot.ts';
-import { jitBuilt, jitKind } from '../../../../tests/support/jit.ts';
+import { jitBuilt, jitKind, plainBuilt } from '../../../../tests/support/jit.ts';
 
 const MEMORY = 64 << 20;
 const files = { jit: jitBuilt(jitKind('armuser_linux_jit.wasm')), aot: jitBuilt(jitKind('armuser_linux_aot.wasm')), guest: jitBuilt('jit_spawn') };
@@ -201,7 +201,7 @@ describe('where nothing can be compiled', () => {
   test('a module without the feature refuses the options', async () => {
     await expect(begin('loop', { jit: {} }, modules.aot)).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
     await expect(begin('loop', { aotRecord: () => {} }, modules.aot)).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
-    const plain = new Uint8Array(fs.readFileSync(fileURLToPath(import.meta.resolve('@armuser/linux/armuser_linux.wasm'))));
+    const plain = new Uint8Array(fs.readFileSync(plainBuilt()));
     await expect(begin('loop', { aot: [] }, plain)).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
   });
 });

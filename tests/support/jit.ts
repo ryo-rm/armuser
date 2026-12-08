@@ -1,5 +1,6 @@
 // The modules with compiled code and the guests of their Linux tests (cmake/compiled_modules.cmake), in the directory of the preset's build that the CTest entries of
-// the label jit name in ARMUSER_JIT_DIR, or, run without CTest, in that of the wasm32 preset.
+// the label jit name in ARMUSER_JIT_DIR, or, run without CTest, in that of the wasm32 preset. That directory is jit in the build directory of the preset, which
+// holds the plain Linux module of the same width.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,6 +12,13 @@ const dir: string = process.env.ARMUSER_JIT_DIR || fileURLToPath(new URL('../../
 export function jitBuilt(name: string): string {
   const file = path.join(dir, name);
   assert.ok(fs.existsSync(file), `missing ${file}: a wasm32 or wasm64 preset configured with -DARMUSER_COMPILED_MODULES=ON builds it`);
+  return file;
+}
+
+/** The path of the plain Linux module (armuser_linux.wasm, without compiled code) that the preset of ARMUSER_JIT_DIR builds. */
+export function plainBuilt(): string {
+  const file = path.join(dir, '..', 'armuser_linux.wasm');
+  assert.ok(fs.existsSync(file), `missing ${file}: the preset that builds the modules with compiled code builds it`);
   return file;
 }
 
