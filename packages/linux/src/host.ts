@@ -52,7 +52,8 @@ export interface Host {
   /**
    * armu_host.sleep: waits `ns` nanoseconds (> 0) and returns 0; the wait suspends every process of the run. Or returns -11 (EAGAIN) at once: the step
    * returns a wait outcome and the embedder waits as it chooses (`drive` calls `DriveHooks.wait`). Optional: a host without it does not sleep (the loader answers
-   * -11).
+   * -11). The loader also answers -11 without calling it while the embedder has not read what the guest wrote to a connection (Session.connect): drive then waits
+   * for a read before the time passes (see `drive`).
    */
   sleep?(ns: bigint): number;
   /** armu_host.chmod. */

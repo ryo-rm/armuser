@@ -105,6 +105,30 @@ export const LINK = tinyElf(assemble([
   movn(0, 99), ['adr', 1, 0], movz(2, 0x41), movz(3, 0o644), ...sys(56),   // openat(AT_FDCWD, "/a", O_WRONLY | O_CREAT, 0644)
   movn(0, 99), ['adr', 1, 0], movn(2, 99), ['adr', 3, 3], movz(4, 0), ...sys(37), ...EXIT,   // linkat(AT_FDCWD, "/a", AT_FDCWD, "/b", 0)
 ]), '/a\0/b\0');
+/**
+ * Listens at port 8080 and accepts one connection without blocking, then writes 256 KiB to it: before each write it polls the socket for room with a limit
+ * of 10 seconds (as a server does that waits for the client to read), and exits with 1 if the poll ran out of time, with 0 when everything was written.
+ */
+export const SLOW_READER_SENDER = tinyElf(assemble([
+  SUB_SP_16, 0xd10083ff,
+  movz(0, 2), movz(1, 1), movz(2, 0), ...sys(198), mov(19, 0),   // socket(AF_INET, SOCK_STREAM, 0)
+  movz(9, 2), movk(9, 0x901f, 1), STR_SP(9), 0xf90007ff,   // sockaddr_in { AF_INET, port 8080, 0.0.0.0 } at sp
+  mov(0, 19), movSp(1), movz(2, 16), ...sys(200),   // bind
+  mov(0, 19), movz(1, 1), ...sys(201),   // listen
+  mov(0, 19), movz(1, 0), movz(2, 0), movz(3, 0x800), ...sys(242), mov(20, 0),   // accept4(SOCK_NONBLOCK)
+  movz(0, 0), movz(1, 0), movk(1, 4, 1), movz(2, 3), movz(3, 0x22), movn(4, 0), movz(5, 0), ...sys(222), mov(21, 0),   // mmap(0, 256 KiB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS)
+  movz(22, 0), movk(22, 4, 1),   // 256 KiB left to write
+  'again:',
+  (0xd2800000 | (2 << 21) | (4 << 5) | 9) >>> 0, 0xaa140129, STR_SP(9),   // sp: struct pollfd { fd, POLLOUT }
+  movz(10, 10), 0xa9017fea,   // sp + 16: struct timespec { 10 s, 0 }
+  movSp(0), movz(1, 1), 0x910043e2, movz(3, 0), movz(4, 0), ...sys(73),   // ppoll
+  ['cbz', 0, 'late'],
+  mov(0, 20), mov(1, 21), mov(2, 22), ...sys(64),   // write(socket, buffer, what is left)
+  CMP_X0_0, ['b.le', 'again'],
+  0xcb0002d6, ['cbnz', 22, 'again'],   // sub x22, x22, x0
+  mov(0, 20), ...sys(57), ...EXIT,
+  'late:', movz(0, 1), ...sys(94),
+]));
 /** A process that serves the echo at port 8080 and one that computes for ever. */
 export const SERVER_AND_SPIN = tinyElf(assemble([...FORK, ['cbnz', 0, 'spin'], ...ECHO_SERVER, 'spin:', ['b', 'spin']]));
 /** The echo server at port 8080, and a process that reads a line of standard input, writes "go", and waits for the server to end. */
