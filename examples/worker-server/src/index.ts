@@ -22,9 +22,15 @@ let guest: { session: Session; port: number } | undefined;
 let busy = false;
 
 async function asset(env: Env, name: string) {
-  const response = await env.ASSETS.fetch(new URL(name.split('/').map(encodeURIComponent).join('/'), 'https://assets/'));
+  const response = await env.ASSETS.fetch(new URL(name, 'https://assets/'));
   if (!response.ok) throw new Error(`the asset ${name} answered ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
+}
+
+// The asset of a file of the root: the hex SHA-256 of its guest path, as scripts/assets.mjs names it.
+async function rootAsset(env: Env, file: string) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(file)));
+  return asset(env, `root/${Array.from(digest, b => b.toString(16).padStart(2, '0')).join('')}`);
 }
 
 // The server as the snapshot left it. Its files are declared with their sizes and fetched from the assets when it reads them; its pages likewise.
@@ -40,7 +46,7 @@ async function restored(env: Env) {
     for (const f of files) fs.add(...f);
   }
   const directory = snapshot ?? 'snapshot';
-  const host = memoryHost({ fs, fetchFile: key => asset(env, key.startsWith('/') ? `root${key}` : `${directory}/${key}`) });
+  const host = memoryHost({ fs, fetchFile: key => key.startsWith('/') ? rootAsset(env, key) : asset(env, `${directory}/${key}`) });
   const stored = await readSnapshotParts((name) => asset(env, `${directory}/${name}`));
   return { session: await restore({ module, fingerprint: moduleFingerprint, host, ...stored }), port };
 }

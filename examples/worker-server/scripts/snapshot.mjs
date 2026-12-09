@@ -3,6 +3,7 @@
 //   snapshot-*/  the guest pages in parts, the booted file system and the files the guest wrote
 //   guest.json   PORT and the directory of the completed snapshot
 // PROGRAM must be a regular file in the guest root and run in the foreground. The example README starts a BusyBox nc listener on port 8080.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { drive, restore, start } from '@armuser/linux';
@@ -16,7 +17,7 @@ const assets = path.resolve('assets'), module = fs.readFileSync(new URL(import.m
 
 // The files of the root, as the worker declares them.
 const files = JSON.parse(fs.readFileSync(path.join(assets, 'files.json'), 'utf8'));
-const read = (file) => fs.readFileSync(path.join(assets, 'root', file));
+const read = (file) => fs.readFileSync(path.join(assets, 'root', createHash('sha256').update(file).digest('hex')));
 if (!files.some(([file, kind]) => file === program && kind === 'file')) throw new Error(`${program} is not a regular file of the root`);
 
 // 1. Boot from the original assets. Unchanged files can keep referring to these assets after restore, even if renamed.

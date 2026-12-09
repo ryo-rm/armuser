@@ -5,6 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { UNUSUAL_NAMES } from './names.ts';
 import { BUSYBOX_STATIC, MUSL, pinned } from '../../../tests/support/pinned.ts';
 
 const example = fileURLToPath(new URL('..', import.meta.url));
@@ -19,6 +20,7 @@ while read -r line; do [ \${#line} -le 1 ] && break; done
 [ "$target" = / ] && target=/index.html
 case "$target" in
   /odd) printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'; cat '/www/${ODD_NAME}';;
+  /each) printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'; for f in /www/*; do printf '%s=%s' "\${f#/www/}" "$(cat "$f")"; echo; done;;
   /boot-fd) printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'; cat <&8;;
   /count) n=$(cat /tmp/count 2>/dev/null || echo 0); n=$((n + 1)); echo $n > /tmp/count; printf 'HTTP/1.0 200 OK\\r\\n\\r\\ncount %d\\n' $n;;
   /seq) printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'; exec seq 1 3000;;
@@ -42,6 +44,7 @@ export default function setup() {
   fs.writeFileSync(path.join(root, 'srv', 'respond'), RESPOND, { mode: 0o755 });
   fs.writeFileSync(path.join(root, 'www', 'index.html'), '<h1>served by a shell script</h1>\n');
   fs.writeFileSync(path.join(root, 'www', ODD_NAME), '<p>odd name</p>\n');
+  for (const [name, content] of Object.entries(UNUSUAL_NAMES)) fs.writeFileSync(path.join(root, 'www', name), content);
   fs.writeFileSync(path.join(root, 'www', 'changed'), 'before boot\n');
   fs.writeFileSync(path.join(root, 'www', 'original'), 'moved at boot\n');
   fs.writeFileSync(path.join(root, 'www', 'obsolete'), 'removed at boot\n');
@@ -59,7 +62,14 @@ read -r first <&8
 exec nc -lk -p "$1" -e /srv/respond`;
   const snapshot = execFileSync('npm', ['run', 'snapshot', '--', PORT, '/usr/bin/busybox', 'sh', '-c', boot, 'sh', PORT], { cwd: example, encoding: 'utf8' });
   if (!/^GET \/ from the snapshot: HTTP\/1\.0 200 OK$/m.test(snapshot)) throw new Error(`npm run snapshot printed: ${snapshot}`);
+  checkAssetNames();
   checkFailedPreparation(work);
+}
+
+// Every upload accepts an asset name made of these characters, whatever the guest calls its file.
+function checkAssetNames(): void {
+  const names = fs.readdirSync(path.join(example, 'assets'), { recursive: true, encoding: 'utf8' }).filter(name => /[^A-Za-z0-9_./-]/.test(name));
+  assert.deepEqual(names, [], 'asset names that an upload may refuse');
 }
 
 // A failed rebuild must leave the last deployable directory intact, including the guest's descriptor and its files.
