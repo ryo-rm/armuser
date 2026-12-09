@@ -1972,11 +1972,16 @@ impl RawCpu {
 // A new engine with an empty layout, the feature set features (a set features::select returned) and decoded pages of the form geo, or null.
 pub fn engine_new(features: u64, geo: Geo) -> *mut RawEngine {
     let Some(l) = NewLayout::empty() else { return null_mut() };
+    let e = alloc_one::<RawEngine>();
+    if !e.is_null() {
+        unsafe { engine_write(e, l, features, geo) };
+    }
+    e
+}
+
+// Writes a new engine with the layout l into e, memory for an engine that holds none.
+unsafe fn engine_write(e: *mut RawEngine, l: NewLayout, features: u64, geo: Geo) {
     unsafe {
-        let e = alloc_one::<RawEngine>();
-        if e.is_null() {
-            return null_mut();
-        }
         let n = l.0;
         core::mem::forget(l);
         e.write(RawEngine {
@@ -2024,8 +2029,18 @@ pub fn engine_new(features: u64, geo: Geo) -> *mut RawEngine {
         }
         #[cfg(armuser_jit_trace)]
         trace::put(trace::ENGINE_NEW, &[trace::id(e), (*e).jit.serial as u32]);
-        e
     }
+}
+
+// For tests/unit/test_threads.cpp: frees what the engine e holds, as engine_free does, and makes a new engine of the same features and geo in
+// its memory, so that the new engine has the address of the one freed. False, with e as it was, when there is no memory for the new layout.
+#[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
+pub unsafe fn engine_renew(e: *mut RawEngine) -> bool {
+    let Some(l) = NewLayout::empty() else { return false };
+    let (features, geo) = ((*e).features, (*e).geo);
+    engine_drop(e);
+    engine_write(e, l, features, geo);
+    true
 }
 
 // e came from engine_new and nothing uses it any more. Its cpus are to be freed first (cpu.h); one that is left is cut off from the
@@ -2034,6 +2049,13 @@ pub unsafe fn engine_free(e: *mut RawEngine) {
     if e.is_null() {
         return;
     }
+    engine_drop(e);
+    #[cfg(not(kani))]
+    free(e as *mut c_void);
+}
+
+// Frees what the engine e holds, leaving its own memory.
+unsafe fn engine_drop(e: *mut RawEngine) {
     #[cfg(armuser_jit_trace)]
     trace::put(trace::ENGINE_FREE, &[trace::id(e)]);
     // Out of the list first, so that no worker that gives its number back (each_engine) reaches the engine while it is freed.
@@ -2124,8 +2146,6 @@ pub unsafe fn engine_free(e: *mut RawEngine) {
         a = n;
     }
     core::ptr::drop_in_place(e); // the code table
-    #[cfg(not(kani))]
-    free(e as *mut c_void);
 }
 
 // A new cpu on the engine's list, or null.

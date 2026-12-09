@@ -907,32 +907,8 @@ TEST_CASE("test_a_bundle_of_a_build_with_another_limit_of_workers_is_refused" * 
 // Module.armuserAot of the calling worker empty: armu_aot_install_modules clears the engine there.
 EM_JS(void, no_bundle_js, (), { Module['armuserAot'] = []; });
 
-// A new engine at the address of the freed engine was, if the allocator gives it. The engine allocates its layout before itself, and the allocator
-// gives each a free block that holds it, which may begin below was or take the start of the block was is in. An engine below was leaves blocks of
-// the size between them, kept, until one is taken where that engine began; one above moves on a block taken first, of a size tried in turn. The
-// caller frees the blocks (pads).
-armu_engine *engine_at(armu_engine *was, std::vector<void *> *pads) {
-  void *pad = nullptr;
-  for (size_t size = 8, tries = 0; size < 65536 && tries < 65536; tries++) {
-    armu_engine *e = engine_new();
-    if (e == was) {
-      pads->push_back(pad);
-      return e;
-    }
-    engine_free(e);
-    if (e < was) {
-      for (size_t k = 0; k < 65536 && (pads->empty() || pads->back() != (void *) e); k++) {
-        pads->push_back(malloc((size_t) ((char *) was - (char *) e) - sizeof(size_t)));
-      }
-    } else {
-      free(pad);
-      pad = malloc(size);
-      size += 8;
-    }
-  }
-  pads->push_back(pad);
-  return engine_new();
-}
+// Frees the engine and makes a new one at its address (crates/core/src/api.rs), which no allocator could be relied on to give.
+extern "C" int armu_test_engine_renew(armu_engine *e);
 
 // With ARMUSER_THREADS_BUNDLES: a worker installs the bundle for an engine, which the main thread clears and frees; a new engine at the same
 // address, with the bundle installed by the main thread alone, runs interpreted in that worker until the worker installs it for the new engine.
@@ -964,12 +940,12 @@ TEST_CASE("test_a_worker_runs_no_module_it_installed_for_a_freed_engine_at_the_s
   CHECK_GE(jit_counters(&old).aot_loads, 1);
   no_bundle_js();
   REQUIRE_EQ(armu_aot_install_modules(old.e), ARMU_OK);
-  armu_engine *const was = old.e;
-  bed_free(&old);
-  std::vector<void *> pads;
-  armu_engine *e = engine_at(was, &pads);
-  REQUIRE_EQ(e, was);
-  bed_on(&b, e, 2, false);
+  const uint64_t old_serial = armu_jit_engine_serial(old.e);
+  for (armu_cpu *c : old.cpus) armu_cpu_free(c);
+  free(old.mem);
+  REQUIRE_EQ(armu_test_engine_renew(old.e), ARMU_OK);
+  REQUIRE_NE(armu_jit_engine_serial(old.e), old_serial);
+  bed_on(&b, old.e, 2, false);
   put_words(&b, kBase, kXorshiftWait, 9);
   REQUIRE_EQ(install_bundle(b.e, shared), ARMU_OK);
   step.store(2);
@@ -983,7 +959,6 @@ TEST_CASE("test_a_worker_runs_no_module_it_installed_for_a_freed_engine_at_the_s
   CHECK_EQ(after.aot_loads, 1);
   CHECK_GE(after.insns, 6 * iters * 9 / 10);   // compiled
   bed_free(&b);
-  for (void *p : pads) free(p);
 }
 
 // ---- (g) compiled code on workers across a restore ----

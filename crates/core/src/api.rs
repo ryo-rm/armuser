@@ -643,6 +643,21 @@ pub extern "C" fn armu_test_jit_take_numbers(n: u32) {
     crate::engine::numbers_take(n);
 }
 
+// For tests/unit/test_threads.cpp: frees the engine, whose cpus are all freed, and makes a new one of the same feature set and form of pages at
+// its address, which keeps the handle. ARMU_ERR_NOMEM, with the engine as it was, when there is no memory for the new one.
+#[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
+#[no_mangle]
+pub unsafe extern "C" fn armu_test_engine_renew(e: *mut RawEngine) -> i32 {
+    if e.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    if crate::engine::engine_renew(e) {
+        ARMU_OK
+    } else {
+        ARMU_ERR_NOMEM
+    }
+}
+
 // For tests/unit/test_threads.cpp: armu_aot_build.layout of a build of this core with the given ARMUSER_JIT_WORKERS.
 #[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
 #[no_mangle]
