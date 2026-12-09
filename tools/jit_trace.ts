@@ -423,6 +423,10 @@ function writeModule(dir: string, model: string, c: Converted) {
 
 type Outcome = { ok: boolean; text: string };
 
+// The heap of TLC, stated rather than a share of the machine's memory: half of what a CI runner of 16 GB has. A trace of 100000 steps needs
+// between 3 and 4 GB of it, and the longest checks stop there (cmake/compiled_modules.cmake).
+const TLC_HEAP = '-Xmx8g';
+
 function check(opts: Opts, name: string, raws: Raw[]): Outcome {
   if (raws.length === 0) return { ok: false, text: `${name}: no events` };
   const c = convert(raws, opts.max);
@@ -432,7 +436,7 @@ function check(opts: Opts, name: string, raws: Raw[]): Outcome {
   const tmp = path.join(dir, 'tmp');
   fs.mkdirSync(tmp, { recursive: true });
   const t0 = Date.now();
-  const run = spawnSync(opts.java, ['-XX:+UseParallelGC', `-Djava.io.tmpdir=${tmp}`, '-cp', opts.jar, 'tlc2.TLC', '-workers', '1', '-cleanup',
+  const run = spawnSync(opts.java, [TLC_HEAP, '-XX:+UseParallelGC', `-Djava.io.tmpdir=${tmp}`, '-cp', opts.jar, 'tlc2.TLC', '-workers', '1', '-cleanup',
     '-metadir', path.join(dir, 'meta'), '-config', 'CoreJitTrace.cfg', 'CoreJitTrace.tla'], { cwd: dir, encoding: 'utf8', maxBuffer: 1 << 30 });
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
   const out = `${run.stdout}${run.stderr}`;

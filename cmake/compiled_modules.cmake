@@ -289,11 +289,11 @@ if(NOT ARMU_MEMORY64)
     test_no_cpu_executes_a_page_after_the_unmap_of_it_returns@6000
     test_restore_numbers_the_workers_again
     test_restore_no_two_workers_share_a_number_after_it
-    test_a_run_that_starts_while_the_engine_forgets_its_compiled_code_is_refused_or_runs_right@200000
-    test_a_worker_that_ran_before_it_installed_runs_the_bundle_after@200000
+    test_a_run_that_starts_while_the_engine_forgets_its_compiled_code_is_refused_or_runs_right@100000
+    test_a_worker_that_ran_before_it_installed_runs_the_bundle_after@100000
     test_workers_run_a_bundle_each_installs_and_refuse_one_of_a_core_without_shared_memory
     test_a_worker_runs_no_module_it_installed_for_a_freed_engine_at_the_same_address@100000
-    test_a_run_that_starts_while_a_bundle_is_installed_or_cleared_is_refused_or_runs_right@300000)
+    test_a_run_that_starts_while_a_bundle_is_installed_or_cleared_is_refused_or_runs_right@100000)
   set(ARMU_TRACE_ARGS "")
   foreach(c IN LISTS ARMU_TRACE_CASES)
     list(APPEND ARMU_TRACE_ARGS --case ${c})
