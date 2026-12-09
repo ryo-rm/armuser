@@ -2,7 +2,7 @@ version: 2
 updates:
   # The pinned actions (SHA and version comment): Dependabot proposes a new SHA.
   # The inputs fetched by URL and SHA-256 (cmake/fetch.cmake) and the toolchains are not seen by Dependabot: they change by hand, with their hash.
-  # Cargo.toml has no dependencies; add its ecosystem here when it gets one.
+  # The workspace (Cargo.toml) has no dependencies; add its ecosystem here when it gets one.
   - package-ecosystem: "github-actions"
     directories:
       - "/"
@@ -24,4 +24,14 @@ updates:
       default-days: 7
     groups:
       npm:
+        patterns: ["*"]
+  # Loom, pinned for the Loom tests of the core alone (tests/loom/Cargo.lock).
+  - package-ecosystem: "cargo"
+    directory: "/tests/loom"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      loom:
         patterns: ["*"]

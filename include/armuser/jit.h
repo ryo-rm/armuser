@@ -5,7 +5,8 @@
    ahead of time (armu_aot_install). A core built without them has none of the functions below. The declarations are there whatever the library
    has, so a program that calls a function its library lacks fails to link with that function's name. A program that chooses at compile time tests
    ARMU_HAS_AOT (jit or aot) and ARMU_HAS_JIT (jit), which the library defines for the programs that link it through the INTERFACE_COMPILE_DEFINITIONS
-   of its CMake target and the Cflags of its pkg-config file. The features are for WebAssembly targets whose memory is not shared: a build with shared-memory atomics is refused.
+   of its CMake target and the Cflags of its pkg-config file. The features are for WebAssembly targets. A core built with shared-memory atomics is built with
+   cfg(armuser_shared_memory) too (crates/core/Cargo.toml), and then several workers may run cpus of one engine at once, each with compiled code of its own (Workers).
    Everything here belongs to one engine: two engines of one module instance have their own settings, installed modules and counters.
 
    What a guest observes. A guest that follows the architecture observes the same results and the same events at the same instructions with compiled
@@ -21,8 +22,23 @@
    for all engines of the instance in the module's memory. The program fills a slot when the core asks (armu_jit_load), before any cpu enters it,
    and empties it when the core says it is free (armu_jit_release); a slot is named again after that. Compiled code holds no slot number of its
    own: it finds the code of another page through the page.
+   Workers. With shared memory every worker has a function table of its own, and compiled code runs in the worker that compiled or installed it. Each
+   worker reserves the range of slots in its table, and the core asks each that runs a cpu for a number (armu_jit_worker); the first
+   ARMUSER_JIT_WORKERS workers (a CMake option of the build, 8 by default) get compiled code, and any other runs interpreted until a number is
+   free: a worker that ends gives its own back (armu_jit_worker_end), and armu_jit_forget_slots gives them all back. A slot is one worker's: the core
+   names it to that worker alone, and when another thread frees it, the slot is free for the other workers at once and for the worker that has it once
+   that worker releases it (armu_jit_release), at its next entry into compiled code, in a run of a cpu of any engine. The modules a module made ahead
+   of time is instantiated from are each worker's too: the program installs them in every worker whose cpus should run them, with the same entries
+   (armu_aot_install), which a worker after the first installs while cpus run, without forgetting compiled code, and a worker that ran a cpu of the
+   engine before it installed them looks its pages up again. Modules emitted for such a core import a shared memory, and code made ahead of time for
+   one has another armu_aot_build.layout than code for a core without; the layout holds ARMUSER_JIT_WORKERS too, so a bundle made with another
+   ARMUSER_JIT_WORKERS is refused with ARMU_ERR_FORMAT.
    Forgetting. armu_jit_enable, armu_jit_disable, armu_aot_install, armu_aot_clear and armu_jit_after_restore return ARMU_ERR_BUSY while a cpu of the
-   engine runs (a host function below is called from a run, so a call from there is refused). Each forgets every page's compiled code, telling
+   engine runs (a host function below is called from a run, so a call from there is refused). Each that forgets holds every cpu of the engine for the
+   length of the call, as armu_cpu_clear_exclusive holds one: an armu_cpu_run of a cpu of the engine that another thread starts meanwhile returns
+   ARMU_ERR_BUSY, and armu_cpu_clear_exclusive, armu_sysreg_read, armu_sysreg_write and armu_event_text wait until the call is done. A program that
+   gets ARMU_ERR_BUSY tries again after the runs end, not in a tight loop: each try takes the engine's lock, which runs of its cpus take too. Each
+   forgets every page's compiled code, telling
    the program of the slots that go (armu_jit_after_restore does not: they were the old instance's), and each cpu starts its next run without
    any page compiled code continued in. A snapshot of the module's memory holds no slot the restored instance has, and the range it holds is the
    writer's: armu_jit_after_restore, called for every engine before any of its cpus runs, makes the engine find or compile its code again and
@@ -140,7 +156,9 @@ int32_t armu_jit_after_restore(armu_engine *e);
 
 /* The counters of an engine's compiled code. A structure the library fills: set size to sizeof(armu_jit_counters) as the caller compiled it; the library
    writes the members that size holds and zeroes the rest of it, and a later version adds members in reserved and at the end. A size below 8, above
-   65536 or not a multiple of 8 is ARMU_ERR_SIZE. Each counts from the creation of the engine but live_pages and code_bytes, which hold now. */
+   65536 or not a multiple of 8 is ARMU_ERR_SIZE. Each counts from the creation of the engine but live_pages and code_bytes, which hold now. With
+   shared memory code_bytes also counts the bytes of a page a worker is loading (armu_jit_load), so that max_code_bytes holds for workers that
+   compile at once. */
 typedef struct {
   uint32_t size;               /* set by the caller */
   uint32_t reserved0;
@@ -185,8 +203,31 @@ void armu_jit_release(armu_engine *e, uint32_t slot, uint32_t count);
 /* armu_aot_compare: ARMU_OK when the 1024 words of a decoded page, at words, are those the program recorded for the function `function` of its
    installed module `module` (armu_jit_recorded); any other value says they are not, and the page runs without that code. The core asks once for
    each decoded page whose key it finds among the entries, before it enters the code or has the module instantiated. It is called from a run of a
-   cpu of e, with no lock held. */
+   cpu of e, with no lock held. With shared memory, ARMU_ERR_STATE says that the calling worker has not installed the modules: the page is not
+   counted in aot_mismatches, and the worker looks it up again once it installs them. */
 int32_t armu_aot_compare(armu_engine *e, uint32_t module, uint32_t function, const uint32_t *words);
+/* armu_jit_worker, in a core built with shared memory alone: the number of the calling worker, below workers (ARMUSER_JIT_WORKERS of the core's
+   build), after the worker's function table has the slots [first, first + count) of armu_jit_slots, empty (the program reserves them in a worker as
+   in the first). numbers holds a pair of words for each number below workers, both 0 while the number is free: a worker claims one by an atomic
+   compare-exchange of its first word from 0 to a token of its own, not 0 and unlikely to be any other worker's (64 random bits in all), and writes
+   the rest of the token to the second. It returns that number while the two words hold its token; armu_jit_forget_slots zeroes them all, and
+   armu_jit_worker_end those of the caller, and the worker then empties the slots of the range in its table and claims again. take 0: a worker without
+   a number claims none. 4294967295 for no number: take 0, no number free, or a range the worker cannot reserve, and it runs no compiled code. It is
+   called from a run, or where armu_jit_release may be, and must call nothing of the core. */
+uint32_t armu_jit_worker(uint32_t first, uint32_t count, uint32_t *numbers, uint32_t workers, uint32_t take);
+/* armu_jit_worker_end, in a core built with shared memory alone: the calling worker gives its number back, so that a worker that starts later can
+   take it. The program calls it on a worker before the worker ends, when no cpu runs on it and none will; nothing when the worker has no number.
+   Every engine forgets the worker's compiled code first, under its lock and while the worker still has the number, as its cpus may run on other
+   workers: each decoded page its slot and its look of the installed modules, and each installed module its instance in the worker, which the
+   worker releases (armu_jit_release) in its own table. Only then is the pair of words of the number zeroed (armu_jit_worker), if it still holds
+   the worker's token. armu_jit_forget_slots beside the call may give the number to another worker, which keeps it, and the code it compiles from
+   then on. A worker that runs a cpu after the call finds that its number went, empties the slots of the range in its table and claims again, as
+   after armu_jit_forget_slots. */
+void armu_jit_worker_end(void);
+/* armu_jit_engine_serial, in a core built with shared memory alone: a number of e, not 0, that no other engine of the instance had. A worker keeps
+   what it installed for an engine (armu_aot_compare, armu_jit_load) with this number: an engine freed on another worker may leave it there, and an
+   engine made later at the same address has another number. 0 for a NULL e. */
+uint64_t armu_jit_engine_serial(const armu_engine *e);
 /* armu_jit_recorded: while e records (armu_jit_record), the module of each page it compiles, of size bytes and readable during the call (the one
    armu_jit_load just got), the guest address base of the page, the key (key0, key1) of the page's words, of the engine's header (armu_aot_header)
    and of its frame region, under which armu_aot_install finds the code for a page with the same words in another run, and the page's 1024 words,
@@ -213,7 +254,8 @@ void armu_jit_recorded(armu_engine *e, uint64_t key0, uint64_t key1, uint64_t ba
    library's, reads the same entries, writes the first cap of them to out and returns how many there are (ARMU_ERR_ARG too for a NULL out with cap
    above 0), and installs nothing, changes nothing. The library keeps the modules installed for an address, and the words they were recorded for,
    until armu_aot_install_modules installs others for it or clears it (with an empty Module.armuserAot): call that before armu_engine_free, as the
-   address may be an engine's again. A program of this library installs only through armu_aot_install_modules, not armu_aot_install. The library's armu_jit_load refuses
+   address may be an engine's again. With shared memory, another worker drops what it kept for a freed engine when it meets a new engine at that
+   address (armu_jit_engine_serial). A program of this library installs only through armu_aot_install_modules, not armu_aot_install. The library's armu_jit_load refuses
    a slot past the end of the table or not empty, so that compiled code never takes the place of the program's own entries. */
 int32_t armu_aot_install_modules(armu_engine *e);
 int32_t armu_aot_entries(armu_engine *e, armu_aot_entry *out, uint32_t cap);

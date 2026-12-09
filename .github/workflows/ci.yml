@@ -115,7 +115,8 @@ jobs:
           ctest --preset wasm32 -L javascript --no-tests=error
 
   # Compiled code (crates/core/src/jit/): the wasm32 and wasm64 presets with ARMUSER_COMPILED_MODULES build the modules with it (cmake/compiled_modules.cmake), and the
-  # tests of the label jit compare the interpreter with the compiler and with code compiled ahead of time and installed.
+  # tests of the label jit compare the interpreter with the compiler and with code compiled ahead of time and installed. On wasm32 they include
+  # proofs_core_jit_trace, which checks recorded runs of the thread tests against proofs/core/CoreJit.tla with TLC (the Java of mise.toml).
   jit:
     name: compiled code ${{ matrix.preset }} on ${{ matrix.os }}
     if: github.event_name != 'workflow_dispatch'
@@ -192,8 +193,8 @@ jobs:
         shell: bash
         run: hk check --all
 
-  # The unit tests of the core and of the Linux layer built with debug assertions, which state invariants of the models in the code. The TLC models run in
-  # proofs.yml, when proofs/ changes.
+  # The unit tests of the core and of the Linux layer built with debug assertions, which state invariants of the models in the code, and the Loom tests of
+  # the core (tests/loom, which alone fetches Loom; cmake/tests.cmake). The TLC models run in proofs.yml, when proofs/ or the code they model changes.
   proofs:
     name: debug assertions on ${{ matrix.os }}
     if: github.event_name != 'workflow_dispatch'

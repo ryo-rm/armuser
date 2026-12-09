@@ -131,6 +131,24 @@ endif()
 armu_unit_tests(unit armuser_unit TIMEOUT 300 ${ARMU_UNIT_LABELS} ARGS ${ARMU_CORE_REPORT})
 armu_unit_tests(unit_chunked armuser_unit TIMEOUT 300 ARGS ${ARMU_CORE_REPORT} 32)
 
+# Several cpus of one engine on several threads at once (tests/unit/test_threads.cpp): under Emscripten, workers of a shared memory running the core
+# built with atomics, as the unit tests link it. The pool holds every thread of a test: 8 cpus, two probes and the thread that changes the map.
+add_executable(armuser_threads tests/unit/test_threads.cpp)
+target_link_libraries(armuser_threads PRIVATE doctest::doctest)
+target_include_directories(armuser_threads PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
+target_compile_options(armuser_threads PRIVATE ${ARMU_UNIT_THREADS})
+target_link_options(armuser_threads PRIVATE ${ARMU_UNIT_THREADS})
+if(EMSCRIPTEN)
+  add_dependencies(armuser_threads armuser_core_shared)
+  target_link_libraries(armuser_threads PRIVATE ${ARMU_SHARED_CORE})
+  target_link_options(armuser_threads PRIVATE -sINITIAL_MEMORY=67108864 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=12)
+else()
+  add_dependencies(armuser_threads armuser_core_tests)
+  target_link_libraries(armuser_threads PRIVATE ${ARMU_TEST_CORE} Threads::Threads ${ARMU_NATIVE_LIBS})
+endif()
+armu_unit_tests(threads armuser_threads TIMEOUT 60 LABELS threads)
+armu_unit_tests(threads_chunked armuser_threads TIMEOUT 60 LABELS threads ARGS 32)
+
 # The Linux layer on its own: hand-assembled guests against an in-memory host table, one file of tests per group of system calls in tests/unit/linux/.
 file(GLOB ARMU_LINUX_TESTS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/unit/linux/*.cpp)
 add_executable(armuser_linux_unit tests/unit/test_linux.cpp ${ARMU_LINUX_TESTS})
@@ -730,6 +748,18 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(rust_safe_api rust_linux_notify rust_linux_lock rust_core_fields rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
+endif()
+
+# Loom on what the workers of a shared memory share (crates/core/src/engine/slots/loom_tests.rs): every interleaving of the slots of compiled code, the
+# numbers of workers, the lock and the counters, in the proofs preset, built by tests/loom, a workspace of its own. Not offline: it alone downloads Loom
+# (tests/loom/Cargo.lock). The test passes only when every test of the file passed: a filter that matches none, or a file that does not build, fails.
+if(ARMUSER_BUILD_PROOFS AND NOT EMSCRIPTEN)
+  file(STRINGS ${PROJECT_SOURCE_DIR}/crates/core/src/engine/slots/loom_tests.rs ARMU_LOOM_TESTS REGEX "^#\\[test\\]$")
+  list(LENGTH ARMU_LOOM_TESTS ARMU_LOOM_COUNT)
+  add_test(NAME rust_core_loom COMMAND ${ARMU_CARGO_RUN} "RUSTFLAGS=--cfg loom --cfg armuser_shared_memory" ARMU_JIT_WORKERS=${ARMUSER_JIT_WORKERS} ${ARMU_CARGO} test --manifest-path tests/loom/Cargo.toml --lib --release --locked
+    --target-dir ${PROJECT_BINARY_DIR}/rust-loom -- --nocapture loom_ WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  set_tests_properties(rust_core_loom PROPERTIES LABELS "proofs;proofs-core;loom" TIMEOUT 1800 PROCESSORS 2
+    PASS_REGULAR_EXPRESSION "test result: ok\\. ${ARMU_LOOM_COUNT} passed" FAIL_REGULAR_EXPRESSION "(^|\n)test result: ok\\. 0 passed")
 endif()
 
 # The public headers also work directly from a source checkout or archive. Use only its include directory.

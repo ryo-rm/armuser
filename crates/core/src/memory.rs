@@ -297,6 +297,10 @@ fn layout_clone(old: &Layout, nbreakpoints: usize) -> Option<NewLayout> {
 
 // Every cpu is told that decoded pages or a slot table went (engine.rs, CpuShared::raise has the ordering).
 fn raise_attn(g: &MuGuard) {
+    #[cfg(armuser_jit_trace)]
+    let t = crate::engine::trace::Hold::new();
+    #[cfg(armuser_jit_trace)]
+    t.put(crate::engine::trace::RAISE, &[crate::engine::trace::id(g.trace_engine())]);
     g.each_cpu(|c| {
         c.raise(ATTN_CODE);
         true
@@ -333,14 +337,31 @@ fn table_sound(g: &MuGuard) -> bool {
 }
 
 // Block until every cpu that runs has reloaded a layout of generation >= gen (or stopped).
+// The cpus told of the change take mu at their check point (Pin::checkpoint), so the waiter leaves it free between two looks: retaken at once,
+// it would starve them, all the more on WebAssembly, where spin_loop is no instruction at all.
 fn quiesce(e: &RawEngine, gen: u64) {
     loop {
+        #[cfg(not(armuser_jit_trace))]
         if e.lock().each_cpu(|c| !(c.running() && c.seen() < gen)) {
             return;
         }
-        core::hint::spin_loop();
+        // The event under mu, which the pause below does not hold.
+        #[cfg(armuser_jit_trace)]
+        {
+            let g = e.lock();
+            if g.each_cpu(|c| !(c.running() && c.seen() < gen)) {
+                crate::engine::trace::put(crate::engine::trace::WAIT, &[crate::engine::trace::id(e)]);
+                return;
+            }
+        }
+        for i in 0..QUIESCE_PAUSE {
+            core::hint::black_box(i);
+            core::hint::spin_loop();
+        }
     }
 }
+// The turns of the pause between two looks of quiesce: long enough for a cpu to take mu in between, short beside the change it waits for.
+const QUIESCE_PAUSE: u32 = 256;
 
 // Every cpu has passed the generation gen of the current layout (quiesce): the engine frees the layouts before it and the page-map
 // memory no extent of it refers to.
@@ -850,6 +871,8 @@ pub(crate) fn fetch_slow<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64) -> Result<
     }
     t.ncode += 1;
     let Some(pg) = e.page(code) else { return fail(FAULT_NOMEM, "") }; // never: the page was sealed above
+    #[cfg(armuser_jit_trace)]
+    crate::engine::trace::put(crate::engine::trace::DECODE, &[crate::engine::trace::id(e), pg.addr() as u32, (base >> 12) as u32]);
     #[cfg(feature = "aot")]
     pg.set_map_page(base >> 12);
     if !fill(&pages, pg, host, base, from, e.features_off(), region) {
@@ -900,7 +923,12 @@ fn direct_page<'e>(e: &'e RawEngine, l: &Layout, pages: &Pages, idx: u64, host: 
     let host = host.held(l);
     let pg = match e.page(l.slots().get(k)?.get()) {
         Some(pg) => pg,
-        None => e.page(pages.fill(l, k, pages.new_page()?))?,
+        None => {
+            let pg = e.page(pages.fill(l, k, pages.new_page()?))?;
+            #[cfg(armuser_jit_trace)]
+            crate::engine::trace::put(crate::engine::trace::DECODE, &[crate::engine::trace::id(e), pg.addr() as u32, ((l.dlo >> 12) + idx) as u32]);
+            pg
+        }
     };
     // The hostcall region and the direct region never meet (set_hostcall_region, direct_layout): no word here is in it.
     fill(pages, pg, host, l.dlo + idx * PAGE, from, e.features_off(), (l.hlo, l.hsize)).then_some(pg)
@@ -948,6 +976,21 @@ pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_>, base: u64, words: &mut [u3
         }
     }
     Some(page_words(host, base, (l.hlo, l.hsize), words) && decoded_from(pg, base, words, e.features_off()))
+}
+// With shared memory: whether the slot of the direct region or the code table holds pg at base still, as fill_whole asks first. A store or a
+// change on another thread may retire the page while a worker compiles it (jit/container.rs, compile_page).
+#[cfg(all(feature = "aot", armuser_shared_memory))]
+pub(crate) fn holds(e: &RawEngine, pg: Page<'_>, base: u64) -> bool {
+    let mut g = e.lock();
+    let (l, t, _) = g.parts();
+    let off = base.wrapping_sub(l.dlo);
+    let held = if off >= l.dsize {
+        let at = code_lower(t, base >> 12);
+        t.code.get(at as usize).filter(|c| at < t.ncode && c.page == base >> 12).and_then(|c| e.page(c.code))
+    } else {
+        usize::try_from(off >> 12).ok().and_then(|k| l.slots().get(k)).and_then(|s| e.page(s.get()))
+    };
+    held.map(|p| p.addr()) == Some(pg.addr())
 }
 // Every decoded word of the page is what fill decodes from words now.
 #[cfg(feature = "aot")]

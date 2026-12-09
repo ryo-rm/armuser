@@ -1,13 +1,43 @@
 name: proofs
 
-# The TLA+ models run only when a pull request or a push to main changes proofs/. Do not make
-# this a required check: a pull request that leaves proofs/ alone never starts it.
+# The TLA+ models run when a pull request or a push to main changes proofs/ or a file of the code they model (the files their headers
+# name). Do not make this a required check: a pull request that leaves those alone never starts it.
 on:
   push:
     branches: [main]
-    paths: ['proofs/**', '.github/workflows/proofs.yml']
+    paths:
+      - 'proofs/**'
+      - '.github/workflows/proofs.yml'
+      - 'crates/core/src/jit/**'
+      - 'crates/core/src/engine.rs'
+      - 'crates/core/src/memory.rs'
+      - 'crates/core/src/vmem.rs'
+      - 'crates/core/src/run.rs'
+      - 'crates/core/src/state.rs'
+      - 'crates/core/src/api.rs'
+      - 'crates/core/src/mem_ops.rs'
+      - 'crates/core/src/classes/lse.rs'
+      - 'crates/core/armuser_jit.js'
+      - 'crates/linux/src/lib.rs'
+      - 'crates/linux/src/thread.rs'
+      - 'crates/linux/src/hostcall.rs'
   pull_request:
-    paths: ['proofs/**', '.github/workflows/proofs.yml']
+    paths:
+      - 'proofs/**'
+      - '.github/workflows/proofs.yml'
+      - 'crates/core/src/jit/**'
+      - 'crates/core/src/engine.rs'
+      - 'crates/core/src/memory.rs'
+      - 'crates/core/src/vmem.rs'
+      - 'crates/core/src/run.rs'
+      - 'crates/core/src/state.rs'
+      - 'crates/core/src/api.rs'
+      - 'crates/core/src/mem_ops.rs'
+      - 'crates/core/src/classes/lse.rs'
+      - 'crates/core/armuser_jit.js'
+      - 'crates/linux/src/lib.rs'
+      - 'crates/linux/src/thread.rs'
+      - 'crates/linux/src/hostcall.rs'
   workflow_dispatch:
 
 permissions:

@@ -40,6 +40,13 @@ if(PROJECT_IS_TOP_LEVEL)
   include(CTest)
   option(ARMUSER_BUILD_PROOFS "Add the machine-checked models of proofs/ to the tests (needs BUILD_TESTING and Java)" OFF)
   option(ARMUSER_COMPILED_MODULES "wasm32 or wasm64 with tests: also build the WebAssembly modules with compiled code (features jit and aot of the core and of the Linux layer), which the wasm32 build also writes into the npm packages, and add their tests (label jit)" OFF)
+  # The workers that get compiled code in the cores built with shared memory for the tests (jit.h, Workers): every decoded page holds a cell for
+  # each. The core reads it from ARMU_JIT_WORKERS when it is compiled (crates/core/src/engine/slots.rs), which ARMU_ATOMICS_ENV below sets. The
+  # libraries are built without shared memory, so a project that uses this one as a subproject has no such entry.
+  set(ARMUSER_JIT_WORKERS 8 CACHE STRING "With shared memory, the workers that get compiled code, from 1 to 64 (include/armuser/jit.h, Workers)")
+  if(NOT ARMUSER_JIT_WORKERS MATCHES "^[1-9][0-9]?$" OR ARMUSER_JIT_WORKERS GREATER 64)
+    message(FATAL_ERROR "ARMUSER_JIT_WORKERS is ${ARMUSER_JIT_WORKERS}, not a number from 1 to 64")
+  endif()
   set(ARMU_BUILD_TESTS ${BUILD_TESTING})
   if(ARMUSER_BUILD_PROOFS AND NOT BUILD_TESTING)
     message(FATAL_ERROR "ARMUSER_BUILD_PROOFS needs BUILD_TESTING")
@@ -134,10 +141,11 @@ if(EMSCRIPTEN)
   list(APPEND ARMU_CARGO_ARGS --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD})
   set(ARMU_LIB_DIR ${ARMU_LIB_CARGO_DIR}/${ARMU_EM_TARGET}/release)
   # The libraries are built without atomics, so a program links them without a shared memory. The core unit tests start a thread: cmake/tests.cmake
-  # builds the core for them again with atomics (ARMU_ATOMICS_ENV), in target directories of their own.
+  # builds the core for them again with atomics (ARMU_ATOMICS_ENV), in target directories of their own, and with cfg(armuser_shared_memory), which says so
+  # to the core (crates/core/Cargo.toml).
   set(ARMU_CORE_LIB ${ARMU_LIB_DIR}/libarmuser_core.a)
   set(ARMU_CORE_ARGS ${ARMU_CARGO_ARGS})
-  set(ARMU_ATOMICS_ENV RUSTFLAGS=-Ctarget-feature=+atomics,+bulk-memory)
+  set(ARMU_ATOMICS_ENV "RUSTFLAGS=-Ctarget-feature=+atomics,+bulk-memory --cfg=armuser_shared_memory" ARMU_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
   # The plain module serves the blocks of decoded code itself (crates/wasm/src/plain.rs): the cfg reaches the core, a dependency, only through RUSTFLAGS.
   set(ARMU_CODE_ALLOCATOR_ENV RUSTFLAGS=--cfg=armuser_code_allocator)
   # The Rust libraries carry compiler_builtins' weak memcpy, memmove, memset, memcmp and bcmp, which would win over the C library of the embedder's link and are slower.

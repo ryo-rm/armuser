@@ -2,10 +2,23 @@
 // and the step that forgets all compiled code of the engine (sweep), which each of them takes while no cpu of the engine runs.
 
 use super::stats::*;
-use super::{release, CODE_MAP_SIZE};
+use super::{release, PerWorker, Worker, CODE_MAP_SIZE};
+#[cfg(armuser_jit_trace)]
+use crate::engine::trace;
 use crate::engine::{slots_forget, slots_ready, slots_set, Block, MuGuard, RawEngine, Table};
+#[cfg(armuser_shared_memory)]
+use crate::engine::{Held, Page};
 use crate::state::*;
 use core::sync::atomic::Ordering::Relaxed;
+// cfg(armuser_jit_trace): the calls as the events name them (engine/trace.rs, CALL_BEGIN and QEND).
+#[cfg(armuser_jit_trace)]
+const ENABLE: u32 = 1;
+#[cfg(armuser_jit_trace)]
+const DISABLE: u32 = 2;
+#[cfg(armuser_jit_trace)]
+const INSTALL: u32 = 3;
+#[cfg(armuser_jit_trace)]
+const CLEAR: u32 = 4;
 
 /// An entry of the index of installed modules (`armu_aot_entry`): the key of a page's compiled code, the number of the module that holds the
 /// code and the place of its function in the module.
@@ -18,11 +31,11 @@ pub struct AotEntry {
     pub function: u32,
 }
 
-// A module of the index: the first slot of its instance (0 while it has none) and the functions it has (the highest function of its
-// entries + 1), which take that many slots from the first.
-#[derive(Clone, Copy, Default)]
+// A module of the index: the first slot of its instance (0 while it has none; with shared memory, of each worker's instance) and the functions
+// it has (the highest function of its entries + 1), which take that many slots from the first.
+#[derive(Clone, Copy)]
 pub struct Module {
-    pub slot: u32,
+    pub slot: PerWorker<u32>,
     pub count: u32,
 }
 
@@ -46,13 +59,13 @@ impl Installed {
     }
     /// The module has its instance at slot. Its first slot when another entry of the load callback made it already (the host ran a cpu of the
     /// engine from there), in which case slot is not taken and the caller releases it.
-    pub(crate) fn loaded(&mut self, module: u32, slot: u32) -> u32 {
+    pub(crate) fn loaded(&mut self, module: u32, slot: u32, w: Worker) -> u32 {
         match self.modules.get_mut(module as usize) {
-            Some(m) if m.slot == 0 => {
-                m.slot = slot;
+            Some(m) if *w.of(&m.slot) == 0 => {
+                *w.of_mut(&mut m.slot) = slot;
                 slot
             }
-            Some(m) => m.slot,
+            Some(m) => *w.of(&m.slot),
             None => slot,
         }
     }
@@ -101,6 +114,7 @@ pub fn stats(e: &RawEngine) -> JitStats {
 }
 
 // The lock of the engine while no cpu of it runs, after the retired pages were freed (none is kept for a cpu that does not run), or ARMU_ERR_BUSY.
+#[cfg(not(armuser_shared_memory))]
 fn quiet(e: &RawEngine) -> Result<MuGuard<'_>, i32> {
     let mut g = e.lock();
     if !g.each_cpu(|c| !c.running()) {
@@ -108,6 +122,29 @@ fn quiet(e: &RawEngine) -> Result<MuGuard<'_>, i32> {
     }
     g.collect();
     Ok(g)
+}
+// With shared memory a cpu may start on another thread after the look: every cpu of the engine is held until the caller is done (engine.rs,
+// Held), so that no run reads a page's slot while it is emptied, or stores a slot it compiled while the page forgets its code; a run that
+// starts meanwhile returns ARMU_ERR_BUSY. The retired pages are freed, as without, before the hold, under which every cpu counts as running.
+#[cfg(armuser_shared_memory)]
+fn quiet(e: &RawEngine) -> Result<Held<'_>, i32> {
+    let mut g = e.lock();
+    #[cfg(armuser_jit_trace)]
+    let t = trace::Hold::new();
+    let busy = !g.each_cpu(|c| !c.running());
+    #[cfg(armuser_jit_trace)]
+    {
+        t.put(trace::QUIET, &[trace::id(e), busy as u32]);
+        drop(t);
+    }
+    if busy {
+        return Err(ARMU_ERR_BUSY);
+    }
+    g.collect();
+    let h = g.hold().map_err(|_| ARMU_ERR_BUSY)?;
+    #[cfg(armuser_test_entries)]
+    super::test_pause();
+    Ok(h)
 }
 
 // The filter of the code table (FILTER of mod.rs), made the first time the engine may enter compiled code, from the pages the table holds.
@@ -130,14 +167,22 @@ fn filter(e: &RawEngine, t: &mut Table) -> Result<(), i32> {
 // (engine.rs, Pin::new). tell: the host is told of the slots (armu_jit_release) and they are free again; not after a restore, where the host of the
 // instance never had them and the map of the slots goes whole (after_restore).
 fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
+    #[cfg(armuser_shared_memory)]
     g.each_page(|p| {
-        let (slot, heat, want) = p.jit();
+        #[cfg(armuser_jit_trace)]
+        trace::put(trace::FORGET, &[p.addr() as u32]);
+        Worker::each(|w| forget(p, w, e, tell));
+        p.jit_looked().store(0, Relaxed);
+    });
+    #[cfg(not(armuser_shared_memory))]
+    g.each_page(|p| {
+        let (slot, heat, want) = p.jit(Worker::ONE);
         let idx = slot.swap(0, Relaxed);
         heat.store(0, Relaxed);
         for w in want.iter() {
             w.store(0, Relaxed);
         }
-        let bytes = p.jit_bytes().swap(0, Relaxed);
+        let bytes = p.jit_bytes(Worker::ONE).swap(0, Relaxed);
         if bytes != 0 && idx != 0 && idx != u32::MAX {
             if tell {
                 release(e, idx, 1);
@@ -145,21 +190,49 @@ fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
             e.jit.unhold(bytes as u64);
         }
     });
+    #[cfg(armuser_jit_trace)]
+    let t = trace::Hold::new();
+    #[cfg(armuser_jit_trace)]
+    t.put(trace::SWEEP_RAISE, &[trace::id(e)]);
     g.each_cpu(|c| {
         c.raise(ATTN_CODE);
         true
     });
 }
 
+// With shared memory: the page p forgets the compiled code of the worker w, as sweep does without.
+#[cfg(armuser_shared_memory)]
+fn forget(p: Page<'_>, w: Worker, e: &RawEngine, tell: bool) {
+    let (slot, heat, want) = p.jit(w);
+    let idx = slot.swap(0, Relaxed);
+    heat.store(0, Relaxed);
+    for w in want.iter() {
+        w.store(0, Relaxed);
+    }
+    let bytes = p.jit_bytes(w).swap(0, Relaxed);
+    if bytes != 0 && idx != 0 && idx != u32::MAX {
+        if tell {
+            release(e, idx, 1);
+        }
+        e.jit.unhold(bytes as u64);
+    }
+}
+
 // The instances of the installed modules go (after sweep, so that no page holds one of their slots).
 fn drop_modules(e: &RawEngine, inst: &mut Installed, tell: bool) {
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::DROP_MODULES, &[trace::id(e)]);
     for m in inst.modules.iter_mut() {
-        if m.slot != 0 {
-            if tell {
-                release(e, m.slot, m.count);
+        let count = m.count;
+        Worker::each(|w| {
+            let slot = w.of_mut(&mut m.slot);
+            if *slot != 0 {
+                if tell {
+                    release(e, *slot, count);
+                }
+                *slot = 0;
             }
-            m.slot = 0;
-        }
+        });
     }
 }
 
@@ -177,6 +250,8 @@ fn on(e: &RawEngine, installed: bool) {
 /// `armu_jit_enable`.
 #[cfg(feature = "jit")]
 pub fn enable(e: &RawEngine, threshold: u32, max_code_bytes: u64) -> i32 {
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::CALL_BEGIN, &[trace::id(e), ENABLE]);
     if !slots_ready() {
         return ARMU_ERR_STATE;
     }
@@ -192,12 +267,16 @@ pub fn enable(e: &RawEngine, threshold: u32, max_code_bytes: u64) -> i32 {
     e.jit.max_code_bytes.store(max_code_bytes, Relaxed);
     e.jit.compile.store(true, Relaxed);
     on(e, true);
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::QEND, &[trace::id(e), ENABLE]);
     ARMU_OK
 }
 
 /// `armu_jit_disable`.
 #[cfg(feature = "jit")]
 pub fn disable(e: &RawEngine) -> i32 {
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::CALL_BEGIN, &[trace::id(e), DISABLE]);
     let mut g = match quiet(e) {
         Ok(g) => g,
         Err(code) => return code,
@@ -206,6 +285,8 @@ pub fn disable(e: &RawEngine) -> i32 {
     e.jit.compile.store(false, Relaxed);
     let installed = !g.jit_parts().1.is_empty();
     on(e, installed);
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::QEND, &[trace::id(e), DISABLE]);
     ARMU_OK
 }
 
@@ -222,6 +303,8 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
     if n == 0 {
         return clear(e);
     }
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::CALL_BEGIN, &[trace::id(e), INSTALL]);
     if !slots_ready() {
         return ARMU_ERR_STATE;
     }
@@ -236,6 +319,24 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
     }
     if index.windows(2).any(|w| matches!(w, [a, b] if (a.key0, a.key1, a.module) >= (b.key0, b.key1, b.module))) {
         return ARMU_ERR_ARG;
+    }
+    // With shared memory each worker installs the modules for itself (jit.h, Workers): the entries installed already are kept, with the code
+    // compiled since, while cpus of the engine run.
+    #[cfg(armuser_shared_memory)]
+    {
+        let mut g = e.lock();
+        let same = g.jit_parts().1.index[..] == index[..];
+        #[cfg(armuser_jit_trace)]
+        trace::put(trace::INSTALL_CMP, &[trace::id(e), same as u32]);
+        if same {
+            let w = Worker::known();
+            if let Some(w) = w {
+                g.each_page(|p| look_again(p, w));
+            }
+            #[cfg(armuser_jit_trace)]
+            trace::put(trace::INSTALL_SAME, &[trace::id(e), w.map_or(u32::MAX, |w| w.number())]);
+            return ARMU_OK;
+        }
     }
     let Some(mut modules) = Block::<Module>::zeroed(nmod) else { return ARMU_ERR_NOMEM };
     for x in index.iter() {
@@ -255,11 +356,23 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
     drop_modules(e, inst, true);
     *inst = Installed { index, modules };
     on(e, true);
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::QEND, &[trace::id(e), INSTALL]);
     ARMU_OK
+}
+
+// With shared memory: the worker w, which runs no cpu now, looks the page up again at its next entry. It may have run a cpu of the engine before
+// it installed the modules, without them (mod.rs, installed). No other thread writes w's slot of a page.
+#[cfg(armuser_shared_memory)]
+fn look_again(p: Page<'_>, w: Worker) {
+    p.jit_looked().fetch_and(!(1u64 << w.number()), Relaxed);
+    let _ = p.jit(w).0.compare_exchange(u32::MAX, 0, Relaxed, Relaxed);
 }
 
 /// `armu_aot_clear`.
 pub fn clear(e: &RawEngine) -> i32 {
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::CALL_BEGIN, &[trace::id(e), CLEAR]);
     let mut g = match quiet(e) {
         Ok(g) => g,
         Err(code) => return code,
@@ -269,6 +382,8 @@ pub fn clear(e: &RawEngine) -> i32 {
     drop_modules(e, inst, true);
     *inst = Installed::NONE;
     on(e, false);
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::QEND, &[trace::id(e), CLEAR]);
     ARMU_OK
 }
 
@@ -280,6 +395,7 @@ pub fn has_installed(e: &RawEngine) -> bool {
 }
 
 /// `armu_jit_after_restore`.
+#[cfg(not(armuser_shared_memory))]
 pub fn after_restore(e: &RawEngine) -> i32 {
     let mut g = e.lock();
     if !g.each_cpu(|c| !c.running()) {
@@ -303,14 +419,75 @@ pub fn after_restore(e: &RawEngine) -> i32 {
     ARMU_OK
 }
 
+/// `armu_jit_after_restore` with shared memory: as without, with the cpus held as quiet holds them, and the retired pages freed after.
+#[cfg(armuser_shared_memory)]
+pub fn after_restore(e: &RawEngine) -> i32 {
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::RESTORE, &[trace::id(e)]);
+    let Ok(mut g) = e.lock().hold() else { return ARMU_ERR_BUSY };
+    sweep(&mut g, e, false);
+    drop_modules(e, g.jit_parts().1, false);
+    slots_forget();
+    #[cfg(feature = "wasm-relaxed-simd")]
+    {
+        super::relaxed::forget();
+        if !super::relaxed::fused() {
+            *g.jit_parts().1 = Installed::NONE;
+            on(e, false);
+        }
+    }
+    drop(g);
+    e.lock().collect();
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::RESTORE_END, &[trace::id(e)]);
+    ARMU_OK
+}
+
 /// `armu_jit_forget_slots`.
 pub fn forget_slots() {
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::FORGET_SLOTS, &[]);
     slots_forget();
     #[cfg(feature = "wasm-relaxed-simd")]
     super::relaxed::forget();
 }
 
+/// `armu_jit_worker_end`.
+#[cfg(armuser_shared_memory)]
+pub fn worker_end() {
+    crate::engine::slots_give_back(|w| crate::engine::each_engine(|e| forget_worker(e, w)));
+}
+
+// With shared memory: the engine e forgets the compiled code of the worker w, which calls and runs no cpu: the slot and the bytes of w in every
+// page, w's look of each, and w's instances of the installed modules, each slot released in w's table. Under mu, as every write of a cell of w by
+// another thread is (sweep, freed); heat and want are every worker's, and stay. Nothing when the caller no longer has the number: a restore
+// beside the end (armu_jit_forget_slots) took it, and armu_jit_after_restore of e, which waits for mu, forgets every cell before a cpu of e
+// runs on a worker that took the number since, whose cells this must not touch while it compiles.
+#[cfg(armuser_shared_memory)]
+fn forget_worker(e: &RawEngine, w: Worker) {
+    let Some(mut g) = crate::engine::slots_still_held(w, e.lock()) else { return };
+    g.each_page(|p| {
+        let idx = p.jit(w).0.swap(0, Relaxed);
+        let bytes = p.jit_bytes(w).swap(0, Relaxed);
+        if bytes != 0 && idx != 0 && idx != u32::MAX {
+            release(e, idx, 1);
+            e.jit.unhold(bytes as u64);
+        }
+        p.jit_looked().fetch_and(!(1u64 << w.number()), Relaxed);
+    });
+    for m in g.jit_parts().1.modules.iter_mut() {
+        let slot = w.of_mut(&mut m.slot);
+        if *slot != 0 {
+            release(e, *slot, m.count);
+            *slot = 0;
+        }
+    }
+}
+
 /// `armu_jit_slots`.
 pub fn slots(first: u32, count: u32) -> i32 {
-    slots_set(first, count)
+    let r = slots_set(first, count);
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::SLOTS, &[first, count, r as u32]);
+    r
 }

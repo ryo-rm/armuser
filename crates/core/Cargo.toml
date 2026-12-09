@@ -21,13 +21,16 @@ name = "armuser_core"
 wasm-float = []
 # Compiled code fuses single-precision vector FMLA and FMLS with relaxed SIMD after a check in the running engine (src/jit/relaxed.rs); in no shipped module. A module built with it needs an engine with relaxed SIMD.
 wasm-relaxed-simd = ["wasm-float"]
-# The compiler of decoded pages to WebAssembly (src/jit/, include/armuser/jit.h), off for an engine until armu_jit_enable; WebAssembly without shared memory.
+# The compiler of decoded pages to WebAssembly (src/jit/, include/armuser/jit.h), off for an engine until armu_jit_enable; on WebAssembly, with shared memory under cfg(armuser_shared_memory).
 jit = ["aot"]
-# Runs code compiled ahead of time (armu_aot_install), with no compiler; WebAssembly without shared memory.
+# Runs code compiled ahead of time (armu_aot_install), with no compiler; on WebAssembly, as jit.
 aot = []
 
 # cfg(armuser_code_allocator), set for the whole build (RUSTFLAGS=--cfg=armuser_code_allocator): the blocks of decoded code come from armu_code_calloc and go back to
 # armu_code_free, which the program that links the core defines (include/armuser/mem.h). A cfg and not a feature: only the program that links can decide it.
+# cfg(armuser_shared_memory), set for the whole build with the target feature atomics (RUSTFLAGS="-Ctarget-feature=+atomics,+bulk-memory --cfg=armuser_shared_memory"):
+# several workers of a shared memory run cpus of one engine, and compiled code is each worker's (src/jit/mod.rs). A stable compiler does not tell the
+# crate of the target feature, so the cfg says it; a compiler that tells refuses atomics without it.
 # cfg(armuser_test_entries), set for this crate alone by the test build (cmake/tests.cmake): the two C entries of tests/include/core/decode.h and, with wasm-relaxed-simd, armu_test_jit_relaxed_skew and armu_test_jit_installed (cmake/compiled_modules.cmake sets it for the relaxed kinds), which no released library exports.
 # cfg(armuser_freestanding), set for this crate alone: it is the whole Rust part of the link and supplies the panic handler. Leave it off when a crate
 # that uses std links the core.   cargo rustc --release -p armuser-core --crate-type staticlib -- --cfg=armuser_freestanding

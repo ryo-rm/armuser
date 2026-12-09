@@ -35,7 +35,7 @@
     },
     {
       "name": "proofs",
-      "description": "The machine-checked models of proofs/ (TLC; needs Java) and the unit tests of the core and of the Linux layer built with debug assertions",
+      "description": "The machine-checked models of proofs/ (TLC; needs Java), the Loom tests of the core and the unit tests of the core and of the Linux layer built with debug assertions",
       "inherits": "base",
       "cacheVariables": { "ARMUSER_BUILD_PROOFS": "ON" }
     }

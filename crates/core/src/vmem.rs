@@ -621,6 +621,9 @@ pub struct Mem<'r> {
     pub cx: &'r mut Ctx,
     d: View,
     f: FrameView,
+    // jit/: with shared memory, the worker the run is on (jit/mod.rs, Worker): asked of the host at the first entry into compiled code.
+    #[cfg(all(feature = "aot", armuser_shared_memory))]
+    worker: Option<Option<crate::jit::Worker>>,
 }
 
 impl<'r> Mem<'r> {
@@ -630,7 +633,14 @@ impl<'r> Mem<'r> {
         let gen = pin.layout().gen();
         pin.near().start(gen, cx.hook.is_some());
         let f = FrameView::of(pin.layout());
-        Mem { pin, cx, d, f }
+        Mem {
+            pin,
+            cx,
+            d,
+            f,
+            #[cfg(all(feature = "aot", armuser_shared_memory))]
+            worker: None,
+        }
     }
     // A check point of the run loop: the pin moves to the layout published last, and the view follows. It takes the cursor of the run loop,
     // cur, by exclusive reference: no page and no chunk of it is held across (Pin::checkpoint), and the loop goes on with the empty chunk;
@@ -744,6 +754,11 @@ impl<'r> Mem<'r> {
         let kept = self.pin.near();
         kept.code_used = true;
         kept.code.0[page as usize & (JIT_CODE - 1)] = CodePage { page, pg };
+    }
+    // jit/: the worker of the run, None on a worker without compiled code.
+    #[cfg(all(feature = "aot", armuser_shared_memory))]
+    pub fn jit_worker(&mut self) -> Option<crate::jit::Worker> {
+        *self.worker.get_or_insert_with(crate::jit::Worker::here)
     }
     // jit/: the address of the decoded page with the number page in that table, or 0.
     #[cfg(feature = "aot")]
