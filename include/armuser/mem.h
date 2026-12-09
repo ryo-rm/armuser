@@ -14,7 +14,9 @@
    Sharing. The page map and the code cache belong to the engine. The functions below may be called from any thread, except from inside a hook callback, which may call armu_mem_read only.
    A change is visible to the calling thread when the call returns, and to other cpus at their next check point: a running cpu keeps the pages of
    the page map it has reached, and their host memory, until then. unmap, a replacing map and a protect that removes
-   permissions also wait until every running cpu has passed a check point, so the caller may free the host memory when the call returns. A new map, a protect that adds
+   permissions also wait until every running cpu has passed a check point, so the caller may free the host memory when the call returns. The wait
+   spins, and a cpu whose thread the host has descheduled passes its check point only when the host runs it again: with more running cpus than
+   cores, such a call may take a time slice of the host for each cpu. A new map, a protect that adds
    permissions and an invalidation do not wait. Every change of the map replaces the engine's description of it, whose size grows with the number of separate
    ranges; the one it replaced is freed when no running cpu is still on it: at once when none runs, else by a later change. A change that finds a cpu
    running on an older description sends it through a check point, at its next taken branch or page crossing, and the first change after that frees what the cpu has left.
