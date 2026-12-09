@@ -148,6 +148,7 @@ jobs:
 
       # The Node of mise.toml, as in the job presets.
       - name: Test
+        id: test
         shell: bash
         env:
           PRESET: ${{ matrix.preset }}
@@ -156,6 +157,17 @@ jobs:
           PATH="$(mise where node)/bin:$PATH"
           test "$(node --version)" = "v$(mise current node)"
           ctest --preset "$PRESET" -L jit --no-tests=error
+
+      # When the tests fail on wasm32: what proofs_core_jit_trace wrote, the recorded events of each case (.bin), the module TLC checked and its log,
+      # so that a trace the model does not follow can be read again (node tools/jit_trace.ts --trace FILE.bin).
+      - name: Keep the traces of the trace check
+        if: failure() && steps.test.outcome == 'failure' && matrix.preset == 'wasm32'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jit-trace-${{ matrix.os }}
+          path: build/wasm32/jit-trace/
+          if-no-files-found: warn
+          retention-days: 7
 
       # What the release builds, packs and tests on this option (release.yml), so that a change to the exports of the four shipped modules fails here and not
       # after the tag: the lints of the packages, and the packed test, which installs the tarballs and runs the modules from them.
