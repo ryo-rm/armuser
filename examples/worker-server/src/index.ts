@@ -55,7 +55,7 @@ async function exchange(session: Session, port: number, request: Request) {
   const writer = connection.writable.getWriter();
   await writer.write(new TextEncoder().encode(head));
   await writer.write(body);
-  await writer.close();
+  writer.releaseLock();   // no half-close: some servers answer nothing on a connection whose peer has closed its side; HTTP/1.0 ends at the response
   const bytes = new Uint8Array(await new Response(connection.readable).arrayBuffer());
   const end = new TextDecoder('latin1').decode(bytes).indexOf('\r\n\r\n');
   if (end < 0) return new Response('the server answered no HTTP response\n', { status: 502 });

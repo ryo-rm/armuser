@@ -93,7 +93,7 @@ async function save() {
   const { readable, writable } = await check.connect(Number(port));
   const writer = writable.getWriter();
   await writer.write(new TextEncoder().encode('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n'));
-  await writer.close();
+  writer.releaseLock();   // no half-close: some servers answer nothing on a connection whose peer has closed its side
   const answer = await new Response(readable).text();
   stop.abort();
   await driving.catch((e) => { if (!stop.signal.aborted) throw e; });   // an abort rejects the drive with its reason
