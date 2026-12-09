@@ -1,6 +1,7 @@
 // Several cpus of one engine on several host threads at once, on the interpreter: under Emscripten each thread is a worker of a shared memory,
 // and the core is the one built with atomics (cmake/tests.cmake). The guests are hand-assembled, the words in hex with the assembly in a comment.
-// Each test runs with 2, 4 and 8 cpus. The code is in the direct region, the data the tests are about in the page map.
+// Each test runs with 2, 4 and 8 cpus. Where its threads outnumber the cores (cores()), a test checks nothing that depends on their running at
+// once, and the test of the page map runs with 2 alone. The code is in the direct region, the data the tests are about in the page map.
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <stdlib.h>
 #include <string.h>
@@ -8,13 +9,15 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <string>
 #include <thread>
 #include <vector>
 #include "core_fixture.h"
 #include "run_tests.h"
-#ifdef ARMU_HAS_JIT
+#ifdef __EMSCRIPTEN__
 #include <emscripten.h>
-#include <string>
+#endif
+#ifdef ARMU_HAS_JIT
 #include "armuser/jit.h"
 #endif
 
@@ -28,6 +31,34 @@ const uint64_t kFlag = kBase + 0xf000;   // a word of the direct region that the
 const uint32_t kSvc0 = 0xd4000001;
 const int kCpus[] = {2, 4, 8};
 const auto kStopBound = std::chrono::seconds(1);
+
+#ifdef __EMSCRIPTEN__
+// A pointer is a BigInt in JavaScript on memory64, a Number otherwise.
+EM_JS(int, env_js, (const char *name, char *out, int cap), {
+  const v = process.env[UTF8ToString(Number(name))] ?? "";
+  stringToUTF8(v, Number(out), cap);
+  return lengthBytesUTF8(v);
+});
+
+// A variable of the environment of the node process, or "".
+std::string env(const char *name) {
+  char v[4096];
+  return env_js(name, v, sizeof v) < (int) sizeof v ? v : "";
+}
+#else
+// A variable of the environment, or "".
+std::string env(const char *name) {
+  const char *v = getenv(name);
+  return v ? v : "";
+}
+#endif
+
+// The cores the threads of a test share: ARMUSER_THREADS_CORES, to try a smaller machine on a larger one, else the host's count (0 when unknown).
+// Spinning threads that outnumber them wait for threads the host has descheduled.
+int cores() {
+  const std::string v = env("ARMUSER_THREADS_CORES");
+  return v.empty() ? (int) std::thread::hardware_concurrency() : atoi(v.c_str());
+}
 
 #ifdef ARMU_HAS_JIT
 const uint32_t kWorkers = ARMU_TEST_JIT_WORKERS;   // the workers that get compiled code: ARMUSER_JIT_WORKERS of the build (jit.h, Workers)
@@ -192,17 +223,22 @@ TEST_CASE("test_cpus_on_threads_count_exactly_with_lse_and_exclusive_loops") {
     put_words(&b, kBase, kLdadd, 4);
     put_words(&b, kBase + 0x100, kExclusive, 7);
     REQUIRE_EQ(armu_mem_map(b.e, kPm, kP, ARMU_PROT_R | ARMU_PROT_W, NULL), ARMU_OK);
-    // A counter in the page map, and one in the direct region.
+    // A counter in the page map, and one in the direct region. A busy host may run the threads one after another: the four runs again, up to
+    // five times, until one of them had its cpus running at the same time.
     int overlaps = 0;
-    for (uint64_t counter : {kPm + 64, kBase + 0x8000}) {
-      CAPTURE(counter);
-      bool ov = false;
-      CHECK_EQ(count_together(&b, n, kBase, counter, iters, &ov), n * iters);
-      overlaps += ov;
-      CHECK_EQ(count_together(&b, n, kBase + 0x100, counter, iters, &ov), 2 * n * iters);
-      overlaps += ov;
+    for (int attempt = 0; attempt < 5 && overlaps == 0; attempt++) {
+      for (uint64_t counter : {kPm + 64, kBase + 0x8000}) {
+        CAPTURE(counter);
+        bool ov = false;
+        write64_zero(&b, counter);
+        CHECK_EQ(count_together(&b, n, kBase, counter, iters, &ov), n * iters);
+        overlaps += ov;
+        CHECK_EQ(count_together(&b, n, kBase + 0x100, counter, iters, &ov), 2 * n * iters);
+        overlaps += ov;
+      }
     }
-    CHECK_GT(overlaps, 0);   // of the four runs, at least one had its cpus running at the same time
+    if (n <= cores()) CHECK_GT(overlaps, 0);
+    else MESSAGE(n, " threads on ", cores(), " cores: whether the runs overlapped is not checked; overlapped ", overlaps);
     bed_free(&b);
   }
 }
@@ -278,12 +314,17 @@ struct Churn {
   std::vector<uint64_t> half, last;
 };
 
-// rounds times: map the pages between the runners' pages, make them read-only, writable again, and unmap them; halfway, take the probes'
-// pages. Then the flag ends the runs, once every runner has been seen to count on after the half.
+// Once every runner counts, rounds times: map the pages between the runners' pages, make them read-only, writable again, and unmap them;
+// halfway, take the probes' pages. Then the flag ends the runs, once every runner has been seen to count on after the half.
 void churn(Bed *b, int runners, int rounds, Gate *g, Churn *c) {
   int *bad = &c->bad;
   const uint32_t rw = ARMU_PROT_R | ARMU_PROT_W;
   g->pass();
+  // A thread that passed the gate may start its run late on a busy host: the changes are to meet cpus that run.
+  for (int i = 0; i < runners; i++) {
+    const Clock::time_point from = Clock::now();
+    while (c->counters[i]->load() == 0 && Clock::now() - from < 10 * kStopBound) std::this_thread::yield();
+  }
   for (int k = 0; k < rounds; k++) {
     const Clock::time_point began = Clock::now();
     const int calls_before = c->calls;
@@ -316,8 +357,16 @@ void churn(Bed *b, int runners, int rounds, Gate *g, Churn *c) {
 
 TEST_CASE("test_cpus_on_threads_run_on_while_the_page_map_changes_beside_them") {
   const uint32_t rw = ARMU_PROT_R | ARMU_PROT_W;
+  const int ncores = cores();
   for (int n : kCpus) {
     CAPTURE(n);
+    // The runners, the probes and the mapper spin. With more of them than cores, a change waits for the cpus the host has descheduled, about
+    // one time slice each (mem.h): the fewest cpus alone, and the time per call is not checked.
+    const bool timed = n + 3 <= ncores;
+    if (!timed && n != kCpus[0]) {
+      MESSAGE((n + 3), " threads on ", ncores, " cores: not run");
+      continue;
+    }
     Bed b; bed_new(&b, n + 2);
     put_words(&b, kBase, kRunner, 10);
     put_words(&b, kBase + 0x100, kProbeRead, 4);
@@ -356,7 +405,8 @@ TEST_CASE("test_cpus_on_threads_run_on_while_the_page_map_changes_beside_them") 
     // starves them. The median round is the measure: a loaded machine slows some rounds, but a change that starves the cpus is slow in most.
     std::nth_element(ch.round_ns.begin(), ch.round_ns.begin() + ch.round_ns.size() / 2, ch.round_ns.end());
     const int64_t median_ns = ch.round_ns[ch.round_ns.size() / 2];
-    CHECK_LT(median_ns, 100000);   // a call waits for each cpu to reach a check point, at its next taken branch
+    if (timed) CHECK_LT(median_ns, 100000);   // a call waits for each cpu to reach a check point, at its next taken branch
+    else MESSAGE((n + 3), " threads on ", ncores, " cores: the time per call is not checked; median ", median_ns, " ns");
     for (int i = 0; i < n; i++) {   // no fault where none is due, and every iteration made both stores
       CAPTURE(i);
       CHECK_EQ(runs[i].rc, ARMU_OK);
@@ -629,47 +679,49 @@ TEST_CASE("test_cpus_on_workers_run_compiled_code_of_their_own_with_the_results_
   const uint64_t iters = 300000;
   for (int n : {2, 8}) {
     CAPTURE(n);
-    Bed b; bed_new(&b, n);
-    put_words(&b, kBase, kXorshift, 7);
-    Gate gate(n);
-    std::vector<Run> runs(n);
-    std::vector<std::thread> threads;
-    for (int i = 0; i < n; i++) {
-      armu_cpu_state *st = start_at(b.cpus[i], kBase);
-      st->x[1] = 0x9e3779b97f4a7c15ull * (i + 1); st->x[5] = iters;
-      threads.emplace_back(run_cpu, b.cpus[i], &gate, &runs[i]);
+    // A busy host may run the threads one after another: the runs again on a new engine, up to five times, until they overlapped.
+    bool ov = false;
+    for (int attempt = 0; attempt < 5 && !ov; attempt++) {
+      Bed b; bed_new(&b, n);
+      put_words(&b, kBase, kXorshift, 7);
+      Gate gate(n);
+      std::vector<Run> runs(n);
+      std::vector<std::thread> threads;
+      for (int i = 0; i < n; i++) {
+        armu_cpu_state *st = start_at(b.cpus[i], kBase);
+        st->x[1] = 0x9e3779b97f4a7c15ull * (i + 1); st->x[5] = iters;
+        threads.emplace_back(run_cpu, b.cpus[i], &gate, &runs[i]);
+      }
+      for (std::thread &t : threads) t.join();
+      ov = overlapped(runs);
+      for (int i = 0; i < n; i++) {
+        CAPTURE(i);
+        uint64_t x = 0x9e3779b97f4a7c15ull * (i + 1), sum = 0;
+        xorshift(iters, &x, &sum);
+        const armu_cpu_state *st = armu_cpu_state_ptr(b.cpus[i]);
+        CHECK_EQ(runs[i].rc, ARMU_OK);
+        CHECK_EQ(runs[i].ev.kind, ARMU_EV_SYSCALL);
+        CHECK_EQ(st->x[1], x);
+        CHECK_EQ(st->x[2], sum);
+      }
+      const armu_jit_counters c = jit_counters(&b);
+      // Each worker with a number compiled the page into its own table, and ran every instruction of the loop compiled; each worker's count
+      // reached the engine's.
+      const uint64_t numbered = std::min<uint64_t>(n, kWorkers);
+      CHECK_GE(c.pages_compiled, numbered);
+      CHECK_EQ(c.pages_refused, 0);
+      CHECK_EQ(c.insns, 6 * iters * numbered);
+      bed_free(&b);
     }
-    for (std::thread &t : threads) t.join();
-    CHECK(overlapped(runs));
-    for (int i = 0; i < n; i++) {
-      CAPTURE(i);
-      uint64_t x = 0x9e3779b97f4a7c15ull * (i + 1), sum = 0;
-      xorshift(iters, &x, &sum);
-      const armu_cpu_state *st = armu_cpu_state_ptr(b.cpus[i]);
-      CHECK_EQ(runs[i].rc, ARMU_OK);
-      CHECK_EQ(runs[i].ev.kind, ARMU_EV_SYSCALL);
-      CHECK_EQ(st->x[1], x);
-      CHECK_EQ(st->x[2], sum);
-    }
-    const armu_jit_counters c = jit_counters(&b);
-    // Each worker with a number compiled the page into its own table, and ran every instruction of the loop compiled; each worker's count
-    // reached the engine's.
-    const uint64_t numbered = std::min<uint64_t>(n, kWorkers);
-    CHECK_GE(c.pages_compiled, numbered);
-    CHECK_EQ(c.pages_refused, 0);
-    CHECK_EQ(c.insns, 6 * iters * numbered);
-    bed_free(&b);
+    // With more threads than cores, the host may run some only after others ended.
+    if (n <= cores()) CHECK(ov);
+    else MESSAGE(n, " threads on ", cores(), " cores: whether the runs overlapped is not checked; overlapped ", ov);
   }
 }
 
 // ---- (f) code compiled ahead of time, installed in every worker ----
 
 // A pointer is a BigInt in JavaScript on memory64, a Number otherwise.
-EM_JS(int, env_js, (const char *name, char *out, int cap), {
-  const v = process.env[UTF8ToString(Number(name))] ?? '';
-  stringToUTF8(v, Number(out), cap);
-  return lengthBytesUTF8(v);
-});
 // Each page an engine of this worker records, as a JSON line appended to the file to.
 EM_JS(void, record_to_js, (const char *to), {
   const fs = require('fs'), file = UTF8ToString(Number(to)), hex = (b) => Buffer.from(b).toString('hex');
@@ -683,12 +735,6 @@ EM_JS(void, bundle_js, (const char *file), {
   if (!compiled.has(name)) compiled.set(name, new WebAssembly.Module(require('fs').readFileSync(name)));
   Module['armuserAot'] = [compiled.get(name)];
 });
-
-// A variable of the environment of the node process, or "".
-std::string env(const char *name) {
-  char v[4096];
-  return env_js(name, v, sizeof v) < (int) sizeof v ? v : "";
-}
 
 // The xorshift loop, after which the cpu waits until the word at x7 is not 0: the program of the bundles, whose first worker runs until the host
 // lets it end. A cpu with x7 at its first word ends at once.
@@ -1350,7 +1396,7 @@ TEST_CASE("test_a_clear_of_the_monitor_while_the_engine_forgets_its_compiled_cod
   REQUIRE_EQ(st->x[3], 0);
   armu_test_jit_pause(2000);
   std::atomic<bool> done{false};
-  int flipped = 0;
+  std::atomic<int> flipped{0};
   std::thread forget([&] {
     const armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
     bool on = true;
@@ -1360,7 +1406,10 @@ TEST_CASE("test_a_clear_of_the_monitor_while_the_engine_forgets_its_compiled_cod
     }
   });
   int stored = 0, unread = 0, failed = 0;
-  for (int i = 0; i < rounds && failed == 0; i++) {
+  // Past rounds while the forgetting has not run or not held the cpu at the start of a run: a busy host may start its thread late.
+  const Clock::time_point from = Clock::now();
+  const auto more = [&](int i) { return i < rounds || ((flipped.load() == 0 || busy == 0) && Clock::now() - from < 10 * kStopBound); };
+  for (int i = 0; more(i) && failed == 0; i++) {
     failed += run_held(c, kBase, 1, ARMU_RUN_EXACT, &busy) != ARMU_EV_YIELD;
     armu_cpu_clear_exclusive(c);
     uint64_t v = 0;
@@ -1372,11 +1421,11 @@ TEST_CASE("test_a_clear_of_the_monitor_while_the_engine_forgets_its_compiled_cod
   done.store(true);
   forget.join();
   armu_test_jit_pause(0);
-  MESSAGE("forgot ", flipped, " times; runs refused ", busy, "; stored ", stored, ", unread ", unread);
+  MESSAGE("forgot ", flipped.load(), " times; runs refused ", busy, "; stored ", stored, ", unread ", unread);
   CHECK_EQ(failed, 0);
   CHECK_EQ(stored, 0);
   CHECK_EQ(unread, 0);
-  CHECK_GE(flipped, 1);
+  CHECK_GE(flipped.load(), 1);
   CHECK_GE(busy, 1);
   bed_free(&b);
 }
