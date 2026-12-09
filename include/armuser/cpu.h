@@ -244,7 +244,8 @@ armu_cpu_state *armu_cpu_state_ptr(armu_cpu *c);                /* the state ins
 /* Run until an event. budget = the number of instructions after which the run yields with ARMU_YIELD_BUDGET, 0 = no limit. Without ARMU_RUN_EXACT the
    budget is checked at taken branches and 4 KiB page crossings, so a run executes at most 1024 instructions more than the budget.
    A run on a cpu that is already running returns ARMU_ERR_BUSY, and so does a run that starts while another thread is inside armu_cpu_clear_exclusive,
-   armu_sysreg_read, armu_sysreg_write or armu_event_text on the same cpu: they hold the cpu for the length of the call. ARMU_RUN_MEM_HOOK without a hook set is ARMU_ERR_ARG, and so are a flag bit that is none of ARMU_RUN_*
+   armu_sysreg_read, armu_sysreg_write or armu_event_text on the same cpu: they hold the cpu for the length of the call. The calls of jit.h that forget
+   compiled code hold every cpu of their engine so, and those four wait until such a call is done. ARMU_RUN_MEM_HOOK without a hook set is ARMU_ERR_ARG, and so are a flag bit that is none of ARMU_RUN_*
    and a state with bits it does not define (armu_cpu_state). A run with ARMU_RUN_BLOCK_EVENTS, ARMU_RUN_MEM_HOOK or breakpoints is exact. */
 int32_t armu_cpu_run(armu_cpu *c, uint64_t budget, uint32_t flags, armu_event *ev);
 /* Callable from any thread and from the hook callback. A running cpu returns ARMU_EV_YIELD with ARMU_YIELD_STOP_REQUEST at its next check point (mem.h) unless

@@ -1,6 +1,6 @@
 {
   "name": "@armuser/node-api",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Load Node add-ons built for arm64 Linux (musl) into an armuser guest and call them from JavaScript as require() would, in Node and in workers",
   "keywords": ["aarch64", "arm64", "emulator", "webassembly", "wasm", "node-api", "napi", "addon"],
   "license": "MIT",

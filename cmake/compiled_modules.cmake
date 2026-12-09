@@ -183,3 +183,124 @@ foreach(kind IN ITEMS jit aot)
   set_tests_properties(consume_${kind} consume_${kind}_pkg_config PROPERTIES LABELS "jit;javascript" TIMEOUT 600 FIXTURES_REQUIRED "built;consume_${kind}_clean;consume_${kind}_prefix")
   set_tests_properties(consume_${kind}_pkg_config PROPERTIES ENVIRONMENT PKG_CONFIG_PATH=${dir}/prefix/${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 endforeach()
+
+# The tests of several cpus on threads (tests/unit/test_threads.cpp) again with compiled code: the core built with atomics and the feature jit, linked
+# with the JavaScript library of jit.h (crates/core/armuser_jit.js), so that each worker of the shared memory compiles into its own function table.
+set(ARMU_SHARED_JIT_DIR ${PROJECT_BINARY_DIR}/cargo-shared-jit)
+set(ARMU_SHARED_JIT_CORE ${ARMU_SHARED_JIT_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
+add_custom_target(armuser_core_shared_jit
+  COMMAND ${ARMU_CARGO_RUN} ${ARMU_ATOMICS_ENV} ${ARMU_CARGO} rustc -p armuser-core --features jit --crate-type staticlib --release
+    --target-dir ${ARMU_SHARED_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES}
+  COMMAND ${ARMU_DROP_MEM} ${ARMU_SHARED_JIT_CORE}
+  BYPRODUCTS ${ARMU_SHARED_JIT_CORE} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core with atomics and jit" VERBATIM)
+add_dependencies(armuser_core_shared_jit armuser_rust)
+add_executable(armuser_threads_jit tests/unit/test_threads.cpp)
+add_dependencies(armuser_threads_jit armuser_core_shared_jit)
+target_compile_definitions(armuser_threads_jit PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
+target_include_directories(armuser_threads_jit PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
+target_link_libraries(armuser_threads_jit PRIVATE doctest::doctest ${ARMU_SHARED_JIT_CORE})
+target_compile_options(armuser_threads_jit PRIVATE ${ARMU_UNIT_THREADS})
+target_link_options(armuser_threads_jit PRIVATE ${ARMU_UNIT_THREADS} -sINITIAL_MEMORY=67108864 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=12 -sALLOW_TABLE_GROWTH
+  "SHELL:--js-library ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js" "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToUTF8,$lengthBytesUTF8,$UTF8ToString")
+set_property(TARGET armuser_threads_jit APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js)
+# Its test of code compiled ahead of time takes two bundles, which tests/unit/threads_bundles.mjs packs: of the pages the program records, and of those
+# the core module without shared memory records (armuser_core_jit.wasm above).
+set(ARMU_THREADS_BUNDLES ${PROJECT_BINARY_DIR}/threads_bundles)
+add_test(NAME threads_jit_bundles COMMAND node ${PROJECT_SOURCE_DIR}/tests/unit/threads_bundles.mjs ${ARMU_THREADS_BUNDLES} $<TARGET_FILE:armuser_threads_jit>
+  ${ARMU_JIT_DIR}/armuser_core_jit.wasm)
+set_tests_properties(threads_jit_bundles PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED built FIXTURES_SETUP threads_bundles)
+set_property(TEST threads_jit_bundles PROPERTY LABELS threads jit)
+armu_unit_tests(threads_jit armuser_threads_jit TIMEOUT 120 LABELS "threads;jit" FIXTURES threads_bundles)
+armu_unit_tests(threads_jit_chunked armuser_threads_jit TIMEOUT 120 LABELS "threads;jit" FIXTURES threads_bundles ARGS 32)
+set_tests_properties(threads_jit threads_jit_chunked PROPERTIES ENVIRONMENT ARMUSER_THREADS_BUNDLES=${ARMU_THREADS_BUNDLES})
+# Its tests of a restore again, each in a process of its own, where every worker asks for its number for the first time.
+foreach(case no_two_workers_share_a_number_after_it a_token_that_shares_a_word_is_not_the_workers numbers_the_workers_again
+    a_thread_that_only_frees_compiled_code_takes_no_number a_slot_freed_for_an_idle_worker_serves_the_others)
+  add_test(NAME threads_jit_restore_${case} COMMAND node $<TARGET_FILE:armuser_threads_jit> --no-colors --test-case=test_restore_${case})
+  set_tests_properties(threads_jit_restore_${case} PROPERTIES LABELS "threads;jit" TIMEOUT 120 FIXTURES_REQUIRED built)
+endforeach()
+# Its test of numbers given back, in a process of its own too, where each round runs on the workers of the pool and no others.
+add_test(NAME threads_jit_numbers_given_back COMMAND node $<TARGET_FILE:armuser_threads_jit> --no-colors
+  --test-case=test_workers_that_end_give_their_numbers_to_the_workers_after_them)
+set_tests_properties(threads_jit_numbers_given_back PROPERTIES LABELS "threads;jit" TIMEOUT 120 FIXTURES_REQUIRED built)
+# On wasm32 with at most 32 workers, the same program over a core built for 40, which runs the tests of a limit past 32 (a worker numbered 32,
+# numbers given back), each in a process of its own.
+if(NOT ARMU_MEMORY64 AND ARMUSER_JIT_WORKERS LESS_EQUAL 32)
+  set(ARMU_W40_JIT_DIR ${PROJECT_BINARY_DIR}/cargo-shared-jit-w40)
+  set(ARMU_W40_JIT_CORE ${ARMU_W40_JIT_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
+  set(ARMU_W40_ENV ${ARMU_ATOMICS_ENV})
+  list(TRANSFORM ARMU_W40_ENV REPLACE "^ARMU_JIT_WORKERS=.*" "ARMU_JIT_WORKERS=40")
+  add_custom_target(armuser_core_shared_jit_w40
+    COMMAND ${ARMU_CARGO_RUN} ${ARMU_W40_ENV} ${ARMU_CARGO} rustc -p armuser-core --features jit --crate-type staticlib --release
+      --target-dir ${ARMU_W40_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES}
+    COMMAND ${ARMU_DROP_MEM} ${ARMU_W40_JIT_CORE}
+    BYPRODUCTS ${ARMU_W40_JIT_CORE} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core with atomics and jit for 40 workers" VERBATIM)
+  add_dependencies(armuser_core_shared_jit_w40 armuser_core_shared_jit)
+  add_executable(armuser_threads_jit_w40 tests/unit/test_threads.cpp)
+  add_dependencies(armuser_threads_jit_w40 armuser_core_shared_jit_w40)
+  target_compile_definitions(armuser_threads_jit_w40 PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_TEST_JIT_WORKERS=40)
+  target_include_directories(armuser_threads_jit_w40 PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
+  target_link_libraries(armuser_threads_jit_w40 PRIVATE doctest::doctest ${ARMU_W40_JIT_CORE})
+  target_compile_options(armuser_threads_jit_w40 PRIVATE ${ARMU_UNIT_THREADS})
+  target_link_options(armuser_threads_jit_w40 PRIVATE ${ARMU_UNIT_THREADS} -sINITIAL_MEMORY=67108864 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=12 -sALLOW_TABLE_GROWTH
+    "SHELL:--js-library ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js" "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToUTF8,$lengthBytesUTF8,$UTF8ToString")
+  set_property(TARGET armuser_threads_jit_w40 APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js)
+  # Its bundles of its own: a bundle holds the layout of the build that recorded it, which the number of workers changes.
+  set(ARMU_W40_BUNDLES ${PROJECT_BINARY_DIR}/threads_bundles_w40)
+  add_test(NAME threads_jit_w40_bundles COMMAND node ${PROJECT_SOURCE_DIR}/tests/unit/threads_bundles.mjs ${ARMU_W40_BUNDLES}
+    $<TARGET_FILE:armuser_threads_jit_w40> ${ARMU_JIT_DIR}/armuser_core_jit.wasm)
+  set_tests_properties(threads_jit_w40_bundles PROPERTIES LABELS "threads;jit" TIMEOUT 120 FIXTURES_REQUIRED built FIXTURES_SETUP threads_bundles_w40)
+  foreach(case a_worker_numbered_32_looks_a_page_up_for_itself workers_that_end_give_their_numbers_to_the_workers_after_them)
+    add_test(NAME threads_jit_w40_${case} COMMAND node $<TARGET_FILE:armuser_threads_jit_w40> --no-colors --test-case=test_${case})
+    set_tests_properties(threads_jit_w40_${case} PROPERTIES LABELS "threads;jit" TIMEOUT 120 FIXTURES_REQUIRED "built;threads_bundles_w40"
+      ENVIRONMENT ARMUSER_THREADS_BUNDLES=${ARMU_W40_BUNDLES} PASS_REGULAR_EXPRESSION "test cases: +1 \\| +1 passed \\| 0 failed")
+  endforeach()
+endif()
+# On wasm32, the same program over the core built with cfg(armuser_jit_trace) (crates/core/src/engine/trace.rs), which records the steps of
+# compiled code that proofs/core/CoreJit.tla has as actions, and the check of its runs against the model (tools/jit_trace.ts): each case in a
+# process of its own, of workers compiling, a store over code, an unmap, restores, enable and disable racing runs, installs on every worker,
+# and install and clear racing runs. A trace is cut at its first N steps (@N, else --max of the script). Not the
+# restore test whose numbers armu_test_jit_take_numbers takes stay taken while workers run: the model has no step for that.
+# proofs/CMakeLists.txt pins the same tla2tools.jar.
+if(NOT ARMU_MEMORY64)
+  set(ARMU_TRACE_JIT_DIR ${PROJECT_BINARY_DIR}/cargo-shared-jit-trace)
+  set(ARMU_TRACE_JIT_CORE ${ARMU_TRACE_JIT_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
+  add_custom_target(armuser_core_shared_jit_trace
+    COMMAND ${ARMU_CARGO_RUN} ${ARMU_ATOMICS_ENV} ${ARMU_CARGO} rustc -p armuser-core --features jit --crate-type staticlib --release
+      --target-dir ${ARMU_TRACE_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES} --cfg=armuser_jit_trace
+    COMMAND ${ARMU_DROP_MEM} ${ARMU_TRACE_JIT_CORE}
+    BYPRODUCTS ${ARMU_TRACE_JIT_CORE} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core with atomics, jit and the record of its steps" VERBATIM)
+  add_dependencies(armuser_core_shared_jit_trace armuser_core_shared_jit)
+  add_executable(armuser_threads_jit_trace tests/unit/test_threads.cpp)
+  add_dependencies(armuser_threads_jit_trace armuser_core_shared_jit_trace)
+  target_compile_definitions(armuser_threads_jit_trace PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_JIT_TRACE ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
+  target_include_directories(armuser_threads_jit_trace PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
+  target_link_libraries(armuser_threads_jit_trace PRIVATE doctest::doctest ${ARMU_TRACE_JIT_CORE})
+  target_compile_options(armuser_threads_jit_trace PRIVATE ${ARMU_UNIT_THREADS})
+  target_link_options(armuser_threads_jit_trace PRIVATE ${ARMU_UNIT_THREADS} -sINITIAL_MEMORY=134217728 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=12 -sALLOW_TABLE_GROWTH
+    "SHELL:--js-library ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js" "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToUTF8,$lengthBytesUTF8,$UTF8ToString")
+  set_property(TARGET armuser_threads_jit_trace APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js)
+  armu_fetch(tla2tools tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+    936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88)
+  find_package(Java 11 REQUIRED COMPONENTS Runtime)
+  set(ARMU_TRACE_CASES
+    test_cpus_on_workers_run_compiled_code_of_their_own_with_the_results_of_the_interpreter
+    test_a_guest_store_over_an_instruction_reaches_the_cpus_that_execute_it_at_their_next_check_point@6000
+    test_no_cpu_executes_a_page_after_the_unmap_of_it_returns@6000
+    test_restore_numbers_the_workers_again
+    test_restore_no_two_workers_share_a_number_after_it
+    test_a_run_that_starts_while_the_engine_forgets_its_compiled_code_is_refused_or_runs_right@100000
+    test_a_worker_that_ran_before_it_installed_runs_the_bundle_after@100000
+    test_workers_run_a_bundle_each_installs_and_refuse_one_of_a_core_without_shared_memory
+    test_a_worker_runs_no_module_it_installed_for_a_freed_engine_at_the_same_address@100000
+    test_a_run_that_starts_while_a_bundle_is_installed_or_cleared_is_refused_or_runs_right@100000)
+  set(ARMU_TRACE_ARGS "")
+  foreach(c IN LISTS ARMU_TRACE_CASES)
+    list(APPEND ARMU_TRACE_ARGS --case ${c})
+  endforeach()
+  add_test(NAME proofs_core_jit_trace COMMAND node ${PROJECT_SOURCE_DIR}/tools/jit_trace.ts --java ${Java_JAVA_EXECUTABLE} --jar ${ARMU_EXT}/tla2tools.jar
+    --model ${PROJECT_SOURCE_DIR}/proofs/core --out ${PROJECT_BINARY_DIR}/jit-trace --program $<TARGET_FILE:armuser_threads_jit_trace>
+    --env ARMUSER_THREADS_BUNDLES=${ARMU_THREADS_BUNDLES} ${ARMU_TRACE_ARGS})
+  set_tests_properties(proofs_core_jit_trace PROPERTIES LABELS "threads;jit;proofs-core;tlc" TIMEOUT 1200
+    FIXTURES_REQUIRED "built;tla2tools;threads_bundles")
+endif()

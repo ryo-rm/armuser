@@ -578,6 +578,8 @@ interface ModBase extends Underscored<Exports> {
   coreSink?: ((offset: bigint, bytes: Uint8Array) => number) | null;
   // The read function of the core file the session started from (start with core): 0, or an ARMU_ERR_* code.
   coreSource?: ((offset: bigint, dst: Uint8Array) => number) | null;
+  // Whether a connection from outside is open (Session.holdsConnection): the host does not sleep inside a step then, and drive decides in waitForHost.
+  holdsConnection?: (() => boolean) | null;
   readonly HEAPU8: Uint8Array;
   _malloc(n: number): number;
   _free(ptr: number): void;
@@ -713,7 +715,8 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
     armu_host_readlink: (path: Pointer, len: Pointer, buf: Pointer, n: Pointer) => host.readlink(view(path, len), view(buf, n)),
     // What host.h gives for a table without sleep, poll and link: -11 is ARMU_ERRNO_EAGAIN (the host does not sleep), every event asked is
     // ready, and -38 is ARMU_ERRNO_ENOSYS.
-    armu_host_sleep: (ns: bigint) => (host.sleep ? host.sleep(ns) : -11),
+    // The embedder that holds a connection of the guest may be what the guest waits for: the sleep is handed back, and drive lets it read before the time passes.
+    armu_host_sleep: (ns: bigint) => (host.sleep && !m.holdsConnection?.() ? host.sleep(ns) : -11),
     armu_host_chmod: (path: Pointer, len: Pointer, flags: number, mode: number) => host.chmod(view(path, len), flags, mode),
     armu_host_fchmod: (fd: number, mode: number) => host.fchmod(fd, mode),
     armu_host_chown: (path: Pointer, len: Pointer, flags: number, uid: number, gid: number) => host.chown(view(path, len), flags, uid >>> 0, gid >>> 0),
@@ -999,6 +1002,18 @@ class SessionImpl implements Session {
     this.viewed = null;     // the buffer that heap and words view
     this.heap = null;
     this.words = null;
+    m.holdsConnection = () => this.holdsConnection();
+  }
+  // A connection from outside is open and its reading end is not finished: what the guest wrote in this step is not in its stream yet (waitForHost pumps it).
+  holdsConnection(): boolean {
+    for (const c of this.inbound) if (c.conn >= 0 && !c.readOver) return true;
+    return false;
+  }
+  // The embedder has not taken what the guest wrote to an open connection (the stream holds a chunk nobody has read): the guest may be waiting for room in
+  // its socket, so the virtual clock of the host must not pass before the embedder has read (waitForHost). A connection that is read as it fills does not hold it.
+  holdsReader(): boolean {
+    for (const c of this.inbound) if (c.conn >= 0 && !c.readOver && c.controller.desiredSize! <= 0) return true;
+    return false;
   }
   // The memory of the module: a step may have replaced the buffer by growing it, and the two views of it are made again then. Asking the memory for
   // its buffer costs more than a host call's other work, so the buffer is kept while it is whole: a memory that grows detaches its ArrayBuffer, which
@@ -1968,13 +1983,28 @@ export async function run(options: Starting<RunOptions> | Starting<CoreStartOpti
 
 // Waits as the host of the session waits (host.ts, wait): until ns nanoseconds have passed (null: no deadline) or the host has something new, until
 // a connection from outside has, or until the signal aborts. Whatever ends the wait, the host is told to let go of its timer and its listeners.
+// The real time the clock waits for an embedder that has not read what the guest wrote (waitForHost): a reader that is slower than this without a single read
+// is taken to be gone, and the guest's deadline passes.
+const READ_GRACE_MS = 1000;
+
 async function waitForHost(session: SessionImpl, ns: number | null, signal: AbortSignal | undefined): Promise<void> {
   const done = new AbortController(), host = session.host;
   let wake!: () => void;
+  const woken = new Promise<void>((resolve) => { wake = resolve; session.wakers.add(wake); });
   try {
-    const waits: Promise<unknown>[] = [host.wait!(ns, done.signal)];
-    // A connection from outside that has something new ends the wait too (Session.poke).
-    waits.push(new Promise<void>((resolve) => { wake = resolve; session.wakers.add(wake); }));
+    // A deadline is virtual time that passes when nothing outside can end the wait first. An embedder that has not read what the guest wrote can (a full
+    // socket waits for it): the clock waits for a read, which ends the wait, for at most READ_GRACE_MS of real time without one, and then moves as before.
+    if (ns !== null && (session.pump(), session.holdsReader())) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const grace = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, READ_GRACE_MS, false); });
+        const woke = await Promise.race([grace, woken.then(() => true), ...(signal ? [new Promise<boolean>((resolve) => signal.addEventListener('abort', () => resolve(true), { once: true, signal: done.signal }))] : [])]);
+        if (woke) return;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const waits: Promise<unknown>[] = [host.wait!(ns, done.signal), woken];
     if (signal) waits.push(new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true, signal: done.signal })));
     await Promise.race(waits);
   } finally {

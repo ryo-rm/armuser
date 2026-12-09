@@ -1,0 +1,1490 @@
+// Several cpus of one engine on several host threads at once, on the interpreter: under Emscripten each thread is a worker of a shared memory,
+// and the core is the one built with atomics (cmake/tests.cmake). The guests are hand-assembled, the words in hex with the assembly in a comment.
+// Each test runs with 2, 4 and 8 cpus. Where its threads outnumber the cores (cores()), a test checks nothing that depends on their running at
+// once, and the test of the page map runs with 2 alone. The code is in the direct region, the data the tests are about in the page map.
+#define DOCTEST_CONFIG_IMPLEMENT
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+#include "core_fixture.h"
+#include "run_tests.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+#ifdef ARMU_HAS_JIT
+#include "armuser/jit.h"
+#endif
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+const uint64_t kP = 4096;
+const uint64_t kPm = 0x1000000;          // the page map: page j at kPm + j * kP
+const uint64_t kFlag = kBase + 0xf000;   // a word of the direct region that the host sets and the guests read with ldar
+const uint32_t kSvc0 = 0xd4000001;
+const int kCpus[] = {2, 4, 8};
+const auto kStopBound = std::chrono::seconds(1);
+
+#ifdef __EMSCRIPTEN__
+// A pointer is a BigInt in JavaScript on memory64, a Number otherwise.
+EM_JS(int, env_js, (const char *name, char *out, int cap), {
+  const v = process.env[UTF8ToString(Number(name))] ?? "";
+  stringToUTF8(v, Number(out), cap);
+  return lengthBytesUTF8(v);
+});
+
+// A variable of the environment of the node process, or "".
+std::string env(const char *name) {
+  char v[4096];
+  return env_js(name, v, sizeof v) < (int) sizeof v ? v : "";
+}
+#else
+// A variable of the environment, or "".
+std::string env(const char *name) {
+  const char *v = getenv(name);
+  return v ? v : "";
+}
+#endif
+
+// The cores the threads of a test share: ARMUSER_THREADS_CORES, to try a smaller machine on a larger one, else the host's count (0 when unknown).
+// Spinning threads that outnumber them wait for threads the host has descheduled.
+int cores() {
+  const std::string v = env("ARMUSER_THREADS_CORES");
+  return v.empty() ? (int) std::thread::hardware_concurrency() : atoi(v.c_str());
+}
+
+#ifdef ARMU_HAS_JIT
+const uint32_t kWorkers = ARMU_TEST_JIT_WORKERS;   // the workers that get compiled code: ARMUSER_JIT_WORKERS of the build (jit.h, Workers)
+// Whether each of n threads that run cpus at once gets compiled code: each takes a number, which the test's first engine gave back (engine_new).
+bool all_numbered(int n) { return n <= (int) kWorkers; }
+#endif
+// The engines the tests made and have not freed.
+int g_engines = 0;
+
+// One engine: the direct region of core_fixture.h (code, flags) and pages of the page map that each test maps.
+struct Bed {
+  armu_engine *e;
+  void *mem;
+  std::vector<armu_cpu *> cpus;
+};
+
+armu_engine *engine_new() {
+#ifdef ARMU_HAS_JIT
+  // A worker keeps its number while the process lives, and the pool of workers is larger than kWorkers: with no engine left, the numbers the
+  // workers of earlier tests took go back (armu_jit_slots_again), and the threads of this test take them.
+  if (g_engines == 0) REQUIRE_EQ(armu_jit_slots_again(), ARMU_OK);
+#endif
+  g_engines++;
+  armu_config cfg = ARMU_CONFIG_INIT;
+  cfg.code_chunk_insns = g_code_chunk;
+  armu_engine *e = nullptr;
+  REQUIRE_EQ(armu_engine_new(&cfg, &e), ARMU_OK);
+  return e;
+}
+
+// The bed around the engine e.
+void bed_on(Bed *b, armu_engine *e, int ncpu, bool compile = true) {
+  b->e = e;
+  b->mem = aligned_alloc(4096, kSize);
+  memset(b->mem, 0, kSize);
+  REQUIRE_EQ(armu_mem_map_direct(b->e, kBase, kSize, b->mem, ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X), ARMU_OK);
+  b->cpus.assign(ncpu, nullptr);
+  for (armu_cpu *&c : b->cpus) REQUIRE_EQ(armu_cpu_new(b->e, &c), ARMU_OK);
+#ifdef ARMU_HAS_JIT
+  // Built with compiled code (cmake/compiled_modules.cmake): every page at its first entry, on each worker into its own table.
+  const armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+  if (compile) REQUIRE_EQ(armu_jit_enable(b->e, &jc), ARMU_OK);
+#else
+  (void) compile;
+#endif
+}
+
+void engine_free(armu_engine *e) {
+  armu_engine_free(e);
+  g_engines--;
+}
+
+void bed_new(Bed *b, int ncpu, bool compile = true) { bed_on(b, engine_new(), ncpu, compile); }
+
+void bed_free(Bed *b) {
+  for (armu_cpu *c : b->cpus) armu_cpu_free(c);
+  engine_free(b->e);
+  free(b->mem);
+}
+
+void put_words(Bed *b, uint64_t at, const uint32_t *w, size_t n) { REQUIRE_EQ(armu_mem_write(b->e, at, w, 4 * n), ARMU_OK); }
+uint64_t read64(Bed *b, uint64_t at) { uint64_t v = 0; REQUIRE_EQ(armu_mem_read(b->e, at, &v, 8), ARMU_OK); return v; }
+void write64_zero(Bed *b, uint64_t at) { const uint64_t z = 0; REQUIRE_EQ(armu_mem_write(b->e, at, &z, 8), ARMU_OK); }
+std::atomic<uint64_t> *host_word(Bed *b, uint64_t at) { return (std::atomic<uint64_t> *) ((char *) b->mem + (at - kBase)); }
+
+// A cpu that starts at pc with the given registers.
+armu_cpu_state *start_at(armu_cpu *c, uint64_t pc) {
+  armu_cpu_state *st = armu_cpu_state_ptr(c);
+  memset(st, 0, sizeof *st);
+  st->pc = pc;
+  armu_cpu_clear_exclusive(c);
+  return st;
+}
+
+// The threads begin their runs together: each says it is there, and waits until all are.
+struct Gate {
+  std::atomic<int> in{0};
+  int n;
+  explicit Gate(int n) : n(n) {}
+  void pass() {
+    in.fetch_add(1);
+    while (in.load() < n) std::this_thread::yield();
+  }
+};
+
+// What one thread's run returned and when it ran.
+struct Run {
+  int32_t rc = -1;
+  armu_event ev{};
+  Clock::time_point from, to;
+};
+
+void run_cpu(armu_cpu *c, Gate *g, Run *r) {
+  g->pass();
+  r->from = Clock::now();
+  r->rc = armu_cpu_run(c, 0, 0, &r->ev);
+  r->to = Clock::now();
+}
+
+// The runs overlapped in time: every one began before any ended.
+bool overlapped(const std::vector<Run> &runs) {
+  Clock::time_point last_from = runs[0].from, first_to = runs[0].to;
+  for (const Run &r : runs) {
+    if (r.from > last_from) last_from = r.from;
+    if (r.to < first_to) first_to = r.to;
+  }
+  return last_from < first_to;
+}
+
+#ifdef ARMU_HAS_JIT
+armu_jit_counters jit_counters(Bed *b) {
+  armu_jit_counters c{};
+  c.size = sizeof c;
+  REQUIRE_EQ(armu_jit_stats(b->e, &c), ARMU_OK);
+  return c;
+}
+#endif
+
+// ---- (a) one counter, incremented by every cpu ----
+
+const uint32_t kLdadd[] = {
+  0xf8210002,   // ldadd x1, x2, [x0]
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffffc1,   // b.ne the ldadd
+  kSvc0,
+};
+const uint32_t kExclusive[] = {
+  0xc85f7c02,   // ldxr x2, [x0]
+  0x91000442,   // add x2, x2, #1
+  0xc8037c02,   // stxr w3, x2, [x0]
+  0x35ffffa3,   // cbnz w3, the ldxr
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff61,   // b.ne the ldxr
+  kSvc0,
+};
+
+// n cpus each add 1 to the word at counter iters times, by the guest at code; the word ends as the sum. *overlap tells whether the runs overlapped
+// in time; one run may be late on a loaded host, so the callers ask it of several runs, and the lost updates of the plain guest below show it.
+uint64_t count_together(Bed *b, int n, uint64_t code, uint64_t counter, uint64_t iters, bool *overlap) {
+  Gate gate(n);
+  std::vector<Run> runs(n);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < n; i++) {
+    armu_cpu_state *st = start_at(b->cpus[i], code);
+    st->x[0] = counter; st->x[1] = 1; st->x[5] = iters;
+    threads.emplace_back(run_cpu, b->cpus[i], &gate, &runs[i]);
+  }
+  for (std::thread &t : threads) t.join();
+  for (const Run &r : runs) {
+    CHECK_EQ(r.rc, ARMU_OK);
+    CHECK_EQ(r.ev.kind, ARMU_EV_SYSCALL);
+  }
+  *overlap = overlapped(runs);
+  return read64(b, counter);
+}
+
+TEST_CASE("test_cpus_on_threads_count_exactly_with_lse_and_exclusive_loops") {
+  const uint64_t iters = 200000;   // each run long enough that the runs overlap
+  for (int n : kCpus) {
+    CAPTURE(n);
+    Bed b; bed_new(&b, n);
+    put_words(&b, kBase, kLdadd, 4);
+    put_words(&b, kBase + 0x100, kExclusive, 7);
+    REQUIRE_EQ(armu_mem_map(b.e, kPm, kP, ARMU_PROT_R | ARMU_PROT_W, NULL), ARMU_OK);
+    // A counter in the page map, and one in the direct region. A busy host may run the threads one after another: the four runs again, up to
+    // five times, until one of them had its cpus running at the same time.
+    int overlaps = 0;
+    for (int attempt = 0; attempt < 5 && overlaps == 0; attempt++) {
+      for (uint64_t counter : {kPm + 64, kBase + 0x8000}) {
+        CAPTURE(counter);
+        bool ov = false;
+        write64_zero(&b, counter);
+        CHECK_EQ(count_together(&b, n, kBase, counter, iters, &ov), n * iters);
+        overlaps += ov;
+        CHECK_EQ(count_together(&b, n, kBase + 0x100, counter, iters, &ov), 2 * n * iters);
+        overlaps += ov;
+      }
+    }
+    if (n <= cores()) CHECK_GT(overlaps, 0);
+    else MESSAGE(n, " threads on ", cores(), " cores: whether the runs overlapped is not checked; overlapped ", overlaps);
+    bed_free(&b);
+  }
+}
+
+// The same loop with a plain load and store in place of the atomic add: cpus that run at the same time lose updates. Cpus that took turns, switching
+// only at check points, would lose none; so one lost update in a few attempts shows that the cpus ran together.
+const uint32_t kPlain[] = {
+  0xf9400002,   // ldr x2, [x0]
+  0x8b010042,   // add x2, x2, x1
+  0xf9000002,   // str x2, [x0]
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff81,   // b.ne the ldr
+  kSvc0,
+};
+
+TEST_CASE("test_cpus_on_threads_lose_updates_of_a_plain_load_and_store") {
+  const uint64_t iters = 200000;
+  for (int n : kCpus) {
+    CAPTURE(n);
+    Bed b; bed_new(&b, n);
+    put_words(&b, kBase, kPlain, 6);
+    int lost = 0;
+    for (int attempt = 0; attempt < 20 && lost == 0; attempt++) {
+      bool ov = false;
+      write64_zero(&b, kBase + 0x8000);
+      lost += count_together(&b, n, kBase, kBase + 0x8000, iters, &ov) < n * iters;
+    }
+    CHECK_GT(lost, 0);
+    bed_free(&b);
+  }
+}
+
+// ---- (b) the page map changes while cpus run on other pages of it ----
+
+// Each runner has pages 4 i and 4 i + 2 of its own; the mapper maps, protects and unmaps pages 4 i + 1 and 4 i + 3 between them. Two probes
+// run on pages of their own that the mapper unmaps and makes read-only.
+const uint32_t kRunner[] = {
+  0xf9400002,   // ldr x2, [x0]
+  0x91000442,   // add x2, x2, #1
+  0xf9000002,   // str x2, [x0]
+  0xf94000c3,   // ldr x3, [x6]
+  0x91000463,   // add x3, x3, #1
+  0xf90000c3,   // str x3, [x6]
+  0x91000529,   // add x9, x9, #1
+  0xc8dffce4,   // ldar x4, [x7]
+  0xb4ffff04,   // cbz x4, the first ldr
+  kSvc0,
+};
+const uint32_t kProbeRead[] = {
+  0xf9400002,   // ldr x2, [x0]
+  0xc8dffce4,   // ldar x4, [x7]
+  0xb4ffffc4,   // cbz x4, the ldr
+  kSvc0,
+};
+const uint32_t kProbeWrite[] = {
+  0xf9000002,   // str x2, [x0]
+  0xc8dffce4,   // ldar x4, [x7]
+  0xb4ffffc4,   // cbz x4, the str
+  kSvc0,
+};
+const int kProbePage = 4 * 8;   // above the pages of 8 runners
+
+
+uint64_t page(int j) { return kPm + (uint64_t) j * kP; }
+
+// What the mapper saw: failed calls, the calls made, the time per call of its quickest round, and the counter word of each runner (the word of its page 4 i that it
+// increments every iteration) at the half of the churn and at its end.
+struct Churn {
+  int bad = 0;
+  int calls = 0;
+  std::vector<int64_t> round_ns;   // per call, one entry per round
+  std::vector<std::atomic<uint64_t> *> counters;
+  std::vector<uint64_t> half, last;
+};
+
+// Once every runner counts, rounds times: map the pages between the runners' pages, make them read-only, writable again, and unmap them;
+// halfway, take the probes' pages. Then the flag ends the runs, once every runner has been seen to count on after the half.
+void churn(Bed *b, int runners, int rounds, Gate *g, Churn *c) {
+  int *bad = &c->bad;
+  const uint32_t rw = ARMU_PROT_R | ARMU_PROT_W;
+  g->pass();
+  // A thread that passed the gate may start its run late on a busy host: the changes are to meet cpus that run.
+  for (int i = 0; i < runners; i++) {
+    const Clock::time_point from = Clock::now();
+    while (c->counters[i]->load() == 0 && Clock::now() - from < 10 * kStopBound) std::this_thread::yield();
+  }
+  for (int k = 0; k < rounds; k++) {
+    const Clock::time_point began = Clock::now();
+    const int calls_before = c->calls;
+    for (int i = 0; i < runners; i++) {
+      for (int j : {4 * i + 1, 4 * i + 3}) {
+        c->calls += 3;
+        *bad += armu_mem_map(b->e, page(j), kP, rw, NULL) != ARMU_OK;
+        *bad += armu_mem_protect(b->e, page(j), kP, ARMU_PROT_R) != ARMU_OK;
+        *bad += armu_mem_protect(b->e, page(j), kP, rw) != ARMU_OK;
+      }
+    }
+    for (int i = 0; i < runners; i++) {
+      for (int j : {4 * i + 1, 4 * i + 3}) { c->calls++; *bad += armu_mem_unmap(b->e, page(j), kP) != ARMU_OK; }
+    }
+    c->round_ns.push_back((Clock::now() - began).count() / (c->calls - calls_before));
+    if (k == rounds / 2) {
+      for (int i = 0; i < runners; i++) c->half[i] = c->counters[i]->load();
+      c->calls += 2;
+      *bad += armu_mem_unmap(b->e, page(kProbePage), kP) != ARMU_OK;
+      *bad += armu_mem_protect(b->e, page(kProbePage + 2), kP, ARMU_PROT_R) != ARMU_OK;
+    }
+  }
+  // Every runner counts on after the half: no runner stalled through the churn.
+  for (int i = 0; i < runners; i++) {
+    const Clock::time_point from = Clock::now();
+    while ((c->last[i] = c->counters[i]->load()) <= c->half[i] && Clock::now() - from < 10 * kStopBound) std::this_thread::yield();
+  }
+  host_word(b, kFlag)->store(1);
+}
+
+TEST_CASE("test_cpus_on_threads_run_on_while_the_page_map_changes_beside_them") {
+  const uint32_t rw = ARMU_PROT_R | ARMU_PROT_W;
+  const int ncores = cores();
+  for (int n : kCpus) {
+    CAPTURE(n);
+    // The runners, the probes and the mapper spin. With more of them than cores, a change waits for the cpus the host has descheduled, about
+    // one time slice each (mem.h): the fewest cpus alone, and the time per call is not checked.
+    const bool timed = n + 3 <= ncores;
+    if (!timed && n != kCpus[0]) {
+      MESSAGE((n + 3), " threads on ", ncores, " cores: not run");
+      continue;
+    }
+    Bed b; bed_new(&b, n + 2);
+    put_words(&b, kBase, kRunner, 10);
+    put_words(&b, kBase + 0x100, kProbeRead, 4);
+    put_words(&b, kBase + 0x200, kProbeWrite, 4);
+    std::vector<Run> runs(n + 2);
+    std::vector<std::thread> threads;
+    Gate gate(n + 3);
+    for (int i = 0; i < n; i++) {
+      // Separate calls: each page is a range of its own, between pages the mapper changes.
+      REQUIRE_EQ(armu_mem_map(b.e, page(4 * i), kP, rw, NULL), ARMU_OK);
+      REQUIRE_EQ(armu_mem_map(b.e, page(4 * i + 2), kP, rw, NULL), ARMU_OK);
+      armu_cpu_state *st = start_at(b.cpus[i], kBase);
+      st->x[0] = page(4 * i); st->x[6] = page(4 * i + 2) + 8; st->x[7] = kFlag;
+    }
+    REQUIRE_EQ(armu_mem_map(b.e, page(kProbePage), kP, rw, NULL), ARMU_OK);
+    REQUIRE_EQ(armu_mem_map(b.e, page(kProbePage + 2), kP, rw, NULL), ARMU_OK);
+    armu_cpu_state *rd = start_at(b.cpus[n], kBase + 0x100);
+    rd->x[0] = page(kProbePage) + 16; rd->x[7] = kFlag;
+    armu_cpu_state *wr = start_at(b.cpus[n + 1], kBase + 0x200);
+    wr->x[0] = page(kProbePage + 2) + 24; wr->x[7] = kFlag;
+    host_word(&b, kFlag)->store(0);
+    for (int i = 0; i < n + 2; i++) threads.emplace_back(run_cpu, b.cpus[i], &gate, &runs[i]);
+    Churn ch;
+    ch.half.assign(n, 0);
+    ch.last.assign(n, 0);
+    for (int i = 0; i < n; i++) {
+      void *p = nullptr;
+      REQUIRE_EQ(armu_mem_host_ptr(b.e, page(4 * i), kP, &p), ARMU_OK);
+      ch.counters.push_back((std::atomic<uint64_t> *) p);
+    }
+    std::thread mapper(churn, &b, n, 200, &gate, &ch);
+    mapper.join();
+    for (std::thread &t : threads) t.join();
+    CHECK_EQ(ch.bad, 0);
+    // The change waits for the cpus that run, and leaves the lock free for them between its looks: far below the time of a change that
+    // starves them. The median round is the measure: a loaded machine slows some rounds, but a change that starves the cpus is slow in most.
+    std::nth_element(ch.round_ns.begin(), ch.round_ns.begin() + ch.round_ns.size() / 2, ch.round_ns.end());
+    const int64_t median_ns = ch.round_ns[ch.round_ns.size() / 2];
+    if (timed) CHECK_LT(median_ns, 100000);   // a call waits for each cpu to reach a check point, at its next taken branch
+    else MESSAGE((n + 3), " threads on ", ncores, " cores: the time per call is not checked; median ", median_ns, " ns");
+    for (int i = 0; i < n; i++) {   // no fault where none is due, and every iteration made both stores
+      CAPTURE(i);
+      CHECK_EQ(runs[i].rc, ARMU_OK);
+      CHECK_EQ(runs[i].ev.kind, ARMU_EV_SYSCALL);
+      const uint64_t iters = armu_cpu_state_ptr(b.cpus[i])->x[9];
+      CHECK_GT(iters, 0);
+      CHECK_GT(ch.half[i], 0);              // the runner counted by the half of the churn
+      CHECK_GT(ch.last[i], ch.half[i]);     // and went on counting after it, before the flag
+      CHECK_EQ(read64(&b, page(4 * i)), iters);
+      CHECK_EQ(read64(&b, page(4 * i + 2) + 8), iters);
+    }
+    CHECK_EQ(runs[n].ev.kind, ARMU_EV_FAULT);   // the unmapped page
+    CHECK_EQ(runs[n].ev.code, ARMU_FAULT_READ);
+    CHECK_EQ(runs[n].ev.addr, page(kProbePage) + 16);
+    CHECK_EQ(runs[n + 1].ev.kind, ARMU_EV_FAULT);   // the page made read-only
+    CHECK_EQ(runs[n + 1].ev.code, ARMU_FAULT_WRITE | ARMU_FAULT_PROT);
+    CHECK_EQ(runs[n + 1].ev.addr, page(kProbePage + 2) + 24);
+    bed_free(&b);
+  }
+}
+
+// ---- (c) one cpu stores over an instruction that the others execute in a loop ----
+
+// The readers' loop, in a page of the page map. Its first word is replaced by kNew. An iteration counts the instruction it executed (x1 old,
+// x2 new) and itself (x9). Once the flag, which the writer sets after its store, is seen, x10 keeps the old count of that moment (x11 says it has,
+// as x10 may be 0) and the loop runs 999 more iterations, each after a taken branch: a check point.
+const uint32_t kReader[] = {
+  0x91000421,   // add x1, x1, #1          (the word the writer replaces)
+  0x91000529,   // add x9, x9, #1
+  0xc8dffcc4,   // ldar x4, [x6]
+  0xb4ffffa4,   // cbz x4, the first add
+  0xb500006b,   // cbnz x11, the add of x7
+  0xaa0103ea,   // mov x10, x1
+  0xd280002b,   // mov x11, #1
+  0x910004e7,   // add x7, x7, #1
+  0xf10fa0ff,   // cmp x7, #1000
+  0x54fffee1,   // b.ne the first add
+  kSvc0,
+};
+const uint32_t kNew = 0x91000442;   // add x2, x2, #1
+const uint32_t kWriter[] = {
+  0xb9000001,   // str w1, [x0]
+  0xc89ffc62,   // stlr x2, [x3]
+  kSvc0,
+};
+const int kCodePage = 40;
+
+void write_later(armu_cpu *c, Gate *g, int ms, Run *r) {
+  g->pass();
+  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  r->rc = armu_cpu_run(c, 0, 0, &r->ev);
+}
+
+TEST_CASE("test_a_guest_store_over_an_instruction_reaches_the_cpus_that_execute_it_at_their_next_check_point") {
+  for (int n : kCpus) {
+    CAPTURE(n);
+    Bed b; bed_new(&b, n);
+    const uint64_t code = page(kCodePage);
+    REQUIRE_EQ(armu_mem_map(b.e, code, kP, ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X, NULL), ARMU_OK);
+    put_words(&b, kBase, kWriter, 3);
+    uint64_t old_runs = 0;
+#ifdef ARMU_HAS_JIT
+    const int rounds = 100;   // the readers' page compiled again on every worker in every round, and freed in the next
+#else
+    const int rounds = 20;
+#endif
+    for (int round = 0; round < rounds; round++) {
+      CAPTURE(round);
+      put_words(&b, code, kReader, 11);   // the old word again; armu_mem_write drops the decoded code
+      host_word(&b, kFlag)->store(0);
+      Gate gate(n);
+      std::vector<Run> runs(n);
+      std::vector<std::thread> threads;
+      for (int i = 1; i < n; i++) {
+        armu_cpu_state *st = start_at(b.cpus[i], code);
+        st->x[6] = kFlag;
+        threads.emplace_back(run_cpu, b.cpus[i], &gate, &runs[i]);
+      }
+      armu_cpu_state *w = start_at(b.cpus[0], kBase);
+      w->x[0] = code; w->x[1] = kNew; w->x[2] = 1; w->x[3] = kFlag;
+      threads.emplace_back(write_later, b.cpus[0], &gate, 1 + round % 5, &runs[0]);
+      for (std::thread &t : threads) t.join();
+      CHECK_EQ(runs[0].rc, ARMU_OK);
+      CHECK_EQ(runs[0].ev.kind, ARMU_EV_SYSCALL);
+      for (int i = 1; i < n; i++) {
+        CAPTURE(i);
+        const armu_cpu_state *st = armu_cpu_state_ptr(b.cpus[i]);
+        CHECK_EQ(runs[i].rc, ARMU_OK);
+        CHECK_EQ(runs[i].ev.kind, ARMU_EV_SYSCALL);
+        CHECK_EQ(st->x[1] + st->x[2], st->x[9]);   // each iteration executed the old or the new instruction, nothing else
+        CHECK_EQ(st->x[11], 1);                    // the flag was seen
+        CHECK_EQ(st->x[1], st->x[10]);             // and no old one after a check point that followed the flag
+        CHECK_GE(st->x[2], 999);
+        old_runs += st->x[1];
+      }
+    }
+    CHECK_GT(old_runs, 0);   // the readers ran the old instruction before the store, so the change happened under them
+#ifdef ARMU_HAS_JIT
+    const armu_jit_counters c = jit_counters(&b);
+    if (all_numbered(n)) CHECK_GE(c.pages_compiled, (uint64_t) rounds * (n - 1));   // the readers ran compiled code of their own in every round
+    // Every slot a page that went held was empty again when it was taken next. A reader that compiles its page while the store retires it finds
+    // the page gone, which is no refusal (jit/container.rs, compile_page).
+    CHECK_EQ(c.pages_refused, 0);
+    CHECK_EQ(c.pages_no_slot, 0);
+#endif
+    bed_free(&b);
+  }
+}
+
+// ---- (c') another thread unmaps the page the cpus execute ----
+
+// The cpus' loop, in a page of the page map: each counts into its own word.
+const uint32_t kCount[] = {
+  0x91000421,   // add x1, x1, #1
+  0xf9000001,   // str x1, [x0]
+  0x17fffffe,   // b the add
+};
+const int kLoopPage = 44;
+const int kTallyPage = 52;
+
+TEST_CASE("test_no_cpu_executes_a_page_after_the_unmap_of_it_returns") {
+  for (int n : kCpus) {
+    CAPTURE(n);
+    Bed b; bed_new(&b, n);
+    const uint64_t code = page(kLoopPage), tally = page(kTallyPage);
+    REQUIRE_EQ(armu_mem_map(b.e, tally, kP, ARMU_PROT_R | ARMU_PROT_W, NULL), ARMU_OK);
+    void *counts = nullptr;
+    REQUIRE_EQ(armu_mem_host_ptr(b.e, tally, kP, &counts), ARMU_OK);
+    for (int round = 0; round < 30; round++) {
+      CAPTURE(round);
+      REQUIRE_EQ(armu_mem_map(b.e, code, kP, ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X, NULL), ARMU_OK);
+      put_words(&b, code, kCount, 3);
+      memset(counts, 0, 8 * n);
+      Gate gate(n + 1);
+      std::vector<Run> runs(n);
+      std::vector<std::thread> threads;
+      for (int i = 0; i < n; i++) {
+        armu_cpu_state *st = start_at(b.cpus[i], code);
+        st->x[0] = tally + 8 * i;
+        threads.emplace_back(run_cpu, b.cpus[i], &gate, &runs[i]);
+      }
+      gate.pass();
+      for (int i = 0; i < n; i++) {   // every cpu runs the loop
+        while (__atomic_load_n((uint64_t *) counts + i, __ATOMIC_RELAXED) < 1000) std::this_thread::yield();
+      }
+      REQUIRE_EQ(armu_mem_unmap(b.e, code, kP), ARMU_OK);
+      std::vector<uint64_t> at_unmap(n);
+      for (int i = 0; i < n; i++) at_unmap[i] = __atomic_load_n((uint64_t *) counts + i, __ATOMIC_RELAXED);
+      for (std::thread &t : threads) t.join();
+      for (int i = 0; i < n; i++) {
+        CAPTURE(i);
+        CHECK_EQ(runs[i].rc, ARMU_OK);
+        CHECK_EQ(runs[i].ev.kind, ARMU_EV_FAULT);
+        CHECK_EQ(runs[i].ev.code & ARMU_FAULT_KIND_MASK, ARMU_FAULT_FETCH);
+        CHECK_EQ(__atomic_load_n((uint64_t *) counts + i, __ATOMIC_RELAXED), at_unmap[i]);   // no store of the loop after the unmap returned
+      }
+    }
+#ifdef ARMU_HAS_JIT
+    const armu_jit_counters c = jit_counters(&b);
+    if (all_numbered(n)) CHECK_GE(c.pages_compiled, (uint64_t) 30 * n);   // every cpu ran the loop compiled, in every round
+    CHECK_EQ(c.pages_refused, 0);
+#endif
+    bed_free(&b);
+  }
+}
+
+// ---- (d) a stop request from another thread ----
+
+// Half the cpus run a loop of three instructions; the others a straight line of two pages, whose only check points are the page crossing and
+// the branch back. Each stores its count to a word of its own, by which the requester sees that it runs.
+const uint32_t kTight[] = {
+  0x91000421,   // add x1, x1, #1
+  0xf9000001,   // str x1, [x0]
+  0x17fffffe,   // b the add
+};
+const uint64_t kLine = kBase + 0x2000;
+const int kLineWords = 2048;
+const int kCountPage = 48;
+
+void put_line(Bed *b) {
+  std::vector<uint32_t> w(kLineWords + 1, 0x91000421);   // add x1, x1, #1
+  w[kLineWords - 1] = 0xf9000001;                         // str x1, [x0]
+  w[kLineWords] = 0x14000000 | ((uint32_t) -kLineWords & 0x3ffffff);   // b kLine
+  put_words(b, kLine, w.data(), w.size());
+}
+
+void run_until_stopped(armu_cpu *c, Gate *g, Run *r, std::atomic<bool> *done) {
+  g->pass();
+  r->rc = armu_cpu_run(c, 0, 0, &r->ev);
+  r->to = Clock::now();
+  done->store(true);
+}
+
+TEST_CASE("test_a_stop_request_from_another_thread_ends_the_run_of_that_cpu_alone") {
+  for (int n : kCpus) {
+    CAPTURE(n);
+    Bed b; bed_new(&b, n);
+    put_words(&b, kBase, kTight, 3);
+    put_line(&b);
+    REQUIRE_EQ(armu_mem_map(b.e, page(kCountPage), kP, ARMU_PROT_R | ARMU_PROT_W, NULL), ARMU_OK);
+    void *counts = nullptr;
+    REQUIRE_EQ(armu_mem_host_ptr(b.e, page(kCountPage), kP, &counts), ARMU_OK);
+    std::vector<Run> runs(n);
+    std::vector<std::atomic<bool>> done(n);
+    std::vector<std::thread> threads;
+    Gate gate(n + 1);
+    for (int i = 0; i < n; i++) {
+      done[i].store(false);
+      armu_cpu_state *st = start_at(b.cpus[i], i % 2 == 0 ? kBase : kLine);
+      st->x[0] = page(kCountPage) + 8 * i;
+      threads.emplace_back(run_until_stopped, b.cpus[i], &gate, &runs[i], &done[i]);
+    }
+    gate.pass();
+    for (int i = 0; i < n; i++) {   // every cpu runs
+      while (__atomic_load_n((uint64_t *) counts + i, __ATOMIC_RELAXED) == 0) std::this_thread::yield();
+    }
+    int early = 0, stalled = 0;
+    for (int i = 0; i < n; i++) {
+      CAPTURE(i);
+      std::vector<uint64_t> before(n);
+      for (int j = i + 1; j < n; j++) before[j] = __atomic_load_n((uint64_t *) counts + j, __ATOMIC_RELAXED);
+      const Clock::time_point asked = Clock::now();
+      armu_cpu_request_stop(b.cpus[i]);
+      while (!done[i].load() && Clock::now() - asked < 10 * kStopBound) std::this_thread::yield();
+      CHECK(done[i].load());   // else the join below waits, and the timeout of the entry fails it
+      if (done[i].load()) CHECK_LT(runs[i].to - asked, kStopBound);
+      for (int j = i + 1; j < n; j++) {   // the others run on: not ended, and their counts rise
+        const Clock::time_point from = Clock::now();
+        while (!done[j].load() && __atomic_load_n((uint64_t *) counts + j, __ATOMIC_RELAXED) <= before[j] && Clock::now() - from < 10 * kStopBound) std::this_thread::yield();
+        early += done[j].load();
+        stalled += !done[j].load() && __atomic_load_n((uint64_t *) counts + j, __ATOMIC_RELAXED) <= before[j];
+      }
+    }
+    for (std::thread &t : threads) t.join();
+    CHECK_EQ(early, 0);
+    CHECK_EQ(stalled, 0);
+    for (const Run &r : runs) {
+      CHECK_EQ(r.rc, ARMU_OK);
+      CHECK_EQ(r.ev.kind, ARMU_EV_YIELD);
+      CHECK_EQ(r.ev.code, ARMU_YIELD_STOP_REQUEST);
+    }
+    bed_free(&b);
+  }
+}
+
+#ifdef ARMU_HAS_JIT
+// ---- (e) compiled code on several workers at once ----
+
+// A xorshift of x1, iters times, summed into x2.
+const uint32_t kXorshift[] = {
+  0xca013421,   // eor x1, x1, x1, lsl #13
+  0xca411c21,   // eor x1, x1, x1, lsr #7
+  0xca014421,   // eor x1, x1, x1, lsl #17
+  0x8b010042,   // add x2, x2, x1
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff61,   // b.ne the first eor
+  kSvc0,
+};
+
+void xorshift(uint64_t iters, uint64_t *x, uint64_t *sum) {
+  for (uint64_t k = 0; k < iters; k++) {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    *sum += *x;
+  }
+}
+
+TEST_CASE("test_cpus_on_workers_run_compiled_code_of_their_own_with_the_results_of_the_interpreter") {
+  const uint64_t iters = 300000;
+  for (int n : {2, 8}) {
+    CAPTURE(n);
+    // A busy host may run the threads one after another: the runs again on a new engine, up to five times, until they overlapped.
+    bool ov = false;
+    for (int attempt = 0; attempt < 5 && !ov; attempt++) {
+      Bed b; bed_new(&b, n);
+      put_words(&b, kBase, kXorshift, 7);
+      Gate gate(n);
+      std::vector<Run> runs(n);
+      std::vector<std::thread> threads;
+      for (int i = 0; i < n; i++) {
+        armu_cpu_state *st = start_at(b.cpus[i], kBase);
+        st->x[1] = 0x9e3779b97f4a7c15ull * (i + 1); st->x[5] = iters;
+        threads.emplace_back(run_cpu, b.cpus[i], &gate, &runs[i]);
+      }
+      for (std::thread &t : threads) t.join();
+      ov = overlapped(runs);
+      for (int i = 0; i < n; i++) {
+        CAPTURE(i);
+        uint64_t x = 0x9e3779b97f4a7c15ull * (i + 1), sum = 0;
+        xorshift(iters, &x, &sum);
+        const armu_cpu_state *st = armu_cpu_state_ptr(b.cpus[i]);
+        CHECK_EQ(runs[i].rc, ARMU_OK);
+        CHECK_EQ(runs[i].ev.kind, ARMU_EV_SYSCALL);
+        CHECK_EQ(st->x[1], x);
+        CHECK_EQ(st->x[2], sum);
+      }
+      const armu_jit_counters c = jit_counters(&b);
+      // Each worker with a number compiled the page into its own table, and ran every instruction of the loop compiled; each worker's count
+      // reached the engine's.
+      const uint64_t numbered = std::min<uint64_t>(n, kWorkers);
+      CHECK_GE(c.pages_compiled, numbered);
+      CHECK_EQ(c.pages_refused, 0);
+      CHECK_EQ(c.insns, 6 * iters * numbered);
+      bed_free(&b);
+    }
+    // With more threads than cores, the host may run some only after others ended.
+    if (n <= cores()) CHECK(ov);
+    else MESSAGE(n, " threads on ", cores(), " cores: whether the runs overlapped is not checked; overlapped ", ov);
+  }
+}
+
+// ---- (f) code compiled ahead of time, installed in every worker ----
+
+// A pointer is a BigInt in JavaScript on memory64, a Number otherwise.
+// Each page an engine of this worker records, as a JSON line appended to the file to.
+EM_JS(void, record_to_js, (const char *to), {
+  const fs = require('fs'), file = UTF8ToString(Number(to)), hex = (b) => Buffer.from(b).toString('hex');
+  const header = (h) => Object.fromEntries(Object.entries(h).map(([k, v]) => [k, typeof v === 'bigint' ? String(v) : v]));
+  Module['armuserAotRecord'] = (p) => fs.appendFileSync(file, JSON.stringify({ key: p.key, base: String(p.base), code: hex(p.code), words: hex(p.words),
+    header: header(p.header) }) + String.fromCharCode(10));
+});
+// Module.armuserAot of this worker: the bundle in the file, compiled here once.
+EM_JS(void, bundle_js, (const char *file), {
+  const name = UTF8ToString(Number(file)), compiled = (globalThis.armuBundles ??= new Map());
+  if (!compiled.has(name)) compiled.set(name, new WebAssembly.Module(require('fs').readFileSync(name)));
+  Module['armuserAot'] = [compiled.get(name)];
+});
+
+// The xorshift loop, after which the cpu waits until the word at x7 is not 0: the program of the bundles, whose first worker runs until the host
+// lets it end. A cpu with x7 at its first word ends at once.
+const uint32_t kXorshiftWait[] = {
+  0xca013421,   // eor x1, x1, x1, lsl #13
+  0xca411c21,   // eor x1, x1, x1, lsr #7
+  0xca014421,   // eor x1, x1, x1, lsl #17
+  0x8b010042,   // add x2, x2, x1
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff61,   // b.ne the first eor
+  0xc8dffce6,   // ldar x6, [x7]
+  0xb4ffffe6,   // cbz x6, the ldar
+  kSvc0,
+};
+
+// The cpu c at the start of the bundles' program, from x1 for iters rounds, waiting at its end for the word at wait.
+void start_wait(armu_cpu *c, uint64_t x1, uint64_t iters, uint64_t wait) {
+  armu_cpu_state *st = start_at(c, kBase);
+  st->x[1] = x1; st->x[5] = iters; st->x[7] = wait;
+}
+
+// Whether the run of a cpu that started from x1 for iters rounds ended at its svc with the results of the C loop.
+bool xorshift_ended(armu_cpu *c, const Run &r, uint64_t x1, uint64_t iters) {
+  uint64_t x = x1, sum = 0;
+  xorshift(iters, &x, &sum);
+  const armu_cpu_state *st = armu_cpu_state_ptr(c);
+  return r.rc == ARMU_OK && r.ev.kind == ARMU_EV_SYSCALL && st->x[1] == x && st->x[2] == sum;
+}
+
+// The bundles' program on the calling thread, from x1 = 1, for iters rounds: whether it ended with the results of the C loop.
+bool bundle_runs(armu_cpu *c, uint64_t iters) {
+  start_wait(c, 1, iters, kBase);
+  Run r;
+  r.rc = armu_cpu_run(c, 0, 0, &r.ev);
+  return xorshift_ended(c, r, 1, iters);
+}
+
+// With ARMUSER_THREADS_RECORD: the pages of the bundles' program that a cpu compiles, one JSON line each in that file, for
+// tests/unit/threads_bundles.mjs.
+TEST_CASE("test_record_the_pages_of_the_xorshift_loop" * doctest::skip(env("ARMUSER_THREADS_RECORD").empty())) {
+  record_to_js(env("ARMUSER_THREADS_RECORD").c_str());
+  Bed b; bed_new(&b, 1);
+  REQUIRE_EQ(armu_jit_record(b.e, 1), ARMU_OK);
+  put_words(&b, kBase, kXorshiftWait, 9);
+  CHECK(bundle_runs(b.cpus[0], 1000));
+  REQUIRE_GE(jit_counters(&b).pages_compiled, 1);
+  bed_free(&b);
+}
+
+// Module.armuserAot of the calling worker: the bundle in the file, compiled here; then armu_aot_install_modules.
+int32_t install_bundle(armu_engine *e, const std::string &file) {
+  bundle_js(file.c_str());
+  return armu_aot_install_modules(e);
+}
+
+// With ARMUSER_THREADS_BUNDLES (below): a worker that ran a cpu of the engine before it installed the bundle runs the bundle's code after it
+// installs it, as one that installed first does, and its first run counted no page whose words differ.
+TEST_CASE("test_a_worker_that_ran_before_it_installed_runs_the_bundle_after" * doctest::skip(env("ARMUSER_THREADS_BUNDLES").empty())) {
+  const std::string shared = env("ARMUSER_THREADS_BUNDLES") + "/shared.wasm";
+  const uint64_t iters = 100000;
+  Bed b; bed_new(&b, 2, false);
+  put_words(&b, kBase, kXorshiftWait, 9);
+  REQUIRE_EQ(install_bundle(b.e, shared), ARMU_OK);
+  CHECK(bundle_runs(b.cpus[0], iters));
+  REQUIRE_GE(jit_counters(&b).aot_loads, 1);
+  bool before_ok = false, after_ok = false;
+  int32_t installed = -1;
+  armu_jit_counters before{}, after{};
+  before.size = after.size = sizeof before;
+  std::thread([&] {
+    before_ok = bundle_runs(b.cpus[1], iters);   // interpreted: the modules are not this worker's yet
+    armu_jit_stats(b.e, &before);
+    installed = install_bundle(b.e, shared);
+    after_ok = bundle_runs(b.cpus[1], iters);
+    armu_jit_stats(b.e, &after);
+  }).join();
+  CHECK(before_ok);
+  CHECK_EQ(installed, ARMU_OK);
+  CHECK(after_ok);
+  CHECK_EQ(after.aot_mismatches, 0);
+  CHECK_GE(after.aot_loads, 2);   // the worker made its own instance of the bundle
+  CHECK_GE(after.insns - before.insns, 6 * iters * 9 / 10);   // compiled
+  bed_free(&b);
+}
+
+// The first worker installs and runs, and waits at the end of its program until the host lets it end; each other installs once the first runs
+// from the bundle, while it runs, and then runs too. The threads end together, so that each is a worker of its own.
+void install_and_run(armu_cpu *c, armu_engine *e, const std::string *file, bool first, Run *r, int32_t *installed, std::atomic<int> *ran, Gate *end) {
+  if (!first) {
+    armu_jit_counters k{};
+    k.size = sizeof k;
+    while (armu_jit_stats(e, &k) == ARMU_OK && k.aot_loads == 0) std::this_thread::yield();
+  }
+  *installed = install_bundle(e, *file);
+  r->rc = armu_cpu_run(c, 0, 0, &r->ev);
+  if (!first) ran->fetch_add(1);
+  end->pass();
+}
+
+// With ARMUSER_THREADS_BUNDLES, the directory where tests/unit/threads_bundles.mjs put shared.wasm, packed from the pages of this build, and plain.wasm,
+// from those of a core without shared memory.
+TEST_CASE("test_workers_run_a_bundle_each_installs_and_refuse_one_of_a_core_without_shared_memory" * doctest::skip(env("ARMUSER_THREADS_BUNDLES").empty())) {
+  const std::string dir = env("ARMUSER_THREADS_BUNDLES");
+  const uint64_t iters = 100000;
+  for (int n : {2, 8}) {
+    CAPTURE(n);
+    Bed b; bed_new(&b, n, false);
+    put_words(&b, kBase, kXorshiftWait, 9);
+    write64_zero(&b, kFlag);
+    const std::string shared = dir + "/shared.wasm";
+    std::vector<Run> runs(n);
+    std::vector<int32_t> installed(n, -1);
+    std::vector<std::thread> threads;
+    std::atomic<int> ran{0};
+    Gate end(n);
+    for (int i = 0; i < n; i++) {
+      start_wait(b.cpus[i], 0x9e3779b97f4a7c15ull * (i + 1), iters, i == 0 ? kFlag : kBase);
+      threads.emplace_back(install_and_run, b.cpus[i], b.e, &shared, i == 0, &runs[i], &installed[i], &ran, &end);
+    }
+    while (ran.load() < n - 1) std::this_thread::yield();
+    host_word(&b, kFlag)->store(1);   // the others installed and ran while the first ran: it may end
+    for (std::thread &t : threads) t.join();
+    for (int i = 0; i < n; i++) {
+      CAPTURE(i);
+      CHECK_EQ(installed[i], ARMU_OK);
+      CHECK(xorshift_ended(b.cpus[i], runs[i], 0x9e3779b97f4a7c15ull * (i + 1), iters));
+    }
+    const armu_jit_counters c = jit_counters(&b);
+    const uint64_t numbered = std::min<uint64_t>(n, kWorkers);   // the others run the interpreter
+    CHECK_EQ(c.pages_compiled, 0);
+    CHECK_GE(c.aot_loads, numbered);     // each worker with a number made its own instance of the bundle
+    CHECK_GE(c.aot_matches, numbered);
+    CHECK_EQ(c.pages_refused, 0);
+    CHECK_GE(c.insns, 6 * iters * numbered);
+    std::thread([&] { CHECK_EQ(install_bundle(b.e, dir + "/plain.wasm"), ARMU_ERR_FORMAT); }).join();
+    bed_free(&b);
+  }
+}
+
+extern "C" uint64_t armu_test_aot_layout(uint32_t workers);
+// Module.armuserAot of this worker: the bundle in the file with the layout from in its header (the section armuser.aot) made to, compiled here.
+EM_JS(void, bundle_with_layout_js, (const char *file, uint32_t from_lo, uint32_t from_hi, uint32_t to_lo, uint32_t to_hi), {
+  const b = new Uint8Array(require('fs').readFileSync(UTF8ToString(Number(file))));
+  const from = new Uint8Array(new Uint32Array([from_lo, from_hi]).buffer), to = new Uint8Array(new Uint32Array([to_lo, to_hi]).buffer);
+  const at = [];
+  for (let i = 0; i + 8 <= b.length; i++) if (from.every((x, k) => b[i + k] === x)) at.push(i);
+  if (at.length !== 1) throw new Error(`the layout is ${at.length} times in the bundle, not once`);
+  b.set(to, at[0]);
+  Module['armuserAot'] = [new WebAssembly.Module(b)];
+});
+
+// With ARMUSER_THREADS_BUNDLES: the layout of the header holds ARMUSER_JIT_WORKERS, so that the bundle of this build, as a build with one worker
+// more or fewer would have made it, is refused.
+TEST_CASE("test_a_bundle_of_a_build_with_another_limit_of_workers_is_refused" * doctest::skip(env("ARMUSER_THREADS_BUNDLES").empty())) {
+  const std::string shared = env("ARMUSER_THREADS_BUNDLES") + "/shared.wasm";
+  Bed b; bed_new(&b, 1, false);
+  armu_aot_build h{};
+  REQUIRE_EQ(armu_aot_header(b.e, &h), ARMU_OK);
+  REQUIRE_EQ(h.layout, armu_test_aot_layout(kWorkers));
+  for (uint32_t other : {kWorkers - 1, kWorkers + 1}) {
+    CAPTURE(other);
+    const uint64_t to = armu_test_aot_layout(other);
+    bundle_with_layout_js(shared.c_str(), (uint32_t) h.layout, (uint32_t) (h.layout >> 32), (uint32_t) to, (uint32_t) (to >> 32));
+    CHECK_EQ(armu_aot_install_modules(b.e), ARMU_ERR_FORMAT);
+  }
+  CHECK_EQ(install_bundle(b.e, shared), ARMU_OK);
+  bed_free(&b);
+}
+
+// Module.armuserAot of the calling worker empty: armu_aot_install_modules clears the engine there.
+EM_JS(void, no_bundle_js, (), { Module['armuserAot'] = []; });
+
+// Frees the engine and makes a new one at its address (crates/core/src/api.rs), which no allocator could be relied on to give.
+extern "C" int armu_test_engine_renew(armu_engine *e);
+
+// With ARMUSER_THREADS_BUNDLES: a worker installs the bundle for an engine, which the main thread clears and frees; a new engine at the same
+// address, with the bundle installed by the main thread alone, runs interpreted in that worker until the worker installs it for the new engine.
+TEST_CASE("test_a_worker_runs_no_module_it_installed_for_a_freed_engine_at_the_same_address" * doctest::skip(env("ARMUSER_THREADS_BUNDLES").empty())) {
+  const std::string shared = env("ARMUSER_THREADS_BUNDLES") + "/shared.wasm";
+  const uint64_t iters = 10000;
+  Bed old; bed_new(&old, 2, false);
+  put_words(&old, kBase, kXorshiftWait, 9);
+  REQUIRE_EQ(install_bundle(old.e, shared), ARMU_OK);
+  std::atomic<int> step{0};
+  Bed b{};
+  bool old_ok = false, stale_ok = false, after_ok = false;
+  int32_t installed = -1;
+  armu_jit_counters stale{}, after{};
+  stale.size = after.size = sizeof stale;
+  // One thread throughout, so that both engines meet the same worker.
+  std::thread worker([&] {
+    old_ok = install_bundle(old.e, shared) == ARMU_OK && bundle_runs(old.cpus[1], iters);
+    step.store(1);
+    while (step.load() < 2) std::this_thread::yield();
+    stale_ok = bundle_runs(b.cpus[1], iters);   // the new engine's modules are not this worker's yet
+    armu_jit_stats(b.e, &stale);
+    installed = install_bundle(b.e, shared);
+    after_ok = bundle_runs(b.cpus[1], iters);
+    armu_jit_stats(b.e, &after);
+  });
+  while (step.load() < 1) std::this_thread::yield();
+  CHECK(old_ok);
+  CHECK_GE(jit_counters(&old).aot_loads, 1);
+  no_bundle_js();
+  REQUIRE_EQ(armu_aot_install_modules(old.e), ARMU_OK);
+  const uint64_t old_serial = armu_jit_engine_serial(old.e);
+  for (armu_cpu *c : old.cpus) armu_cpu_free(c);
+  free(old.mem);
+  REQUIRE_EQ(armu_test_engine_renew(old.e), ARMU_OK);
+  REQUIRE_NE(armu_jit_engine_serial(old.e), old_serial);
+  bed_on(&b, old.e, 2, false);
+  put_words(&b, kBase, kXorshiftWait, 9);
+  REQUIRE_EQ(install_bundle(b.e, shared), ARMU_OK);
+  step.store(2);
+  worker.join();
+  CHECK(stale_ok);
+  CHECK_EQ(stale.aot_loads, 0);
+  CHECK_EQ(stale.aot_mismatches, 0);
+  CHECK_EQ(stale.insns, 0);
+  CHECK_EQ(installed, ARMU_OK);
+  CHECK(after_ok);
+  CHECK_EQ(after.aot_loads, 1);
+  CHECK_GE(after.insns, 6 * iters * 9 / 10);   // compiled
+  bed_free(&b);
+}
+
+// ---- (g) compiled code on workers across a restore ----
+
+extern "C" void armu_test_jit_take_numbers(uint32_t n);
+// The first slot of the range the library reserved (crates/core/armuser_jit.js).
+EM_JS(uint32_t, library_first_js, (), { return armuJitRange.first; });
+
+// Adds 1 to x2, x5 times: a loop at kBase + kP, entered at its first word as the xorshift loop is at kBase.
+const uint32_t kCountUp[] = {
+  0x91000442,   // add x2, x2, #1
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffffc1,   // b.ne the add
+  kSvc0,
+};
+
+// The xorshift loop at kBase from x1 = 1, iters times, on the calling thread: whether it ended at its svc with the results of the C loop.
+bool xorshift_runs(armu_cpu *c, uint64_t iters) {
+  armu_cpu_state *st = start_at(c, kBase);
+  st->x[1] = 1; st->x[5] = iters;
+  Run r;
+  r.rc = armu_cpu_run(c, 0, 0, &r.ev);
+  return xorshift_ended(c, r, 1, iters);
+}
+
+// The loop of kCountUp on the calling thread, iters times: whether it ended at its svc with x2 = iters.
+bool count_runs(armu_cpu *c, uint64_t iters) {
+  armu_cpu_state *st = start_at(c, kBase + kP);
+  st->x[5] = iters;
+  armu_event ev{};
+  return armu_cpu_run(c, 0, 0, &ev) == ARMU_OK && ev.kind == ARMU_EV_SYSCALL && st->x[2] == iters;
+}
+
+// What a program does once it has written a snapshot of its memory back, here its own memory as it is: the engine forgets its compiled code,
+// and the instance its range, which it takes from the library again.
+void restore(Bed *b) {
+  REQUIRE_EQ(armu_jit_after_restore(b->e), ARMU_OK);
+  REQUIRE_EQ(armu_jit_slots_again(), ARMU_OK);
+}
+
+// Each test below holds in a process of its own as well (cmake/compiled_modules.cmake), where its workers ask for a number for the first time.
+
+// The main thread compiles the xorshift loop into its table before the restore; after it, a thread compiles the counting loop, which the main
+// thread then runs. Two workers with one number would share the slot the page holds, and the main thread would enter the xorshift loop's code.
+TEST_CASE("test_restore_no_two_workers_share_a_number_after_it") {
+  const uint64_t iters = 1000;
+  Bed b; bed_new(&b, 2);
+  put_words(&b, kBase, kXorshift, 7);
+  put_words(&b, kBase + kP, kCountUp, 4);
+  CHECK(xorshift_runs(b.cpus[0], iters));
+  restore(&b);
+  bool counted = false;
+  std::thread([&] { counted = count_runs(b.cpus[1], iters); }).join();
+  CHECK(counted);
+  CHECK(count_runs(b.cpus[0], iters));
+  bed_free(&b);
+}
+
+// All numbers but one are taken: a worker takes the last and runs compiled code, and another, while the first lives, runs the interpreter alone,
+// with the results of the C loop.
+TEST_CASE("test_a_worker_past_the_limit_runs_the_interpreter_alone") {
+  const uint64_t iters = 1000;
+  Bed b; bed_new(&b, 2);
+  put_words(&b, kBase, kXorshift, 7);
+  armu_test_jit_take_numbers(kWorkers - 1);
+  std::atomic<int> step{0};
+  bool last = false;
+  uint64_t last_compiled = 0;
+  std::thread numbered([&] {
+    const uint64_t from = jit_counters(&b).insns;
+    last = xorshift_runs(b.cpus[0], iters);
+    last_compiled = jit_counters(&b).insns - from;
+    step.store(1);
+    while (step.load() < 2) std::this_thread::yield();   // alive while the next runs, so that it is another worker
+  });
+  while (step.load() < 1) std::this_thread::yield();
+  const armu_jit_counters from = jit_counters(&b);
+  bool past = false;
+  std::thread([&] { past = xorshift_runs(b.cpus[1], iters); }).join();
+  const armu_jit_counters to = jit_counters(&b);
+  step.store(2);
+  numbered.join();
+  CHECK(last);
+  CHECK_EQ(last_compiled, 6 * iters);   // compiled
+  CHECK(past);
+  CHECK_EQ(to.insns - from.insns, 0);   // interpreted
+  CHECK_EQ(to.pages_compiled - from.pages_compiled, 0);
+  bed_free(&b);
+}
+
+// With ARMUSER_THREADS_BUNDLES, in a build with more than 32 workers: the main thread, numbered 0 (engine_new gave every number back), runs the
+// bundles' program from the bundle, and a thread numbered 32 then runs it from the bundle too. Each worker has a bit of its own for the first time
+// it looks a page up among the installed modules (crates/core/src/jit/mod.rs, look); were 32 to share 0's, the thread would run interpreted.
+TEST_CASE("test_a_worker_numbered_32_looks_a_page_up_for_itself" * doctest::skip(env("ARMUSER_THREADS_BUNDLES").empty() || kWorkers <= 32)) {
+  const std::string shared = env("ARMUSER_THREADS_BUNDLES") + "/shared.wasm";
+  const uint64_t iters = 100000;
+  Bed b; bed_new(&b, 2, false);
+  put_words(&b, kBase, kXorshiftWait, 9);
+  REQUIRE_EQ(install_bundle(b.e, shared), ARMU_OK);
+  CHECK(bundle_runs(b.cpus[0], iters));
+  armu_test_jit_take_numbers(31);
+  bool ok = false;
+  int32_t installed = -1;
+  armu_jit_counters before{}, after{};
+  before.size = after.size = sizeof before;
+  std::thread([&] {
+    installed = install_bundle(b.e, shared);
+    armu_jit_stats(b.e, &before);
+    ok = bundle_runs(b.cpus[1], iters);
+    armu_jit_stats(b.e, &after);
+  }).join();
+  CHECK_EQ(installed, ARMU_OK);
+  CHECK(ok);
+  CHECK_GE(after.insns - before.insns, 6 * iters * 9 / 10);   // compiled
+  bed_free(&b);
+}
+
+// Whether the JavaScript worker of the calling thread, which outlives its pthreads, ran the loop interpreted in a round of the test below.
+EM_JS(int, ran_interpreted_js, (), { return globalThis.armuRanInterpreted ? 1 : 0; });
+EM_JS(void, set_ran_interpreted_js, (int v), { globalThis.armuRanInterpreted = v !== 0; });
+
+// PTHREAD_POOL_SIZE of the program (cmake/compiled_modules.cmake): the threads of a round, all alive at once, run on every worker of the pool.
+const int kPool = 12;
+
+// Numbers free while the test below runs, fewer than kPool at any limit: the others are taken first.
+const uint32_t kFree = std::min<uint32_t>(kWorkers, kPool - 4);
+
+// Rounds of kPool threads, more than kFree, each alive until all of its round ran the xorshift loop on a cpu of each of two engines, one run
+// at a time, and then giving its number back (armu_jit_worker_end) before it ends. In every round the first kFree to run get compiled code and
+// the others run the interpreter alone, all with the results of the C loop. The threads on the workers that ran interpreted in the round before
+// run first: a number kept by a worker that ended would leave them none. Each engine keeps its decoded pages across the rounds, so a worker that
+// takes a number another gave back would call the old worker's slots if a page still named them.
+TEST_CASE("test_workers_that_end_give_their_numbers_to_the_workers_after_them") {
+  const uint64_t iters = 1000;
+  Bed one, two;
+  bed_new(&one, kPool);
+  bed_new(&two, kPool);
+  for (Bed *b : {&one, &two}) put_words(b, kBase, kXorshift, 7);
+  armu_test_jit_take_numbers(kWorkers - kFree);
+  for (int round = 0; round < 3; round++) {
+    CAPTURE(round);
+    // New cpus, whose first run enters compiled code at its first instruction (a later one starts at the page its last run ended in).
+    for (Bed *b : {&one, &two}) {
+      for (armu_cpu *&c : b->cpus) {
+        armu_cpu_free(c);
+        REQUIRE_EQ(armu_cpu_new(b->e, &c), ARMU_OK);
+      }
+    }
+    std::atomic<int> alive{0}, early{0}, early_ran{0}, ran{0}, order{0};
+    std::atomic<bool> turn{false};
+    std::vector<int> rank(kPool, -1);
+    std::vector<uint64_t> compiled(2 * kPool, 0);
+    std::vector<char> ok(2 * kPool, 0);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kPool; i++) {
+      threads.emplace_back([&, i] {
+        const bool first = ran_interpreted_js();
+        if (first) early.fetch_add(1);
+        alive.fetch_add(1);
+        while (alive.load() < kPool) std::this_thread::yield();
+        if (!first) while (early_ran.load() < early.load()) std::this_thread::yield();
+        bool idle = false;
+        while (!turn.compare_exchange_weak(idle, true)) {
+          idle = false;
+          std::this_thread::yield();
+        }
+        rank[i] = order.fetch_add(1);
+        Bed *beds[] = {&one, &two};
+        for (int k = 0; k < 2; k++) {
+          const uint64_t from = jit_counters(beds[k]).insns;
+          ok[2 * i + k] = xorshift_runs(beds[k]->cpus[i], iters);
+          compiled[2 * i + k] = jit_counters(beds[k]).insns - from;
+        }
+        turn.store(false);
+        if (first) early_ran.fetch_add(1);
+        set_ran_interpreted_js(compiled[2 * i] == 0);
+        ran.fetch_add(1);
+        while (ran.load() < kPool) std::this_thread::yield();   // the numbers stay taken until the round ran
+        armu_jit_worker_end();
+      });
+    }
+    for (std::thread &t : threads) t.join();
+    for (int i = 0; i < kPool; i++) {
+      CAPTURE(i);
+      CAPTURE(rank[i]);
+      const uint64_t want = rank[i] < (int) kFree ? 6 * iters : 0;
+      for (int k = 0; k < 2; k++) {
+        CHECK(ok[2 * i + k]);
+        CHECK_EQ(compiled[2 * i + k], want);
+      }
+    }
+  }
+  bed_free(&one);
+  bed_free(&two);
+}
+
+// The token the calling worker claims its numbers with (crates/core/armuser_jit.js, armu_jit_worker), lo odd, in place of a random one; and the
+// random ones again.
+EM_JS(void, set_token_js, (uint32_t lo, uint32_t hi), {
+  globalThis.armuCrypto ??= Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', { value: { getRandomValues: (a) => { a[0] = lo; a[1] = hi; return a; } }, configurable: true, writable: true });
+});
+EM_JS(void, random_tokens_js, (), { Object.defineProperty(globalThis, 'crypto', globalThis.armuCrypto); });
+
+// A token is two words: a worker of the restored instance claims the number a worker had before the restore with a token whose first word is that
+// worker's too. The worker from before must still find that its number went, or it would run the code of its old table for a page of the other's
+// slot: here the xorshift loop's, compiled into the first slot before the restore, for the counting loop, compiled into the first slot after it.
+TEST_CASE("test_restore_a_token_that_shares_a_word_is_not_the_workers") {
+  const uint64_t iters = 1000;
+  Bed b; bed_new(&b, 1);
+  put_words(&b, kBase, kXorshift, 7);
+  put_words(&b, kBase + kP, kCountUp, 4);
+  restore(&b);
+  std::atomic<int> step{0};
+  bool first = false, later = false;
+  std::thread before([&] {
+    set_token_js(0x12345679, 1);
+    first = xorshift_runs(b.cpus[0], iters);
+    random_tokens_js();
+    step.store(1);
+    while (step.load() < 2) std::this_thread::yield();
+    later = count_runs(b.cpus[0], iters);
+  });
+  while (step.load() < 1) std::this_thread::yield();
+  restore(&b);
+  bool counted = false;
+  std::thread([&] {
+    set_token_js(0x12345679, 2);
+    counted = count_runs(b.cpus[0], iters);
+    random_tokens_js();
+  }).join();
+  step.store(2);
+  before.join();
+  CHECK(first);
+  CHECK(counted);
+  CHECK(later);
+  bed_free(&b);
+}
+
+// The memory of the writer holds the numbers its workers took, every one: the restored instance numbers its workers again.
+TEST_CASE("test_restore_numbers_the_workers_again") {
+  const uint64_t iters = 1000;
+  Bed b; bed_new(&b, 1);
+  put_words(&b, kBase, kXorshift, 7);
+  armu_test_jit_take_numbers(kWorkers);
+  restore(&b);
+  bool ok = false;
+  std::thread([&] { ok = xorshift_runs(b.cpus[0], iters); }).join();
+  CHECK(ok);
+  CHECK_EQ(jit_counters(&b).insns, 6 * iters);   // compiled
+  bed_free(&b);
+}
+
+// A thread that frees compiled code (armu_jit_disable) and runs no cpu takes no number: with one number left, a worker that runs a cpu next has it.
+TEST_CASE("test_restore_a_thread_that_only_frees_compiled_code_takes_no_number") {
+  const uint64_t iters = 1000;
+  Bed b; bed_new(&b, 1);
+  put_words(&b, kBase, kXorshift, 7);
+  restore(&b);
+  CHECK(xorshift_runs(b.cpus[0], iters));   // the main thread's number, and a page of its compiled code
+  armu_test_jit_take_numbers(kWorkers - 2);
+  std::atomic<int> step{0};
+  std::thread control([&] {
+    const armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+    CHECK_EQ(armu_jit_disable(b.e), ARMU_OK);
+    CHECK_EQ(armu_jit_enable(b.e, &jc), ARMU_OK);
+    step.store(1);
+    while (step.load() < 2) std::this_thread::yield();   // alive while the next runs, so that it is another worker
+  });
+  while (step.load() < 1) std::this_thread::yield();
+  const uint64_t from = jit_counters(&b).insns;
+  bool ok = false;
+  std::thread([&] { ok = xorshift_runs(b.cpus[0], iters); }).join();
+  step.store(2);
+  control.join();
+  CHECK(ok);
+  CHECK_EQ(jit_counters(&b).insns - from, 6 * iters);   // compiled
+  bed_free(&b);
+}
+
+// With a range of one slot: a worker compiles the xorshift loop into it and then idles; the main thread frees the code (armu_jit_disable), and the
+// slot serves its next page although the idle worker has not emptied it in its table yet.
+TEST_CASE("test_restore_a_slot_freed_for_an_idle_worker_serves_the_others") {
+  const uint64_t iters = 1000;
+  Bed b; bed_new(&b, 1);
+  put_words(&b, kBase, kXorshift, 7);
+  REQUIRE_EQ(armu_jit_after_restore(b.e), ARMU_OK);
+  armu_jit_forget_slots();
+  REQUIRE_EQ(armu_jit_slots(library_first_js(), 1), ARMU_OK);
+  bool ok = false;
+  std::thread([&] { ok = xorshift_runs(b.cpus[0], iters); }).join();
+  CHECK(ok);
+  const armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+  REQUIRE_EQ(armu_jit_disable(b.e), ARMU_OK);
+  REQUIRE_EQ(armu_jit_enable(b.e, &jc), ARMU_OK);
+  const armu_jit_counters from = jit_counters(&b);
+  CHECK(xorshift_runs(b.cpus[0], iters));
+  const armu_jit_counters to = jit_counters(&b);
+  CHECK_EQ(to.pages_no_slot - from.pages_no_slot, 0);
+  CHECK_EQ(to.insns - from.insns, 6 * iters);   // compiled
+  bed_free(&b);
+  armu_jit_forget_slots();
+  REQUIRE_EQ(armu_jit_slots_again(), ARMU_OK);
+}
+
+// ---- (h) the engine forgets its compiled code while a cpu starts and ends short runs on another thread ----
+
+extern "C" void armu_test_jit_pause(uint32_t spins);
+
+// One thread runs the xorshift loop on one cpu in short runs while another calls flip, which forgets the engine's compiled code, until each
+// succeeded rounds times. A run that starts while flip forgets is refused (ARMU_ERR_BUSY), as flip is while the cpu runs; every other run ends
+// with the results of the C loop. flip waits after it found the cpu not running, and each entry into compiled code after it read the page's
+// slot, where a run that started meanwhile once met the forgetting and called a slot that was emptied.
+void runs_beside(Bed *b, int rounds, const std::function<int32_t()> &flip) {
+  const uint64_t iters = 50;
+  put_words(b, kBase, kXorshift, 7);
+  armu_test_jit_pause(2000);
+  std::atomic<int> ran{0};
+  std::atomic<bool> done{false};
+  int refused = 0, wrong = 0, flipped = 0;
+  std::thread runner([&] {
+    while (!done.load()) {
+      armu_cpu_state *st = start_at(b->cpus[0], kBase);
+      st->x[1] = 1; st->x[5] = iters;
+      armu_event ev{};
+      const int32_t rc = armu_cpu_run(b->cpus[0], 0, 0, &ev);
+      uint64_t x = 1, sum = 0;
+      xorshift(iters, &x, &sum);
+      if (rc == ARMU_ERR_BUSY) refused++;
+      else if (rc == ARMU_OK && ev.kind == ARMU_EV_SYSCALL && st->x[1] == x && st->x[2] == sum) ran.fetch_add(1);
+      else wrong++;
+    }
+  });
+  const Clock::time_point from = Clock::now();
+  while ((ran.load() < rounds || flipped < rounds) && Clock::now() - from < std::chrono::seconds(60)) flipped += flip() == ARMU_OK;
+  done.store(true);
+  runner.join();
+  armu_test_jit_pause(0);
+  MESSAGE("runs ", ran.load(), ", refused ", refused, ", flips ", flipped, ", compiled ", jit_counters(b).pages_compiled);
+  CHECK_EQ(wrong, 0);
+  CHECK_GE(ran.load(), rounds);
+  CHECK_GE(flipped, rounds);
+  CHECK_EQ(jit_counters(b).pages_refused, 0);
+}
+
+TEST_CASE("test_a_run_that_starts_while_the_engine_forgets_its_compiled_code_is_refused_or_runs_right") {
+  Bed b; bed_new(&b, 1);
+  const armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+  bool on = true;
+  runs_beside(&b, 2000, [&] {
+    const int32_t rc = on ? armu_jit_disable(b.e) : armu_jit_enable(b.e, &jc);
+    if (rc == ARMU_OK) on = !on;
+    return rc;
+  });
+  bed_free(&b);
+}
+
+// With ARMUSER_THREADS_BUNDLES: as the test before, with flip installing the bundle and clearing it, which forget the compiled code as well.
+TEST_CASE("test_a_run_that_starts_while_a_bundle_is_installed_or_cleared_is_refused_or_runs_right" * doctest::skip(env("ARMUSER_THREADS_BUNDLES").empty())) {
+  const std::string shared = env("ARMUSER_THREADS_BUNDLES") + "/shared.wasm";
+  Bed b; bed_new(&b, 1);
+  bool installed = false;
+  runs_beside(&b, 1000, [&] {
+    const int32_t rc = installed ? armu_aot_clear(b.e) : install_bundle(b.e, shared);
+    if (rc == ARMU_OK) installed = !installed;
+    return rc;
+  });
+  bed_free(&b);
+}
+
+// ---- (i) the calls that hold one cpu, beside a call that forgets compiled code ----
+
+const uint32_t kExclusivePair[] = {
+  0xc85f7c02,   // ldxr x2, [x0]
+  0xc8037c02,   // stxr w3, x2, [x0]
+  kSvc0,
+};
+
+// A run of c from pc with the budget and flags, started again while a call that forgets compiled code holds the cpu (ARMU_ERR_BUSY, counted in
+// *busy); the kind of its event, or 0 when it failed.
+uint32_t run_held(armu_cpu *c, uint64_t pc, uint64_t budget, uint32_t flags, int *busy) {
+  armu_event ev{};
+  int32_t rc;
+  while (true) {
+    armu_cpu_state_ptr(c)->pc = pc;
+    rc = armu_cpu_run(c, budget, flags, &ev);
+    if (rc != ARMU_ERR_BUSY) break;
+    ++*busy;
+  }
+  return rc == ARMU_OK ? ev.kind : 0;
+}
+
+// The guest loads exclusive in a run of one instruction, and the host clears the monitor before the next run, which stores exclusive, while
+// another thread forgets the engine's compiled code again and again: the store fails every time, and the system register reads, though the cpu
+// may be held for the forgetting when the calls come, as it is when some runs start, which are refused. The forgetting waits after it found the cpu not running, so that it holds the cpu often
+// then.
+TEST_CASE("test_a_clear_of_the_monitor_while_the_engine_forgets_its_compiled_code_is_not_lost") {
+  const int rounds = 2000;
+  const uint32_t tpidr = (0xd53bd040 >> 5) & 0xffff;   // mrs x0, tpidr_el0
+  Bed b; bed_new(&b, 1);
+  put_words(&b, kBase, kExclusivePair, 3);
+  armu_cpu *c = b.cpus[0];
+  armu_cpu_state *st = start_at(c, kBase);
+  st->x[0] = kBase + 0xe000;
+  // Without the clear the store succeeds.
+  int busy = 0;
+  REQUIRE_EQ(run_held(c, kBase, 1, ARMU_RUN_EXACT, &busy), ARMU_EV_YIELD);
+  st->x[3] = 7;
+  REQUIRE_EQ(run_held(c, kBase + 4, 0, 0, &busy), ARMU_EV_SYSCALL);
+  REQUIRE_EQ(st->x[3], 0);
+  armu_test_jit_pause(2000);
+  std::atomic<bool> done{false};
+  std::atomic<int> flipped{0};
+  std::thread forget([&] {
+    const armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+    bool on = true;
+    while (!done.load()) {
+      const int32_t rc = on ? armu_jit_disable(b.e) : armu_jit_enable(b.e, &jc);
+      if (rc == ARMU_OK) { on = !on; flipped++; }
+    }
+  });
+  int stored = 0, unread = 0, failed = 0;
+  // Past rounds while the forgetting has not run or not held the cpu at the start of a run: a busy host may start its thread late.
+  const Clock::time_point from = Clock::now();
+  const auto more = [&](int i) { return i < rounds || ((flipped.load() == 0 || busy == 0) && Clock::now() - from < 10 * kStopBound); };
+  for (int i = 0; more(i) && failed == 0; i++) {
+    failed += run_held(c, kBase, 1, ARMU_RUN_EXACT, &busy) != ARMU_EV_YIELD;
+    armu_cpu_clear_exclusive(c);
+    uint64_t v = 0;
+    unread += armu_sysreg_read(c, tpidr, &v) != ARMU_OK;
+    st->x[3] = 7;
+    failed += run_held(c, kBase + 4, 0, 0, &busy) != ARMU_EV_SYSCALL;
+    stored += st->x[3] != 1;
+  }
+  done.store(true);
+  forget.join();
+  armu_test_jit_pause(0);
+  MESSAGE("forgot ", flipped.load(), " times; runs refused ", busy, "; stored ", stored, ", unread ", unread);
+  CHECK_EQ(failed, 0);
+  CHECK_EQ(stored, 0);
+  CHECK_EQ(unread, 0);
+  CHECK_GE(flipped.load(), 1);
+  CHECK_GE(busy, 1);
+  bed_free(&b);
+}
+
+// ---- (j) max_code_bytes with workers that compile at once ----
+
+// Two workers compile a page each at once, with room under max_code_bytes for either page but not both: one page gets its code, the other is
+// refused, and code_bytes stays within the limit. A page waits between its test against the limit and its load (armu_test_jit_pause), so that
+// the other's test falls in between.
+TEST_CASE("test_pages_that_two_workers_compile_at_once_stay_within_max_code_bytes") {
+  const uint64_t iters = 1000;
+  uint64_t xorshift_bytes = 0, count_bytes = 0;
+  {
+    Bed b; bed_new(&b, 1);
+    put_words(&b, kBase, kXorshift, 7);
+    put_words(&b, kBase + kP, kCountUp, 4);
+    REQUIRE(xorshift_runs(b.cpus[0], iters));
+    xorshift_bytes = jit_counters(&b).code_bytes;
+    REQUIRE(count_runs(b.cpus[0], iters));
+    count_bytes = jit_counters(&b).code_bytes - xorshift_bytes;
+    bed_free(&b);
+  }
+  REQUIRE_GT(xorshift_bytes, 0);
+  REQUIRE_GT(count_bytes, 0);
+  Bed b; bed_new(&b, 2, false);
+  put_words(&b, kBase, kXorshift, 7);
+  put_words(&b, kBase + kP, kCountUp, 4);
+  armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+  jc.max_code_bytes = xorshift_bytes + count_bytes - 1;
+  REQUIRE_EQ(armu_jit_enable(b.e, &jc), ARMU_OK);
+  armu_test_jit_pause(20000000);
+  Gate gate(2);
+  bool xorshift_ok = false, count_ok = false;
+  std::thread one([&] { gate.pass(); xorshift_ok = xorshift_runs(b.cpus[0], iters); });
+  std::thread two([&] { gate.pass(); count_ok = count_runs(b.cpus[1], iters); });
+  one.join();
+  two.join();
+  armu_test_jit_pause(0);
+  const armu_jit_counters c = jit_counters(&b);
+  CHECK(xorshift_ok);
+  CHECK(count_ok);
+  CHECK_LE(c.code_bytes, jc.max_code_bytes);
+  CHECK_EQ(c.live_pages, 1);
+  CHECK_GE(c.pages_over_budget, 1);
+  bed_free(&b);
+}
+#endif
+
+#ifdef ARMU_JIT_TRACE
+// The traced build (cmake/compiled_modules.cmake): the events the core recorded (crates/core/src/engine/trace.rs), written to the file
+// ARMUSER_JIT_TRACE names after the tests, as the words of the events after a head of four: "ARTR", the events, those dropped, the words of one.
+extern "C" const uint32_t *armu_test_jit_trace(uint32_t *out);
+EM_JS(void, trace_to_js, (const char *to, const uint32_t *p, uint32_t n, uint32_t dropped), {
+  const at = Number(p) >>> 2;
+  const out = new Uint32Array(4 + 8 * n);
+  out.set([0x52545241, n, dropped, 8]);
+  out.set(HEAPU32.subarray(at, at + 8 * n), 4);
+  require('fs').writeFileSync(UTF8ToString(to), out);
+});
+void write_trace() {
+  const std::string to = env("ARMUSER_JIT_TRACE");
+  if (to.empty()) return;
+  uint32_t got[2] = {0, 0};
+  const uint32_t *p = armu_test_jit_trace(got);
+  trace_to_js(to.c_str(), p, got[0], got[1]);
+}
+#endif
+
+}  // namespace
+
+#ifdef ARMU_JIT_TRACE
+// The thread of an event of the trace: a number of the JavaScript worker, which it takes from the counter at next the first time.
+EM_JS(uint32_t, armu_test_trace_thread, (const uint32_t *next), {
+  if (globalThis.armuTraceThread === undefined) globalThis.armuTraceThread = Atomics.add(HEAPU32, Number(next) >>> 2, 1);
+  return globalThis.armuTraceThread;
+});
+#endif
+
+int main(int argc, char **argv) {
+  doctest::Context context(argc, argv);
+  if (argc > 1 && argv[argc - 1][0] != '-') g_code_chunk = (uint32_t) strtoul(argv[argc - 1], NULL, 10);
+  const int r = run_tests(context);
+#ifdef ARMU_JIT_TRACE
+  write_trace();
+#endif
+  return r;
+}

@@ -17,9 +17,15 @@ const size = (bytes: number) => (bytes >= 1 << 20 ? `${bytes / (1 << 20)} MiB` :
 const ROW = `| busybox 1.37.0 (static), \`nc\` server, 16 MiB guest memory, in workerd, 2 requests | ${size(BOUND.peakAtStart)} | ${size(BOUND.wasmAtStart)} | ${size(BOUND.stored)} | ${size(BOUND.atRestore)} | ${BOUND.pagesTouched} | ${size(BOUND.wasmAtEnd)} | none |`;
 
 async function asset(name: string) {
-  const response = await (env as { ASSETS: Fetcher }).ASSETS.fetch(new URL(name.split('/').map(encodeURIComponent).join('/'), 'https://assets/'));
+  const response = await (env as { ASSETS: Fetcher }).ASSETS.fetch(new URL(name, 'https://assets/'));
   if (!response.ok) throw new Error(`the asset ${name} answered ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
+}
+
+// The asset of a file of the root is named by the hex SHA-256 of its guest path.
+async function rootAsset(file: string) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(file)));
+  return asset(`root/${Array.from(digest, b => b.toString(16).padStart(2, '0')).join('')}`);
 }
 
 // One GET on a new connection to the guest, which runs while the request waits and stops when it is answered.
@@ -51,7 +57,7 @@ describe('a busybox server restored from the parts of its snapshot', () => {
   beforeAll(async () => {
     files = JSON.parse(new TextDecoder().decode(await asset('files.json')));
     bytes = new Map();
-    for (const [file, kind] of files) if (kind === 'file') bytes.set(file, await asset(`root${file}`));
+    for (const [file, kind] of files) if (kind === 'file') bytes.set(file, await rootAsset(file));
 
     // The server until every thread waits: nc waits for a connection.
     const booted = await start({ module, fingerprint: moduleFingerprint, elf: bytes.get('/bin/busybox')!, argv: ['sh', '-c', 'exec nc -lk -p 8080 -e /srv/respond'], env: ['PATH=/bin'],

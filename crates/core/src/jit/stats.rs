@@ -1,6 +1,7 @@
 // What an engine holds of compiled code besides its decoded pages: the settings (jit.h, armu_jit_enable), the switches, and the counters
 // that armu_jit_stats reads.
 
+use crate::engine::sync::{count_add as add, count_sub as sub};
 #[cfg(feature = "jit")]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::Relaxed;
@@ -14,7 +15,7 @@ pub(super) const COUNT: bool = option_env!("ARMU_JIT_COUNT").is_some();
 // transfers from one compiled page to another without the run loop, entries at a word that is not an entry of the code, decoded pages
 // looked up among the installed modules, those that found their code, the module instances the host made, and the pages whose key was
 // installed and whose words were not the recorded ones (mod.rs, installed), and the pages that stayed interpreted because the range of slots
-// had no room (engine.rs, slots_take).
+// had no room (engine/slots.rs, Slots::take).
 pub(super) const COMPILED: usize = 0;
 pub(super) const REFUSED: usize = 1;
 pub(super) const OVER_BUDGET: usize = 2;
@@ -32,7 +33,8 @@ const COUNTS: usize = 13;
 
 // Of an engine (engine.rs, RawEngine::jit). on: the run loop enters compiled code (compiling is on, or modules are installed); the
 // address of the code table's filter (engine.rs, Table::filter), which compiled stores read, 0 before the engine first enters compiled
-// code; the emitted bytes of the pages compiled for this engine that hold a slot, and how many they are.
+// code; the emitted bytes of the pages compiled for this engine that hold a slot (with shared memory, and of those a worker is loading), and how
+// many they are.
 pub struct EngineJit {
     pub(crate) on: AtomicBool,
     #[cfg(feature = "jit")]
@@ -47,9 +49,16 @@ pub struct EngineJit {
     pub(super) code_bytes: AtomicU64,
     pub(super) live: AtomicU64,
     pub(super) counts: [AtomicU64; COUNTS],
+    // With shared memory: the engine's number among those the instance made, by which a worker tells it from an engine freed before at the
+    // same address (jit.h, armu_jit_engine_serial).
+    #[cfg(armuser_shared_memory)]
+    pub(crate) serial: u64,
 }
+// With shared memory: the serial of the last engine made.
+#[cfg(armuser_shared_memory)]
+static SERIALS: AtomicU64 = AtomicU64::new(0);
 impl EngineJit {
-    pub const fn new() -> EngineJit {
+    pub fn new() -> EngineJit {
         EngineJit {
             on: AtomicBool::new(false),
             #[cfg(feature = "jit")]
@@ -64,25 +73,40 @@ impl EngineJit {
             code_bytes: AtomicU64::new(0),
             live: AtomicU64::new(0),
             counts: [const { AtomicU64::new(0) }; COUNTS],
+            #[cfg(armuser_shared_memory)]
+            serial: crate::engine::sync::next_serial(&SERIALS),
         }
     }
     pub(super) fn bump(&self, k: usize, n: u64) {
         if let Some(c) = self.counts.get(k) {
-            c.store(c.load(Relaxed).wrapping_add(n), Relaxed);
+            add(c, n);
         }
     }
     pub(super) fn count(&self, k: usize) -> u64 {
         self.counts.get(k).map_or(0, |c| c.load(Relaxed))
     }
-    // A page's compiled code of n bytes got a slot, or gave its slot back.
+    // A page's compiled code of n bytes got a slot, or gave its slot back. With shared memory the bytes were counted by reserve.
     #[cfg(feature = "jit")]
     pub(super) fn hold(&self, n: u64) {
-        self.code_bytes.store(self.code_bytes.load(Relaxed).wrapping_add(n), Relaxed);
-        self.live.store(self.live.load(Relaxed).wrapping_add(1), Relaxed);
+        #[cfg(not(armuser_shared_memory))]
+        add(&self.code_bytes, n);
+        #[cfg(armuser_shared_memory)]
+        let _ = n;
+        add(&self.live, 1);
+    }
+    // With shared memory: the n bytes of a page about to be compiled are counted unless, with the replacing bytes of the code it replaces gone,
+    // they would pass max_code_bytes; unreserve gives them back when the page gets no code.
+    #[cfg(all(feature = "jit", armuser_shared_memory))]
+    pub(super) fn reserve(&self, n: u64, replacing: u64) -> bool {
+        crate::engine::sync::count_add_within(&self.code_bytes, n, replacing, self.max_code_bytes.load(Relaxed))
+    }
+    #[cfg(all(feature = "jit", armuser_shared_memory))]
+    pub(super) fn unreserve(&self, n: u64) {
+        sub(&self.code_bytes, n);
     }
     pub(super) fn unhold(&self, n: u64) {
-        self.code_bytes.store(self.code_bytes.load(Relaxed).saturating_sub(n), Relaxed);
-        self.live.store(self.live.load(Relaxed).saturating_sub(1), Relaxed);
+        sub(&self.code_bytes, n);
+        sub(&self.live, 1);
         self.bump(RELEASED, 1);
     }
 }

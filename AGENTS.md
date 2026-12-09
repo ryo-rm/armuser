@@ -16,10 +16,11 @@ Start with [checkout setup](CONTRIBUTING.md#set-up-a-checkout) and the
 
 ## Rules
 
-- Keep Rust crates free of third-party dependencies. The core has no crate dependencies.
+- Keep every shipped build of the Rust crates free of third-party dependencies. The core has no crate dependencies.
+  Loom and what it pulls in are test-only: `tests/loom` builds the core's sources with it under `cfg(loom)`.
   ELF depends on core. Linux and Unicorn compatibility may use ELF and core independently.
 - Validate guest-controlled values and return the specified errno or a named stop.
-  Keep core `no_std` and panic-free. Confine its unsafe code to `api.rs`, `engine.rs` and `vmem.rs`.
+  Keep core `no_std` and panic-free. Confine its unsafe code to the modules `api`, `engine` (with `engine/`) and `vmem`.
   In ELF and Linux, keep unsafe code at the existing FFI and checked guest-memory boundaries.
 - Compute floating-point results and flags with integer arithmetic, except under the feature `wasm-float`
   (`fp/float.rs`, `jit/fp.rs`). Compare each fast path with the integer kernels, as the `jit_*_float` tests do.

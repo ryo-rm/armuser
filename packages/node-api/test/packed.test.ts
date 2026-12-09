@@ -31,13 +31,13 @@ const compiled = (name: string): string[] => listing(path.join(repo, 'packages',
   if (f.endsWith('.d.ts') || f.endsWith('.js')) return [`dist/${f}`];
   return f.endsWith('.ts') ? [`dist/${f.slice(0, -3)}.js`, `dist/${f.slice(0, -3)}.d.ts`] : [];
 });
-/** The first run of lines of a README that is indented by a tab and begins with the import of node:fs, without the tab. */
+/** The lines of the fenced block of a README that begins with the import of node:fs. */
 function readmeCode(name: string): string {
   const lines = fs.readFileSync(path.join(consumer, 'node_modules/@armuser', name, 'README.md'), 'utf8').split('\n');
-  const first = lines.indexOf('\timport fs from \'node:fs\';');
+  const first = lines.indexOf('import fs from \'node:fs\';');
   expect(first, `the README of @armuser/${name} has the code`).toBeGreaterThan(-1);
   const code: string[] = [];
-  for (let i = first; lines[i]?.startsWith('\t'); i++) code.push(lines[i].slice(1));
+  for (let i = first; lines[i] !== undefined && lines[i] !== '```'; i++) code.push(lines[i]);
   return code.join('\n');
 }
 // The environment of the runner without ARMUSER_MODULE, so that the command and the code run the module the packages ship.

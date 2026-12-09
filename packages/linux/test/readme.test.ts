@@ -12,13 +12,13 @@ import { built } from '../../../tests/support/built.ts';
 const END = '// Above this line is the code of README.md, word for word; the test reads what follows.';
 const READMES = [new URL('../../../README.md', import.meta.url), new URL('../README.md', import.meta.url)];
 
-/** The lines of the README block that is indented by a tab and begins with the import of node:fs. */
+/** The lines of the README fenced block that begins with the import of node:fs. */
 function codeOf(readme: URL): string[] {
   const lines = fs.readFileSync(readme, 'utf8').split('\n');
-  const first = lines.indexOf('\timport fs from \'node:fs\';');
+  const first = lines.indexOf('import fs from \'node:fs\';');
   expect(first, `${readme.pathname} has the code`).toBeGreaterThan(0);
   const code: string[] = [];
-  for (let i = first; lines[i]?.startsWith('\t'); i++) code.push(lines[i].slice(1));
+  for (let i = first; lines[i] !== undefined && lines[i] !== '```'; i++) code.push(lines[i]);
   return code;
 }
 
@@ -32,7 +32,7 @@ afterEach(() => fs.rmSync(work, { recursive: true, force: true }));
 
 describe('the command', () => {
   test.each(READMES)('is the same line in %s', (readme) => {
-    expect(fs.readFileSync(readme, 'utf8').split('\n').find((l) => l.startsWith('\tnpx '))).toBe('\tnpx @armuser/linux --root DIR ./program args...');
+    expect(fs.readFileSync(readme, 'utf8').split('\n').find((l) => l.startsWith('npx '))).toBe('npx @armuser/linux --root DIR ./program args...');
   });
 
   test('is named armuser once installed', () => {

@@ -3,8 +3,8 @@
 use super::emit::{BS, CTX, E, INTERP, K, LEAVE, PTR, PTR_SHIFT, ST, START, VL, VX, WIDE};
 use super::key::key;
 use super::stats::{COMPILED, NO_SLOT, OVER_BUDGET, REFUSED};
-use super::JitCtx;
 use super::{int, mem, MISS};
+use super::{JitCtx, Worker};
 use crate::decode::{Insn, Op};
 use crate::engine::{slots_give, slots_take, Block, Page};
 use crate::state::*;
@@ -16,6 +16,7 @@ const HEAD: [u8; 8] = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
 // imports env.step (type 1), env.mem and env.tab, the function table of the instance; LINK (type 2), STOP (type 3), SLOW, READ and
 // WRITE (type 2), then the page's function (type 0), exported as "f". A bundle of code compiled ahead of time keeps LINK, STOP, SLOW, READ
 // and WRITE once.
+#[cfg_attr(armuser_shared_memory, allow(dead_code))]
 const SECTIONS32: [u8; 87] = [
     1, 32, 4, 0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7e, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f, //
     0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, //
@@ -26,6 +27,7 @@ const SECTIONS32: [u8; 87] = [
 ];
 // On memory64 st and ctx are i64, env.mem is a memory64 and env.tab a table indexed by i64 (limits flag 4), and SLOW, READ and WRITE, which
 // return a host address, have a type of their own: type 4 (i64 i64 i64 i32) -> i64.
+#[cfg_attr(armuser_shared_memory, allow(dead_code))]
 const SECTIONS64: [u8; 95] = [
     1, 40, 5, 0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7f, 0x60, 4, 0x7e, 0x7e, 0x7f, 0x7e, 1, 0x7f, 0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 1, 0x7f, //
     0x60, 4, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 1, 0x7e, //
@@ -34,7 +36,30 @@ const SECTIONS64: [u8; 95] = [
     3, 7, 6, 2, 3, 4, 4, 4, 0, //
     7, 5, 1, 1, b'f', 0, 6,
 ];
+// With shared memory env.mem is a shared memory, which an import names as one, with a maximum at or above that of the memory: 65536 pages,
+// the most a wasm32 memory has, and on memory64 262144 pages (16 GiB), the most Emscripten gives one and the most V8 lets a module name.
+#[cfg(armuser_shared_memory)]
+const SECTIONS32_SHARED: [u8; 90] = [
+    1, 32, 4, 0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7e, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f, //
+    0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, //
+    2, 38, 3, 3, b'e', b'n', b'v', 4, b's', b't', b'e', b'p', 0, 1, 3, b'e', b'n', b'v', 3, b'm', b'e', b'm', 2, 3, 0, 0x80, 0x80, 4, //
+    3, b'e', b'n', b'v', 3, b't', b'a', b'b', 1, 0x70, 0, 0, //
+    3, 7, 6, 2, 3, 2, 2, 2, 0, //
+    7, 5, 1, 1, b'f', 0, 6,
+];
+#[cfg(armuser_shared_memory)]
+const SECTIONS64_SHARED: [u8; 98] = [
+    1, 40, 5, 0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7f, 0x60, 4, 0x7e, 0x7e, 0x7f, 0x7e, 1, 0x7f, 0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 1, 0x7f, //
+    0x60, 4, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 1, 0x7e, //
+    2, 38, 3, 3, b'e', b'n', b'v', 4, b's', b't', b'e', b'p', 0, 1, 3, b'e', b'n', b'v', 3, b'm', b'e', b'm', 2, 7, 0, 0x80, 0x80, 0x10, //
+    3, b'e', b'n', b'v', 3, b't', b'a', b'b', 1, 0x70, 4, 0, //
+    3, 7, 6, 2, 3, 4, 4, 4, 0, //
+    7, 5, 1, 1, b'f', 0, 6,
+];
+#[cfg(not(armuser_shared_memory))]
 const SECTIONS: &[u8] = if WIDE { &SECTIONS64 } else { &SECTIONS32 };
+#[cfg(armuser_shared_memory)]
+const SECTIONS: &[u8] = if WIDE { &SECTIONS64_SHARED } else { &SECTIONS32_SHARED };
 
 impl E<'_> {
     // The body of LINK (st, ctx, a, n): count n instructions, then leave for the target a, on in the compiled code of the target's page when
@@ -337,8 +362,8 @@ fn float_locals(_: &Insn) -> bool {
 // instruction that does not fall through (an unconditional branch, the return address after BL and BLR, a word after an instruction that ends
 // the run or may drop the cursor), the targets of direct branches in the page, and the words the run loop asked for (want). The word after a
 // conditional branch is reached by falling through.
-fn entries(page: Page<'_>, base: u64) -> [u32; PAGE_WORDS / 32] {
-    let (_, _, want) = page.jit();
+fn entries(page: Page<'_>, base: u64, w: Worker) -> [u32; PAGE_WORDS / 32] {
+    let (_, _, want) = page.jit(w);
     let mut ent = [0u32; PAGE_WORDS / 32];
     for (d, w) in ent.iter_mut().zip(want.iter()) {
         *d = w.load(Relaxed);
@@ -371,34 +396,56 @@ fn entries(page: Page<'_>, base: u64) -> [u32; PAGE_WORDS / 32] {
 // The module of the page, which the host instantiates into a slot the core names (jit.h, armu_jit_load): the slot and the emitted bytes,
 // or None when the page cannot be compiled, the host refuses it, or it would take the engine's compiled code past max_code_bytes, counting
 // the bytes of the code it replaces (replacing) as gone. While recording, the host also gets the module with the page's key.
-pub(super) fn compile_page(m: &mut Mem, page: Page<'_>, base: u64, replacing: u32) -> Option<(u32, u32)> {
+pub(super) fn compile_page(m: &mut Mem, page: Page<'_>, base: u64, replacing: u32, w: Worker) -> Option<(u32, u32)> {
     let e = m.engine();
     let j = &e.jit;
     let made = (|| {
         let mut words = [0u32; PAGE_WORDS];
         let keyed = crate::memory::fill_whole(e, page, base, &mut words)?;
-        let ent = entries(page, base);
+        let ent = entries(page, base, w);
         let mut buf = Block::<u8>::zeroed(512 * 1024)?;
         let frames = m.frame_view().1 != 0;
         let n = emit(&mut buf[..], page, base, &ent, &words, frames)?;
         Some((buf, n, keyed, words, frames))
     })();
     let Some((buf, n, keyed, words, frames)) = made else {
+        // With shared memory a store on another worker may retire the page meanwhile: then nothing refused it, and the page went.
+        #[cfg(armuser_shared_memory)]
+        if !crate::memory::holds(e, page, base) {
+            return None;
+        }
         j.bump(REFUSED, 1);
         return None;
     };
     let code = buf.get(..n)?;
-    let max = j.max_code_bytes.load(Relaxed);
-    if max != 0 && j.code_bytes.load(Relaxed).saturating_sub(replacing as u64).saturating_add(n as u64) > max {
+    #[cfg(not(armuser_shared_memory))]
+    {
+        let max = j.max_code_bytes.load(Relaxed);
+        if max != 0 && j.code_bytes.load(Relaxed).saturating_sub(replacing as u64).saturating_add(n as u64) > max {
+            j.bump(OVER_BUDGET, 1);
+            return None;
+        }
+    }
+    // With shared memory the bytes are counted with the test, before the slot is taken, so that workers that compile at once do not pass
+    // max_code_bytes together.
+    #[cfg(armuser_shared_memory)]
+    if !j.reserve(n as u64, replacing as u64) {
         j.bump(OVER_BUDGET, 1);
         return None;
     }
-    let Some(slot) = slots_take(1) else {
+    // A test widens the time from the test against the limit to the load (api.rs, armu_test_jit_pause).
+    #[cfg(all(armuser_test_entries, armuser_shared_memory))]
+    super::test_pause();
+    let Some(slot) = slots_take(1, w) else {
+        #[cfg(armuser_shared_memory)]
+        j.unreserve(n as u64);
         j.bump(NO_SLOT, 1);
         return None;
     };
     if !crate::api::jit_load(e, slot, 1, code, 0) {
         slots_give(slot, 1);
+        #[cfg(armuser_shared_memory)]
+        j.unreserve(n as u64);
         j.bump(REFUSED, 1);
         return None;
     }

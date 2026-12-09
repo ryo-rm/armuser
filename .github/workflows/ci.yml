@@ -115,7 +115,8 @@ jobs:
           ctest --preset wasm32 -L javascript --no-tests=error
 
   # Compiled code (crates/core/src/jit/): the wasm32 and wasm64 presets with ARMUSER_COMPILED_MODULES build the modules with it (cmake/compiled_modules.cmake), and the
-  # tests of the label jit compare the interpreter with the compiler and with code compiled ahead of time and installed.
+  # tests of the label jit compare the interpreter with the compiler and with code compiled ahead of time and installed. On wasm32 they include
+  # proofs_core_jit_trace, which checks recorded runs of the thread tests against proofs/core/CoreJit.tla with TLC (the Java of mise.toml).
   jit:
     name: compiled code ${{ matrix.preset }} on ${{ matrix.os }}
     if: github.event_name != 'workflow_dispatch'
@@ -147,6 +148,7 @@ jobs:
 
       # The Node of mise.toml, as in the job presets.
       - name: Test
+        id: test
         shell: bash
         env:
           PRESET: ${{ matrix.preset }}
@@ -155,6 +157,17 @@ jobs:
           PATH="$(mise where node)/bin:$PATH"
           test "$(node --version)" = "v$(mise current node)"
           ctest --preset "$PRESET" -L jit --no-tests=error
+
+      # When the tests fail on wasm32: what proofs_core_jit_trace wrote, the recorded events of each case (.bin), the module TLC checked and its log,
+      # so that a trace the model does not follow can be read again (node tools/jit_trace.ts --trace FILE.bin).
+      - name: Keep the traces of the trace check
+        if: failure() && steps.test.outcome == 'failure' && matrix.preset == 'wasm32'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jit-trace-${{ matrix.os }}
+          path: build/wasm32/jit-trace/
+          if-no-files-found: warn
+          retention-days: 7
 
       # What the release builds, packs and tests on this option (release.yml), so that a change to the exports of the four shipped modules fails here and not
       # after the tag: the lints of the packages, and the packed test, which installs the tarballs and runs the modules from them.
@@ -192,8 +205,8 @@ jobs:
         shell: bash
         run: hk check --all
 
-  # The unit tests of the core and of the Linux layer built with debug assertions, which state invariants of the models in the code. The TLC models run in
-  # proofs.yml, when proofs/ changes.
+  # The unit tests of the core and of the Linux layer built with debug assertions, which state invariants of the models in the code, and the Loom tests of
+  # the core (tests/loom, which alone fetches Loom; cmake/tests.cmake). The TLC models run in proofs.yml, when proofs/ or the code they model changes.
   proofs:
     name: debug assertions on ${{ matrix.os }}
     if: github.event_name != 'workflow_dispatch'

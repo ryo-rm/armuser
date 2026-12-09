@@ -50,7 +50,7 @@
 //! hold no panicking path.
 // Unsafe code lives in three modules and nowhere else: the lint below denies it for the crate and exactly these three declarations allow it again
 // (a fourth `allow` would compile, so review keeps the count at three). vmem: guest memory, which is never borrowed; the only code that turns a guest address into a host pointer. engine: the allocator
-// and the lifetime of what an engine owns. api: the C entry. Everything else (the decoder, every instruction, the run loop, the layout edits and the
+// and the lifetime of what an engine owns, and in its children (engine/) the slots of compiled code that the workers of an instance share. api: the C entry. Everything else (the decoder, every instruction, the run loop, the layout edits and the
 // slow side of guest accesses) is safe Rust over the types those three export.
 #![no_std]
 #![deny(unsafe_code)]

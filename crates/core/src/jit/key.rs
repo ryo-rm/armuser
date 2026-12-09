@@ -16,7 +16,25 @@ pub const VERSION: u64 = 6;
 const P1: u64 = 0x9e37_79b9_7f4a_7c15;
 const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
 const P3: u64 = 0x1656_67b1_9e37_79f9;
-// The layouts generated code addresses.
+// The layouts generated code addresses; with shared memory also a mark of it, since its modules import a shared memory and a module made
+// for the one does not link with the other's, and the workers that get compiled code (engine/slots.rs, WORKERS), so that code made by a build
+// with another number is refused.
+#[cfg(armuser_shared_memory)]
+const LAYOUT: [u64; 8] = layout(crate::engine::WORKERS as u64);
+#[cfg(armuser_shared_memory)]
+const fn layout(workers: u64) -> [u64; 8] {
+    [
+        crate::engine::JIT_OFF as u64,
+        core::mem::size_of::<CpuState>() as u64,
+        core::mem::offset_of!(CpuState, v) as u64,
+        crate::vmem::JIT_CODE as u64,
+        crate::vmem::NEAR_ENTRY as u64,
+        CODE_MAP_SIZE as u64,
+        0x5348_4152_4544, // "SHARED"
+        workers,
+    ]
+}
+#[cfg(not(armuser_shared_memory))]
 const LAYOUT: [u64; 6] = [
     crate::engine::JIT_OFF as u64,
     core::mem::size_of::<CpuState>() as u64,
@@ -42,22 +60,32 @@ pub struct AotHeader {
 // The bit of AotHeader::features (ARMU_AOT_RELAXED_MADD, jit.h) that says compiled code computes FMLA and FMLS with relaxed SIMD: not a feature.
 const AOT_RELAXED_MADD: u64 = 1 << 63;
 pub fn header(off: u64) -> AotHeader {
-    let mut x = P1;
-    for w in LAYOUT {
-        x = (x ^ w).wrapping_mul(P3);
-        x ^= x >> 31;
-    }
     AotHeader {
         pointer_width: core::mem::size_of::<usize>() as u32,
         wasm_float: cfg!(feature = "wasm-float") as u32,
         version: VERSION,
         features: off | if relaxed_madd() { AOT_RELAXED_MADD } else { 0 },
-        layout: x,
+        layout: mark(LAYOUT),
     }
+}
+// AotHeader::layout of a layout.
+#[inline(always)]
+fn mark<const N: usize>(layout: [u64; N]) -> u64 {
+    let mut x = P1;
+    for w in layout {
+        x = (x ^ w).wrapping_mul(P3);
+        x ^= x >> 31;
+    }
+    x
+}
+// For a test entry (api.rs, armu_test_aot_layout): AotHeader::layout of a build of this core with ARMU_JIT_WORKERS workers.
+#[cfg(all(armuser_test_entries, armuser_shared_memory))]
+pub fn layout_of(workers: u32) -> u64 {
+    mark(layout(workers as u64))
 }
 
 pub fn key(words: &[u32; PAGE_WORDS], off: u64, frames: bool) -> (u64, u64) {
-    let [l0, l1, l2, l3, l4, l5] = LAYOUT;
+    let [l0, l1, l2, l3, l4, l5, ..] = LAYOUT;
     let fixed = [VERSION, core::mem::size_of::<usize>() as u64, cfg!(feature = "wasm-float") as u64, off, l0, l1, l2, l3, l4, l5, frames as u64];
     let (mut a, mut b) = (P1, P2);
     let mut mix = |w: u64| {

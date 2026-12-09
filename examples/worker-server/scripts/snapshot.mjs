@@ -3,6 +3,7 @@
 //   snapshot-*/  the guest pages in parts, the booted file system and the files the guest wrote
 //   guest.json   PORT and the directory of the completed snapshot
 // PROGRAM must be a regular file in the guest root and run in the foreground. The example README starts a BusyBox nc listener on port 8080.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { drive, restore, start } from '@armuser/linux';
@@ -16,7 +17,7 @@ const assets = path.resolve('assets'), module = fs.readFileSync(new URL(import.m
 
 // The files of the root, as the worker declares them.
 const files = JSON.parse(fs.readFileSync(path.join(assets, 'files.json'), 'utf8'));
-const read = (file) => fs.readFileSync(path.join(assets, 'root', file));
+const read = (file) => fs.readFileSync(path.join(assets, 'root', createHash('sha256').update(file).digest('hex')));
 if (!files.some(([file, kind]) => file === program && kind === 'file')) throw new Error(`${program} is not a regular file of the root`);
 
 // 1. Boot from the original assets. Unchanged files can keep referring to these assets after restore, even if renamed.
@@ -93,7 +94,7 @@ async function save() {
   const { readable, writable } = await check.connect(Number(port));
   const writer = writable.getWriter();
   await writer.write(new TextEncoder().encode('GET / HTTP/1.0\r\nHost: localhost\r\n\r\n'));
-  await writer.close();
+  writer.releaseLock();   // no half-close: some servers answer nothing on a connection whose peer has closed its side
   const answer = await new Response(readable).text();
   stop.abort();
   await driving.catch((e) => { if (!stop.signal.aborted) throw e; });   // an abort rejects the drive with its reason

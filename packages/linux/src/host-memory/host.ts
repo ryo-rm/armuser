@@ -21,7 +21,9 @@ export interface MemoryHostOptions {
   stdin?: Uint8Array | ReadableStream<Uint8Array>;
   /**
    * false: the host does not wait for a deadline of the guest inside a step; the step returns a wait outcome and `wait` moves the clock when it is
-   * called. Default true: a sleep of the guest moves the virtual clock at once.
+   * called. Default true: a sleep of the guest moves the virtual clock at once, unless the guest has written to a connection (Session.connect) more than
+   * the embedder has read: the clock then waits for a read, for up to one second of real time without one, so that a guest that waits for room in a
+   * full socket is not timed out by a reader that is late.
    */
   sleep?: boolean;
   /** Receives each chunk, valid during the call. Default: discard. */

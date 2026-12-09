@@ -2,6 +2,7 @@
 pub use crate::api::{Hook, RawMemHookFn};
 pub use crate::engine::{RawCpu, RawEngine};
 use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering;
 use core::sync::atomic::Ordering::*;
 
 // ARMU_VERSION: major << 16 | minor << 8 | patch, read from the version of the crate, which a packaged crate has (packages/core/test/load.test.ts checks it against packages/core/package.json; CMake checks include/armuser/version.h against the crate version).
@@ -234,17 +235,43 @@ const _: () = assert!(core::mem::size_of::<CpuState>() == 1024);
 const _: () = assert!(core::mem::size_of::<RawEvent>() == 64 && core::mem::offset_of!(RawEvent, reserved) == 24);
 const _: () = assert!(core::mem::size_of::<RawConfig>() == 16 + core::mem::size_of::<usize>());
 
-// Test-and-test-and-set lock. Hold it for a few instructions only.
-pub struct Lock {
-    word: AtomicU32,
+// Test-and-test-and-set lock. Hold it for a few instructions only. Its word is core's atomic; the Loom tests (engine/sync.rs) build the same lock on
+// Loom's, whose spin yields to the other threads of the model.
+pub struct Lock<W: LockWord = AtomicU32> {
+    word: W,
     // With debug assertions: the number of the hold that took the lock last.
     #[cfg(debug_assertions)]
     owner: AtomicU32,
 }
-pub struct Guard<'a> {
-    lock: &'a Lock,
+pub struct Guard<'a, W: LockWord = AtomicU32> {
+    lock: &'a Lock<W>,
     #[cfg(debug_assertions)]
     hold: u32,
+}
+// What the lock does with its word.
+pub trait LockWord {
+    fn swap(&self, v: u32, o: Ordering) -> u32;
+    fn load(&self, o: Ordering) -> u32;
+    fn store(&self, v: u32, o: Ordering);
+    fn spin();
+}
+impl LockWord for AtomicU32 {
+    #[inline(always)]
+    fn swap(&self, v: u32, o: Ordering) -> u32 {
+        AtomicU32::swap(self, v, o)
+    }
+    #[inline(always)]
+    fn load(&self, o: Ordering) -> u32 {
+        AtomicU32::load(self, o)
+    }
+    #[inline(always)]
+    fn store(&self, v: u32, o: Ordering) {
+        AtomicU32::store(self, v, o)
+    }
+    #[inline(always)]
+    fn spin() {
+        core::hint::spin_loop();
+    }
 }
 #[cfg(debug_assertions)]
 static HOLDS: AtomicU32 = AtomicU32::new(0);
@@ -256,10 +283,21 @@ impl Lock {
             owner: AtomicU32::new(0),
         }
     }
-    pub fn lock(&self) -> Guard<'_> {
+}
+impl<W: LockWord> Lock<W> {
+    // The lock over word, which is 0.
+    #[cfg(loom)]
+    pub fn over(word: W) -> Lock<W> {
+        Lock {
+            word,
+            #[cfg(debug_assertions)]
+            owner: AtomicU32::new(0),
+        }
+    }
+    pub fn lock(&self) -> Guard<'_, W> {
         while self.word.swap(1, Acquire) != 0 {
             while self.word.load(Relaxed) != 0 {
-                core::hint::spin_loop();
+                W::spin();
             }
         }
         // Every hold writes a number of its own under the lock (PairMutex of proofs/core/CoreExcl.tla). A second holder would overwrite it, and the
@@ -275,7 +313,7 @@ impl Lock {
         }
     }
 }
-impl Drop for Guard<'_> {
+impl<W: LockWord> Drop for Guard<'_, W> {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         debug_assert!(self.lock.owner.load(Relaxed) == self.hold); // mutual exclusion: nobody took the lock while this hold had it

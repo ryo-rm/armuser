@@ -1,14 +1,20 @@
 # @armuser/node-api
 
+[![@armuser/node-api on npm](https://img.shields.io/npm/v/@armuser/node-api?label=%40armuser%2Fnode-api)](https://www.npmjs.com/package/@armuser/node-api)
+[![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](https://github.com/ryo-rm/armuser/blob/main/LICENSE)
+![WebAssembly](https://img.shields.io/badge/WebAssembly-654ff0)
+
 Load a Node add-on (a `.node` file built for arm64 Linux with musl) into an [armuser](https://github.com/ryo-rm/armuser) guest and call it from JavaScript as `require()` would, for a runtime that cannot load native code. The add-on's machine code runs in the guest and its Node-API calls are answered by JavaScript.
 
 Install [@armuser/node-api from npm](https://www.npmjs.com/package/@armuser/node-api) with `npm install @armuser/node-api`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The package depends on [@armuser/linux](https://www.npmjs.com/package/@armuser/linux), whose `ffi` entry it uses.
 
 ## Code
 
-	import fs from 'node:fs';
-	import { loadAddon } from '@armuser/node-api';
-	const argon2 = await loadAddon(fs.readFileSync('argon2.linux-arm64-musl.node'));   // the exports object of the add-on
+```js
+import fs from 'node:fs';
+import { loadAddon } from '@armuser/node-api';
+const argon2 = await loadAddon(fs.readFileSync('argon2.linux-arm64-musl.node'));   // the exports object of the add-on
+```
 
 In a worker the bytes are an import of the file (Wrangler imports a name that ends in `.bin` as bytes): `import addon from './argon2.bin'; const argon2 = await loadAddon(addon);`. The package brings musl, its own guest layer and the module of `@armuser/linux`, and the add-on's promises settle with nothing for you to call. A shared library that the add-on names and the package does not hold (`libstdc++`, `libgcc_s`) is a file of the guest: `loadAddon(addon, { files: { '/usr/lib/libstdc++.so.6': bytes } })`. Before a guest starts, every such library that is needed and not given rejects at once, named as a path of `files`, with an `ArmuserError` of code `ERR_ARMUSER_STATE`. `unloadAddon(argon2)` ends the guest.
 

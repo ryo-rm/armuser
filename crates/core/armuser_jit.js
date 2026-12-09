@@ -38,8 +38,57 @@ addToLibrary({
     _armu_jit_forget_slots();
     return _armu_jit_slots(armuJitRange.first, armuJitRange.count);
   },
-  // By the engine's address: the modules armu_aot_install_modules installed for it and, by module and function, the words their pages were recorded for.
+  // armu_jit_worker, for a core built with shared memory: the number of this worker, which it claims among the pairs of words at numbers, one for
+  // each of the workers, with a random token, after the table of the worker has the range [first, first + count): a worker other than the main thread
+  // did not run armuJitReserve, and grows its own table by count when it ends at first. A worker whose pair no longer holds its token lost its number
+  // to armu_jit_forget_slots, or gave it back (armu_jit_worker_end, which a program calls on a worker before it terminates the worker): what its
+  // table holds in its range is code that went, and it claims again. 4294967295 when it has no number and take is
+  // 0, when it cannot have the range or no number is free, and then the worker runs no compiled code.
+  $armuJitWorker: 'null',
+  armu_jit_worker__deps: ['$wasmTable', '$armuJitIndex', '$armuJitWorker'],
+  armu_jit_worker__sig: 'iiipii',
+  armu_jit_worker: (first, count, numbers, workers, take) => {
+    const t = wasmTable, from = first >>> 0, n = count >>> 0, at = Number(numbers) >>> 2, mine = armuJitWorker;
+    if (mine !== null) {
+      if (Atomics.load(HEAPU32, at + 2 * mine.n) === mine.lo && Atomics.load(HEAPU32, at + 2 * mine.n + 1) === mine.hi) return mine.n;
+      for (let k = mine.first; k < mine.first + mine.count && k < Number(t.length); k++) t.set(armuJitIndex(k), null);
+      armuJitWorker = null;
+    }
+    if (!take) return 4294967295;
+    const have = Number(t.length);
+    try {
+      if (have === from) t.grow(armuJitIndex(n));
+      else if (have < from + n) return 4294967295;
+    } catch {
+      return 4294967295;
+    }
+    const token = crypto.getRandomValues(new Uint32Array(2)), lo = (token[0] | 1) >>> 0, hi = token[1];
+    for (let k = 0; k < workers; k++) {
+      if (Atomics.compareExchange(HEAPU32, at + 2 * k, 0, lo) !== 0) continue;
+      Atomics.store(HEAPU32, at + 2 * k + 1, hi);
+      armuJitWorker = { n: k, lo, hi, first: from, count: n };
+      return k;
+    }
+    return 4294967295;
+  },
+  // By the engine's address: the modules armu_aot_install_modules installed for it and, by module and function, the words their pages were recorded for;
+  // with shared memory also the engine's serial (armu_jit_engine_serial).
   $armuJitEngines: 'new Map()',
+  // What this worker installed for the engine at e, if that engine is the one it installed them for: with shared memory, an engine freed on
+  // another worker leaves its record here, which goes when the worker meets another engine at its address. SHARED_MEMORY is the setting of
+  // the link.
+  $armuJitOf__deps: ['$armuJitEngines', ...(SHARED_MEMORY ? ['$armuJitSerial'] : [])],
+  $armuJitOf: SHARED_MEMORY
+    ? (e) => {
+      const r = armuJitEngines.get(e);
+      if (r === undefined || r.serial === armuJitSerial(e).serial) return r;
+      armuJitEngines.delete(e);
+      return undefined;
+    }
+    : (e) => armuJitEngines.get(e),
+  // What the record of e holds besides its modules: with shared memory, the engine's serial.
+  $armuJitSerial__deps: SHARED_MEMORY ? ['$armuJitIndex', 'armu_jit_engine_serial'] : [],
+  $armuJitSerial: SHARED_MEMORY ? (e) => ({ serial: _armu_jit_engine_serial(armuJitIndex(e)) }) : (_e) => ({}),
   // A table index and a pointer handed to the core: a BigInt in a memory64 module, whose table is indexed by i64, a Number otherwise.
   $armuJitIndex: "(k) => {{{ toIndexType('k') }}}",
   // armu_aot_header of the engine at e, as packAot and readAot take it.
@@ -130,7 +179,7 @@ addToLibrary({
   },
   // armu_aot_install with the entries of Module.armuserAot; only when the core accepts them do those modules become the ones armu_jit_load and
   // armu_aot_compare use for e.
-  armu_aot_install_modules__deps: ['$armuJitEngines', '$armuJitEntries', '$armuJitPut', '$armuJitIndex', 'armu_aot_install', 'malloc', 'free'],
+  armu_aot_install_modules__deps: ['$armuJitEngines', '$armuJitEntries', '$armuJitPut', '$armuJitIndex', '$armuJitSerial', 'armu_aot_install', 'malloc', 'free'],
   armu_aot_install_modules__sig: 'ip',
   armu_aot_install_modules: (e) => {
     if (!e) return -4097;
@@ -141,7 +190,7 @@ addToLibrary({
     try {
       armuJitPut(r.order, at, n);
       const got = _armu_aot_install(armuJitIndex(e), armuJitIndex(at), n);
-      if (got === 0 && n !== 0) armuJitEngines.set(e, { modules: r.modules, words: r.words });
+      if (got === 0 && n !== 0) armuJitEngines.set(e, { modules: r.modules, words: r.words, ...armuJitSerial(e) });
       else if (got === 0) armuJitEngines.delete(e);
       return got;
     } finally {
@@ -151,7 +200,7 @@ addToLibrary({
 
   // Fill the slots: compile and instantiate the module of a page, or instantiate an installed module with its slots from env.tbase. The module is
   // trusted no further than this can check: a slot it was to fill and left empty refuses the load, and the page stays interpreted.
-  armu_jit_load__deps: ['$wasmTable', '$wasmMemory', 'armu_jit_step', '$armuJitEngines', '$armuJitIndex', '$armuJitReserve'],
+  armu_jit_load__deps: ['$wasmTable', '$wasmMemory', 'armu_jit_step', '$armuJitOf', '$armuJitIndex', '$armuJitReserve'],
   armu_jit_load__sig: 'ipiippi',
   armu_jit_load: (e, slot, count, code, size, module) => {
     const t = wasmTable, first = slot >>> 0, n = count >>> 0;
@@ -164,7 +213,7 @@ addToLibrary({
         const inst = new WebAssembly.Instance(new WebAssembly.Module(HEAPU8.slice(code, code + size)), { 'env': env });
         t.set(armuJitIndex(first), inst.exports['f']);
       } else {
-        const m = armuJitEngines.get(e)?.modules[module >>> 0];
+        const m = armuJitOf(e)?.modules[module >>> 0];
         if (m === undefined) return -1;
         // Its element segments write inside [first, first + n) alone: tried first on a table of its own of first + n entries, where a write past
         // the end traps and one below first stays.
@@ -188,10 +237,13 @@ addToLibrary({
   armu_jit_release: (e, slot, count) => {
     for (let k = slot >>> 0; k < (slot >>> 0) + (count >>> 0) && k < Number(wasmTable.length); k++) wasmTable.set(armuJitIndex(k), null);
   },
-  armu_aot_compare__deps: ['$armuJitEngines'],
+  armu_aot_compare__deps: ['$armuJitOf'],
   armu_aot_compare__sig: 'ipiip',
   armu_aot_compare: (e, module, fn, words) => {
-    const recorded = armuJitEngines.get(e)?.words[module >>> 0]?.[fn >>> 0];
+    // With shared memory, a worker that has not installed the modules of e (ARMU_ERR_STATE).
+    const installed = armuJitOf(e);
+    if (installed === undefined) return -4105;
+    const recorded = installed.words[module >>> 0]?.[fn >>> 0];
     if (recorded === undefined) return -1;
     const got = HEAPU8.subarray(words, words + 4096);
     for (let i = 0; i < 4096; i++) if (got[i] !== recorded[i]) return -1;

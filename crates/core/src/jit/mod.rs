@@ -4,7 +4,7 @@
 // calls, and with the feature wasm-float a page with a vector FP form of vfp uses fixed-width SIMD (relaxed SIMD only with the feature
 // wasm-relaxed-simd, for FMLA and FMLS, after the check of relaxed.rs passed). Everything the
 // compiler keeps belongs to an engine (stats.rs, EngineJit; the filter of the code table and the installed modules, engine.rs) but the map
-// of the function-table slots and their range, which are the module instance's (engine.rs, slots_take). Compiled code names no slot: it reads the slot of
+// of the function-table slots and their range, which are the module instance's (engine/slots.rs). Compiled code names no slot: it reads the slot of
 // a page from the page (E::link).
 //
 // Ahead of time (feature "aot", which "jit" includes): compiled code does not depend on where its page lies (guest addresses are the base
@@ -13,10 +13,17 @@
 // key (armu_aot_install): a decoded page whose words give an installed key, and are the words the host recorded with the code
 // (armu_aot_compare), runs that code; any other page is interpreted or, with the compiler on, compiled as before. A page the guest rewrites is a new decoded page (memory.rs, invalidate_pages), which is looked up
 // again by its new words.
-#[cfg(target_feature = "atomics")]
-compile_error!("compiled code tests the filter of the code table without a lock (FILTER), which needs a memory no other thread writes");
+//
+// With shared memory (cfg(armuser_shared_memory): several workers run cpus of one engine at once), every worker has a function table of its own, and
+// an instance made in one cannot be called from another: compiled code is the worker's (Worker). A decoded page holds a slot for each worker,
+// and compiled code reads the one of its worker (JitCtx::jit_off); each worker compiles or installs the code it runs. What makes the code of a
+// page stale is what makes the page stale: a page whose words or mapping change is retired and a new one decoded (memory.rs), and every cpu
+// is told (ATTN_CODE), which compiled code polls where the interpreter would (E::must_stop); the slots of the old page go when it is freed,
+// after every cpu passed a check point. A slot of another worker is emptied by that worker (engine/slots.rs, Slots::release).
 #[cfg(not(target_family = "wasm"))]
 compile_error!("the features jit and aot are for WebAssembly targets");
+#[cfg(all(target_feature = "atomics", not(armuser_shared_memory)))]
+compile_error!("with the target feature atomics, set cfg(armuser_shared_memory): compiled code is each worker's (crates/core/Cargo.toml)");
 // The offset of a field of JitCtx.
 #[cfg(feature = "jit")]
 macro_rules! ctx {
@@ -52,15 +59,19 @@ use crate::state::*;
 use crate::vmem::Mem;
 #[cfg(feature = "jit")]
 use container::compile_page;
+#[cfg(armuser_shared_memory)]
+pub use control::worker_end;
 pub use control::{after_restore, clear, forget_slots, install, slots, stats, AotEntry, JitStats};
 #[cfg(feature = "jit")]
 pub use control::{disable, enable, record};
 pub(crate) use control::{engine_freed, Installed, Module};
-#[cfg(feature = "jit")]
+#[cfg(any(feature = "jit", armuser_shared_memory))]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::Relaxed;
 use exec::exec_one;
 use key::key;
+#[cfg(all(armuser_test_entries, armuser_shared_memory))]
+pub use key::layout_of;
 pub use key::{header, AotHeader};
 pub use stats::EngineJit;
 use stats::{AOT_LOADS, AOT_LOOKUPS, AOT_MATCHES, AOT_MISMATCHES, ENTRIES, INSNS, LINKS, MISSES, NO_SLOT, REFUSED};
@@ -135,10 +146,95 @@ const _: () = assert!(
 const REDO: u32 = 16;
 #[cfg(feature = "jit")]
 const REDO_MAX: u32 = 8;
-// In heat while the page has no compiled code: the page was looked up among the installed pages.
+// In heat while the page has no compiled code: the page was looked up among the installed pages (with shared memory, look).
+#[cfg_attr(all(armuser_shared_memory, not(feature = "jit")), allow(dead_code))]
 const LOOKED: u32 = 1 << 31;
 
 const MISS: i64 = 2; // like INTERP, at a word that is not an entry
+
+// The turns a call that forgets compiled code waits after it found no cpu running, an entry waits after it read the slot of a page with
+// compiled code, and a page being compiled waits after its test against max_code_bytes (api.rs, armu_test_jit_pause).
+#[cfg(all(armuser_test_entries, armuser_shared_memory))]
+pub(crate) static PAUSE: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(armuser_test_entries, armuser_shared_memory))]
+pub(super) fn test_pause() {
+    for i in 0..PAUSE.load(Relaxed) {
+        core::hint::black_box(i);
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(armuser_jit_trace)]
+use crate::engine::trace;
+#[cfg(armuser_shared_memory)]
+pub(crate) use crate::engine::WORKERS;
+
+// cfg(armuser_jit_trace): a store or a swap of a word of a page's compiled code and its event, in one hold of the trace lock (engine/trace.rs).
+#[cfg(armuser_jit_trace)]
+fn traced_store(kind: u32, page: Page<'_>, w: Worker, a: &AtomicU32, v: u32) {
+    let t = trace::Hold::new();
+    a.store(v, Relaxed);
+    t.put(kind, &[page.addr() as u32, w.number(), v]);
+}
+// What a decoded page holds of compiled code once, or with shared memory once for each worker.
+#[cfg(not(armuser_shared_memory))]
+pub type PerWorker<T> = T;
+#[cfg(armuser_shared_memory)]
+pub type PerWorker<T> = [T; WORKERS];
+
+// The worker whose function table compiled code is in: with shared memory its number, below WORKERS (engine/slots.rs, Slots::worker); without,
+// the one worker there is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Worker(#[cfg(armuser_shared_memory)] u32);
+impl Worker {
+    #[cfg(not(armuser_shared_memory))]
+    pub(crate) const ONE: Worker = Worker();
+    #[inline(always)]
+    pub(crate) fn of<T>(self, x: &PerWorker<T>) -> &T {
+        #[cfg(armuser_shared_memory)]
+        return &x[self.0 as usize % WORKERS];
+        #[cfg(not(armuser_shared_memory))]
+        x
+    }
+    #[inline(always)]
+    pub(crate) fn of_mut<T>(self, x: &mut PerWorker<T>) -> &mut T {
+        #[cfg(armuser_shared_memory)]
+        return &mut x[self.0 as usize % WORKERS];
+        #[cfg(not(armuser_shared_memory))]
+        x
+    }
+    #[cfg(armuser_shared_memory)]
+    pub(crate) fn number(self) -> u32 {
+        self.0
+    }
+    // The worker numbered n, below WORKERS (Slots::worker gave it).
+    #[cfg(armuser_shared_memory)]
+    pub(crate) fn numbered(n: u32) -> Worker {
+        Worker(n)
+    }
+    // The worker that calls, which takes a number if it has none; None on one without compiled code.
+    #[cfg(armuser_shared_memory)]
+    pub(crate) fn here() -> Option<Worker> {
+        crate::engine::slots_worker(true).map(Worker)
+    }
+    // The worker that calls if it has a number, which a thread that runs no cpu does not take.
+    #[cfg(armuser_shared_memory)]
+    pub(crate) fn known() -> Option<Worker> {
+        crate::engine::slots_worker(false).map(Worker)
+    }
+    // f for every worker.
+    #[cfg(armuser_shared_memory)]
+    pub(crate) fn each(mut f: impl FnMut(Worker)) {
+        for w in 0..WORKERS as u32 {
+            f(Worker(w));
+        }
+    }
+    #[cfg(not(armuser_shared_memory))]
+    #[inline(always)]
+    pub(crate) fn each(mut f: impl FnMut(Worker)) {
+        f(Worker::ONE)
+    }
+}
 
 fn set_view(ctx: &mut JitCtx, m: &Mem) {
     let (lo, size, host, prot) = m.direct_view();
@@ -172,9 +268,10 @@ fn page_at<'r>(m: &mut Mem<'r>, pc: u64) -> Option<(Page<'r>, u64)> {
 // CODE_MAP_SIZE (engine.rs, Table::filter). A page is counted from before its bytes are read (memory.rs, fetch_slow, as nlive counts it) until
 // it is freed (engine.rs, free_page), which is after every cpu was told that it went. A compiled store to a page whose count is 0 needs no
 // invalidation (memory.rs, invalidate_pages, would find no decoded page there), so it is made inline; any other goes to the helper, which
-// makes it as the interpreter does. The module's memory is not shared (the compile_error above): no other thread decodes between the test
-// and the store. The engine has the filter from the first time it may enter compiled code (control.rs, filter), counted then from the code
-// table.
+// makes it as the interpreter does. Without shared memory no other thread decodes between the test and the store. With it, a cpu that
+// decodes the page between them reads the old bytes and keeps them: a store to code with no cache maintenance, after which jit.h promises no
+// more (a guest that cleans the line and invalidates it, ic ivau, drops the page whatever the filter says). The engine has the filter from
+// the first time it may enter compiled code (control.rs, filter), counted then from the code table.
 const CODE_MAP_SIZE: usize = 1 << 16;
 
 pub(crate) fn code_map_add(t: &mut Table, page: u64) {
@@ -186,6 +283,7 @@ pub(crate) fn code_map_add(t: &mut Table, page: u64) {
 // A decoded page is freed (engine.rs, free_page), with its slot of compiled code, the emitted bytes of its own code (0 for none or the code of
 // an installed module, whose slots live with the module) and, for a page of the code table, its page number + 1: no cpu can enter the code
 // any more, so the host releases the slot, and the page leaves the filter.
+#[cfg(not(armuser_shared_memory))]
 pub(crate) fn freed(e: &RawEngine, filter: &mut Block<u32>, idx: u32, mpage: u64, bytes: u32) {
     if bytes != 0 && idx != 0 && idx != u32::MAX {
         release(e, idx, 1);
@@ -197,11 +295,38 @@ pub(crate) fn freed(e: &RawEngine, filter: &mut Block<u32>, idx: u32, mpage: u64
         }
     }
 }
+// With shared memory: the slot and the bytes of each worker.
+#[cfg(armuser_shared_memory)]
+pub(crate) fn freed(e: &RawEngine, filter: &mut Block<u32>, idx: &PerWorker<AtomicU32>, mpage: u64, bytes: &PerWorker<AtomicU32>) {
+    Worker::each(|w| {
+        let (idx, bytes) = (w.of(idx).load(Relaxed), w.of(bytes).load(Relaxed));
+        if bytes != 0 && idx != 0 && idx != u32::MAX {
+            release(e, idx, 1);
+            e.jit.unhold(bytes as u64);
+        }
+    });
+    if mpage != 0 {
+        if let Some(c) = filter.get_mut((mpage - 1) as usize & (CODE_MAP_SIZE - 1)) {
+            *c = c.saturating_sub(1);
+        }
+    }
+}
 
-// The host releases n slots from slot (jit.h, armu_jit_release), and they are free again.
+// The host releases n slots from slot (jit.h, armu_jit_release), and they are free again. With shared memory, the worker that owns them
+// releases them: at once when it calls, else at its next entry into compiled code (drain), and they are free for the other workers at once.
+#[cfg(not(armuser_shared_memory))]
 fn release(e: &RawEngine, slot: u32, n: u32) {
     crate::api::jit_release(e, slot, n);
     slots_give(slot, n);
+}
+#[cfg(armuser_shared_memory)]
+fn release(e: &RawEngine, slot: u32, n: u32) {
+    crate::engine::slots_release(slot, n, |s, n| crate::api::jit_release(e, s, n));
+}
+// With shared memory: the slots of the worker w that other threads released.
+#[cfg(armuser_shared_memory)]
+fn drain(e: &RawEngine, w: Worker) {
+    crate::engine::slots_drain(w, |s| crate::api::jit_release(e, s, 1));
 }
 
 // Whether a page without installed code goes on to be compiled.
@@ -219,10 +344,19 @@ fn compiling(_e: &RawEngine) -> bool {
 // found is not trusted alone: the host compares the words with those recorded for the code (jit.h, armu_aot_compare), which it keeps outside
 // the module's memory, and a page whose words differ is not entered there. The instance of the module that holds the code is made the first
 // time a page of it is found, into slots the core names.
-fn installed(m: &mut Mem, page: Page<'_>, base: u64) -> Option<u32> {
+fn installed(m: &mut Mem, page: Page<'_>, base: u64, w: Worker) -> Option<u32> {
     let e = m.engine();
+    #[cfg(not(armuser_jit_trace))]
     if e.lock().jit_parts().1.is_empty() {
         return None;
+    }
+    #[cfg(armuser_jit_trace)]
+    {
+        let mut g = e.lock();
+        if g.jit_parts().1.is_empty() {
+            trace::put(trace::FIND, &[trace::id(e), 0, 0]);
+            return None;
+        }
     }
     let mut words = [0u32; PAGE_WORDS];
     let keyed = crate::memory::fill_whole(e, page, base, &mut words)?;
@@ -231,16 +365,31 @@ fn installed(m: &mut Mem, page: Page<'_>, base: u64) -> Option<u32> {
         return None;
     }
     let (k0, k1) = key(&words, e.features_off(), m.frame_view().1 != 0);
+    #[cfg(not(armuser_jit_trace))]
     let (module, function, Module { slot, count }) = e.lock().jit_parts().1.find(k0, k1)?;
-    if !crate::api::aot_compare(e, module, function, &words) {
-        e.jit.bump(AOT_MISMATCHES, 1);
-        return None;
+    #[cfg(armuser_jit_trace)]
+    let (module, function, Module { slot, count }) = {
+        let mut g = e.lock();
+        let f = g.jit_parts().1.find(k0, k1);
+        trace::put(trace::FIND, &[trace::id(e), f.is_some() as u32, f.map_or(0, |(_, _, m)| *w.of(&m.slot))]);
+        f
+    }?;
+    match crate::api::aot_compare(e, module, function, &words) {
+        ARMU_OK => {}
+        // A worker that has not installed the modules yet: the page is looked up again once it has (control.rs, install).
+        #[cfg(armuser_shared_memory)]
+        ARMU_ERR_STATE => return None,
+        _ => {
+            e.jit.bump(AOT_MISMATCHES, 1);
+            return None;
+        }
     }
     e.jit.bump(AOT_MATCHES, 1);
+    let slot = *w.of(&slot);
     if slot != 0 {
         return Some(slot + function);
     }
-    let Some(first) = slots_take(count) else {
+    let Some(first) = slots_take(count, w) else {
         // A page that compiling goes on to try is counted there (container.rs, compile_page), once.
         if !compiling(e) {
             e.jit.bump(NO_SLOT, 1);
@@ -253,12 +402,48 @@ fn installed(m: &mut Mem, page: Page<'_>, base: u64) -> Option<u32> {
         return None;
     }
     e.jit.bump(AOT_LOADS, 1);
-    let at = e.lock().jit_parts().1.loaded(module, first);
+    #[cfg(not(armuser_jit_trace))]
+    let at = e.lock().jit_parts().1.loaded(module, first, w);
+    #[cfg(armuser_jit_trace)]
+    let at = {
+        let mut g = e.lock();
+        let at = g.jit_parts().1.loaded(module, first, w);
+        trace::put(trace::LOADED, &[trace::id(e), first, at]);
+        at
+    };
     if at != first {
         // A cpu entered a page of the module while the host loaded it: the module has its instance already, and this one goes.
         release(e, first, count);
     }
     Some(at + function)
+}
+
+// With shared memory, the first time the worker w enters the page without compiled code, when it looks the page up among the installed
+// modules: the worker's bit of the page's own word says it, where a page without shared memory has the bit LOOKED of heat.
+#[cfg(armuser_shared_memory)]
+fn look(page: Page<'_>, w: Worker) -> bool {
+    let bit = 1u64 << w.number();
+    #[cfg(not(armuser_jit_trace))]
+    return page.jit_looked().fetch_or(bit, Relaxed) & bit == 0;
+    #[cfg(armuser_jit_trace)]
+    {
+        let t = trace::Hold::new();
+        let first = page.jit_looked().fetch_or(bit, Relaxed) & bit == 0;
+        t.put(trace::LOOK, &[page.addr() as u32, w.number(), first as u32]);
+        first
+    }
+}
+
+// Where compiled code of the worker w reads the slot of a page (JitCtx::jit_off).
+#[inline(always)]
+fn jit_off(w: Worker) -> u32 {
+    #[cfg(armuser_shared_memory)]
+    return crate::engine::JIT_OFF + 4 * w.number();
+    #[cfg(not(armuser_shared_memory))]
+    {
+        let _ = w;
+        crate::engine::JIT_OFF
+    }
 }
 
 #[cfg(feature = "jit")]
@@ -272,20 +457,50 @@ fn mark(want: &[AtomicU32; PAGE_WORDS / 32], k: usize) {
 // where the run goes on, and interp says that the instruction there must run in the interpreter first.
 #[inline(never)]
 pub(crate) fn enter(st: &mut CpuState, m: &mut Mem, page: Page<'_>, base: u64, pc: u64, used: &mut u64, limit: u64) -> Option<bool> {
-    let (slot, heat, want) = page.jit();
+    #[cfg(not(armuser_shared_memory))]
+    let w = Worker::ONE;
+    #[cfg(armuser_shared_memory)]
+    let w = m.jit_worker()?;
+    let (slot, heat, want) = page.jit(w);
+    #[cfg(armuser_jit_trace)]
+    let t = trace::Hold::new();
     let mut idx = slot.load(Relaxed);
+    #[cfg(armuser_jit_trace)]
+    {
+        t.put(trace::ENTER, &[page.addr() as u32, w.number(), idx]);
+        drop(t);
+    }
     if idx == u32::MAX {
         return None;
     }
+    #[cfg(all(armuser_test_entries, armuser_shared_memory))]
+    if idx != 0 {
+        test_pause();
+    }
+    #[cfg(armuser_shared_memory)]
+    drain(m.engine(), w);
     let k = ((pc - base) >> 2) as u32;
+    #[cfg(not(armuser_shared_memory))]
     if idx == 0 {
         let h = heat.load(Relaxed);
         if h & LOOKED == 0 {
             heat.store(h | LOOKED, Relaxed);
-            if let Some(i) = installed(m, page, base) {
+            if let Some(i) = installed(m, page, base, w) {
                 slot.store(i, Relaxed);
                 idx = i;
             }
+        }
+    }
+    #[cfg(all(armuser_shared_memory, not(feature = "jit")))]
+    let _ = heat;
+    #[cfg(armuser_shared_memory)]
+    if idx == 0 && look(page, w) {
+        if let Some(i) = installed(m, page, base, w) {
+            #[cfg(armuser_jit_trace)]
+            traced_store(trace::STORE_SLOT, page, w, slot, i);
+            #[cfg(not(armuser_jit_trace))]
+            slot.store(i, Relaxed);
+            idx = i;
         }
     }
     if idx == 0 {
@@ -299,6 +514,9 @@ pub(crate) fn enter(st: &mut CpuState, m: &mut Mem, page: Page<'_>, base: u64, p
         {
             let j = &m.engine().jit;
             if !j.compile.load(Relaxed) {
+                #[cfg(armuser_jit_trace)]
+                traced_store(trace::STORE_SLOT, page, w, slot, u32::MAX);
+                #[cfg(not(armuser_jit_trace))]
                 slot.store(u32::MAX, Relaxed);
                 return None;
             }
@@ -309,12 +527,23 @@ pub(crate) fn enter(st: &mut CpuState, m: &mut Mem, page: Page<'_>, base: u64, p
                 return None;
             }
             heat.store(LOOKED, Relaxed);
-            let Some((i, bytes)) = compile_page(m, page, base, 0) else {
+            let Some((i, bytes)) = compile_page(m, page, base, 0, w) else {
+                #[cfg(armuser_jit_trace)]
+                traced_store(trace::STORE_SLOT, page, w, slot, u32::MAX);
+                #[cfg(not(armuser_jit_trace))]
                 slot.store(u32::MAX, Relaxed);
                 return None;
             };
-            page.jit_bytes().store(bytes, Relaxed);
-            slot.store(i, Relaxed);
+            #[cfg(armuser_jit_trace)]
+            {
+                traced_store(trace::BYTES, page, w, page.jit_bytes(w), bytes);
+                traced_store(trace::STORE_SLOT, page, w, slot, i);
+            }
+            #[cfg(not(armuser_jit_trace))]
+            {
+                page.jit_bytes(w).store(bytes, Relaxed);
+                slot.store(i, Relaxed);
+            }
             idx = i;
         }
     }
@@ -342,7 +571,7 @@ pub(crate) fn enter(st: &mut CpuState, m: &mut Mem, page: Page<'_>, base: u64, p
         trap: (m.cx.flags & ARMU_RUN_TRAP_SYSREG != 0) as u32,
         code: 0,
         page: page.addr(),
-        jit_off: crate::engine::JIT_OFF,
+        jit_off: jit_off(w),
         code_map: j.filter.load(Relaxed),
         fp_tests: 0,
         fp_fails: 0,
@@ -370,7 +599,9 @@ pub(crate) fn enter(st: &mut CpuState, m: &mut Mem, page: Page<'_>, base: u64, p
         // the compiler on, that page is compiled again with it after REDO such.
         j.bump(MISSES, 1);
         #[cfg(feature = "jit")]
-        redo(m, st, page, base);
+        redo(m, st, page, base, w);
+        #[cfg(all(armuser_jit_trace, not(feature = "jit")))]
+        trace::put(trace::MISS, &[0, 0]);
         return Some(true);
     }
     Some(r != 0)
@@ -379,7 +610,7 @@ pub(crate) fn enter(st: &mut CpuState, m: &mut Mem, page: Page<'_>, base: u64, p
 // A MISS at st.pc after an entry of page (based at base): with the compiler on, the page that holds st.pc is compiled again with it as an
 // entry after REDO such. The new code takes the place of the old, whose slot, if it was the page's own, is released.
 #[cfg(feature = "jit")]
-fn redo(m: &mut Mem, st: &CpuState, page: Page<'_>, base: u64) {
+fn redo(m: &mut Mem, st: &CpuState, page: Page<'_>, base: u64, w: Worker) {
     let (page, base) = if st.pc.wrapping_sub(base) < PAGE {
         (page, base)
     } else {
@@ -388,17 +619,29 @@ fn redo(m: &mut Mem, st: &CpuState, page: Page<'_>, base: u64) {
             None => return,
         }
     };
-    let (slot, heat, want) = page.jit();
+    let (slot, heat, want) = page.jit(w);
     mark(want, ((st.pc.wrapping_sub(base) >> 2) & (PAGE_WORDS as u64 - 1)) as usize);
     let h = heat.load(Relaxed).wrapping_add(1);
     heat.store(h, Relaxed);
     let e = m.engine();
-    if e.jit.compile.load(Relaxed) && h & 0xffff >= REDO && (h & !LOOKED) >> 16 < REDO_MAX {
+    let again = e.jit.compile.load(Relaxed) && h & 0xffff >= REDO && (h & !LOOKED) >> 16 < REDO_MAX;
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::MISS, &[page.addr() as u32, again as u32]);
+    if again {
         heat.store(LOOKED | (((h & !LOOKED) >> 16) + 1) << 16, Relaxed);
-        let old_bytes = page.jit_bytes().load(Relaxed);
-        if let Some((n, bytes)) = compile_page(m, page, base, old_bytes) {
+        let old_bytes = page.jit_bytes(w).load(Relaxed);
+        if let Some((n, bytes)) = compile_page(m, page, base, old_bytes, w) {
+            #[cfg(armuser_jit_trace)]
+            let t = trace::Hold::new();
             let old = slot.swap(n, Relaxed);
-            page.jit_bytes().store(bytes, Relaxed);
+            #[cfg(armuser_jit_trace)]
+            {
+                t.put(trace::SWAP_SLOT, &[page.addr() as u32, w.number(), n, old]);
+                drop(t);
+                traced_store(trace::BYTES, page, w, page.jit_bytes(w), bytes);
+            }
+            #[cfg(not(armuser_jit_trace))]
+            page.jit_bytes(w).store(bytes, Relaxed);
             if old_bytes != 0 && old != 0 && old != u32::MAX {
                 release(e, old, 1);
                 e.jit.unhold(old_bytes as u64);

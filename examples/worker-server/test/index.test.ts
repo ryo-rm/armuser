@@ -3,6 +3,7 @@
 import { env } from 'cloudflare:workers';
 import { describe, expect, test } from 'vitest';
 import worker from '../src/index';
+import { UNUSUAL_NAMES } from './names';
 
 const get = async (pathname: string) => {
   const response = await worker.fetch(new Request(`https://example.com${pathname}`), env);
@@ -42,5 +43,45 @@ describe('a GET', () => {
   test('is served by the same guest each time: a file it wrote stays for the next request', async () => {
     const first = await get('/count'), second = await get('/count');
     expect([first, second]).toEqual([{ status: 200, body: 'count 1\n' }, { status: 200, body: 'count 2\n' }]);
+  });
+});
+
+describe('files with names that an upload refuses', () => {
+  test('are read by the guest under their own names, in the bytes they have', async () => {
+    const lines = (await get('/each')).body.split('\n');
+    for (const [name, content] of Object.entries(UNUSUAL_NAMES)) expect(lines).toContain(`${name}=${content.trimEnd()}`);
+  });
+});
+
+describe('requests that arrive together', () => {
+  test('are all answered, none refused for another that is in flight', async () => {
+    const answers = await Promise.all(['/', '/odd', '/missing', '/index.html'].map(get));
+    expect(answers.map(a => a.status)).toEqual([200, 200, 404, 200]);
+  });
+
+  test('are served one at a time, in the order they came', async () => {
+    const before = Number((await get('/count')).body.split(' ')[1]);
+    const answers = await Promise.all([get('/count'), get('/count'), get('/count')]);
+    expect(answers.map(a => a.body)).toEqual([1, 2, 3].map(i => `count ${before + i}\n`));
+  });
+});
+
+describe('a request whose client has gone', () => {
+  test('is not served: the guest does not run it, and the next request is served at once', async () => {
+    const before = Number((await get('/count')).body.split(' ')[1]);
+    const gone = new AbortController();
+    const first = worker.fetch(new Request('https://example.com/count', { signal: gone.signal }), env);
+    const second = worker.fetch(new Request('https://example.com/count', { signal: gone.signal }), env);
+    gone.abort();
+    await Promise.allSettled([first, second]);
+    expect((await get('/count')).body).toBe(`count ${before + 1}\n`);
+  });
+});
+
+describe('requests beyond the queue', () => {
+  test('are answered 503 at once once 16 are held, and the ones held are still answered', async () => {
+    const answers = await Promise.all(Array.from({ length: 20 }, () => get('/')));
+    expect(answers.filter(a => a.status === 503)).toHaveLength(4);
+    expect(answers.filter(a => a.status === 200)).toHaveLength(16);
   });
 });

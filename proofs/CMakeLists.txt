@@ -28,6 +28,7 @@ function(armu_tlc module config expect)
     set(outcome "Model checking completed. No error has been found.")
     set(empty "(^|\n)0 states generated")
   elseif(expect STREQUAL "Temporal")
+    # TLC does not name the temporal property it found violated: the configuration checks that one alone (see the file glob).
     set(outcome "Error: Temporal properties were violated.")
   else()
     set(outcome "Error: Invariant ${expect} is violated.")
@@ -37,7 +38,11 @@ function(armu_tlc module config expect)
     endif()
   endif()
   string(JOIN "_" name proofs ${dir} ${config})
-  add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -XX:+UseParallelGC -cp ${ARMU_EXT}/tla2tools.jar tlc2.TLC -workers 2 -cleanup
+  # TLC writes the standard modules (Integers.tla and the like) into java.io.tmpdir as it parses: runs that share the directory read each
+  # other's half-written files and fail to parse. Each run has a directory of its own.
+  set(tmp ${PROJECT_BINARY_DIR}/tlc-tmp/${name})
+  file(MAKE_DIRECTORY ${tmp})
+  add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -XX:+UseParallelGC -Djava.io.tmpdir=${tmp} -cp ${ARMU_EXT}/tla2tools.jar tlc2.TLC -workers 2 -cleanup
     -metadir ${PROJECT_BINARY_DIR}/tlc/${name} -config ${config}.cfg ${spec}.tla WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/${dir})
   set_tests_properties(${name} PROPERTIES LABELS "proofs;${label};tlc" FIXTURES_REQUIRED tla2tools TIMEOUT 3600 PROCESSORS ${ARMU_PROOF_PROCESSORS}
     PASS_REGULAR_EXPRESSION "${outcome}")
@@ -47,10 +52,12 @@ function(armu_tlc module config expect)
 endfunction()
 
 # Every proofs/DIR/NAME.cfg is a test, proofs_DIR_NAME: a new configuration is run without a line here. The first line of the file says what TLC must do with it:
-# `\* expect: pass`, or `\* expect: INVARIANT` (Temporal for a temporal property) for a configuration with one change that must violate that invariant, which shows
-# the property can fail with those constants (CoreMapMut*.cfg: the constants of another configuration and one mutation of the model; X_no_*.cfg: X without one reset or charge of
-# the code; X_stuck.cfg and X_waits.cfg: the states that a property of X speaks of are reached); for NoViolation a second word is the tag its violating state holds in viol. The model is the .tla of the directory
-# whose name begins the configuration's (the only one of sched/). A file with no such line, or with no model, fails the configure.
+# `\* expect: pass`, or `\* expect: INVARIANT` for a configuration that must violate that invariant, which shows the property can fail with those constants
+# (CoreMapMut*.cfg and CoreJitMut*.cfg: the constants of another configuration and one mutation of the model; X_no_*.cfg: X without one reset or charge of the code;
+# X_stuck.cfg, X_waits.cfg and CoreJitReach*.cfg: the states that a property of X speaks of are reached; CoreJitDefect*.cfg: a known defect of the code, which its fix
+# turns into a mutation), or `\* expect: Temporal PROPERTY` for one whose PROPERTIES line names that temporal property alone; for NoViolation a second word is the tag
+# its violating state holds in viol. The model is the .tla of the directory whose name begins the configuration's (the only one of sched/). A file with no such line,
+# with no model, or with a temporal expectation that does not name its one property, fails the configure.
 file(GLOB ARMU_TLC_CONFIGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*/*.cfg)
 if(NOT ARMU_TLC_CONFIGS)
   message(FATAL_ERROR "no TLC configuration in ${CMAKE_CURRENT_SOURCE_DIR}")
@@ -64,6 +71,13 @@ foreach(cfg IN LISTS ARMU_TLC_CONFIGS)
   endif()
   set(expect ${CMAKE_MATCH_1})
   string(STRIP "${CMAKE_MATCH_2}" tag)
+  if(expect STREQUAL "Temporal")
+    file(STRINGS ${cfg} props REGEX "^PROPERT(Y|IES) ")
+    if(tag STREQUAL "" OR NOT props MATCHES "^PROPERT(Y|IES) +${tag} *$")
+      message(FATAL_ERROR "${cfg}: `\\* expect: Temporal PROPERTY` must name the one property of its PROPERTIES line")
+    endif()
+    set(tag "")
+  endif()
   file(GLOB models ${dir}/*.tla)
   list(LENGTH models model_count)
   set(model "")

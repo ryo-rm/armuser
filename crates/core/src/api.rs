@@ -235,11 +235,12 @@ pub unsafe extern "C" fn armu_cpu_request_stop(c: *mut RawCpu) {
 #[no_mangle]
 pub unsafe extern "C" fn armu_cpu_clear_exclusive(c: *mut RawCpu) {
     // The monitor of a cpu that runs is the run's (its hook callback is inside the run too): the call does nothing (cpu.h). The running flag is held
-    // for the write, so a run that another thread starts meanwhile waits for none of it: it finds the cpu busy.
+    // for the write, so a run that another thread starts meanwhile waits for none of it: it finds the cpu busy. A call that forgets compiled code
+    // holds the cpu too, without running it: this waits for it (engine.rs, Gate::enter_call).
     if c.is_null() {
         return;
     }
-    let Some(_held) = RawCpu::gate(c).enter() else { return };
+    let Some(_held) = RawCpu::gate(c).enter_call() else { return };
     RawCpu::clear_monitor(c);
 }
 
@@ -250,7 +251,7 @@ pub unsafe extern "C" fn armu_sysreg_read(c: *mut RawCpu, enc: u32, val: *mut u6
         return ARMU_ERR_ARG;
     }
     // Held for the read, as for armu_cpu_clear_exclusive.
-    let Some(_held) = RawCpu::gate(c).enter() else { return ARMU_ERR_BUSY };
+    let Some(_held) = RawCpu::gate(c).enter_call() else { return ARMU_ERR_BUSY };
     match sysreg_read(RawCpu::state(c), enc, RawCpu::features(c)) {
         Some(v) => {
             val.write_unaligned(v);
@@ -266,7 +267,7 @@ pub unsafe extern "C" fn armu_sysreg_write(c: *mut RawCpu, enc: u32, val: u64) -
     if c.is_null() {
         return ARMU_ERR_ARG;
     }
-    let Some(_held) = RawCpu::gate(c).enter() else { return ARMU_ERR_BUSY };
+    let Some(_held) = RawCpu::gate(c).enter_call() else { return ARMU_ERR_BUSY };
     if sysreg_write(RawCpu::state(c), enc, val, RawCpu::features(c)) {
         ARMU_OK
     } else {
@@ -279,7 +280,7 @@ pub unsafe extern "C" fn armu_sysreg_write(c: *mut RawCpu, enc: u32, val: u64) -
 pub unsafe extern "C" fn armu_event_text(c: *const RawCpu, buf: *mut u8, n: usize) -> usize {
     // A null handle has no fault: the empty text. The text of a cpu that runs is the run's to write: the empty text too (cpu.h). The running flag is
     // held for the copy, as for armu_cpu_clear_exclusive; the gate only reaches the shared part, so the const handle is not written through.
-    let held = if c.is_null() { None } else { RawCpu::gate(c as *mut RawCpu).enter() };
+    let held = if c.is_null() { None } else { RawCpu::gate(c as *mut RawCpu).enter_call() };
     let text = if held.is_some() { RawCpu::text(c) } else { [0u8; 128] };
     drop(held);
     let len = text.iter().position(|&b| b == 0).unwrap_or(text.len());
@@ -634,6 +635,59 @@ pub unsafe extern "C" fn armu_test_jit_installed(e: *mut RawEngine) -> u32 {
     crate::jit::has_installed(&*e) as u32
 }
 
+// For tests/unit/test_threads.cpp: n of the numbers of workers (jit.h, armu_jit_worker) are taken, as in the memory of an instance whose workers
+// took them.
+#[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
+#[no_mangle]
+pub extern "C" fn armu_test_jit_take_numbers(n: u32) {
+    crate::engine::numbers_take(n);
+}
+
+// For tests/unit/test_threads.cpp: frees the engine, whose cpus are all freed, and makes a new one of the same feature set and form of pages at
+// its address, which keeps the handle. ARMU_ERR_NOMEM, with the engine as it was, when there is no memory for the new one.
+#[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
+#[no_mangle]
+pub unsafe extern "C" fn armu_test_engine_renew(e: *mut RawEngine) -> i32 {
+    if e.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    if crate::engine::engine_renew(e) {
+        ARMU_OK
+    } else {
+        ARMU_ERR_NOMEM
+    }
+}
+
+// For tests/unit/test_threads.cpp: armu_aot_build.layout of a build of this core with the given ARMUSER_JIT_WORKERS.
+#[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
+#[no_mangle]
+pub extern "C" fn armu_test_aot_layout(workers: u32) -> u64 {
+    crate::jit::layout_of(workers)
+}
+
+// For tests/unit/test_threads.cpp: from now on, a call that forgets compiled code (jit/control.rs, quiet) waits spins turns after it found no cpu
+// of the engine running, and an entry into a page that holds compiled code of the worker waits as long after it read the slot, so that a run
+// that starts meanwhile meets the forgetting between the read and the call; a page being compiled waits as long after its test against
+// max_code_bytes (jit/container.rs, compile_page), so that a page another worker compiles meanwhile meets the bytes it counted.
+#[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
+#[no_mangle]
+pub extern "C" fn armu_test_jit_pause(spins: u32) {
+    crate::jit::PAUSE.store(spins, core::sync::atomic::Ordering::Relaxed);
+}
+
+// For the traced build of tests/unit/test_threads.cpp (cfg(armuser_jit_trace), engine/trace.rs): the first word of the record of events, and in
+// out[0] the events it holds, in out[1] those dropped past its end.
+#[cfg(armuser_jit_trace)]
+#[no_mangle]
+pub unsafe extern "C" fn armu_test_jit_trace(out: *mut u32) -> *const u32 {
+    let (p, n, dropped) = crate::engine::trace::dump();
+    if !out.is_null() {
+        out.write(n);
+        out.add(1).write(dropped);
+    }
+    p
+}
+
 // ---- compiled code (include/armuser/jit.h) ----
 
 #[cfg(feature = "aot")]
@@ -647,6 +701,12 @@ extern "C" {
     fn armu_jit_release(e: *mut c_void, slot: u32, count: u32);
     fn armu_aot_compare(e: *mut c_void, module: u32, function: u32, words: *const u32) -> i32;
 }
+// With shared memory: the number of the calling worker (jit.h, armu_jit_worker).
+#[cfg(all(feature = "aot", armuser_shared_memory))]
+#[link(wasm_import_module = "env")]
+extern "C" {
+    fn armu_jit_worker(first: u32, count: u32, numbers: *mut u32, workers: u32, take: u32) -> u32;
+}
 #[cfg(feature = "jit")]
 #[link(wasm_import_module = "env")]
 extern "C" {
@@ -658,16 +718,41 @@ extern "C" {
 #[cfg(feature = "aot")]
 pub(crate) fn jit_load(e: &RawEngine, slot: u32, count: u32, code: &[u8], module: u32) -> bool {
     let p = if code.is_empty() { core::ptr::null() } else { code.as_ptr() };
-    unsafe { armu_jit_load(e as *const RawEngine as *mut c_void, slot, count, p, code.len(), module) == ARMU_OK }
+    #[cfg(not(armuser_jit_trace))]
+    unsafe {
+        armu_jit_load(e as *const RawEngine as *mut c_void, slot, count, p, code.len(), module) == ARMU_OK
+    }
+    #[cfg(armuser_jit_trace)]
+    {
+        let ok = unsafe { armu_jit_load(e as *const RawEngine as *mut c_void, slot, count, p, code.len(), module) == ARMU_OK };
+        crate::engine::trace::put(crate::engine::trace::LOAD, &[slot, count, ok as u32]);
+        ok
+    }
 }
 #[cfg(feature = "aot")]
 pub(crate) fn jit_release(e: &RawEngine, slot: u32, count: u32) {
     unsafe { armu_jit_release(e as *const RawEngine as *mut c_void, slot, count) }
 }
-// Whether the words of a page are those the host recorded for the function `function` of the installed module `module`.
+// The number the host gives the calling worker, which reserved the slots [first, first + count) in its table; numbers are the words the host
+// claims numbers in, two for each of the workers, and take says whether a worker without one claims one. u32::MAX for none.
+#[cfg(all(feature = "aot", armuser_shared_memory))]
+pub(crate) fn jit_worker(first: u32, count: u32, numbers: &[core::sync::atomic::AtomicU32], take: bool) -> u32 {
+    unsafe { armu_jit_worker(first, count, numbers.as_ptr().cast::<u32>().cast_mut(), (numbers.len() / 2) as u32, take as u32) }
+}
+// ARMU_OK when the words of a page are those the host recorded for the function `function` of the installed module `module` (jit.h,
+// armu_aot_compare).
 #[cfg(feature = "aot")]
-pub(crate) fn aot_compare(e: &RawEngine, module: u32, function: u32, words: &[u32; PAGE_WORDS]) -> bool {
-    unsafe { armu_aot_compare(e as *const RawEngine as *mut c_void, module, function, words.as_ptr()) == ARMU_OK }
+pub(crate) fn aot_compare(e: &RawEngine, module: u32, function: u32, words: &[u32; PAGE_WORDS]) -> i32 {
+    #[cfg(not(armuser_jit_trace))]
+    unsafe {
+        armu_aot_compare(e as *const RawEngine as *mut c_void, module, function, words.as_ptr())
+    }
+    #[cfg(armuser_jit_trace)]
+    {
+        let r = unsafe { armu_aot_compare(e as *const RawEngine as *mut c_void, module, function, words.as_ptr()) };
+        crate::engine::trace::put(crate::engine::trace::CMP, &[r as u32]);
+        r
+    }
 }
 #[cfg(feature = "jit")]
 pub(crate) fn jit_recorded(e: &RawEngine, key0: u64, key1: u64, base: u64, code: &[u8], words: &[u32; PAGE_WORDS]) {
@@ -677,6 +762,8 @@ pub(crate) fn jit_recorded(e: &RawEngine, key0: u64, key1: u64, base: u64, code:
 // The compiled function in the slot idx, entered at the word k of its page.
 #[cfg(feature = "aot")]
 pub(crate) fn jit_call(idx: u32, st: &mut CpuState, ctx: &mut JitCtx, k: u32) -> u32 {
+    #[cfg(armuser_jit_trace)]
+    crate::engine::trace::put(crate::engine::trace::CALL, &[idx]);
     let f = unsafe { core::mem::transmute::<usize, extern "C" fn(*mut CpuState, *mut JitCtx, u32) -> u32>(idx as usize) };
     f(st as *mut CpuState, ctx as *mut JitCtx, k)
 }
@@ -768,6 +855,23 @@ pub unsafe extern "C" fn armu_aot_header(e: *const RawEngine, out: *mut AotHeade
     }
     out.write_unaligned(crate::jit::header((*e).features_off()));
     ARMU_OK
+}
+
+/// `armu_jit_engine_serial`: with shared memory, the number of the engine that no other engine of the instance has had.
+#[cfg(all(feature = "aot", armuser_shared_memory))]
+#[no_mangle]
+pub unsafe extern "C" fn armu_jit_engine_serial(e: *const RawEngine) -> u64 {
+    if e.is_null() {
+        return 0;
+    }
+    (*e).jit.serial
+}
+
+/// `armu_jit_worker_end`: with shared memory, the calling worker gives its number back before it ends.
+#[cfg(all(feature = "aot", armuser_shared_memory))]
+#[no_mangle]
+pub extern "C" fn armu_jit_worker_end() {
+    crate::jit::worker_end();
 }
 
 /// `armu_aot_clear`: the engine runs no installed module any more.
