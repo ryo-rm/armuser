@@ -5,11 +5,12 @@
    prints the highest event matched (Reached), so a trace that the model cannot follow names the first event no behaviour takes.
 
    Each event is one step of the model of the thread t, the step the kind names, with the values the event recorded asserted of the step.
-   What the code does not record is left to TLC: before an event of t, t may take the steps of the model that touch nothing another thread
-   reads (Silent): the cursor of its cpu taken by a page of the table or put down at a check point, the look that a slot read already
-   decided, the compiler on, the return of compiled code, the end of armu_engine_free. The cpus are those cpu_new made (AnyCpu), which any
-   thread runs, and the key of a page may miss the index (KeyMisses). A thread is a JavaScript worker, which keeps its number and its table
-   across the pthreads it runs.
+   What the code does not record is left to TLC: before any event, any thread may take the steps of the model that touch nothing another
+   thread reads (Silent): the cursor of its cpu taken by a page of the table or put down at a check point, the look that a slot read already
+   decided, the compiler on, redo finding its page gone, the return of compiled code, the end of armu_engine_free. Some of them are enabled
+   by what other threads change (a page in the table, the attention word), so they are not held back to the thread's next event. The
+   cpus are those cpu_new made (AnyCpu), which any thread runs, and the key of a page may miss the index (KeyMisses). A thread is a
+   JavaScript worker, which keeps its number and its table across the pthreads it runs.
 
    Event fields: k the kind; t the thread; e the engine; c the cpu; d the decoded page; g the guest page; w a worker's number (NoN for none);
    s a slot (0 none, MAX = -1 refused); n a count; v and b values of the event. *)
@@ -31,6 +32,7 @@ Silent(t) ==
   \/ At(t, "run") /\ C(t) \notin attn[E(t)] /\ CheckPoint(t)
   \/ loc[t].idx # 0 /\ ELook(t)
   \/ At(t, "c_check") /\ eng[E(t)].comp /\ CCheck(t)
+  \/ XGone(t)
   \/ ERet(t)
   \/ EfEnd(t)
 
@@ -61,7 +63,8 @@ Match(ev) ==
     [] ev.k = "load" -> loc[t].s = ev.s /\ (ILoad(t) \/ CLoad(t) \/ XLoad(t)) /\ ((pc'[t] \in {"i_loaded", "c_bytes", "x_swap"}) = (ev.b = 1))
     [] ev.k = "give" -> loc[t].s = ev.s /\ (IGive(t) \/ CGive(t) \/ XGive(t) \/ RelGive(t))
     [] ev.k = "loaded" -> ILoaded(t)
-    [] ev.k = "sstore" -> \/ D(t) = ev.d /\ W(t) = ev.w /\ (CStore(t) \/ EStore(t) \/ (~eng[E(t)].comp /\ CCheck(t))) /\ pg'[ev.d].jit[ev.w] = ev.s
+    [] ev.k = "sstore" -> \/ /\ D(t) = ev.d /\ W(t) = ev.w
+                             /\ (CStore(t) \/ EStore(t) \/ CGone(t) \/ (~eng[E(t)].comp /\ CCheck(t))) /\ pg'[ev.d].jit[ev.w] = ev.s
                           \* The store of u32::MAX after a refusal that the model made in the step of the refusal (c_take, c_give).
                           \/ At(t, "run") /\ ev.s = MAX /\ pg[ev.d].jit[ev.w] = MAX /\ UNCHANGED vars
     [] ev.k = "bytes" -> W(t) = ev.w /\ ((At(t, "c_bytes") /\ D(t) = ev.d /\ CBytes(t)) \/ (loc[t].d2 = ev.d /\ XBytes(t)))
@@ -85,7 +88,7 @@ TInit == Init /\ l = 1 /\ TLCSet(1, 0)
 TNext ==
   /\ l <= Events
   /\ \/ Match(Ev(l)) /\ l' = l + 1
-     \/ Silent(Ev(l).t) /\ UNCHANGED l
+     \/ \E u \in Threads : Silent(u) /\ UNCHANGED l
 TSpec == TInit /\ [][TNext]_TVars
 
 \* Violated when the whole trace is matched: the outcome the check expects.

@@ -70,13 +70,14 @@
    i_take, i_load, i_give, i_loaded  in installed: slots_take, armu_jit_load of the module, slots_give on a refusal, Installed::loaded under
                    mu. The release at its end needs a load callback that runs a cpu of the engine: not modelled.
    c_check..c_store  the compiler, in enter: compile.load, compile_page (container.rs: slots_take, armu_jit_load and slots_give on a refusal),
-                   jit_bytes.store, slot.store.
+                   jit_bytes.store, slot.store. At c_take compile_page may instead find under mu that the table no longer holds the page
+                   (memory.rs, fill_whole and holds: a store on another worker retired it): no slot, and slot.store(u32::MAX) (CGone).
    e_store, e_call in enter: slot.store, then jit_call through the worker's own table.
    in              inside compiled code: back to the run loop, a link, or a MISS.
    l_call          a link (container.rs, link_body): must_stop (the attention word) and the load of another page's slot at jit_off
                    (jit/mod.rs) in one step, then the call through the own table: no drain between.
    x_take..x_bytes redo (jit/mod.rs): compile.load and jit_bytes.load, compile_page, slot.swap, jit_bytes.store, the release of the old
-                   own slot.
+                   own slot. At x_take compile_page may find the page gone as at c_take: no slot, and nothing stored (XGone).
    Call            armu_jit_enable (control.rs, enable), armu_jit_disable (disable), armu_aot_install_modules (armuser_jit.js) and through
                    it armu_aot_install (control.rs, install) or, with no module, armu_aot_clear (clear). install compares the index under
                    mu: the same index again is one hold of mu, look_again for the calling worker; another releases mu and goes to
@@ -513,6 +514,12 @@ CTake(t) ==
   /\ IF Takeable(W(t), 1) = {} THEN /\ Refuse(t) /\ Ret(t) /\ UNCHANGED <<used, owner>>
      ELSE /\ Take(t, Min(Takeable(W(t), 1)), 1) /\ Goto(t, "c_load") /\ L(t, 0, Min(Takeable(W(t), 1)), 0) /\ UNCHANGED pg
   /\ UNCHANGED <<workerv, pend, pbits, seen>> /\ UnchangedE
+\* compile_page before slots_take, under mu (memory.rs, fill_whole and holds): the table no longer holds the page d. A page once out of
+\* the table does not come back, so a step here stands for a fill_whole that found it gone earlier; one that found it held goes on to take.
+Gone(t, d) == mu[E(t)] = NoT /\ tbl[E(t)][pg[d].g] # d
+CGone(t) ==
+  /\ At(t, "c_take") /\ Gone(t, D(t)) /\ Refuse(t) /\ Ret(t)
+  /\ UNCHANGED <<workerv, slotv>> /\ Probe("c_gone") /\ UnchangedE
 \* armu_jit_load of the page's own code, made from the page's words for its engine's header.
 CLoad(t) ==
   /\ At(t, "c_load")
@@ -582,6 +589,10 @@ XTake(t) ==
   /\ IF Takeable(W(t), 1) = {} THEN /\ Ret(t) /\ UNCHANGED <<used, owner>>
      ELSE /\ Take(t, Min(Takeable(W(t), 1)), 1) /\ Goto(t, "x_load") /\ loc' = [loc EXCEPT ![t].s = Min(Takeable(W(t), 1))]
   /\ UNCHANGED <<workerv, pend, pbits, pg, seen>> /\ UnchangedE
+\* The same in redo, which then stores nothing.
+XGone(t) ==
+  /\ At(t, "x_take") /\ Gone(t, loc[t].d2) /\ Ret(t)
+  /\ UNCHANGED <<workerv, slotv, pg>> /\ Probe("x_gone") /\ UnchangedE
 XLoad(t) ==
   /\ At(t, "x_load")
   /\ LET s == loc[t].s IN
@@ -826,8 +837,8 @@ RunStep(t) ==
   \/ CheckPoint(t) \/ EndRun(t) \/ EnterStart(t)
 EnterStep(t) ==
   \/ ELoad(t) \/ EDrain(t) \/ ELook(t) \/ IFind(t) \/ ICmp(t) \/ ITake(t) \/ ILoad(t) \/ IGive(t) \/ ILoaded(t)
-  \/ CCheck(t) \/ CTake(t) \/ CLoad(t) \/ CGive(t) \/ CBytes(t) \/ CStore(t) \/ EStore(t) \/ ECall(t)
-  \/ ERet(t) \/ (\E d \in Decoded : ELink(t, d)) \/ LCall(t) \/ EMiss(t) \/ XTake(t) \/ XLoad(t) \/ XGive(t) \/ XSwap(t) \/ XBytes(t)
+  \/ CCheck(t) \/ CTake(t) \/ CGone(t) \/ CLoad(t) \/ CGive(t) \/ CBytes(t) \/ CStore(t) \/ EStore(t) \/ ECall(t)
+  \/ ERet(t) \/ (\E d \in Decoded : ELink(t, d)) \/ LCall(t) \/ EMiss(t) \/ XTake(t) \/ XGone(t) \/ XLoad(t) \/ XGive(t) \/ XSwap(t) \/ XBytes(t)
 QuietStep(t) == QCheck(t) \/ QHold(t) \/ QPage(t) \/ QFs(t) \/ QFb(t) \/ QFl(t) \/ QRaise(t) \/ QDrop(t) \/ QEnd(t)
 \* The steps of a thread inside a call or a run that it must take (it does not stay inside a call for ever).
 Busy1(t) == EnterStep(t) \/ Pass(t) \/ RunEnd(t) \/ QuietStep(t) \/ RelMark(t) \/ RelGive(t) \/ EfEnd(t) \/ UWait(t) \/ GEng(t) \/ GZero(t)
