@@ -1,8 +1,22 @@
 # armuser
 
-armuser is an MIT-licensed AArch64 user-mode emulator to embed: a CPU core with a C API, and an optional Linux user-mode layer that runs unmodified arm64 Linux programs, their files, time and randomness coming from a host object you write or take from this repository. It is written in Rust and built as WebAssembly (32- and 64-bit memory) and as native libraries.
+[![@armuser/core on npm](https://img.shields.io/npm/v/@armuser/core?label=%40armuser%2Fcore)](https://www.npmjs.com/package/@armuser/core)
+[![@armuser/linux on npm](https://img.shields.io/npm/v/@armuser/linux?label=%40armuser%2Flinux)](https://www.npmjs.com/package/@armuser/linux)
+[![@armuser/node-api on npm](https://img.shields.io/npm/v/@armuser/node-api?label=%40armuser%2Fnode-api)](https://www.npmjs.com/package/@armuser/node-api)
+[![ci](https://github.com/ryo-rm/armuser/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/ryo-rm/armuser/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+[![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
+![WebAssembly](https://img.shields.io/badge/WebAssembly-654ff0)
 
-- A small implementation: no third-party crate, no npm dependency outside armuser, and and a default module that imports only the host table, its page source and the place it writes pages to, with no JavaScript glue.
+armuser is an AArch64 user-mode emulator built as WebAssembly. It runs unmodified arm64 Linux programs from JavaScript, in Node and in Cloudflare Workers (workerd), and installs from npm.
+
+```sh
+npm install @armuser/linux
+npx @armuser/linux --root DIR ./program args...
+```
+
+An optional Linux user-mode layer runs the programs, and their files, time and randomness come from a host object you write or take from this repository ([Run a program](#run-a-program)). The CPU core has a C API of its own, and the code is Rust, built as WebAssembly (32- and 64-bit memory) and as native libraries.
+
+- A small implementation: no third-party crate, no npm dependency outside armuser, and a default module that imports only the host table, its page source and the place it writes pages to, with no JavaScript glue.
 - [Small memory](#small-memory): a guest restored from a snapshot gets a page when it first touches it, and can run under a resident limit.
 - [The instruction core alone](#the-core-alone): `libarmuser_core.a`, `@armuser/core` and a Unicorn-compatible C API, without the Linux layer.
 
@@ -22,7 +36,9 @@ No test runs a module in a browser or deploys to Cloudflare. The default modules
 
 Run an arm64 Linux program, static or dynamically linked (its libraries are files of `DIR`), with the Node host of `@armuser/linux` (installed, the command is `armuser`):
 
-	npx @armuser/linux --root DIR ./program args...
+```sh
+npx @armuser/linux --root DIR ./program args...
+```
 
 `./program` is a file of this machine; for a dynamically linked one, `DIR` holds its dynamic linker and libraries, such as an unpacked arm64 root file system of a distribution. `DIR` is the directory the guest sees as `/`; `--help` lists the options, and `--module FILE` (or the environment variable `ARMUSER_MODULE`) runs another build of the module. The guest has 64 MiB and an empty environment unless the command says otherwise: `--memory SIZE` (a whole number of MiB from 1 MiB to 1 TiB, in bytes or with K, M or G), `--env NAME=VALUE` (repeatable) and `--argv0 NAME` (overrides the host program path passed as the guest’s `argv[0]`).
 
@@ -30,13 +46,15 @@ The exit status is the guest's, and 128 plus the signal for a guest that a signa
 
 The same from code, after `npm install @armuser/linux`:
 
-	import fs from 'node:fs';
-	import { run } from '@armuser/linux';
-	import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
-	const host = nodeHost({ root: 'DIR' });
-	const r = await run({ ...moduleOptions(), elf: fs.readFileSync('program'), argv: ['program'], host });
-	host.dispose();   // closes what a run ended by a host failure left open, which would keep the process alive
-	// r is { kind: 'exit', code }, { kind: 'signal', signal, ... } or { kind: 'stop', reason, message, ... }
+```js
+import fs from 'node:fs';
+import { run } from '@armuser/linux';
+import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
+const host = nodeHost({ root: 'DIR' });
+const r = await run({ ...moduleOptions(), elf: fs.readFileSync('program'), argv: ['program'], host });
+host.dispose();   // closes what a run ended by a host failure left open, which would keep the process alive
+// r is { kind: 'exit', code }, { kind: 'signal', signal, ... } or { kind: 'stop', reason, message, ... }
+```
 
 The declarations of `@armuser/linux` (`armuser.d.ts`) document `start`, `step` and `drive` for a run in steps, snapshots, host calls (a guest that calls the embedder and is called by it) and the host interface. `@armuser/linux/host-memory` is a second host: files in memory and virtual time, with no Node API.
 
@@ -68,11 +86,13 @@ Two projects to copy for Cloudflare Workers, each a `src/index.ts` that states i
 
 Copy either directory, and in the copy:
 
-	npm install
-	npm run assets -- ROOT
-	npm run snapshot -- PORT PROGRAM [ARGS...]     # worker-server only
-	npm run dev
-	npm run deploy
+```sh
+npm install
+npm run assets -- ROOT
+npm run snapshot -- PORT PROGRAM [ARGS...]     # worker-server only
+npm run dev
+npm run deploy
+```
 
 The tests run `scripts/assets.mjs`, `scripts/snapshot.mjs` and each `src/index.ts` in workerd; nothing runs `npm run dev` or `npm run deploy`. Both examples use the default module; a worker can run code compiled ahead of time instead ([below](#compiled-code)).
 
@@ -92,53 +112,61 @@ aot runs pages compiled earlier where nothing can be compiled, such as Cloudflar
 
 The core, recording on one engine and installing on another:
 
-	import fs from 'node:fs';
-	import { loadCore, packAot } from '@armuser/core';
-	const wasm = (name) => fs.readFileSync(new URL(import.meta.resolve(`@armuser/core/${name}`)));
-	// mov x0, #1000; loop: subs x0, x0, #1; b.ne loop; svc #0
-	const code = new Uint8Array(new Uint32Array([0xd2807d00, 0xf1000400, 0x54ffffe1, 0xd4000001]).buffer);
-	function runOn(engine) {
-	  engine.map(0x400000n, 65536n, { read: true, write: true, execute: true });
-	  engine.write(0x400000n, code);
-	  const cpu = engine.newCpu();
-	  cpu.state.pc = 0x400000n;
-	  return cpu.run();   // { kind: 'syscall', imm: 0 }
-	}
-	// Compile each page at its first entry, and record what was compiled.
-	const jit = await loadCore({ module: wasm('armuser_core_jit.wasm') });
-	const pages = [];
-	const recording = jit.newEngine({ jit: { threshold: 0 }, aotRecord: (page) => pages.push(page) });
-	runOn(recording);
-	console.log(recording.jitStats().pagesCompiled);   // 1
-	// Pack the pages and install them in a core that has no compiler.
-	const aot = await loadCore({ module: wasm('armuser_core_aot.wasm') });
-	const installed = aot.newEngine({ aot: packAot(pages).map((bytes) => new WebAssembly.Module(bytes)) });
-	runOn(installed);
-	console.log(installed.jitStats().aotMatches);   // 1
+```js
+import fs from 'node:fs';
+import { loadCore, packAot } from '@armuser/core';
+const wasm = (name) => fs.readFileSync(new URL(import.meta.resolve(`@armuser/core/${name}`)));
+// mov x0, #1000; loop: subs x0, x0, #1; b.ne loop; svc #0
+const code = new Uint8Array(new Uint32Array([0xd2807d00, 0xf1000400, 0x54ffffe1, 0xd4000001]).buffer);
+function runOn(engine) {
+  engine.map(0x400000n, 65536n, { read: true, write: true, execute: true });
+  engine.write(0x400000n, code);
+  const cpu = engine.newCpu();
+  cpu.state.pc = 0x400000n;
+  return cpu.run();   // { kind: 'syscall', imm: 0 }
+}
+// Compile each page at its first entry, and record what was compiled.
+const jit = await loadCore({ module: wasm('armuser_core_jit.wasm') });
+const pages = [];
+const recording = jit.newEngine({ jit: { threshold: 0 }, aotRecord: (page) => pages.push(page) });
+runOn(recording);
+console.log(recording.jitStats().pagesCompiled);   // 1
+// Pack the pages and install them in a core that has no compiler.
+const aot = await loadCore({ module: wasm('armuser_core_aot.wasm') });
+const installed = aot.newEngine({ aot: packAot(pages).map((bytes) => new WebAssembly.Module(bytes)) });
+runOn(installed);
+console.log(installed.jitStats().aotMatches);   // 1
+```
 
 The Linux layer takes the same options in `start`, `run` and `restore`; with a compiled `WebAssembly.Module`, as in a worker, also the module's own fingerprint (`jitModuleFingerprint` or `aotModuleFingerprint` of `@armuser/linux/fingerprint`):
 
-	import fs from 'node:fs';
-	import { run } from '@armuser/linux';
-	import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
-	import { jitModuleFingerprint } from '@armuser/linux/fingerprint';
-	const host = nodeHost({ root: 'DIR' });
-	const r = await run({ ...moduleOptions(import.meta.resolve('@armuser/linux/armuser_linux_jit.wasm')), fingerprint: jitModuleFingerprint,
-	  jit: { threshold: 64 }, elf: fs.readFileSync('program'), argv: ['program'], host });
-	host.dispose();
+```js
+import fs from 'node:fs';
+import { run } from '@armuser/linux';
+import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
+import { jitModuleFingerprint } from '@armuser/linux/fingerprint';
+const host = nodeHost({ root: 'DIR' });
+const r = await run({ ...moduleOptions(import.meta.resolve('@armuser/linux/armuser_linux_jit.wasm')), fingerprint: jitModuleFingerprint,
+  jit: { threshold: 64 }, elf: fs.readFileSync('program'), argv: ['program'], host });
+host.dispose();
+```
 
 The command, with `M` the `dist` directory of the installed `@armuser/linux` (`node_modules/@armuser/linux/dist`): compile, record into a bundle, then run from it with the module that has no compiler (`--jit-stats` prints the counters to stderr):
 
-	armuser --root DIR --module M/armuser_linux_jit.wasm --jit 64 ./program args...
-	armuser --root DIR --module M/armuser_linux_jit.wasm --jit 64 --aot-record program.aot.wasm ./program args...
-	armuser --root DIR --module M/armuser_linux_aot.wasm --aot program.aot.wasm --jit-stats ./program args...
+```sh
+armuser --root DIR --module M/armuser_linux_jit.wasm --jit 64 ./program args...
+armuser --root DIR --module M/armuser_linux_jit.wasm --jit 64 --aot-record program.aot.wasm ./program args...
+armuser --root DIR --module M/armuser_linux_aot.wasm --aot program.aot.wasm --jit-stats ./program args...
+```
 
 A worker: record the worker's program with the second command on Node, put `program.aot.wasm` beside `src/index.ts` of a copy of `examples/worker-command`, and there import the aot module and the bundle, which the bundler gives as compiled modules, and pass the bundle to `start`:
 
-	import module from '@armuser/linux/armuser_linux_aot.wasm';
-	import { aotModuleFingerprint } from '@armuser/linux/fingerprint';
-	import bundle from './program.aot.wasm';
-	// start({ module, fingerprint: aotModuleFingerprint, aot: [bundle], elf: ..., argv: COMMAND, ... })
+```ts
+import module from '@armuser/linux/armuser_linux_aot.wasm';
+import { aotModuleFingerprint } from '@armuser/linux/fingerprint';
+import bundle from './program.aot.wasm';
+// start({ module, fingerprint: aotModuleFingerprint, aot: [bundle], elf: ..., argv: COMMAND, ... })
+```
 
 Declare the bundle's type in `src/aot.d.ts`, or the type check fails: `declare module '*.aot.wasm' { const bundle: WebAssembly.Module; export default bundle; }`.
 
@@ -171,13 +199,17 @@ Floating point. The jit and aot modules of the packages are built with the featu
 
 C. `include/armuser/cpu.h` and `mem.h`, in `libarmuser_core.a`: map memory, write code, set registers and run until an event (a system call, a host call, a fault, a breakpoint, the end of a budget). The core has no loader, no system call and no clock. Start from `examples/core-c/call_function.c`; after `cmake --install build/native --prefix DIR`, with `DIR/lib/pkgconfig` in `PKG_CONFIG_PATH`, it builds with:
 
-	cc examples/core-c/call_function.c $(pkg-config --cflags --libs armuser-core)
+```sh
+cc examples/core-c/call_function.c $(pkg-config --cflags --libs armuser-core)
+```
 
 Emscripten. The `wasm32` and `wasm64` presets build the same libraries, and `ctest --preset wasm32 -L examples` links and runs the C examples on them. `cmake --install` of such a build gives the same tree, which a project under Emscripten's toolchain names in `CMAKE_FIND_ROOT_PATH`; the `wasm64` preset compiles with `-sMEMORY64=1` in its C flags, and so does a project that links its libraries.
 
 Compiled code under Emscripten. Configured with `-DARMUSER_JIT=ON` (the compiler to WebAssembly) or `-DARMUSER_AOT=ON` (only code compiled ahead of time), and `-DBUILD_TESTING=OFF`, the same libraries hold the functions of `include/armuser/jit.h` and define for the programs that link them, through their CMake targets and the `Cflags` of their pkg-config files, the macros that say so, for a program that chooses at compile time: `ARMU_HAS_JIT` and `ARMU_HAS_AOT` (with `ARMUSER_AOT`, `ARMU_HAS_AOT` alone). `jit.h` declares the functions whatever the library holds, so a program that links `libarmuser_core.a` without CMake or pkg-config defines nothing, and a call to a function its library lacks fails to link with that function's name. The install tree has the component `jit` or `aot` and the JavaScript library `lib/armuser_jit.js` (`armuser_JS_LIBRARY` of the CMake package, `pkg-config --variable=jslibrary armuser-core`), which defines the host functions of `jit.h` over the program's memory and function table. The program links it and lets its table grow, never with `-pthread` (the memory is not shared), and the library reserves the slots of compiled code at the end of the table before `main` (`Module.armuserJitSlots` entries, 16384 by default), past the program's own entries and before any it adds later (`addFunction`); `tests/consume_jit/` does so on wasm32 and wasm64:
 
-	target_link_options(app PRIVATE "SHELL:--js-library ${armuser_JS_LIBRARY}" -sALLOW_TABLE_GROWTH)
+```cmake
+target_link_options(app PRIVATE "SHELL:--js-library ${armuser_JS_LIBRARY}" -sALLOW_TABLE_GROWTH)
+```
 
 JavaScript. `@armuser/core` runs the same core over `armuser_core.wasm`; its README has the code.
 

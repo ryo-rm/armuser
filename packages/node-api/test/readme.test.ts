@@ -10,12 +10,12 @@ import { createRequire } from 'node:module';
 const packageDir = fileURLToPath(new URL('..', import.meta.url));
 afterAll(remove);
 
-// The first run of lines that begin with a tab: the code of the page, without the tab.
+// The lines of the first fenced block: the code of the page.
 function firstCode(readme: string): string[] {
-  const lines = readme.split('\n'), first = lines.findIndex((l) => l.startsWith('\t'));
-  expect(first, 'README.md has code').toBeGreaterThan(-1);
+  const lines = readme.split('\n'), first = lines.findIndex((l) => l.startsWith('```')) + 1;
+  expect(first, 'README.md has code').toBeGreaterThan(0);
   const code: string[] = [];
-  for (let i = first; lines[i]?.startsWith('\t'); i++) code.push(lines[i].slice(1));
+  for (let i = first; lines[i] !== undefined && lines[i] !== '```'; i++) code.push(lines[i]);
   return code;
 }
 
