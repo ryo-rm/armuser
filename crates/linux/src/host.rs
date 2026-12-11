@@ -359,6 +359,7 @@ pub(crate) struct HostState {
     // The page source of the run and its counts, when the run has one (source.rs).
     pub(crate) source: crate::source::State,
     pub(crate) hostcall_region_size: Cell<u64>, // armu_linux_config.hostcall_region_size: every engine is made with the region (hostcall.rs)
+    pub(crate) processors: Cell<u32>,           // armu_linux_config.processors, 1 for 0: the processors the guest is told of
     pub(crate) jit: crate::jit::Session,        // the settings of compiled code and the counters of the engines gone (jit.rs)
 }
 

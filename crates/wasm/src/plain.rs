@@ -12,7 +12,12 @@
 // which is written over with zeros, up to the size asked for, before alloc_zeroed hands it out again. So the high-water mark of the memory this path has
 // handed out is the end of the pages it has grown, and what lies below it and is not owned by a live block is in the free list, which clears on the way
 // out. Nothing else moves that mark: the standard allocator grows memory too, but its pages are never part of a block of this path. The path is chosen
-// by the layout alone (size and alignment), which dealloc gets back, so a block needs no header. The module has one thread, so the list needs no lock.
+// by the layout alone (size and alignment), which dealloc gets back, so a block needs no header.
+//
+// Threads. Built with the cfg armuser_shared_memory, the module runs over a shared memory, and workers (linux.h, armu_linux_worker_run) allocate
+// decoded code while the stepping thread runs. Every call here then holds one lock (lock.rs) for as long as it reads or changes the form, the
+// areas or the list of large blocks, and never calls another that takes it; the allocator of the standard library has a lock of its own. Without
+// the cfg the module has one thread, and the lock is nothing.
 //
 // The areas. A compact snapshot (linux.h, "Compact snapshot and the page source") stores what the module keeps and neither the guest pages nor
 // what can be made again, and its restore is an instance that is no larger than that. For a run that will be asked for one, the embedder calls
@@ -39,6 +44,22 @@ use std::alloc::{alloc_zeroed, dealloc, GlobalAlloc, Layout, System};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(armuser_shared_memory)]
+static LOCK: crate::lock::Lock = crate::lock::Lock::new();
+// The lock of the allocator's own state ("Threads"), held until the value is dropped.
+#[cfg(armuser_shared_memory)]
+#[inline(always)]
+fn hold() -> crate::lock::Held<'static> {
+    LOCK.hold()
+}
+#[cfg(not(armuser_shared_memory))]
+struct Held;
+#[cfg(not(armuser_shared_memory))]
+#[inline(always)]
+fn hold() -> Held {
+    Held
+}
+
 const HEADER: usize = 16;
 // The size from which a request takes the large path, if its alignment is at most a page.
 const LARGE: usize = 1 << 20;
@@ -61,7 +82,7 @@ fn grow(pages: usize) -> usize {
     core::arch::wasm64::memory_grow::<0>(pages)
 }
 
-// The form of the allocator and its areas. One thread: a call borrows it for its own duration and no call is inside another.
+// The form of the allocator and its areas. A call borrows it for its own duration, under the lock ("Threads"), and no call is inside another.
 static mut SPLIT: Split = Split::new(grow);
 static mut LARGE_BLOCKS: Large = Large::new(grow);
 #[inline(always)]
@@ -73,6 +94,7 @@ struct Plain;
 
 unsafe impl GlobalAlloc for Plain {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _held = hold();
         let s = areas();
         if s.split() {
             return s.kept_alloc(layout.size(), layout.align(), false);
@@ -84,6 +106,7 @@ unsafe impl GlobalAlloc for Plain {
         }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let _held = hold();
         let s = areas();
         if s.split() {
             return s.kept_alloc(layout.size(), layout.align(), true);
@@ -95,6 +118,7 @@ unsafe impl GlobalAlloc for Plain {
         }
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        let _held = hold();
         let s = areas();
         if s.split() {
             return s.kept_free(p, layout.size(), layout.align(), ZERO_ON_FREE.load(Ordering::Relaxed));
@@ -110,15 +134,19 @@ unsafe impl GlobalAlloc for Plain {
     }
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else { return std::ptr::null_mut() };
-        let s = areas();
-        if s.split() {
-            // The same size class: the block is large enough as it is. Not while freed memory is cleared, as what a shrinking block gives up is not.
-            if !ZERO_ON_FREE.load(Ordering::Relaxed) && s.kept_fits(layout.size(), new_size, layout.align()) {
-                return p;
+        {
+            let _held = hold();
+            let s = areas();
+            if s.split() {
+                // The same size class: the block is large enough as it is. Not while freed memory is cleared, as what a shrinking block gives up is not.
+                if !ZERO_ON_FREE.load(Ordering::Relaxed) && s.kept_fits(layout.size(), new_size, layout.align()) {
+                    return p;
+                }
+            } else if !large(&layout) && !large(&new_layout) && !ZERO_ON_FREE.load(Ordering::Relaxed) {
+                return System.realloc(p, layout, new_size);
             }
-        } else if !large(&layout) && !large(&new_layout) && !ZERO_ON_FREE.load(Ordering::Relaxed) {
-            return System.realloc(p, layout, new_size);
         }
+        // alloc and dealloc take the lock themselves.
         let q = self.alloc(new_layout);
         if !q.is_null() {
             std::ptr::copy_nonoverlapping(p, q, layout.size().min(new_size));
@@ -154,15 +182,18 @@ pub unsafe extern "C" fn free(p: *mut c_void) {
 }
 
 // The blocks of decoded code, which the core asks for by name (mem.h): the contract of calloc and free. Without a reserve they are blocks of calloc;
-// with one they are blocks of the code area, with the header of calloc, as armu_code_free is not told the size.
+// with one they are blocks of the code area, with the header of calloc, as armu_code_free is not told the size. The form is asked under the lock
+// and the lock let go before calloc, which takes it: once asked, the form answers the same for the rest of the instance (area.rs, Split::split).
 #[no_mangle]
 pub unsafe extern "C" fn armu_code_calloc(n: usize, size: usize) -> *mut c_void {
-    let s = areas();
-    if !s.split() {
+    if !split() {
         return calloc(n, size);
     }
     let Some(bytes) = n.checked_mul(size).and_then(|b| b.checked_add(HEADER)) else { return std::ptr::null_mut() };
-    let base = s.code_alloc(bytes);
+    let base = {
+        let _held = hold();
+        areas().code_alloc(bytes)
+    };
     if base.is_null() {
         return std::ptr::null_mut();
     }
@@ -172,8 +203,7 @@ pub unsafe extern "C" fn armu_code_calloc(n: usize, size: usize) -> *mut c_void 
 
 #[no_mangle]
 pub unsafe extern "C" fn armu_code_free(p: *mut c_void) {
-    let s = areas();
-    if !s.split() {
+    if !split() {
         return free(p);
     }
     if p.is_null() {
@@ -181,12 +211,21 @@ pub unsafe extern "C" fn armu_code_free(p: *mut c_void) {
     }
     let base = (p as *mut u8).sub(HEADER);
     let bytes = (base as *const usize).read();
-    s.code_free(base, bytes, ZERO_ON_FREE.load(Ordering::Relaxed));
+    let _held = hold();
+    areas().code_free(base, bytes, ZERO_ON_FREE.load(Ordering::Relaxed));
+}
+
+// Whether the areas serve the module, asked under the lock.
+#[inline(always)]
+unsafe fn split() -> bool {
+    let _held = hold();
+    areas().split()
 }
 
 // Sets `bytes` of address space aside for the kept area and makes the allocator serve the three kinds from then on ("The areas"). An ARMU_* code:
 // ARMU_ERR_ARG for 0, for a second call and when a block was handed out already; ARMU_ERR_NOMEM when the memory cannot grow by it.
 pub unsafe fn compact_reserve(bytes: usize) -> i32 {
+    let _held = hold();
     areas().reserve(bytes)
 }
 
@@ -194,16 +233,19 @@ pub unsafe fn compact_reserve(bytes: usize) -> i32 {
 // instance and in its restores: the kept memory is ended once), ARMU_ERR_NOMEM when the kept area outgrew its reserve and continued elsewhere.
 // It changes nothing.
 pub unsafe fn kept_ready() -> i32 {
+    let _held = hold();
     areas().ready()
 }
 
 // Ends the kept area for a compact snapshot ("The areas"): ARMU_OK, the codes of kept_ready, or ARMU_ERR_BUSY while a block of the code area is
 // alive, with nothing changed.
 pub unsafe fn kept_close() -> i32 {
+    let _held = hold();
     areas().close()
 }
 
 // The address the kept memory ends at after kept_close, a multiple of 65536; 0 before it.
 pub unsafe fn kept_end() -> usize {
+    let _held = hold();
     areas().kept_end()
 }

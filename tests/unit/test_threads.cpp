@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 #include "core_fixture.h"
+#include "event_ran.h"
 #include "run_tests.h"
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -269,6 +270,245 @@ TEST_CASE("test_cpus_on_threads_lose_updates_of_a_plain_load_and_store") {
     CHECK_GT(lost, 0);
     bed_free(&b);
   }
+}
+
+// Every exclusive and atomic form, at every size, on one word that n cpus change at once: a store-exclusive, a compare and swap and a
+// read-modify-write are each one host atomic operation, so no update is lost. The loops are of the doubleword forms; kForms puts the words of
+// the other sizes and variants in place. Each guest runs x5 iterations and ends with svc. The plain exclusive loop is kExclusive above.
+const uint32_t kOrderedExclusiveLoop[] = {
+  0xc85ffc02,   // ldaxr x2, [x0]
+  0x91000442,   // add x2, x2, #1
+  0xc803fc02,   // stlxr w3, x2, [x0]
+  0x35ffffa3,   // cbnz w3, the ldaxr
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff61,   // b.ne the ldaxr
+  kSvc0,
+};
+// A wrong guess fails the CAS and returns the value to try again with; after a success the guess is the old value, so the next CAS fails once.
+const uint32_t kCasLoop[] = {
+  0x91000443,   // add x3, x2, #1
+  0xaa0203e4,   // mov x4, x2
+  0xc8e4fc03,   // casal x4, x3, [x0]
+  0xeb02009f,   // cmp x4, x2
+  0xaa0403e2,   // mov x2, x4
+  0x54ffff61,   // b.ne the add
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff21,   // b.ne the add
+  kSvc0,
+};
+// x1 combined into the word, x1 += x6 each iteration; kForms puts the other operations in place of ldaddal.
+const uint32_t kRmwLoop[] = {
+  0xf8e10002,   // ldaddal x1, x2, [x0]
+  0x8b060021,   // add x1, x1, x6
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffffa1,   // b.ne the ldaddal
+  kSvc0,
+};
+// A lock at x6 around a plain increment of the doubleword at x0: taken with swpa (x1 = 1), freed with stlr.
+const uint32_t kSwpLock[] = {
+  0xf8a180c3,   // swpa x1, x3, [x6]
+  0xb5ffffe3,   // cbnz x3, the swpa
+  0xf9400002,   // ldr x2, [x0]
+  0x91000442,   // add x2, x2, #1
+  0xf9000002,   // str x2, [x0]
+  0xc89ffcdf,   // stlr xzr, [x6]
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff21,   // b.ne the swpa
+  kSvc0,
+};
+// The same lock taken with ldseta and freed with stclrl.
+const uint32_t kSetLock[] = {
+  0xf8a130c3,   // ldseta x1, x3, [x6]
+  0xb5ffffe3,   // cbnz x3, the ldseta
+  0xf9400002,   // ldr x2, [x0]
+  0x91000442,   // add x2, x2, #1
+  0xf9000002,   // str x2, [x0]
+  0xf86110df,   // stclrl x1, [x6]
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff21,   // b.ne the ldseta
+  kSvc0,
+};
+// Both halves of the pair at x0 incremented together; kForms puts the word and the acquire/release variants in place.
+const uint32_t kPairLoop[] = {
+  0xc87f0c02,   // ldxp x2, x3, [x0]
+  0x91000442,   // add x2, x2, #1
+  0x91000463,   // add x3, x3, #1
+  0xc8240c02,   // stxp w4, x2, x3, [x0]
+  0x35ffff84,   // cbnz w4, the ldxp
+  0xf10004a5,   // subs x5, x5, #1
+  0x54ffff41,   // b.ne the ldxp
+  kSvc0,
+};
+const uint32_t kCaspLoop[] = {
+  0x91000446,   // add x6, x2, #1
+  0x91000467,   // add x7, x3, #1
+  0xaa0203e8,   // mov x8, x2
+  0xaa0303e9,   // mov x9, x3
+  0x4862fc06,   // caspal x2, x3, x6, x7, [x0]
+  0xeb08005f,   // cmp x2, x8
+  0xfa490060,   // ccmp x3, x9, #0, eq
+  0x54ffff21,   // b.ne the first add
+  0xf10004a5,   // subs x5, x5, #1
+  0x54fffee1,   // b.ne the first add
+  kSvc0,
+};
+
+// One guest of the table below: a loop above with the words at some indexes replaced, the size of its access, how to start and check it, and the
+// two words at the target it ends with on 2, 4 and 8 cpus (kCpus) from the start run_form gives it.
+struct Form {
+  const char *name;
+  const uint32_t *loop;
+  std::vector<std::pair<size_t, uint32_t>> words;   // the index of a word of loop and the word in its place
+  int log2;            // of the access of one register: 0 byte to 3 doubleword
+  enum { kCount, kPair, kLock, kRmw } kind;
+  // kRmw: cpu i of n starts with x1 = x1 << (i % 8) when bit, else x1 + i * step, and x6 = n * grow, which x1 grows by; the target starts as
+  // init, in its 1 << log2 bytes. Add counts; max and min climb and fall through the range of the size, from different starts; eor flips a bit
+  // of the cpu's own once per iteration; set sets it, and clear clears it in a word of all ones.
+  struct { uint64_t x1, step, grow; bool bit; uint64_t init; } rmw;
+  uint64_t end[3] = {};    // the word at the target
+  uint64_t high[3] = {};   // the word after it
+};
+
+const Form kForms[] = {
+  {"ldxr/stxr b", kExclusive, {{0, 0x085f7c02}, {2, 0x08037c02}}, 0, Form::kCount, {}, {0x40, 0x80, 0x0}},   // ldxrb w2, [x0]; stxrb w3, w2, [x0]
+  {"ldaxr/stlxr b", kOrderedExclusiveLoop, {{0, 0x085ffc02}, {2, 0x0803fc02}}, 0, Form::kCount, {}, {0x40, 0x80, 0x0}},   // ldaxrb w2, [x0]; stlxrb w3, w2, [x0]
+  {"casal b", kCasLoop, {{2, 0x08e4fc03}}, 0, Form::kCount, {}, {0x40, 0x80, 0x0}},   // casalb w4, w3, [x0]
+  {"swpa lock b", kSwpLock, {{0, 0x38a180c3}, {5, 0x089ffcdf}}, 0, Form::kLock, {}, {0x2710, 0x4e20, 0x9c40}},   // swpab w1, w3, [x6]; stlrb wzr, [x6]
+  {"ldseta lock b", kSetLock, {{0, 0x38a130c3}, {5, 0x386110df}}, 0, Form::kLock, {}, {0x2710, 0x4e20, 0x9c40}},   // ldsetab w1, w3, [x6]; stclrlb w1, [x6]
+  {"ldaddal b", kRmwLoop, {{0, 0x38e10002}}, 0, Form::kRmw, {1, 0, 0, false, 0}, {0x40, 0x80, 0x0}},   // ldaddalb w1, w2, [x0]
+  {"ldclral b", kRmwLoop, {{0, 0x38e11002}}, 0, Form::kRmw, {1, 0, 0, true, ~0ull}, {0xfc, 0xf0, 0x0}},   // ldclralb w1, w2, [x0]
+  {"ldeoral b", kRmwLoop, {{0, 0x38e12002}}, 0, Form::kRmw, {1, 0, 0, true, 0}, {0x0, 0x0, 0x0}},   // ldeoralb w1, w2, [x0]
+  {"ldsetal b", kRmwLoop, {{0, 0x38e13002}}, 0, Form::kRmw, {1, 0, 0, true, 0}, {0x3, 0xf, 0xff}},   // ldsetalb w1, w2, [x0]
+  {"ldsmaxal b", kRmwLoop, {{0, 0x38e14002}}, 0, Form::kRmw, {0, 1, 1, false, 0}, {0x7f, 0x7f, 0x7f}},   // ldsmaxalb w1, w2, [x0]
+  {"ldsminal b", kRmwLoop, {{0, 0x38e15002}}, 0, Form::kRmw, {0, ~0ull, ~0ull, false, 0}, {0x80, 0x80, 0x80}},   // ldsminalb w1, w2, [x0]
+  {"ldumaxal b", kRmwLoop, {{0, 0x38e16002}}, 0, Form::kRmw, {0, 1, 1, false, 0}, {0xff, 0xff, 0xff}},   // ldumaxalb w1, w2, [x0]
+  {"lduminal b", kRmwLoop, {{0, 0x38e17002}}, 0, Form::kRmw, {0, ~0ull, ~0ull, false, ~0ull}, {0x0, 0x0, 0x0}},   // lduminalb w1, w2, [x0]
+  {"ldxr/stxr h", kExclusive, {{0, 0x485f7c02}, {2, 0x48037c02}}, 1, Form::kCount, {}, {0x9c40, 0x3880, 0x7100}},   // ldxrh w2, [x0]; stxrh w3, w2, [x0]
+  {"ldaxr/stlxr h", kOrderedExclusiveLoop, {{0, 0x485ffc02}, {2, 0x4803fc02}}, 1, Form::kCount, {}, {0x9c40, 0x3880, 0x7100}},   // ldaxrh w2, [x0]; stlxrh w3, w2, [x0]
+  {"casal h", kCasLoop, {{2, 0x48e4fc03}}, 1, Form::kCount, {}, {0x9c40, 0x3880, 0x7100}},   // casalh w4, w3, [x0]
+  {"swpa lock h", kSwpLock, {{0, 0x78a180c3}, {5, 0x489ffcdf}}, 1, Form::kLock, {}, {0x2710, 0x4e20, 0x9c40}},   // swpah w1, w3, [x6]; stlrh wzr, [x6]
+  {"ldseta lock h", kSetLock, {{0, 0x78a130c3}, {5, 0x786110df}}, 1, Form::kLock, {}, {0x2710, 0x4e20, 0x9c40}},   // ldsetah w1, w3, [x6]; stclrlh w1, [x6]
+  {"ldaddal h", kRmwLoop, {{0, 0x78e10002}}, 1, Form::kRmw, {1, 0, 0, false, 0}, {0x9c40, 0x3880, 0x7100}},   // ldaddalh w1, w2, [x0]
+  {"ldclral h", kRmwLoop, {{0, 0x78e11002}}, 1, Form::kRmw, {1, 0, 0, true, ~0ull}, {0xfffc, 0xfff0, 0xff00}},   // ldclralh w1, w2, [x0]
+  {"ldeoral h", kRmwLoop, {{0, 0x78e12002}}, 1, Form::kRmw, {1, 0, 0, true, 0}, {0x0, 0x0, 0x0}},   // ldeoralh w1, w2, [x0]
+  {"ldsetal h", kRmwLoop, {{0, 0x78e13002}}, 1, Form::kRmw, {1, 0, 0, true, 0}, {0x3, 0xf, 0xff}},   // ldsetalh w1, w2, [x0]
+  {"ldsmaxal h", kRmwLoop, {{0, 0x78e14002}}, 1, Form::kRmw, {0, 1, 1, false, 0}, {0x7fff, 0x7fff, 0x7fff}},   // ldsmaxalh w1, w2, [x0]
+  {"ldsminal h", kRmwLoop, {{0, 0x78e15002}}, 1, Form::kRmw, {0, ~0ull, ~0ull, false, 0}, {0x8000, 0x8000, 0x8000}},   // ldsminalh w1, w2, [x0]
+  {"ldumaxal h", kRmwLoop, {{0, 0x78e16002}}, 1, Form::kRmw, {0, 1, 1, false, 0}, {0x9c3f, 0xffff, 0xffff}},   // ldumaxalh w1, w2, [x0]
+  {"lduminal h", kRmwLoop, {{0, 0x78e17002}}, 1, Form::kRmw, {0, ~0ull, ~0ull, false, ~0ull}, {0x0, 0x0, 0x0}},   // lduminalh w1, w2, [x0]
+  {"ldxr/stxr w", kExclusive, {{0, 0x885f7c02}, {2, 0x88037c02}}, 2, Form::kCount, {}, {0x9c40, 0x13880, 0x27100}},   // ldxr w2, [x0]; stxr w3, w2, [x0]
+  {"ldaxr/stlxr w", kOrderedExclusiveLoop, {{0, 0x885ffc02}, {2, 0x8803fc02}}, 2, Form::kCount, {}, {0x9c40, 0x13880, 0x27100}},   // ldaxr w2, [x0]; stlxr w3, w2, [x0]
+  {"casal w", kCasLoop, {{2, 0x88e4fc03}}, 2, Form::kCount, {}, {0x9c40, 0x13880, 0x27100}},   // casal w4, w3, [x0]
+  {"swpa lock w", kSwpLock, {{0, 0xb8a180c3}, {5, 0x889ffcdf}}, 2, Form::kLock, {}, {0x2710, 0x4e20, 0x9c40}},   // swpa w1, w3, [x6]; stlr wzr, [x6]
+  {"ldseta lock w", kSetLock, {{0, 0xb8a130c3}, {5, 0xb86110df}}, 2, Form::kLock, {}, {0x2710, 0x4e20, 0x9c40}},   // ldseta w1, w3, [x6]; stclrl w1, [x6]
+  {"ldaddal w", kRmwLoop, {{0, 0xb8e10002}}, 2, Form::kRmw, {1, 0, 0, false, 0}, {0x9c40, 0x13880, 0x27100}},   // ldaddal w1, w2, [x0]
+  {"ldclral w", kRmwLoop, {{0, 0xb8e11002}}, 2, Form::kRmw, {1, 0, 0, true, ~0ull}, {0xfffffffc, 0xfffffff0, 0xffffff00}},   // ldclral w1, w2, [x0]
+  {"ldeoral w", kRmwLoop, {{0, 0xb8e12002}}, 2, Form::kRmw, {1, 0, 0, true, 0}, {0x0, 0x0, 0x0}},   // ldeoral w1, w2, [x0]
+  {"ldsetal w", kRmwLoop, {{0, 0xb8e13002}}, 2, Form::kRmw, {1, 0, 0, true, 0}, {0x3, 0xf, 0xff}},   // ldsetal w1, w2, [x0]
+  {"ldsmaxal w", kRmwLoop, {{0, 0xb8e14002}}, 2, Form::kRmw, {0, 1, 1, false, 0}, {0x9c3f, 0x1387f, 0x270ff}},   // ldsmaxal w1, w2, [x0]
+  {"ldsminal w", kRmwLoop, {{0, 0xb8e15002}}, 2, Form::kRmw, {0, ~0ull, ~0ull, false, 0}, {0xffff63c1, 0xfffec781, 0xfffd8f01}},   // ldsminal w1, w2, [x0]
+  {"ldumaxal w", kRmwLoop, {{0, 0xb8e16002}}, 2, Form::kRmw, {0, 1, 1, false, 0}, {0x9c3f, 0x1387f, 0x270ff}},   // ldumaxal w1, w2, [x0]
+  {"lduminal w", kRmwLoop, {{0, 0xb8e17002}}, 2, Form::kRmw, {0, ~0ull, ~0ull, false, ~0ull}, {0x0, 0x0, 0x0}},   // lduminal w1, w2, [x0]
+  {"ldxr/stxr x", kExclusive, {}, 3, Form::kCount, {}, {0x9c40, 0x13880, 0x27100}},
+  {"ldaxr/stlxr x", kOrderedExclusiveLoop, {}, 3, Form::kCount, {}, {0x9c40, 0x13880, 0x27100}},
+  {"casal x", kCasLoop, {}, 3, Form::kCount, {}, {0x9c40, 0x13880, 0x27100}},
+  {"swpa lock x", kSwpLock, {}, 3, Form::kLock, {}, {0x2710, 0x4e20, 0x9c40}},
+  {"ldseta lock x", kSetLock, {}, 3, Form::kLock, {}, {0x2710, 0x4e20, 0x9c40}},
+  {"ldaddal x", kRmwLoop, {}, 3, Form::kRmw, {1, 0, 0, false, 0}, {0x9c40, 0x13880, 0x27100}},
+  {"ldclral x", kRmwLoop, {{0, 0xf8e11002}}, 3, Form::kRmw, {1, 0, 0, true, ~0ull}, {0xfffffffffffffffc, 0xfffffffffffffff0, 0xffffffffffffff00}},   // ldclral x1, x2, [x0]
+  {"ldeoral x", kRmwLoop, {{0, 0xf8e12002}}, 3, Form::kRmw, {1, 0, 0, true, 0}, {0x0, 0x0, 0x0}},   // ldeoral x1, x2, [x0]
+  {"ldsetal x", kRmwLoop, {{0, 0xf8e13002}}, 3, Form::kRmw, {1, 0, 0, true, 0}, {0x3, 0xf, 0xff}},   // ldsetal x1, x2, [x0]
+  {"ldsmaxal x", kRmwLoop, {{0, 0xf8e14002}}, 3, Form::kRmw, {0, 1, 1, false, 0}, {0x9c3f, 0x1387f, 0x270ff}},   // ldsmaxal x1, x2, [x0]
+  {"ldsminal x", kRmwLoop, {{0, 0xf8e15002}}, 3, Form::kRmw, {0, ~0ull, ~0ull, false, 0}, {0xffffffffffff63c1, 0xfffffffffffec781, 0xfffffffffffd8f01}},   // ldsminal x1, x2, [x0]
+  {"ldumaxal x", kRmwLoop, {{0, 0xf8e16002}}, 3, Form::kRmw, {0, 1, 1, false, 0}, {0x9c3f, 0x1387f, 0x270ff}},   // ldumaxal x1, x2, [x0]
+  {"lduminal x", kRmwLoop, {{0, 0xf8e17002}}, 3, Form::kRmw, {0, ~0ull, ~0ull, false, ~0ull}, {0x0, 0x0, 0x0}},   // lduminal x1, x2, [x0]
+  {"ldxp/stxp w", kPairLoop, {{0, 0x887f0c02}, {1, 0x11000442}, {2, 0x11000463}, {3, 0x88240c02}}, 2, Form::kPair, {}, {0x00009c4000009c40, 0x0001388000013880, 0x0002710000027100}},   // ldxp w2, w3, [x0]; add w2, w2, #0x1; add w3, w3, #0x1; stxp w4, w2, w3, [x0]
+  {"ldxp/stxp x", kPairLoop, {}, 3, Form::kPair, {}, {0x9c40, 0x13880, 0x27100}, {0x9c40, 0x13880, 0x27100}},
+  {"ldaxp/stlxp x", kPairLoop, {{0, 0xc87f8c02}, {3, 0xc8248c02}}, 3, Form::kPair, {}, {0x9c40, 0x13880, 0x27100}, {0x9c40, 0x13880, 0x27100}},   // ldaxp x2, x3, [x0]; stlxp w4, x2, x3, [x0]
+  {"caspal x", kCaspLoop, {}, 3, Form::kPair, {}, {0x9c40, 0x13880, 0x27100}, {0x9c40, 0x13880, 0x27100}},
+  {"caspal w", kCaspLoop, {{4, 0x0862fc06}}, 2, Form::kPair, {}, {0x00009c4000009c40, 0x0001388000013880, 0x0002710000027100}},   // caspal w2, w3, w6, w7, [x0]
+};
+
+// The words of the guest of f: its loop up to the svc, with f's words in place.
+std::vector<uint32_t> words_of(const Form &f) {
+  size_t n = 0;
+  while (f.loop[n] != kSvc0) n++;
+  std::vector<uint32_t> w(f.loop, f.loop + n + 1);
+  for (const auto &[k, word] : f.words) w[k] = word;
+  return w;
+}
+
+// Runs the form f, whose words are at code, on n cpus at once over the operands at at (16 bytes, then a lock word at at + 64), iters
+// iterations each, and checks the bytes around the target and, when n is kCpus[col] (col >= 0), the two words at the target. Returns whether the
+// runs overlapped in time.
+bool run_form(Bed *b, const Form &f, uint64_t code, int n, int col, uint64_t at, uint64_t iters) {
+  const uint64_t guard = 0xa5a5a5a5a5a5a5a5ull;
+  const uint64_t init = f.kind == Form::kRmw ? f.rmw.init : 0;
+  for (uint64_t k : {at - 8, at + 16, at + 24}) REQUIRE_EQ(armu_mem_write(b->e, k, &guard, 8), ARMU_OK);
+  const uint64_t zero[2] = {0, 0};
+  REQUIRE_EQ(armu_mem_write(b->e, at, zero, 16), ARMU_OK);
+  REQUIRE_EQ(armu_mem_write(b->e, at, &init, 1u << f.log2), ARMU_OK);
+  REQUIRE_EQ(armu_mem_write(b->e, at + 64, zero, 8), ARMU_OK);
+  Gate gate(n);
+  std::vector<Run> runs(n);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < n; i++) {
+    armu_cpu_state *st = start_at(b->cpus[i], code);
+    st->x[0] = at; st->x[1] = 1; st->x[5] = iters;
+    if (f.kind == Form::kLock) st->x[6] = at + 64;
+    if (f.kind == Form::kRmw) {
+      st->x[1] = f.rmw.bit ? f.rmw.x1 << (i % 8) : f.rmw.x1 + (uint64_t) i * f.rmw.step;
+      st->x[6] = (uint64_t) n * f.rmw.grow;
+    }
+    threads.emplace_back(run_cpu, b->cpus[i], &gate, &runs[i]);
+  }
+  for (std::thread &t : threads) t.join();
+  for (const Run &r : runs) {
+    CHECK_EQ(r.rc, ARMU_OK);
+    CHECK_EQ(r.ev.kind, ARMU_EV_SYSCALL);
+  }
+  if (col >= 0) {
+    CHECK_EQ(read64(b, at), f.end[col]);
+    CHECK_EQ(read64(b, at + 8), f.high[col]);
+  }
+  if (f.kind == Form::kLock) CHECK_EQ(read64(b, at + 64), 0);
+  for (uint64_t g : {at - 8, at + 16, at + 24}) CHECK_EQ(read64(b, g), guard);
+  return overlapped(runs);
+}
+
+// Runs every form on n cpus at both targets, checking the words at the target when n is kCpus[col] (col >= 0), and whether the runs overlapped.
+void run_forms(int n, int col) {
+  std::vector<std::vector<uint32_t>> all;
+  for (const Form &f : kForms) all.push_back(words_of(f));
+  CAPTURE(n);
+  Bed b; bed_new(&b, n);
+  REQUIRE_EQ(armu_mem_map(b.e, kPm, kP, ARMU_PROT_R | ARMU_PROT_W, NULL), ARMU_OK);
+  for (size_t j = 0; j < all.size(); j++) put_words(&b, kBase + 0x100 * j, all[j].data(), all[j].size());
+  int overlaps = 0;
+  for (size_t j = 0; j < all.size(); j++) {
+    const Form &f = kForms[j];
+    CAPTURE(f.name);
+    // The locks spin, and a cpu that holds one may be descheduled: fewer iterations for them.
+    const uint64_t iters = f.kind == Form::kLock ? 5000 : 20000;
+    for (uint64_t at : {kPm + 64, kBase + 0x8000}) {
+      CAPTURE(at);
+      overlaps += run_form(&b, f, kBase + 0x100 * j, n, col, at, iters);
+    }
+  }
+  if (n <= cores()) CHECK_GT(overlaps, 0);
+  else MESSAGE(n, " threads on ", cores(), " cores: whether the runs overlapped is not checked; overlapped ", overlaps);
+  bed_free(&b);
+}
+
+TEST_CASE("test_cpus_on_threads_lose_no_update_of_any_exclusive_or_atomic_form_at_any_size") {
+  for (int col = 0; col < 3; col++) run_forms(kCpus[col], col);
+}
+
+// ARMUSER_THREADS_CPUS, where it is set, runs the forms on that many cpus too, to run more cpus than cores. The words they end with are written
+// down only for kCpus, so at that count the test checks the bytes around the target and that every run ends at its svc, not the target.
+TEST_CASE("test_cpus_on_threads_at_the_count_of_ARMUSER_THREADS_CPUS_end_every_form_and_keep_the_bytes_around_its_target" *
+          doctest::skip(env("ARMUSER_THREADS_CPUS").empty())) {
+  run_forms(atoi(env("ARMUSER_THREADS_CPUS").c_str()), -1);
 }
 
 // ---- (b) the page map changes while cpus run on other pages of it ----
@@ -648,6 +888,19 @@ TEST_CASE("test_a_stop_request_from_another_thread_ends_the_run_of_that_cpu_alon
       CHECK_EQ(r.ev.kind, ARMU_EV_YIELD);
       CHECK_EQ(r.ev.code, ARMU_YIELD_STOP_REQUEST);
     }
+    bed_free(&b);
+  }
+}
+
+// armu_event.ran of each kind of event, on a thread of its own: with compiled code in the build that has it, and on the interpreter.
+TEST_CASE("test_ran_of_each_event_is_the_same_on_compiled_code_and_on_the_interpreter") {
+  for (bool compile : {true, false}) {
+    CAPTURE(compile);
+    Bed b; bed_new(&b, 1, compile);
+    std::thread([&] { check_ran_of_each_event(b.e, b.cpus[0]); }).join();
+#ifdef ARMU_HAS_JIT
+    if (compile) CHECK_GT(jit_counters(&b).insns, 0);
+#endif
     bed_free(&b);
   }
 }
@@ -1445,6 +1698,66 @@ TEST_CASE("test_pages_that_two_workers_compile_at_once_stay_within_max_code_byte
   CHECK_LE(c.code_bytes, jc.max_code_bytes);
   CHECK_EQ(c.live_pages, 1);
   CHECK_GE(c.pages_over_budget, 1);
+  bed_free(&b);
+}
+
+// ---- (k) the threshold counts the entries of one cpu ----
+
+// Two cpus on one worker enter two pages three times each at threshold 3 and they stay interpreted; the fourth entries of one compile them.
+// The first page branches to the second, which stops at a brk: a run from the first enters each once.
+TEST_CASE("test_a_page_is_compiled_after_threshold_entries_of_one_cpu") {
+  Bed b; bed_new(&b, 2, false);
+  const uint32_t b_next = 0x14000400, brk = 0xd4200000;   // b .+4096; brk #0
+  put_words(&b, kBase, &b_next, 1);
+  put_words(&b, kBase + kP, &brk, 1);
+  armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+  jc.threshold = 3;
+  REQUIRE_EQ(armu_jit_enable(b.e, &jc), ARMU_OK);
+  const auto enter = [](armu_cpu *c) {
+    start_at(c, kBase);
+    armu_event ev;
+    REQUIRE_EQ(armu_cpu_run(c, 0, 0, &ev), ARMU_OK);
+    CHECK_EQ(ev.kind, ARMU_EV_FAULT);
+    CHECK_EQ(armu_cpu_state_ptr(c)->pc, kBase + kP);
+  };
+  for (int i = 0; i < 3; i++) {
+    enter(b.cpus[0]);
+    enter(b.cpus[1]);
+  }
+  CHECK_EQ(jit_counters(&b).pages_compiled, 0);
+  enter(b.cpus[1]);
+  CHECK_EQ(jit_counters(&b).pages_compiled, 2);
+  bed_free(&b);
+}
+
+// A cpu on another worker counts its entries into a page from the count the page shares (jit.h, threshold): after the worker that compiled the
+// page, at threshold 3, a cpu's first entry counts 1 while that worker's code has not missed, and compiles the page once it missed three times.
+// The first page is a nop and a branch to the brk of the second; a third page branches to that branch, into the middle of the first page's block.
+TEST_CASE("test_a_cpu_on_another_worker_counts_from_the_misses_of_the_code_compiled_in_the_page") {
+  Bed b; bed_new(&b, 3, false);
+  const uint32_t first[] = {0xd503201f, 0x140003ff}, brk = 0xd4200000, third = 0x17fff801;   // nop; b .+4092 | brk #0 | b .-8188
+  put_words(&b, kBase, first, 2);
+  put_words(&b, kBase + kP, &brk, 1);
+  put_words(&b, kBase + 2 * kP, &third, 1);
+  armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+  jc.threshold = 3;
+  REQUIRE_EQ(armu_jit_enable(b.e, &jc), ARMU_OK);
+  const auto enter = [](armu_cpu *c, uint64_t pc) {
+    start_at(c, pc);
+    armu_event ev;
+    REQUIRE_EQ(armu_cpu_run(c, 0, 0, &ev), ARMU_OK);
+    CHECK_EQ(ev.kind, ARMU_EV_FAULT);
+    CHECK_EQ(armu_cpu_state_ptr(c)->pc, kBase + kP);
+  };
+  for (int i = 0; i < 4; i++) enter(b.cpus[0], kBase);
+  CHECK_EQ(jit_counters(&b).pages_compiled, 2);
+  std::thread([&] { enter(b.cpus[1], kBase); }).join();
+  CHECK_EQ(jit_counters(&b).pages_compiled, 2);
+  for (int i = 0; i < 3; i++) enter(b.cpus[0], kBase + 2 * kP);
+  CHECK_EQ(jit_counters(&b).misses, 3);
+  CHECK_EQ(jit_counters(&b).pages_compiled, 2);
+  std::thread([&] { enter(b.cpus[2], kBase); }).join();
+  CHECK_EQ(jit_counters(&b).pages_compiled, 3);
   bed_free(&b);
 }
 #endif

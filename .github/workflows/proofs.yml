@@ -21,6 +21,7 @@ on:
       - 'crates/linux/src/lib.rs'
       - 'crates/linux/src/thread.rs'
       - 'crates/linux/src/hostcall.rs'
+      - 'crates/linux/src/workers.rs'
   pull_request:
     paths:
       - 'proofs/**'
@@ -38,6 +39,7 @@ on:
       - 'crates/linux/src/lib.rs'
       - 'crates/linux/src/thread.rs'
       - 'crates/linux/src/hostcall.rs'
+      - 'crates/linux/src/workers.rs'
   workflow_dispatch:
 
 permissions:

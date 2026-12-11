@@ -11,7 +11,9 @@
       "name": "emscripten",
       "hidden": true,
       "inherits": "base",
-      "environment": { "EMCC_CORES": "2" }
+      "description": "ARMU_NIGHTLY is the nightly toolchain that builds its standard library from source: for every module of wasm64, and for the plain module over a shared memory of wasm32",
+      "environment": { "EMCC_CORES": "2" },
+      "cacheVariables": { "ARMU_NIGHTLY": "nightly-2026-12-05" }
     },
     {
       "name": "native",
@@ -24,18 +26,17 @@
     },
     {
       "name": "wasm64",
-      "description": "Memory64 build; configure through the Emscripten wrapper: emcmake cmake --preset wasm64. ARMU_NIGHTLY is the nightly toolchain of the standard library that this build compiles",
+      "description": "Memory64 build; configure through the Emscripten wrapper: emcmake cmake --preset wasm64",
       "inherits": "emscripten",
       "cacheVariables": {
         "CMAKE_C_FLAGS": "-sMEMORY64=1",
         "CMAKE_CXX_FLAGS": "-sMEMORY64=1",
-        "CMAKE_EXE_LINKER_FLAGS": "-sMEMORY64=1",
-        "ARMU_NIGHTLY": "nightly-2026-12-05"
+        "CMAKE_EXE_LINKER_FLAGS": "-sMEMORY64=1"
       }
     },
     {
       "name": "proofs",
-      "description": "The machine-checked models of proofs/ (TLC; needs Java), the Loom tests of the core and the unit tests of the core and of the Linux layer built with debug assertions",
+      "description": "The machine-checked models of proofs/ (TLC; needs Java), the Loom tests of the core and of the workers' board and the unit tests of the core and of the Linux layer built with debug assertions",
       "inherits": "base",
       "cacheVariables": { "ARMUSER_BUILD_PROOFS": "ON" }
     }

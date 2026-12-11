@@ -29,8 +29,9 @@ An optional Linux user-mode layer runs the programs, and their files, time and r
 | arm64 Linux Node add-ons loaded with [@armuser/node-api](https://www.npmjs.com/package/@armuser/node-api) | Node 24.19 and 26; workerd |
 | the 64-bit module, the static libraries for Emscripten and the native static libraries | built from source; tested on Linux x86_64 and aarch64 |
 | `armuser_core_jit.wasm`, `armuser_core_aot.wasm`, `armuser_linux_jit.wasm`, `armuser_linux_aot.wasm`, in the same packages ([compiled code](#compiled-code)) | Node 26; the two `_aot` modules also in workerd, with code compiled on Node |
+| `armuser_linux_threads.wasm`, in the same package ([guest threads on host threads](#guest-threads-on-host-threads)) | Node 26, on `worker_threads` |
 
-No test runs a module in a browser or deploys to Cloudflare. The default modules interpret the instructions; the others also run compiled code.
+No test in CI runs a module in a browser or deploys to Cloudflare. A check of `armuser_linux_threads.wasm` on workers in a browser, `packages/linux/test/browser/`, is run by hand; it passed in Chrome. The default modules and the threads module interpret the instructions; the others also run compiled code.
 
 ## Run a program
 
@@ -95,6 +96,10 @@ npm run deploy
 ```
 
 The tests run `scripts/assets.mjs`, `scripts/snapshot.mjs` and each `src/index.ts` in workerd; nothing runs `npm run dev` or `npm run deploy`. Both examples use the default module; a worker can run code compiled ahead of time instead ([below](#compiled-code)).
+
+## Guest threads on host threads
+
+By default the layer runs every thread of the guest on the thread that steps. With a build that has shared memory, host threads can run them: `armu_linux_worker_run` (`linux.h`) lends the calling host thread to the run until `armu_linux_workers_stop`, and `armu_linux_workers_attached` counts the threads inside it; `armu_linux_config.processors` sets the processors the guest is told of. The runs that stay on the stepping thread, the rule for the end of a worker's thread, and what a snapshot needs are in the comments of those declarations. In JavaScript, `session.attachWorkers` of `@armuser/linux` does this with `armuser_linux_threads.wasm`, which runs the interpreter: see [Threads on workers](packages/linux/README.md#threads-on-workers) for the code, the requirements and the measured times. A guest with four threads of arithmetic ran in 1.00 s with no worker and 0.26 s with four (median of five runs; wasm32, Node 26.14.0, Apple M4 Pro, with other work on the machine); one whose threads contend for a lock ran slower with workers.
 
 ## Compiled code
 
@@ -254,7 +259,7 @@ A CMake project gets the targets `armuser::core`, `armuser::elf`, `armuser::linu
 
 ## Build and test
 
-`AGENTS.md` has the presets and commands: `native`, `wasm32`, `wasm64` and `proofs`; `-DARMUSER_COMPILED_MODULES=ON` on a WebAssembly preset adds the modules with compiled code and their tests. The toolchain is pinned in `rust-toolchain.toml`. Every preset needs CMake 3.25 or later, a C++20 compiler, `base64` (for the Arm files, which their repository serves encoded), Node and pnpm (the versions of `mise.toml`, which `mise install` installs); `native` also pkg-config (the consume tests) and Emscripten 7.0.3 on the PATH (its LLVM tools build the guest libraries of the shared-object tests and the `load_so` example); the `wasm` presets need Emscripten 7.0.3 and Node, and pkg-config with `-DARMUSER_COMPILED_MODULES=ON`; `wasm64` also the nightly toolchain that `ARMU_NIGHTLY` of the `wasm64` preset in `CMakePresets.json` names, with `rust-src`; `proofs` also Java. On x86-64 Linux the SDK's clang lacks the AArch64 target. With mise 2026.12.3 as in CI, trust the guest compiler configuration with `mise trust cmake/guest-clang/mise.toml` and install it with `mise -C cmake/guest-clang install --locked conda:clang-23`. The npm inputs are locked in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`); every other external input is named by URL and SHA-256 in CMake where it is used and downloaded into `build/ext/` by the test that needs it. The inputs of the hardware test are described at the top of `tests/difftest/run.sh`.
+`AGENTS.md` has the presets and commands: `native`, `wasm32`, `wasm64` and `proofs`; `-DARMUSER_COMPILED_MODULES=ON` on a WebAssembly preset adds the modules with compiled code and their tests. The toolchain is pinned in `rust-toolchain.toml`. Every preset needs CMake 3.25 or later, a C++20 compiler, `base64` (for the Arm files, which their repository serves encoded), Node and pnpm (the versions of `mise.toml`, which `mise install` installs); `native` also pkg-config (the consume tests) and Emscripten 7.0.3 on the PATH (its LLVM tools build the guest libraries of the shared-object tests and the `load_so` example); the `wasm` presets need Emscripten 7.0.3 and Node, and pkg-config with `-DARMUSER_COMPILED_MODULES=ON`; both also the nightly toolchain that `ARMU_NIGHTLY` of the `emscripten` preset in `CMakePresets.json` names, with `rust-src` (`wasm64` builds every module with it, `wasm32` the plain module over a shared memory); `proofs` also Java. On x86-64 Linux the SDK's clang lacks the AArch64 target. With mise 2026.12.3 as in CI, trust the guest compiler configuration with `mise trust cmake/guest-clang/mise.toml` and install it with `mise -C cmake/guest-clang install --locked conda:clang-23`. The npm inputs are locked in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`); every other external input is named by URL and SHA-256 in CMake where it is used and downloaded into `build/ext/` by the test that needs it. The inputs of the hardware test are described at the top of `tests/difftest/run.sh`.
 
 ## Reporting a containment bug
 

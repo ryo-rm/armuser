@@ -698,6 +698,8 @@ impl ArmuLinux {
     // Ends the process at index i with a wait status: its files close and its machine goes. Its parent can wait for the status. Its children lose
     // their parent, and nobody waits for them. The exit of the initial process ends the run and drops every other process.
     pub(crate) fn exit(&mut self, i: usize, wstatus: i32) {
+        // No worker runs a cpu that the end of the process frees (workers.rs).
+        self.quiesce();
         // An exit changes what the others wait for: pipe ends close and a zombie appears. Their turns count again from none.
         self.waiting = 0;
         let detail = self.detail.take();

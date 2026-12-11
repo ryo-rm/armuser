@@ -9,7 +9,9 @@
     "examples/node-program/*.config.ts", "examples/node-program/test/*.test.ts",
     "packages/*/test/*.test-d.ts", "packages/*/vitest.jit.config.ts", "packages/linux/test/readme_code.ts", "packages/node-api/test/node_tests_preload.ts", "packages/node-api/test/guests/build_node_tests.ts",
     // The workers that the tests of compiled code run in workerd (tests/support/workerd.ts), from the files they read.
-    "packages/core/test/jit/fp_worker.ts", "packages/linux/test/jit/linux_worker.ts"
+    "packages/core/test/jit/fp_worker.ts", "packages/linux/test/jit/linux_worker.ts",
+    // The browser check of workers, run by hand: serve.ts serves index.html, which loads page.js, session.js and guest.js.
+    "packages/linux/test/browser/serve.ts", "packages/linux/test/browser/*.js"
   ],
   "ignorePatterns": ["crates/wasm/host_imports.js", "crates/core/armuser_jit.js"],
   "ignoreDependencies": [

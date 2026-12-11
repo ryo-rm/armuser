@@ -540,6 +540,10 @@ pub struct Remembered {
     code: JitCode,
     #[cfg(feature = "aot")]
     code_used: bool,
+    // jit/: with shared memory, the cpu's counts of its entries into pages without compiled code (jit/heat.rs). Kept from run to run and
+    // across check points.
+    #[cfg(all(feature = "jit", armuser_shared_memory))]
+    heat: crate::jit::Heat,
 }
 
 // jit/: the decoded pages of the page map that compiled code may continue in without the run loop, one slot per page number
@@ -580,6 +584,8 @@ impl Remembered {
         code: JitCode::EMPTY,
         #[cfg(feature = "aot")]
         code_used: false,
+        #[cfg(all(feature = "jit", armuser_shared_memory))]
+        heat: crate::jit::Heat::EMPTY,
     };
     // jit/: the run gives up the page its cursor was in (Pin::new, and every check point through forget).
     #[cfg(feature = "aot")]
@@ -754,6 +760,11 @@ impl<'r> Mem<'r> {
         let kept = self.pin.near();
         kept.code_used = true;
         kept.code.0[page as usize & (JIT_CODE - 1)] = CodePage { page, pg };
+    }
+    // jit/: with shared memory, the cpu's counts of its entries into pages (jit/heat.rs).
+    #[cfg(all(feature = "jit", armuser_shared_memory))]
+    pub fn jit_heat(&mut self) -> &mut crate::jit::Heat {
+        &mut self.pin.near().heat
     }
     // jit/: the worker of the run, None on a worker without compiled code.
     #[cfg(all(feature = "aot", armuser_shared_memory))]

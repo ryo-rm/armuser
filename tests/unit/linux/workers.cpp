@@ -1,0 +1,361 @@
+// Guest threads on host threads: host threads that call armu_linux_worker_run run the guest code of the threads of a run, while armu_linux_step
+// handles every system call and fault. The guest is tests/e2e/guest/threads.c, which the build compiles with the guest compiler. Under Emscripten
+// the tests run on pthreads of a shared memory (armuser_linux_workers), and the build without one checks that no worker attaches.
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <thread>
+#include "../linux_fixture.h"
+
+namespace {
+
+// What the board of a run counted (armu_linux_test_board).
+struct Counts {
+  uint32_t attached = 0, most = 0;
+  uint64_t slices = 0, beside = 0;
+};
+Counts counts_of(const armu_linux *p) {
+  Counts c;
+  armu_linux_test_board(p, &c.attached, &c.slices, &c.most, &c.beside);
+  return c;
+}
+
+// Host threads in armu_linux_worker_run for as long as the fixture lives. It returns once all n are attached, so a step that follows has them.
+// The stop waits for armu_linux_workers_attached to read 0, as an embedder that cannot join its workers does, and then joins them.
+struct Workers {
+  armu_linux *p;
+  std::vector<std::thread> threads;
+  std::vector<int32_t> results;
+  Workers(armu_linux *run, size_t n) : p(run), results(n, -1) {
+    for (size_t i = 0; i < n; i++) threads.emplace_back([this, i] { results[i] = armu_linux_worker_run(p); });
+    while (armu_linux_workers_attached(p) != n) std::this_thread::yield();
+  }
+  ~Workers() { stop(); }
+  void stop() {
+    armu_linux_workers_stop(p);
+    while (armu_linux_workers_attached(p) != 0) std::this_thread::yield();
+    for (std::thread &t : threads)
+      if (t.joinable()) t.join();
+  }
+};
+
+}  // namespace
+
+TEST_CASE("test_sched_getaffinity_reports_the_processors_of_the_configuration") {
+  Proc g;
+  armu_linux_config cfg = config_for(&g.table);
+  cfg.processors = 4;
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+  Guest c;
+  c.sys(NR_sched_getaffinity, {0, 128, kBuf}, 19).finish();
+  const std::vector<uint8_t> file = elf_of(c.code);
+  const char *argv[] = {"guest", nullptr};
+  REQUIRE_EQ(armu_linux_exec(g.p, file.data(), file.size(), argv, argv + 1), ARMU_OK);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 8);
+  CHECK_EQ(g.get64(kBuf), 0xf);
+}
+
+TEST_CASE("test_a_configuration_of_more_than_64_processors_is_refused") {
+  Fake host;
+  armu_host table = kTable;
+  table.user = &host;
+  armu_linux_config cfg = config_for(&table);
+  cfg.processors = 65;
+  armu_linux *p = nullptr;
+  CHECK_EQ(armu_linux_new(&cfg, &p), ARMU_ERR_ARG);
+}
+
+// A WebAssembly build without shared memory has no workers: armu_linux_worker_run answers ARMU_ERR_UNIMPL there, and nothing is attached (linux.h).
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_SHARED_MEMORY__)
+TEST_CASE("test_a_webassembly_build_without_shared_memory_attaches_no_worker") {
+  Proc g;
+  armu_linux_config cfg = config_for(&g.table);
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+  CHECK_EQ(armu_linux_worker_run(g.p), ARMU_ERR_UNIMPL);
+  armu_linux_workers_stop(g.p);
+  CHECK_EQ(armu_linux_worker_run(g.p), ARMU_ERR_UNIMPL);
+  CHECK_EQ(armu_linux_workers_attached(g.p), 0u);
+}
+#else
+TEST_CASE("test_workers_attach_again_once_every_worker_has_returned_from_a_stop") {
+  Proc g;
+  armu_linux_config cfg = config_for(&g.table);
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+  CHECK_EQ(armu_linux_workers_attached(nullptr), 0u);
+  // A stop with no worker attached asks nothing of the workers that come after it.
+  armu_linux_workers_stop(g.p);
+  for (int round = 0; round < 3; round++) {
+    CAPTURE(round);
+    Workers w(g.p, 2);
+    CHECK_EQ(armu_linux_workers_attached(g.p), 2u);
+    w.stop();
+    for (int32_t r : w.results) CHECK_EQ(r, ARMU_OK);
+    CHECK_EQ(armu_linux_workers_attached(g.p), 0u);
+  }
+}
+
+TEST_CASE("test_armu_linux_free_with_a_worker_attached_is_ignored") {
+  Proc g;
+  armu_linux_config cfg = config_for(&g.table);
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+  Workers w(g.p, 1);
+  armu_linux_free(g.p);
+  // The run is still there, with its worker.
+  CHECK_EQ(armu_linux_workers_attached(g.p), 1u);
+  CHECK_EQ(counts_of(g.p).attached, 1u);
+  w.stop();
+  CHECK_EQ(w.results[0], ARMU_OK);
+}
+
+// The count holds only the threads already inside armu_linux_worker_run (linux.h, armu_linux_workers_attached): threads that come in late, some after
+// a stop that found none attached, all return once the embedder stops again until each of its threads has returned, and then the run is freed.
+TEST_CASE("test_threads_that_call_armu_linux_worker_run_late_return_to_stops_repeated_until_each_has_returned") {
+  Proc g;
+  armu_linux_config cfg = config_for(&g.table);
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+  constexpr int kThreads = 4;
+  std::atomic<int> returned{0};
+  std::vector<int32_t> results(kThreads, -1);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kThreads; i++)
+    threads.emplace_back([&, i] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2 * i));
+      results[i] = armu_linux_worker_run(g.p);
+      returned.fetch_add(1);
+    });
+  while (returned.load() != kThreads) {
+    armu_linux_workers_stop(g.p);
+    std::this_thread::yield();
+  }
+  CHECK_EQ(armu_linux_workers_attached(g.p), 0u);
+  armu_linux_free(g.p);
+  g.p = nullptr;
+  for (std::thread &t : threads) t.join();
+  // A call that came while a stop waited for the workers it asked is refused at once, and never attaches.
+  for (int32_t r : results) CHECK((r == ARMU_OK || r == ARMU_ERR_STATE));
+}
+#endif
+
+#ifdef ARMU_THREADS_GUEST
+
+namespace {
+
+// The cores the threads of a test share: ARMUSER_THREADS_CORES, to try a smaller machine on a larger one, else the host's count (0 when unknown).
+// A check that depends on the workers and the stepping thread running at once is made only where they have a core each, as in test_threads.cpp.
+int cores() {
+  const char *v = std::getenv("ARMUSER_THREADS_CORES");
+  return v != nullptr && *v != '\0' ? std::atoi(v) : int(std::thread::hardware_concurrency());
+}
+
+// What "threads compute" prints: the sum of each thread, and the CPU time of the process by the clock of the test's host, which does not move.
+const char kComputed[] = "compute 30065456937504674 30063214671258683 30066306754395360 30066957148619156 cpu 0\n";
+
+std::vector<uint8_t> threads_guest() {
+  std::ifstream in(ARMU_THREADS_GUEST, std::ios::binary);
+  REQUIRE(in.good());
+  return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// A run of the guest with the arguments, told of 4 processors.
+void start_guest(Proc &g, const std::vector<const char *> &args) {
+  armu_linux_config cfg = config_for(&g.table);
+  cfg.processors = 4;
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+  const std::vector<uint8_t> file = threads_guest();
+  std::vector<const char *> argv = args;
+  argv.push_back(nullptr);
+  const char *envp[] = {nullptr};
+  REQUIRE_EQ(armu_linux_exec(g.p, file.data(), file.size(), argv.data(), envp), ARMU_OK);
+}
+
+// Runs the guest with the arguments and n workers to its end, and returns what the board counted. took, if given, receives the wall time of the run.
+Counts run_guest(Proc &g, const std::vector<const char *> &args, size_t n, std::chrono::duration<double> *took = nullptr) {
+  start_guest(g, args);
+  Workers w(g.p, n);
+  const auto begun = std::chrono::steady_clock::now();
+  g.run();
+  if (took != nullptr) *took = std::chrono::steady_clock::now() - begun;
+  w.stop();
+  for (int32_t r : w.results) CHECK_EQ(r, ARMU_OK);
+  return counts_of(g.p);
+}
+
+}  // namespace
+
+TEST_CASE("test_four_threads_of_arithmetic_on_four_workers_compute_what_they_compute_alone") {
+  std::chrono::duration<double> alone_took{}, on_workers_took{};
+  Proc alone;
+  CHECK_EQ(run_guest(alone, {"threads", "compute"}, 0, &alone_took).slices, 0u);
+  CHECK_EQ(alone.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(alone.host.out, kComputed);
+  Proc on_workers;
+  const Counts c = run_guest(on_workers, {"threads", "compute"}, 4, &on_workers_took);
+  CHECK_EQ(on_workers.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(on_workers.status, 0);
+  CHECK_EQ(on_workers.host.out, kComputed);
+  CHECK_GE(c.slices, 4u);
+  MESSAGE("compute alone ", alone_took.count(), " s, on 4 workers ", on_workers_took.count(), " s: ", alone_took / on_workers_took, "x");
+  // With a core for each worker and the stepping thread, more than one slice ran at a time, and the run took less time than alone.
+  if (5 <= cores()) {
+    CHECK_GE(c.most, 2u);
+    CHECK_LT(on_workers_took, alone_took);
+  } else {
+    MESSAGE("5 threads on ", cores(), " cores: neither the slices at once (", c.most, ") nor the time is checked");
+  }
+}
+
+TEST_CASE("test_a_run_whose_workers_leave_and_come_back_between_steps_computes_what_it_computes_alone") {
+  // Steps with four workers, steps with none, steps with two: the run goes on with whatever is attached.
+  Proc g;
+  start_guest(g, {"threads", "compute"});
+  uint64_t slices = 0;
+  for (size_t n : {size_t(4), size_t(0), size_t(2), size_t(0), size_t(4)}) {
+    CAPTURE(n);
+    Workers w(g.p, n);
+    for (int i = 0; i < 10 && g.step(uint64_t(1) << 18) == ARMU_LINUX_YIELD; i++) {
+    }
+    w.stop();
+    for (int32_t r : w.results) CHECK_EQ(r, ARMU_OK);
+    const uint64_t now = counts_of(g.p).slices;
+    if (n == 0) CHECK_EQ(now, slices);
+    slices = now;
+  }
+  while (g.step(uint64_t(1) << 20) == ARMU_LINUX_YIELD) {
+  }
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, kComputed);
+  CHECK_GT(slices, 0u);
+}
+
+TEST_CASE("test_a_step_with_workers_is_charged_at_most_its_budget") {
+  Proc g;
+  start_guest(g, {"threads", "compute"});
+  Workers w(g.p, 4);
+  // Small steps, and steps that leave room for a slice on each worker: each is charged at most its budget, the cost of the last call it handled
+  // and what the slices out at its end ran past what they were given, at most 1024 instructions each (armu_cpu_run).
+  const uint64_t over = ARMU_LINUX_CALL_COST + 4 * 1024;
+  for (uint64_t budget : {uint64_t(10000), uint64_t(5) << 20}) {
+    CAPTURE(budget);
+    for (int i = 0; i < 50; i++) {
+      REQUIRE_EQ(g.step(budget), ARMU_LINUX_YIELD);
+      CHECK_GT(armu_linux_charged(g.p), 0u);
+      CHECK_LE(armu_linux_charged(g.p), budget + over);
+    }
+  }
+  while (g.step(uint64_t(5) << 20) == ARMU_LINUX_YIELD) CHECK_LE(armu_linux_charged(g.p), (uint64_t(5) << 20) + over);
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, kComputed);
+  if (5 <= cores()) CHECK_GE(counts_of(g.p).most, 2u);
+  else MESSAGE("5 threads on ", cores(), " cores: the slices at once are not checked");
+}
+
+TEST_CASE("test_the_parts_of_the_threads_guest_print_on_workers_what_they_print_alone") {
+  Proc alone, on_workers;
+  run_guest(alone, {"threads"}, 0);
+  CHECK_GT(run_guest(on_workers, {"threads"}, 4).slices, 0u);
+  CHECK_EQ(alone.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(on_workers.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(on_workers.status, 0);
+  CHECK_EQ(on_workers.host.out, alone.host.out);
+  CHECK_NE(alone.host.out.find("counter 80000 ids 1 2 3 4\n"), std::string::npos);
+}
+
+TEST_CASE("test_the_cpu_time_of_slices_on_workers_is_counted_by_the_host_clock") {
+  // Each read of the clock moves it 1 us. A slice counts from the read at its hand-out to a later read at the take of its end, so at least 1 us,
+  // and the run counts at most the time the clock moved on each of the 4 workers and the stepping thread.
+  Proc g;
+  g.host.step_ns = 1000;
+  const int64_t begun = g.host.now_ns;
+  const Counts c = run_guest(g, {"threads", "compute"}, 4);
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  const size_t at = g.host.out.find(" cpu ");
+  REQUIRE_NE(at, std::string::npos);
+  const int64_t cpu = std::stoll(g.host.out.substr(at + 5));
+  CHECK_GE(cpu, int64_t(c.slices) * 1000);
+  CHECK_LE(cpu, 5 * (g.host.now_ns - begun));
+}
+
+TEST_CASE("test_calls_handled_beside_workers_run_while_other_slices_run") {
+  // The threads of the count part take a mutex in turns: its futex wakes and the yields are handled while other workers go on.
+  Proc g;
+  const Counts c = run_guest(g, {"threads", "count"}, 4);
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_NE(g.host.out.find("counter 80000 ids 1 2 3 4\n"), std::string::npos);
+  if (5 <= cores()) CHECK_GT(c.beside, 0u);
+  else MESSAGE("5 threads on ", cores(), " cores: the calls handled beside the slices are not checked; handled ", c.beside);
+}
+
+TEST_CASE("test_a_fault_in_a_thread_on_a_worker_ends_the_program_by_sigsegv") {
+  Proc g;
+  CHECK_GT(run_guest(g, {"threads", "crash"}, 2).slices, 0u);
+  CHECK_EQ(g.result, ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 11);
+}
+
+TEST_CASE("test_threads_that_all_wait_with_workers_attached_stop_as_a_deadlock") {
+  Proc g;
+  CHECK_GT(run_guest(g, {"threads", "deadlock"}, 2).slices, 0u);
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.out.reason, ARMU_STOP_DEADLOCK);
+}
+
+TEST_CASE("test_threads_stuck_in_a_call_that_runs_again_on_workers_stop_as_a_deadlock") {
+  // Three threads in ppoll for nothing on two workers. The run settles within one step of 64K instructions, which the start of the guest and a
+  // few rounds of turns take a small part of. A run that hands a thread in such a call to a worker turns while the call of another, handled with
+  // the workers stopped, stops that slice before it reaches its own call, and is charged its steps whole.
+  for (int round = 0; round < 20; round++) {
+    CAPTURE(round);
+    Proc g;
+    start_guest(g, {"threads", "stuck"});
+    Workers w(g.p, 2);
+    g.step(uint64_t(1) << 16);
+    w.stop();
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    CHECK_EQ(g.out.reason, ARMU_STOP_DEADLOCK);
+  }
+}
+
+TEST_CASE("test_threads_stuck_in_a_call_that_runs_again_on_workers_stop_as_a_deadlock_in_a_step_without_a_budget") {
+  Proc g;
+  CHECK_GT(run_guest(g, {"threads", "stuck"}, 2).slices, 0u);
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.out.reason, ARMU_STOP_DEADLOCK);
+}
+
+TEST_CASE("test_steps_of_one_instruction_on_workers_are_each_charged_one_slice_or_one_call") {
+  // A budget of 1 is less than any charge: each step ends after the first iteration it charges, a slice of one instruction (charged what it ran,
+  // at most 1024 more) or a call, and the slice it handed out runs out before it returns.
+  Proc g;
+  start_guest(g, {"threads", "count"});
+  Workers w(g.p, 4);
+  for (int i = 0; i < 3000; i++) {
+    CAPTURE(i);
+    REQUIRE_EQ(g.step(1), ARMU_LINUX_YIELD);
+    CHECK_GT(armu_linux_charged(g.p), 0u);
+    CHECK_LE(armu_linux_charged(g.p), 1 + ARMU_LINUX_CALL_COST);
+  }
+  CHECK_GT(counts_of(g.p).slices, 0u);
+}
+
+TEST_CASE("test_a_slice_on_a_worker_is_charged_what_it_ran_past_what_it_was_given") {
+  // A slice of one instruction runs on to the core's next check of its budget (armu_cpu_run), at most 1024 instructions more, and a step of
+  // budget 1 that handed it out is charged all it ran: neither the slice it gave nor ARMU_LINUX_CALL_COST.
+  Proc g;
+  start_guest(g, {"threads", "compute"});
+  Workers w(g.p, 4);
+  int past = 0;
+  for (int i = 0; i < 3000; i++) {
+    CAPTURE(i);
+    REQUIRE_EQ(g.step(1), ARMU_LINUX_YIELD);
+    const uint64_t charged = armu_linux_charged(g.p);
+    CHECK_LE(charged, 1 + 1024);
+    if (charged > 1 && charged != ARMU_LINUX_CALL_COST) past++;
+  }
+  CHECK_GT(past, 0);
+}
+
+#endif

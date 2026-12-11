@@ -482,6 +482,24 @@ TEST_CASE("test_epoll_pwait_into_a_buffer_that_runs_out_of_memory_reports_the_ev
   CHECK_EQ(g.x(21), 2);
 }
 
+// ppoll writes the revents of each entry and nothing else, as a kernel does: a store that guest code on another cpu made meanwhile to the fd or the
+// events of an entry stays.
+TEST_CASE("test_ppoll_writes_only_the_revents_of_its_entries") {
+  Proc g;
+  Guest c;
+  c.sys(NR_ppoll, {kBuf + 0x100, 2, kBuf + 0x200, 0}, 19).finish();   // POLLOUT of standard output and error, without waiting
+  g.start(c);
+  const uint16_t table[8] = {1, 0, 4, 0, 2, 0, 4, 0};   // struct pollfd: fd, events, revents
+  g.put(kBuf + 0x100, table, sizeof table);
+  const uint16_t events = 5;   // POLLIN | POLLOUT
+  g.host.during_poll = [&] { g.put(kBuf + 0x10c, &events, 2); };
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 2);
+  const uint16_t want[8] = {1, 0, 4, 4, 2, 0, 5, 4};
+  CHECK_EQ(memcmp(g.get(kBuf + 0x100, sizeof want).data(), want, sizeof want), 0);
+}
+
 // A write of at most PIPE_BUF bytes needs room for all of it, so the write end of a pipe is writable only while PIPE_BUF bytes fit, as on a kernel,
 // where a pipe that has no free page is not writable. A reader that makes that room again wakes an edge-triggered writer: one that filled the pipe
 // with small records until EAGAIN hears of the room once the pipe is drained.

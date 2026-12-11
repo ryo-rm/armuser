@@ -169,6 +169,31 @@ test('a page releases its slot when it is freed, and the slot is named again', a
   e.free();
 });
 
+// Without shared memory the entries of the engine's cpus into a page add up (jit.h, threshold); tests/unit/test_threads.cpp has the cpus of the
+// build with shared memory, which count their own.
+test('a page is compiled after threshold entries, those of all cpus together', async () => {
+  const core = await loadCore({ module: jitModule });
+  const e = core.newEngine({ jit: { threshold: 3 } });
+  // P0: b P1. P1: brk #0. A run from P0 enters each page once and stops in P1.
+  e.map(CODE, 0x2000, RWX);
+  e.write(CODE, new Uint8Array(new Uint32Array([0x14000400]).buffer));
+  e.write(P1, new Uint8Array(new Uint32Array([0xd4200000]).buffer));
+  const [a, b] = [e.newCpu(), e.newCpu()];
+  const enter = (cpu: typeof a): void => {
+    cpu.state.pc = BigInt(CODE);
+    expect(cpu.run()).toMatchObject({ kind: 'fault', addr: BigInt(P1) });
+  };
+  enter(a);
+  enter(b);
+  enter(a);
+  expect(e.jitStats().pagesCompiled, 'three entries').toBe(0);
+  enter(b);
+  expect(e.jitStats().pagesCompiled, 'the fourth').toBe(2);
+  a.free();
+  b.free();
+  e.free();
+});
+
 // The entries of the table, each as null or the function it holds.
 const entries = (t: WebAssembly.Table, wide: boolean, from: number, to: number): unknown[] =>
   Array.from({ length: to - from }, (_, k) => t.get((wide ? BigInt(from + k) : from + k) as number));

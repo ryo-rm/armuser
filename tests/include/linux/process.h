@@ -32,6 +32,9 @@ struct armu_linux {
 extern "C" {
 #endif
 void armu_linux_test_refuse(uint32_t unmaps, uint32_t frames);
+/* For the tests of the host threads of armu_linux_worker_run: the workers attached to the run, the slices it handed out to workers since
+   armu_linux_new, the most that ran at once, and the system calls it handled while a worker ran a slice. No API either. */
+void armu_linux_test_board(const armu_linux *p, uint32_t *attached, uint64_t *slices, uint32_t *most, uint64_t *beside);
 #ifdef __cplusplus
 }
 #endif

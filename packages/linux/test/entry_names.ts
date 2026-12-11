@@ -6,6 +6,7 @@ export const ENTRY_NAMES = {
   '@armuser/linux/diagnostics': ['elfSymbols', 'foldedStacks', 'memoryReportText', 'smapsText', 'symbolizer'],
   '@armuser/linux/host-node': ['HostError', 'coreOptions', 'errnoOf', 'moduleOptions', 'nodeHost'],
   '@armuser/linux/host-memory': ['HostError', 'MemoryFs', 'memoryHost'],
+  '@armuser/linux/worker': ['answerAttach'],
   '@armuser/linux/ffi': ['GuestEnded', 'SNAPSHOT_FORMAT', 'restore', 'start'],
-  '@armuser/linux/fingerprint': ['aotModuleFingerprint', 'jitModuleFingerprint', 'moduleFingerprint'],
+  '@armuser/linux/fingerprint': ['aotModuleFingerprint', 'jitModuleFingerprint', 'moduleFingerprint', 'threadsModuleFingerprint'],
 } as const;

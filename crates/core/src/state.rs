@@ -197,8 +197,10 @@ pub struct RawEvent {
     pub insn: u32,
     /// The size in bytes of the failing access or of the block.
     pub size: u32,
+    /// The instructions the run executed, as `armu_event.ran` of cpu.h says for each kind of event.
+    pub ran: u64,
     /// Written as 0 by the library: the place of members a later version adds.
-    pub reserved: [u64; 5],
+    pub reserved: [u64; 4],
 }
 /// The configuration of a new engine as the C functions take it (`armu_config`): `size` first, then the members; [`RawConfig::default`] is the defaults.
 /// Only [`crate::ffi::armu_engine_new`] reads it, and it trusts `features` and `size`: the safe API takes [`Config`](crate::Config) instead.
@@ -232,7 +234,8 @@ const _: () = assert!(
 const _: () = assert!(core::mem::offset_of!(CpuState, fpcr) == 284 && core::mem::offset_of!(CpuState, fpsr) == 288);
 const _: () = assert!(core::mem::offset_of!(CpuState, v) == 304 && core::mem::offset_of!(CpuState, reserved) == 816);
 const _: () = assert!(core::mem::size_of::<CpuState>() == 1024);
-const _: () = assert!(core::mem::size_of::<RawEvent>() == 64 && core::mem::offset_of!(RawEvent, reserved) == 24);
+const _: () =
+    assert!(core::mem::size_of::<RawEvent>() == 64 && core::mem::offset_of!(RawEvent, ran) == 24 && core::mem::offset_of!(RawEvent, reserved) == 32);
 const _: () = assert!(core::mem::size_of::<RawConfig>() == 16 + core::mem::size_of::<usize>());
 
 // Test-and-test-and-set lock. Hold it for a few instructions only. Its word is core's atomic; the Loom tests (engine/sync.rs) build the same lock on

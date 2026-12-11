@@ -197,7 +197,11 @@ typedef struct {
                    that needs the page. The caller gives the page its frame and runs again, which executes the instruction from its start; run again
                    without the frame, it returns the same event. An access in two pages that both lack a frame gives the event for the first, then
                    for the second. A breakpoint at pc comes first. */
-typedef struct { uint32_t kind, code; uint64_t addr; uint32_t insn, size; uint64_t reserved[5]; } armu_event;
+/* ran: the instructions the run executed. It counts the svc of ARMU_EV_SYSCALL and the branch into the region of ARMU_EV_HOSTCALL, and not the
+   instruction at pc of ARMU_EV_FAULT (a fault of memory, brk, an undefined instruction, a trapped system register) or of ARMU_EV_NO_FRAME. With
+   ARMU_RUN_EXACT it is exact. Without it, it is exact for ARMU_EV_YIELD, ARMU_EV_SYSCALL, ARMU_EV_HOSTCALL and ARMU_EV_FAULT, and may count at
+   most the slack of the budget (armu_cpu_run) more or fewer for the other kinds. */
+typedef struct { uint32_t kind, code; uint64_t addr; uint32_t insn, size; uint64_t ran; uint64_t reserved[4]; } armu_event;
 
 /* The numbers of the three sets below never change, and each set is open (Versions, above). */
 enum { ARMU_EV_YIELD = 1, ARMU_EV_SYSCALL, ARMU_EV_HOSTCALL, ARMU_EV_FAULT, ARMU_EV_BREAKPOINT, ARMU_EV_BLOCK, ARMU_EV_NO_FRAME };
@@ -278,7 +282,7 @@ ARMU_STATIC_ASSERT(offsetof(armu_cpu_state, sp) == 248 && offsetof(armu_cpu_stat
 ARMU_STATIC_ASSERT(offsetof(armu_cpu_state, tpidr_el0) == 264 && offsetof(armu_cpu_state, pstate) == 280, "sys");
 ARMU_STATIC_ASSERT(offsetof(armu_cpu_state, v) == 304 && offsetof(armu_cpu_state, reserved) == 816, "simd");
 ARMU_STATIC_ASSERT(sizeof(armu_cpu_state) == 1024, "state");
-ARMU_STATIC_ASSERT(sizeof(armu_event) == 64 && offsetof(armu_event, reserved) == 24, "event");
+ARMU_STATIC_ASSERT(sizeof(armu_event) == 64 && offsetof(armu_event, ran) == 24 && offsetof(armu_event, reserved) == 32, "event");
 ARMU_STATIC_ASSERT(sizeof(armu_config) == 16 + sizeof(void *), "config");
 #undef ARMU_STATIC_ASSERT
 

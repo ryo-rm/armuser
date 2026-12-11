@@ -9,7 +9,7 @@ inputs:
     description: "The tools of mise.toml to install, separated by spaces; empty installs every tool of the file."
     default: ''
   nightly:
-    description: "'true' installs the nightly Rust toolchain that the wasm64 preset names, with rust-src (the preset wasm64 always does), and sets RUST_NIGHTLY to its name."
+    description: "'true' installs the nightly Rust toolchain that the Emscripten presets name, with rust-src (the presets wasm32 and wasm64 always do), and sets RUST_NIGHTLY to its name."
     default: 'false'
   emscripten:
     description: "'true' installs Emscripten and the AArch64 guest tools for the native preset too (the wasm presets always have them)."
@@ -43,7 +43,8 @@ runs:
       working-directory: cmake/guest-clang
       run: mise install --locked conda:clang-23
 
-    # rust-toolchain.toml pins the stable toolchain; the nightly of the wasm64 preset is the cache variable ARMU_NIGHTLY of that preset in CMakePresets.json.
+    # rust-toolchain.toml pins the stable toolchain; the nightly of wasm64 and of the plain module over a shared memory of wasm32 is the cache variable
+    # ARMU_NIGHTLY of the hidden preset emscripten in CMakePresets.json.
     - name: Rust toolchains
       if: inputs.preset != 'none' || inputs.nightly == 'true'
       shell: bash
@@ -53,8 +54,8 @@ runs:
       run: |
         set -euo pipefail
         if [ "$PRESET" != none ]; then rustup toolchain install --profile minimal; fi
-        if [ "$PRESET" = wasm64 ] || [ "$NIGHTLY" = true ]; then
-          nightly=$(jq -er '.configurePresets[] | select(.name == "wasm64") | .cacheVariables.ARMU_NIGHTLY' CMakePresets.json)
+        if [ "$PRESET" = wasm32 ] || [ "$PRESET" = wasm64 ] || [ "$NIGHTLY" = true ]; then
+          nightly=$(jq -er '.configurePresets[] | select(.name == "emscripten") | .cacheVariables.ARMU_NIGHTLY' CMakePresets.json)
           rustup toolchain install "$nightly" --profile minimal --component rust-src
           echo "RUST_NIGHTLY=$nightly" >> "$GITHUB_ENV"
         fi

@@ -1,0 +1,3 @@
+_armu_wasm_linux_worker_run
+_armu_wasm_linux_workers_stop
+_armu_wasm_linux_workers_attached

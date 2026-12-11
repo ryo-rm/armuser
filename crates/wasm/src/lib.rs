@@ -21,6 +21,8 @@ use std::ffi::{c_char, c_void, CStr};
 mod area;
 #[cfg(target_os = "unknown")]
 mod large;
+#[cfg(all(target_os = "unknown", armuser_shared_memory))]
+mod lock;
 #[cfg(target_os = "unknown")]
 mod plain;
 
@@ -219,7 +221,8 @@ static HOST: Table = Table(ArmuHost {
     ..ArmuHost::EMPTY
 });
 
-// The reason of the last failed new or exec. The module runs one thread.
+// The reason of the last failed new or exec. Only the thread that calls new, exec and step writes and reads it: a worker enters the module by
+// armu_wasm_linux_worker_run alone, which neither fails that way nor names a reason.
 struct Message(UnsafeCell<[u8; 256]>);
 unsafe impl Sync for Message {}
 static MESSAGE: Message = Message(UnsafeCell::new([0; 256]));
@@ -242,6 +245,9 @@ unsafe fn set_message(prefix: &str, reason: *const c_char) {
 // the calls of run. mem_mib is the guest memory each process may hold, in MiB (linux.h, "Memory"), code_chunk_insns is armu_linux_config.code_chunk_insns and
 // first_touch_frames is armu_linux_config.first_touch_frames, exact_budget is armu_linux_config.exact_budget and hostcall_region_size is
 // armu_linux_config.hostcall_region_size. Returns null if the process cannot be created: armu_wasm_linux_message(null) names the reason.
+// A module built with the cfg armuser_shared_memory takes armu_linux_config.processors last; the plain module has none, and the guest is told of
+// one processor. A caller that passes it to either module is right: WebAssembly drops an argument a function does not declare.
+// A restore needs nothing: the setting is in the memory of the run.
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_new(
     mem_mib: u32,
@@ -249,6 +255,7 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
     first_touch_frames: u32,
     exact_budget: u32,
     hostcall_region_size: u64,
+    #[cfg(armuser_shared_memory)] processors: u32,
 ) -> *mut ArmuLinux {
     let cfg = ArmuLinuxConfig {
         host: &HOST.0,
@@ -257,6 +264,8 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
         first_touch_frames,
         exact_budget,
         hostcall_region_size,
+        #[cfg(armuser_shared_memory)]
+        processors,
         ..ArmuLinuxConfig::default()
     };
     let mut p: *mut ArmuLinux = std::ptr::null_mut();
@@ -642,4 +651,33 @@ pub unsafe extern "C" fn armu_wasm_linux_mem_write(p: *mut ArmuLinux, pid: i32, 
         armuser_core::ffi::ARMU_OK => len as i32,
         r => r,
     }
+}
+
+// Workers (linux.h, armu_linux_worker_run), in a module built with the cfg armuser_shared_memory: crates/wasm/exports_threads.txt lists these functions. A worker
+// is an instance of the same module over the same shared memory, on a thread that can block. Before it calls anything it is given a stack and its
+// thread-local storage, as the module's start does for the first instance: the stepping instance allocates one block for both with calloc,
+// of __tls_size bytes rounded up to 16, a canary of 16 bytes that the session checks for an overflow, and then the stack (calloc aligns to 16,
+// which covers __tls_align), and the worker sets the global __stack_pointer to the end of the block and calls __wasm_init_tls with its start. The linker exports those three. The block is the
+// embedder's until the worker's armu_wasm_linux_worker_run has returned and armu_wasm_linux_workers_attached has read 0; free gives it back.
+// The worker instance takes the imports of the module too, which a worker never calls: the host functions run on the stepping thread.
+
+// armu_linux_worker_run: runs slices of the run's threads until a stop, on the calling thread. An ARMU_* code.
+#[cfg(armuser_shared_memory)]
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_worker_run(p: *mut ArmuLinux) -> i32 {
+    armuser_linux::armu_linux_worker_run(p)
+}
+
+// armu_linux_workers_stop: asks the attached workers to return, without waiting.
+#[cfg(armuser_shared_memory)]
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_workers_stop(p: *mut ArmuLinux) {
+    armuser_linux::armu_linux_workers_stop(p)
+}
+
+// armu_linux_workers_attached: the workers that have attached and not yet returned, the count to poll after a stop.
+#[cfg(armuser_shared_memory)]
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_workers_attached(p: *const ArmuLinux) -> u32 {
+    armuser_linux::armu_linux_workers_attached(p)
 }

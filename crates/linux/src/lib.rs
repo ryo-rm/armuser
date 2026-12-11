@@ -27,6 +27,7 @@
 #![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 #![deny(unsafe_code)]
 
+mod board;
 mod core_note;
 mod dump;
 mod events;
@@ -45,6 +46,9 @@ mod syscall;
 mod table;
 mod thread;
 mod touch;
+#[cfg(armuser_sched_trace)]
+mod trace;
+mod workers;
 pub use inbound::*;
 mod hostcall;
 pub use dump::armu_linux_core_write;
@@ -182,13 +186,18 @@ pub struct ArmuLinuxConfig {
     pub exact_budget: u32,
     /// 0, or the bytes of the hostcall region of every process, from `ARMU_LINUX_HOSTCALL_REGION_LO` (at most 2^47).
     pub hostcall_region_size: u64,
+    /// The processors the guest is told of, 1 to 64; 0 is 1.
+    pub processors: u32,
+    /// 0.
+    pub reserved: u32,
 }
 // No padding at the end, where a library that predates the next member would take it for nothing (linux.h).
 const _: () = {
-    assert!(core::mem::size_of::<ArmuLinuxConfig>() == 48);
+    assert!(core::mem::size_of::<ArmuLinuxConfig>() == 56);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, host) == 8);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, memory_bytes) == 16);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, hostcall_region_size) == 40);
+    assert!(core::mem::offset_of!(ArmuLinuxConfig, reserved) == 52);
 };
 impl Default for ArmuLinuxConfig {
     fn default() -> ArmuLinuxConfig {
@@ -202,6 +211,8 @@ impl Default for ArmuLinuxConfig {
             first_touch_frames: 0,
             exact_budget: 0,
             hostcall_region_size: 0,
+            processors: 0,
+            reserved: 0,
         }
     }
 }
@@ -604,7 +615,7 @@ pub(crate) struct Zombie {
 
 // armu_linux. The first four fields are read by C callers (tests/include/linux/process.h): their order and types are fixed. The rest is private.
 // Every piece of state of the layer hangs off this struct, and guest code enters the layer at one place, ArmuLinux::syscall, with exclusive access to
-// it: a build that runs guest threads on host threads would put this struct behind one lock taken there and released in Proc::wait_for.
+// it: the host threads that run guest code (armu_linux_worker_run) reach the board alone, never this struct (workers.rs).
 /// A run: the initial process and its descendants (`armu_linux`). C callers treat it as opaque, apart from the test helpers that read its first fields.
 #[repr(C)]
 pub struct ArmuLinux {
@@ -640,6 +651,9 @@ pub struct ArmuLinux {
     pub(crate) reason: u32, // after ARMU_LINUX_STOP: ARMU_STOP_*
     pub(crate) ended_pid: i64, // after ARMU_LINUX_SIGNAL or ARMU_LINUX_STOP: the process it concerns
     pub(crate) msg: [u8; 256],
+    pub(crate) board: *const RunBoard, // shared with the workers (armu_linux_worker_run); the handle owns it
+    pub(crate) lent: usize,            // slots of the board that hold a cpu or its event (workers.rs)
+    pub(crate) refund: i64,            // given to slices that ended and not run, less what they ran past it, not yet taken off (workers.rs)
     // Declared last, so that it is dropped after the processes whose files point at it.
     pub(crate) state: Shared,
 }
@@ -651,6 +665,7 @@ pub struct ArmuLinux {
 struct Handle {
     run: ArmuLinux,
     shared: *const HostState,
+    board: *const RunBoard, // what the workers reach, outside the run as `shared` is
 }
 
 impl ArmuLinux {
@@ -1039,6 +1054,10 @@ impl Proc {
 
 // Instructions a thread runs without a system call, and system calls it makes, before the next thread gets its turn.
 const SLICE: u64 = 1 << 20;
+// The board of a run: its workers run the cpus of its threads (board.rs).
+type RunBoard = board::Board<guest::Lent>;
+// armu_linux_config.processors above this is refused: sched_getaffinity answers one word of mask.
+const MAX_PROCESSORS: u32 = 64;
 // Instructions a thread is given after a system call. The core does not say how many instructions it ran before an event, so a step charges what
 // it gave: a thread that makes a call after a few instructions is charged this, one that computes gets twice as much each time and is charged at
 // most twice what it ran.
@@ -1074,16 +1093,34 @@ impl ArmuLinux {
     // runs it at its next turn; a parked thread (a futex, a sleep) runs when its wait has ended.
     // A step with a budget returns within it whatever the guest does, because no iteration of this loop is free: it is charged the instructions it
     // gave a thread, and ARMU_LINUX_CALL_COST for a system call, a fault, a signal acted on and the turn of a parked or held thread; a host call
-    // ends the step (StepBound of proofs/sched).
+    // ends the step (StepBound of proofs/sched). With workers, the turn of a thread that a worker runs is not charged: it passes, and the stepping
+    // thread blocks for a post when every thread runs or waits, and each slice out holds what it was given until it ends (workers.rs).
     fn run(&mut self, budget: u64) -> u32 {
         let mut used = 0u64;
+        #[cfg(armuser_sched_trace)]
+        self.trace_step(budget);
         let r = self.steps(budget, &mut used);
+        #[cfg(armuser_sched_trace)]
+        self.trace_close(used);
+        // No guest code runs between two steps: what the workers hand back is handled in the next step. A step that ends at its budget holds
+        // the slices it handed out, and lets them run out; any other end stops them. Either way it is then charged what they ran (workers.rs).
+        let drained = r == ARMU_LINUX_YIELD && budget != 0 && used >= budget;
+        if drained {
+            self.drain();
+        } else {
+            self.quiesce();
+        }
+        self.take_refund(&mut used);
+        #[cfg(armuser_sched_trace)]
+        self.trace(trace::STEP_END, &[r]);
         self.charged = used;
         r
     }
 
     fn steps(&mut self, budget: u64, used: &mut u64) -> u32 {
         while self.result == 0 {
+            #[cfg(armuser_sched_trace)]
+            self.trace_close(*used);
             // The step that just ended could not begin: contents it needs are not at hand (linux.h, "Fetch"). Nothing of it was done, so
             // the run is where it was before the step, and the embedder is asked.
             if self.state.source.fetch.wanting() {
@@ -1100,6 +1137,13 @@ impl ArmuLinux {
             }
             if std::mem::take(&mut self.paused) {
                 return ARMU_LINUX_WAIT;
+            }
+            self.collect();
+            self.take_refund(used);
+            // Slices out hold what they were given until they end: the step lets them end, and is charged what they ran, before it decides.
+            if budget != 0 && *used >= budget && self.lent != 0 {
+                self.drain();
+                self.take_refund(used);
             }
             if budget != 0 && *used >= budget {
                 return ARMU_LINUX_YIELD;
@@ -1127,6 +1171,11 @@ impl ArmuLinux {
                 self.cur = 0;
             }
             let Some(wait) = self.procs.get(self.cur).map(|p| p.th.wait) else { continue };
+            #[cfg(armuser_sched_trace)]
+            self.trace_begin(*used);
+            if self.worker_turn(used) {
+                continue;
+            }
             if matches!(wait, Wait::Futex { .. } | Wait::Sleep { .. } | Wait::Vfork { .. }) {
                 self.unpark();
                 *used = used.saturating_add(ARMU_LINUX_CALL_COST);
@@ -1151,6 +1200,8 @@ impl ArmuLinux {
             };
             // A signal is acted on when its thread is about to run. A thread inside a call that runs again tries the call first.
             if wait == Wait::None && self.deliver() {
+                #[cfg(armuser_sched_trace)]
+                self.trace(trace::DELIVER, &[]);
                 *used = used.saturating_add(ARMU_LINUX_CALL_COST);
                 continue;
             }
@@ -1165,6 +1216,10 @@ impl ArmuLinux {
     // step returns.
     #[inline(always)]
     fn turn(&mut self, budget: u64, used: &mut u64) -> Option<u32> {
+        if self.dispatches() {
+            self.dispatch(budget, used);
+            return None;
+        }
         let core = self.procs.get(self.cur).map(|p| p.core)?;
         // With exact_budget, a stretch the last step's budget cut short goes on where it stopped: the core is run with ARMU_RUN_EXACT, so
         // the thread's turn, which is made of stretches, is the same whatever the steps are. Without it stretch_left is 0.
@@ -1183,6 +1238,14 @@ impl ArmuLinux {
                 p.th.cpu_ns = p.th.cpu_ns.saturating_add(spent);
                 p.fire_cpu_timers();
             }
+        }
+        #[cfg(armuser_sched_trace)]
+        {
+            let code = match &ran {
+                Ok(ev) => trace::end_code(armuser_core::ffi::ARMU_OK, ev),
+                Err(r) => trace::end_code(*r, &armuser_core::ffi::RawEvent::default()),
+            };
+            self.trace(trace::TURN, &trace::call_words(code, core)[..3]);
         }
         let ev = match ran {
             Ok(ev) => ev,
@@ -1341,7 +1404,10 @@ impl ArmuLinux {
             self.waiting = 0;
         }
         self.waiting = if moved { 1 } else { self.waiting.saturating_add(1) };
-        if self.waiting >= self.threads() {
+        // A thread on a worker can end any wait: the run is not idle while one is out (workers.rs).
+        if self.waiting >= self.threads() && self.lent_out() {
+            self.waiting = self.threads();
+        } else if self.waiting >= self.threads() {
             self.idle();
             if self.result != 0 {
                 return;
@@ -1755,17 +1821,24 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         return ARMU_ERR_ARG;
     }
     // The region ends where the addresses of 48 bits end.
-    if cfg.hostcall_region_size > hostcall::REGION_MAX {
+    if cfg.hostcall_region_size > hostcall::REGION_MAX || cfg.processors > MAX_PROCESSORS {
         return ARMU_ERR_ARG;
     }
     let state = Shared::new(HostState { table, ..HostState::default() });
     state.touch.borrow_mut().frames = cfg.first_touch_frames;
     state.hostcall_region_size.set(cfg.hostcall_region_size);
+    state.processors.set(cfg.processors.max(1));
     let first = match Proc::new(state.host(), size, cfg.uid, cfg.gid, code_chunk_insns) {
         Ok(p) => p,
         Err(r) => return r,
     };
     let (eng, cpu, st) = first.machine.handles();
+    // A WebAssembly build without shared memory attaches no worker (linux.h), so its runs have no board.
+    let board = if cfg!(all(target_family = "wasm", not(armuser_shared_memory))) {
+        core::ptr::null()
+    } else {
+        Box::into_raw(Box::<RunBoard>::default()) as *const RunBoard
+    };
     let run = ArmuLinux {
         host: core::ptr::addr_of!((*state.as_ptr()).table),
         eng,
@@ -1794,10 +1867,13 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         reason: 0,
         ended_pid: 0,
         msg: [0; 256],
+        board,
+        lent: 0,
+        refund: 0,
         state,
     };
     let shared = run.state.as_ptr();
-    *out = Box::into_raw(Box::new(Handle { run, shared })) as *mut ArmuLinux;
+    *out = Box::into_raw(Box::new(Handle { run, shared, board })) as *mut ArmuLinux;
     ARMU_OK
 }
 
@@ -1810,7 +1886,7 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
     // No structure of any version is longer.
     const SIZE_LIMIT: usize = 65536;
     // Where each member of the configuration after size ends: a smaller structure ends at one of these, or inside a member.
-    const CONFIG_MEMBER_ENDS: [usize; 8] = [
+    const CONFIG_MEMBER_ENDS: [usize; 10] = [
         core::mem::offset_of!(ArmuLinuxConfig, code_chunk_insns) + 4,
         core::mem::offset_of!(ArmuLinuxConfig, host) + core::mem::size_of::<usize>(),
         core::mem::offset_of!(ArmuLinuxConfig, memory_bytes) + 8,
@@ -1819,6 +1895,8 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
         core::mem::offset_of!(ArmuLinuxConfig, first_touch_frames) + 4,
         core::mem::offset_of!(ArmuLinuxConfig, exact_budget) + 4,
         core::mem::offset_of!(ArmuLinuxConfig, hostcall_region_size) + 8,
+        core::mem::offset_of!(ArmuLinuxConfig, processors) + 4,
+        core::mem::offset_of!(ArmuLinuxConfig, reserved) + 4,
     ];
     let from = cfg as *const u8;
     let size = (from as *const u32).read_unaligned() as usize;
@@ -1845,7 +1923,9 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
     member!(first_touch_frames);
     member!(exact_budget);
     member!(hostcall_region_size);
-    if c.host.is_null() {
+    member!(processors);
+    member!(reserved);
+    if c.host.is_null() || c.reserved != 0 {
         return Err(ARMU_ERR_ARG);
     }
     for at in whole..size {
@@ -1881,11 +1961,22 @@ pub unsafe extern "C" fn armu_linux_free(p: *mut ArmuLinux) {
     if p.is_null() || shared_of(p).running.get() {
         return;
     }
+    // A worker still attached reaches the board, and may run a cpu of the run: the call is ignored until every worker has left (linux.h).
+    if board_of(p).is_some_and(|b| b.workers() != 0) {
+        return;
+    }
     // The drop calls the host's close for each open file: marked as running, the run refuses a host function that would free or run it again
     // while it is half taken apart. The state goes last (ArmuLinux::state), so the mark outlives every file; nothing reads it afterwards.
     shared_of(p).running.set(true);
-    // Each process closes its files and frees its engine before its guest memory.
+    // Each process closes its files and frees its engine before its guest memory. The board goes after them: no worker runs a cpu by then (linux.h).
+    // The pointer the handle holds, not one made from a reference (board_of), which could not free the board.
+    let board = core::ptr::addr_of!((*(p as *const Handle)).board).read();
+    #[cfg(armuser_sched_trace)]
+    trace::flush(p);
     drop(Box::from_raw(p as *mut Handle));
+    if !board.is_null() {
+        drop(Box::from_raw(board as *mut RunBoard));
+    }
 }
 
 #[allow(unsafe_code)]
@@ -2191,6 +2282,75 @@ pub unsafe extern "C" fn armu_linux_notify(p: *mut ArmuLinux) {
 #[allow(unsafe_code)]
 pub(crate) unsafe fn shared_of<'a>(p: *const ArmuLinux) -> &'a HostState {
     &*core::ptr::addr_of!((*(p as *const Handle)).shared).read()
+}
+
+// The board of the run, from the handle alone, as shared_of reaches the state: a worker reads nothing of the run. None in a build without workers.
+#[allow(unsafe_code)]
+unsafe fn board_of<'a>(p: *const ArmuLinux) -> Option<&'a RunBoard> {
+    core::ptr::addr_of!((*(p as *const Handle)).board).read().as_ref()
+}
+
+impl ArmuLinux {
+    // The board of the run, for the stepping thread (workers.rs). None in a build without workers.
+    #[allow(unsafe_code)]
+    pub(crate) fn board(&self) -> Option<&RunBoard> {
+        // SAFETY: armu_linux_new made the board, or left it null, with the run, and armu_linux_free frees it after the run.
+        unsafe { self.board.as_ref() }
+    }
+}
+
+/// `armu_linux_test_board`: for the unit tests of this repository only, declared in `tests/include/linux/process.h` and in no public header;
+/// no API, and any release may change it. The workers attached to the run, the slices it handed out to workers, the most slices that ran at once
+/// and the system calls it handled while a worker ran a slice.
+///
+/// # Safety
+/// `p` is a run of `armu_linux_new`, and the out pointers are writable.
+#[doc(hidden)]
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn armu_linux_test_board(p: *const ArmuLinux, attached: *mut u32, slices: *mut u64, most: *mut u32, beside: *mut u64) {
+    if p.is_null() || attached.is_null() || slices.is_null() || most.is_null() || beside.is_null() {
+        return;
+    }
+    (*attached, *slices, *most, *beside) = board_of(p).map_or((0, 0, 0, 0), |b| b.counts());
+}
+
+/// `armu_linux_worker_run`: lends the calling host thread to the run as a worker until `armu_linux_workers_stop`.
+///
+/// # Safety
+/// The pointers are as `include/armuser/linux.h` says.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn armu_linux_worker_run(p: *mut ArmuLinux) -> i32 {
+    if p.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    board_of(p).map_or(ARMU_ERR_UNIMPL, |b| b.work())
+}
+
+/// `armu_linux_workers_attached`: the workers attached to the run.
+///
+/// # Safety
+/// The pointers are as `include/armuser/linux.h` says.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn armu_linux_workers_attached(p: *const ArmuLinux) -> u32 {
+    if p.is_null() {
+        return 0;
+    }
+    board_of(p).map_or(0, |b| b.workers())
+}
+
+/// `armu_linux_workers_stop`: makes the workers of the run return.
+///
+/// # Safety
+/// The pointers are as `include/armuser/linux.h` says.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn armu_linux_workers_stop(p: *mut ArmuLinux) {
+    if let Some(b) = (!p.is_null()).then(|| board_of(p)).flatten() {
+        b.stop();
+    }
 }
 
 /// `armu_linux_message`: the text of the last `ARMU_LINUX_STOP` or `ARMU_LINUX_SIGNAL` outcome or failed `armu_linux_exec`.

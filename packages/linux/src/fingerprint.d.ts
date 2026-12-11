@@ -14,3 +14,9 @@ export const moduleFingerprint: string;
  */
 export const jitModuleFingerprint: string | undefined;
 export const aotModuleFingerprint: string | undefined;
+
+/**
+ * The same for `@armuser/linux/armuser_linux_threads.wasm`, the plain module over a shared memory. Undefined in a build of this package made without it,
+ * which the published package is not. A snapshot of one of the two plain modules does not restore into the other.
+ */
+export const threadsModuleFingerprint: string | undefined;
