@@ -17,7 +17,7 @@ Start with [checkout setup](CONTRIBUTING.md#set-up-a-checkout) and the
 ## Rules
 
 - Keep every shipped build of the Rust crates free of third-party dependencies. The core has no crate dependencies.
-  Loom and what it pulls in are test-only: `tests/loom` builds the core's sources with it under `cfg(loom)`.
+  Loom and what it pulls in are test-only: `tests/loom` builds the core's sources and `crates/linux/src/board.rs` with it under `cfg(loom)`.
   ELF depends on core. Linux and Unicorn compatibility may use ELF and core independently.
 - Validate guest-controlled values and return the specified errno or a named stop.
   Keep core `no_std` and panic-free. Confine its unsafe code to the modules `api`, `engine` (with `engine/`) and `vmem`.

@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include "core_fixture.h"
+#include "event_ran.h"
 #include "run_tests.h"
 
 static void add_one_page(Fx *f, uint64_t addr) {  // add x0, x0, #1 over one 4 KiB page
@@ -440,9 +441,15 @@ TEST_CASE("test_an_event_is_64_bytes_and_its_reserved_tail_is_written_as_0") {
     if (kind == 2) f.st->pc = 0x7f00;                      // a fault
     memset(raw, 0xaa, sizeof raw);
     CHECK_EQ(armu_cpu_run(f.c, kind == 1 ? 1 : 0, kind == 1 ? ARMU_RUN_EXACT : 0, (armu_event *) raw), ARMU_OK);   // a system call, a yield, a fault
-    for (size_t i = 24; i < 64; i++) CHECK_EQ(raw[i], 0);
+    for (size_t i = 32; i < 64; i++) CHECK_EQ(raw[i], 0);   // after ran
     CHECK_EQ(raw[64], 0xaa);                               // and nothing behind it
   }
+  fx_free(&f);
+}
+
+TEST_CASE("test_ran_counts_the_instructions_before_each_event_and_the_svc_and_the_bl_into_the_hostcall_region") {
+  Fx f; fx_new(&f);
+  check_ran_of_each_event(f.e, f.c);
   fx_free(&f);
 }
 

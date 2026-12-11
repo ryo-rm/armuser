@@ -23,9 +23,10 @@
 // become small numbers: engines, cpus, threads in order of appearance, decoded pages as the model picks them (the lowest free number), slots by their
 // rank among the slots the trace names (the model takes the lowest free span, and every slot below a span taken in the run was in use, so the rank
 // keeps the choice).
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { parse, tlc, record } from './tlc_trace.ts';
+import type { Opts } from './tlc_trace.ts';
 
 const KINDS = [
   '', 'RUN', 'END', 'END_IDLE', 'END_COLLECT', 'CHECK', 'PASS', 'DECODE', 'RETIRE', 'RAISE', 'WAIT', 'ENGINE_NEW', 'ENGINE_FREE', 'CPU_NEW', 'CPU_FREE',
@@ -433,78 +434,22 @@ function check(opts: Opts, name: string, raws: Raw[]): Outcome {
   if (c.steps.length === 0) return { ok: false, text: `${name}: no steps` };
   const dir = path.join(opts.out, name);
   writeModule(dir, opts.model, c);
-  const tmp = path.join(dir, 'tmp');
-  fs.mkdirSync(tmp, { recursive: true });
-  const t0 = Date.now();
-  const run = spawnSync(opts.java, [TLC_HEAP, '-XX:+UseParallelGC', `-Djava.io.tmpdir=${tmp}`, '-cp', opts.jar, 'tlc2.TLC', '-workers', '1', '-cleanup',
-    '-metadir', path.join(dir, 'meta'), '-config', 'CoreJitTrace.cfg', 'CoreJitTrace.tla'], { cwd: dir, encoding: 'utf8', maxBuffer: 1 << 30 });
-  const secs = ((Date.now() - t0) / 1000).toFixed(1);
-  const out = `${run.stdout}${run.stderr}`;
-  const log = path.join(dir, 'tlc.log');
-  fs.writeFileSync(log, out);
-  const matched = [...out.matchAll(/<<"matched", (\d+)>>/g)].map((m) => Number(m[1])).pop() ?? 0;
-  const head = `${name}: ${raws.length} events recorded, ${c.steps.length} steps checked${c.cut ? ` (cut at ${c.cut})` : ''}, ${secs} s`;
-  if (/Error: Invariant TraceNotDone is violated/.test(out)) return { ok: true, text: `${head}: the model follows the trace` };
-  const viol = out.match(/Error: Invariant (\w+) is violated/);
-  if (viol) return { ok: false, text: `${head}: a state of the trace violates ${viol[1]} (${log})` };
-  if (!/Model checking completed\. No error has been found\./.test(out)) return { ok: false, text: `${head}: TLC did not finish (${log})\n${out.slice(-2000)}` };
-  const bad = c.steps[matched];
-  const before = c.steps.slice(0, matched).filter((s) => s.t === bad?.t).slice(-12);
   const show = (s: Step) => `  #${s.raw.i} ${s.raw.kind} ${s.raw.a.map((x) => x.toString(16)).join(' ')} -> ${s.k} t${s.t} e${s.e} c${s.c} d${s.d} g${s.g} w${s.w} s${s.s} n${s.n} v${s.v} b${s.b}`;
-  return {
-    ok: false,
-    text: `${head}: the model follows ${matched} steps; no behaviour takes step ${matched + 1}:\n${bad ? show(bad) : '  (none)'}\n  the steps of its thread before it:\n${before.map(show).join('\n')}`,
-  };
-}
-
-type Opts = { java: string; jar: string; model: string; out: string; max: number; program: string; cases: string[]; traces: string[]; env: string[] };
-
-function parse(argv: string[]): Opts {
-  const o: Opts = { java: 'java', jar: '', model: '', out: '', max: 6000, program: '', cases: [], traces: [], env: [] };
-  for (let i = 0; i < argv.length; i += 2) {
-    const v = argv[i + 1];
-    if (v === undefined) throw new Error(`${argv[i]} needs a value`);
-    switch (argv[i]) {
-      case '--java': o.java = v; break;
-      case '--jar': o.jar = v; break;
-      case '--model': o.model = v; break;
-      case '--out': o.out = v; break;
-      case '--max': o.max = Number(v); break;
-      case '--program': o.program = v; break;
-      case '--case': o.cases.push(v); break;
-      case '--trace': o.traces.push(v); break;
-      case '--env': o.env.push(v); break;
-      default: throw new Error(`unknown option ${argv[i]}`);
-    }
-  }
-  if (!o.jar || !o.model || !o.out || !(o.max > 0)) throw new Error('--jar, --model and --out are needed, and --max a positive number');
-  return { ...o, jar: path.resolve(o.jar), model: path.resolve(o.model), out: path.resolve(o.out) };
+  const head = (secs: string) => `${name}: ${raws.length} events recorded, ${c.steps.length} steps checked${c.cut ? ` (cut at ${c.cut})` : ''}, ${secs} s`;
+  return tlc(opts, dir, 'CoreJitTrace', TLC_HEAP, head, { list: c.steps, show, near: (s, bad) => s.t === bad?.t, which: 'the steps of its thread before it' });
 }
 
 function main() {
   const opts = parse(process.argv.slice(2));
   fs.mkdirSync(opts.out, { recursive: true });
-  const runs: [string, string, number][] = opts.traces.map((f) => [path.basename(f, '.bin'), f, opts.max]);
-  let ok = true;
-  for (const spec of opts.cases) {
-    const [name, max] = spec.split('@');
-    const file = path.join(opts.out, `${name}.bin`);
-    fs.rmSync(file, { force: true });
-    const env = { ...process.env, ARMUSER_JIT_TRACE: file, ...Object.fromEntries(opts.env.map((x) => x.split(/=(.*)/s).slice(0, 2))) };
-    const r = spawnSync('node', [opts.program, '--no-colors', `--test-case=${name}`], { env, encoding: 'utf8', maxBuffer: 1 << 28 });
-    if (r.status !== 0 || !/test cases: +1 \| +1 passed/.test(r.stdout)) {
-      console.log(`${name}: the run failed or ran no test case (status ${r.status})\n${r.stdout.slice(-3000)}${r.stderr.slice(-3000)}`);
-      ok = false;
-      continue;
-    }
-    runs.push([name, file, max === undefined ? opts.max : Number(max)]);
-  }
-  for (const [name, file, max] of runs) {
+  const recorded = record(opts, ['node', opts.program], 'ARMUSER_JIT_TRACE');
+  let ok = recorded.ok;
+  for (const [name, file, max] of recorded.files) {
     const o = check({ ...opts, max }, name, readTrace(file));
     console.log(o.text);
     ok &&= o.ok;
   }
-  if (runs.length === 0) {
+  if (recorded.files.length === 0) {
     console.log('no trace checked');
     ok = false;
   }

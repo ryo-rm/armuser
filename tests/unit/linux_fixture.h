@@ -70,6 +70,8 @@ struct Fake {
   bool seek_broken = false;  // lseek answers -5000, which is no errno
   bool read_broken = false;  // a read of a file answers -5000, which is no errno
   size_t read_cap = 0;       // when not 0, a read of a file returns at most this many bytes, as host.h lets a host that holds only part of a file
+  std::function<void()> during_read;   // called by a read of a file after it filled the buffer, as guest code that runs meanwhile on another cpu
+  std::function<void()> during_poll;   // called by each poll, as guest code that runs meanwhile on another cpu
   std::string err;
   std::string arriving;          // bytes that reach standard input during the next write to standard error
   armu_linux *notify = nullptr;   // the run to tell of them, if any
@@ -146,6 +148,7 @@ const armu_host kTable = {
     const size_t k = o.pos < d.size() ? (n < d.size() - o.pos ? n : d.size() - o.pos) : 0;
     memcpy(buf, d.data() + o.pos, k);
     o.pos += k;
+    if (f.during_read) f.during_read();
     return (int32_t) k;
   },
   [](void *u, int32_t fd, const void *buf, size_t n) -> int32_t {
@@ -365,6 +368,7 @@ const armu_host kTable = {
   [](void *u, int32_t fd, uint32_t events) -> int32_t {
     Fake &f = fk(u);
     f.polls++;
+    if (f.during_poll) f.during_poll();
     const bool waits = fd == 0 ? f.in.empty() && f.in_open : fd == 1 ? f.out_full : f.err_full;
     return (int32_t) (events & ~(waits ? (fd == 0 ? ARMU_HOST_POLL_IN : ARMU_HOST_POLL_OUT) : 0u));
   },

@@ -45,6 +45,9 @@ pub struct EngineJit {
     pub(super) max_code_bytes: AtomicU64,
     #[cfg(feature = "jit")]
     pub(super) record: AtomicBool,
+    // With shared memory: the serial of the last decoded page made (engine.rs, Page::jit_serial), under mu.
+    #[cfg(all(feature = "jit", armuser_shared_memory))]
+    pages: AtomicU32,
     pub(super) filter: AtomicUsize,
     pub(super) code_bytes: AtomicU64,
     pub(super) live: AtomicU64,
@@ -69,6 +72,8 @@ impl EngineJit {
             max_code_bytes: AtomicU64::new(0),
             #[cfg(feature = "jit")]
             record: AtomicBool::new(false),
+            #[cfg(all(feature = "jit", armuser_shared_memory))]
+            pages: AtomicU32::new(0),
             filter: AtomicUsize::new(0),
             code_bytes: AtomicU64::new(0),
             live: AtomicU64::new(0),
@@ -76,6 +81,17 @@ impl EngineJit {
             #[cfg(armuser_shared_memory)]
             serial: crate::engine::sync::next_serial(&SERIALS),
         }
+    }
+    // With shared memory: the serial of a decoded page made or counted again from nothing, never 0, which no page has (heat.rs). Under mu,
+    // which keeps other writers out: a load and a store.
+    #[cfg(all(feature = "jit", armuser_shared_memory))]
+    pub(crate) fn page_serial(&self) -> u32 {
+        let s = match self.pages.load(Relaxed).wrapping_add(1) {
+            0 => 1,
+            s => s,
+        };
+        self.pages.store(s, Relaxed);
+        s
     }
     pub(super) fn bump(&self, k: usize, n: u64) {
         if let Some(c) = self.counts.get(k) {

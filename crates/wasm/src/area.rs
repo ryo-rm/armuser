@@ -7,7 +7,8 @@
 // (four classes to each doubling: a quarter at most) and that memory freed in one class serves no other. The code area, whose blocks are of
 // the few sizes one engine configuration has and are large, keeps lists by the exact size instead.
 // The memory an area grows into is zero (memory.grow, and nothing wrote it), and the filled part only ever grows, so a block from the end is
-// zero without being written; a block from a list is cleared when zeros are asked for. The module has one thread: nothing here takes a lock.
+// zero without being written; a block from a list is cleared when zeros are asked for. Nothing here takes a lock: plain.rs calls it under its own
+// ("Threads").
 use armuser_core::ffi::{ARMU_ERR_ARG, ARMU_ERR_BUSY, ARMU_ERR_NOMEM, ARMU_OK};
 
 // The page of memory.grow.

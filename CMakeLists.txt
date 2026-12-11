@@ -53,8 +53,8 @@ if(PROJECT_IS_TOP_LEVEL)
   endif()
 endif()
 
-# wasm64 (memory64) is built with the nightly that ARMU_NIGHTLY names (cacheVariables of the preset wasm64, the one place that holds the date) and a standard library built from its
-# source: the stable toolchain has no standard library for it. native and wasm32 stay on the toolchain of rust-toolchain.toml.
+# wasm64 (memory64) is built with the nightly that ARMU_NIGHTLY names (cacheVariables of the hidden preset emscripten, the one place that holds the date) and a standard library built from its
+# source: the stable toolchain has no standard library for it. native and wasm32 stay on the toolchain of rust-toolchain.toml, but for the plain module over a shared memory (below).
 option(ARMUSER_WASM_FLOAT "On WebAssembly, compute the common case of single-precision arithmetic with WebAssembly's floating-point instructions (feature wasm-float of the core)" OFF)
 # Compiled code (include/armuser/jit.h) in the libraries: a configuration of its own, whose libraries keep their names and define for their users
 # what they hold (ARMU_COMPILED_DEFINITIONS below). ARMUSER_JIT builds the compiler with the installer of code compiled ahead of time (feature jit), ARMUSER_AOT the installer alone (feature aot).
@@ -201,6 +201,53 @@ if(EMSCRIPTEN)
       COMMAND ${ARMU_WASM_METADCE} -q ${ARMU_PLAIN_LINKED} --graph-file ${ARMU_PLAIN_GRAPH} -o ${ARMU_PLAIN_TRIMMED}
       COMMAND ${ARMU_WASM_OPT} -O3 ${ARMU_PLAIN_TRIMMED} -o ${ARMU_PLAIN})
     set(ARMU_EMSCRIPTEN_OUTPUTS ${ARMU_LIB_DIR}/libarmuser_wasm.a ${ARMU_STANDALONE_LINKED} ${ARMU_STANDALONE} ${ARMU_PLAIN_LINKED} ${ARMU_PLAIN_TRIMMED} ${ARMU_PLAIN})
+    # The plain module over a shared memory (armuser_linux_threads.wasm), which @armuser/linux ships beside the plain one: one instance steps, and one on each
+    # worker runs guest threads (armu_linux_worker_run). Its standard library is built with atomics, so that its locks wait on the memory, which the stable
+    # toolchain's prebuilt one cannot: hence the nightly of ARMU_NIGHTLY, in a target directory of its own. The memory is imported and declares the largest
+    # maximum of wasm32, 4 GiB: a shared memory needs a maximum, and the loader may create a smaller one, which the import accepts. A worker's instance sets
+    # its stack and its thread-local block through the exports of the linker (crates/wasm/src/lib.rs). Like the plain module it is shipped from wasm32 only.
+    set(ARMU_PLAIN_THREADS "")
+    if(NOT ARMU_MEMORY64)
+      if(NOT ARMU_NIGHTLY MATCHES "^nightly-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$")
+        message(FATAL_ERROR "the plain module over a shared memory needs -DARMU_NIGHTLY=nightly-YYYY-MM-DD (the preset wasm32 sets it)")
+      endif()
+      file(STRINGS ${PROJECT_SOURCE_DIR}/crates/wasm/exports_threads.txt ARMU_WASM_EXPORTS_THREADS)
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/crates/wasm/exports_threads.txt)
+      set(ARMU_THREADS_TLS __stack_pointer __wasm_init_tls __tls_size __tls_align __tls_base)
+      # What the plain module keeps, but the memory, which this one imports, and with the worker's entries and the linker's exports.
+      set(keep ${ARMU_PLAIN_KEEP})
+      list(REMOVE_ITEM keep memory)
+      foreach(e IN LISTS ARMU_WASM_EXPORTS_THREADS)
+        string(SUBSTRING ${e} 1 -1 e)
+        list(APPEND keep ${e})
+      endforeach()
+      list(APPEND keep ${ARMU_THREADS_TLS})
+      set(reaches "")
+      set(nodes "")
+      foreach(e IN LISTS keep)
+        list(APPEND reaches "\"export_${e}\"")
+        list(APPEND nodes "{\"name\":\"export_${e}\",\"export\":\"${e}\"}")
+      endforeach()
+      list(JOIN reaches "," reaches)
+      list(JOIN nodes "," nodes)
+      set(ARMU_THREADS_GRAPH ${PROJECT_BINARY_DIR}/armuser_linux_threads_exports.json)
+      file(WRITE ${ARMU_THREADS_GRAPH} "[{\"name\":\"root\",\"root\":true,\"reaches\":[${reaches}]},${nodes}]\n")
+      set(ARMU_THREADS_LINK -Clink-arg=--shared-memory -Clink-arg=--import-memory -Clink-arg=--max-memory=4294967296)
+      foreach(e IN LISTS ARMU_THREADS_TLS)
+        list(APPEND ARMU_THREADS_LINK -Clink-arg=--export=${e})
+      endforeach()
+      set(ARMU_THREADS_CARGO_DIR ${ARMU_CARGO_DIR}/threads)
+      set(ARMU_THREADS_LINKED ${ARMU_THREADS_CARGO_DIR}/wasm32-unknown-unknown/release/armuser_wasm.wasm)
+      set(ARMU_THREADS_TRIMMED ${PROJECT_BINARY_DIR}/armuser_linux_threads_trimmed.wasm)
+      set(ARMU_PLAIN_THREADS ${PROJECT_BINARY_DIR}/armuser_linux_threads.wasm)
+      list(APPEND ARMU_EMSCRIPTEN_STEPS
+        COMMAND ${ARMU_CARGO_RUN} "RUSTFLAGS=-Ctarget-feature=+atomics,+bulk-memory --cfg=armuser_shared_memory --cfg=armuser_code_allocator"
+          ARMU_JIT_WORKERS=${ARMUSER_JIT_WORKERS} ${ARMU_CARGO} +${ARMU_NIGHTLY} rustc -p armuser-wasm --crate-type cdylib --release --target-dir ${ARMU_THREADS_CARGO_DIR}
+          --target wasm32-unknown-unknown -Zbuild-std=core,alloc,std,panic_abort ${ARMU_FEATURES} -- ${ARMU_THREADS_LINK}
+        COMMAND ${ARMU_WASM_METADCE} -q --enable-threads ${ARMU_THREADS_LINKED} --graph-file ${ARMU_THREADS_GRAPH} -o ${ARMU_THREADS_TRIMMED}
+        COMMAND ${ARMU_WASM_OPT} -O3 --enable-threads ${ARMU_THREADS_TRIMMED} -o ${ARMU_PLAIN_THREADS})
+      list(APPEND ARMU_EMSCRIPTEN_OUTPUTS ${ARMU_THREADS_LINKED} ${ARMU_THREADS_TRIMMED} ${ARMU_PLAIN_THREADS})
+    endif()
   else()
     set(ARMU_EMSCRIPTEN_STEPS "")
     set(ARMU_EMSCRIPTEN_OUTPUTS "")

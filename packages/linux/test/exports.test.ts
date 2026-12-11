@@ -11,7 +11,7 @@ const bytesOf = (specifier: string): Uint8Array<ArrayBuffer> => new Uint8Array(f
 describe('the exports map', () => {
   test('has the entries of the package and no other', () => {
     const { exports } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { exports: Record<string, unknown> };
-    expect(Object.keys(exports)).toEqual(['.', './snapshot', './diagnostics', './host-node', './host-memory', './ffi', './armuser_linux.wasm', './armuser_linux_jit.wasm', './armuser_linux_aot.wasm', './armuser_ffi_musl.elf', './fingerprint', './package.json']);
+    expect(Object.keys(exports)).toEqual(['.', './snapshot', './diagnostics', './host-node', './host-memory', './worker', './ffi', './armuser_linux.wasm', './armuser_linux_jit.wasm', './armuser_linux_aot.wasm', './armuser_linux_threads.wasm', './armuser_ffi_musl.elf', './fingerprint', './package.json']);
   });
 
   test('exports the manifest of the package under its own name', async () => {
@@ -39,6 +39,12 @@ describe('an entry', () => {
   test.runIf(!COMPILED)('@armuser/linux/fingerprint exports the fingerprints of the modules with compiled code as undefined', async () => {
     const names = (await import('@armuser/linux/fingerprint')) as Record<string, unknown>;
     expect([names.jitModuleFingerprint, names.aotModuleFingerprint]).toEqual([undefined, undefined]);
+  });
+
+  test('armuser_linux_threads.wasm has its fingerprint in @armuser/linux/fingerprint', async () => {
+    const { threadsModuleFingerprint } = await import('@armuser/linux/fingerprint');
+    const { fingerprint } = await import('@armuser/linux');
+    expect(threadsModuleFingerprint).toBe(await fingerprint(bytesOf('@armuser/linux/armuser_linux_threads.wasm')));
   });
 
   test('armuser_ffi_musl.elf is an ELF file', () => {

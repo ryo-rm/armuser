@@ -205,8 +205,10 @@ jobs:
         shell: bash
         run: hk check --all
 
-  # The unit tests of the core and of the Linux layer built with debug assertions, which state invariants of the models in the code, and the Loom tests of
-  # the core (tests/loom, which alone fetches Loom; cmake/tests.cmake). The TLC models run in proofs.yml, when proofs/ or the code they model changes.
+  # The unit tests of the core and of the Linux layer built with debug assertions, which state invariants of the models in the code, the Loom tests of
+  # the core and of the workers' board (tests/loom, which alone fetches Loom; cmake/tests.cmake), and proofs_sched_trace, which checks recorded runs of
+  # the worker tests against proofs/sched/ArmuserSched.tla with TLC (the guest of those tests needs Emscripten's clang and lld). The TLC models run in
+  # proofs.yml, when proofs/ or the code they model changes.
   proofs:
     name: debug assertions on ${{ matrix.os }}
     if: github.event_name != 'workflow_dispatch'
@@ -221,27 +223,34 @@ jobs:
         with:
           persist-credentials: false
 
-      # CMake and Java of mise.toml (the proofs preset needs no Node and no pnpm) and the stable toolchain of rust-toolchain.toml.
+      # CMake, Java, Node (tools/sched_trace.ts) and pnpm of mise.toml, the stable toolchain of rust-toolchain.toml, and Emscripten for the guest of the
+      # worker tests, as the native preset has them.
       - uses: ./.github/actions/toolchain
         with:
-          tools: cmake java
-
-      - name: Rust toolchain
-        shell: bash
-        run: rustup toolchain install --profile minimal
-
-      - name: Cache the downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/ext
-          key: proofs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'tests/e2e/inputs.cmake', 'proofs/CMakeLists.txt') }}
+          preset: native
+          tools: cmake java node pnpm
+          emscripten: 'true'
 
       - name: Unit tests with debug assertions
+        id: test
         shell: bash
         run: |
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
           cmake --preset proofs
           cmake --build --preset proofs
           ctest --preset proofs -LE tlc --no-tests=error
+
+      # When the tests fail: what proofs_sched_trace wrote, the recorded events of each case (.bin), the module TLC checked and its log, so that a
+      # trace the model does not follow can be read again (node tools/sched_trace.ts --trace FILE.bin).
+      - name: Keep the traces of the trace check
+        if: failure() && steps.test.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sched-trace-${{ matrix.os }}
+          path: build/proofs/sched-trace/
+          if-no-files-found: warn
+          retention-days: 7
 
   # The Kani harnesses (the `mod proofs` behind cfg(kani)), the core's safe API and the notify test under Miri, and every instruction word through the
   # decoder: cargo commands, judged by their exit status. Long: run by hand (Actions, Run workflow).
@@ -260,7 +269,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The tools of mise.toml that the steps use (CMake: the download of the Kani bundle) and, for Miri, the nightly of the wasm64 preset.
+      # The tools of mise.toml that the steps use (CMake: the download of the Kani bundle) and, for Miri, the nightly of the Emscripten presets.
       - uses: ./.github/actions/toolchain
         with:
           tools: cmake
@@ -299,7 +308,7 @@ jobs:
             fi
           done
 
-      # Miri of the nightly that the wasm64 preset builds with (ARMU_NIGHTLY of CMakePresets.json, installed by the toolchain action as RUST_NIGHTLY).
+      # Miri of the nightly that the Emscripten presets build with (ARMU_NIGHTLY of CMakePresets.json, installed by the toolchain action as RUST_NIGHTLY).
       - name: Miri
         if: matrix.check == 'miri'
         shell: bash

@@ -1,6 +1,6 @@
 // Threads: a thread is one more cpu on the engine of its process, with the memory, the files and the signal handlers of the process and a signal mask,
-// an alternate signal stack and a wait of its own. The threads of every process take turns on the one host thread (lib.rs). This file holds what a
-// thread waits for, futexes, robust lists, the alternate signal stack and the clone of a thread.
+// an alternate signal stack and a wait of its own. The threads of every process take turns on the stepping thread (lib.rs), whose guest code workers
+// may run (workers.rs). This file holds what a thread waits for, futexes, robust lists, the alternate signal stack and the clone of a thread.
 use crate::guest::Core;
 use crate::host::*;
 use crate::syscall::calls::{identity_state, sigevents_state};
@@ -91,6 +91,18 @@ pub(crate) struct Thread {
     pub comm: [u8; 16],    // the name of the thread (PR_SET_NAME), NUL padded: a new thread and a forked process start with their creator's
     // What the signal calls keep per thread (calls/hooks.rs).
     pub sigevents: crate::syscall::calls::sigevents_state::PerThread,
+    pub worker: Worker, // the thread's cpu is with a host thread of armu_linux_worker_run, or back from it with an event (lib.rs)
+}
+
+// Where the guest code of a thread runs (linux.h, armu_linux_worker_run).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Worker {
+    None, // on the stepping thread, as without workers
+    // A worker runs it: the stepping thread reads and writes nothing of its cpu. began is the host's monotonic clock when the slice was handed out,
+    // given the instructions of the slice.
+    Running { began: i64, given: u64 },
+    // The worker handed it back: what ended the slice is handled at the thread's next turn. ns is the host time from the hand-out to the take.
+    Posted { ended: crate::board::Ended, ns: u64 },
 }
 
 impl Thread {
@@ -115,6 +127,7 @@ impl Thread {
             wall: None,
             comm: [0; 16],
             sigevents: Default::default(),
+            worker: Worker::None,
         })
     }
     pub fn parked(&self) -> bool {
@@ -148,8 +161,7 @@ impl Proc {
     }
 
     // The one place a thread starts to wait: every system call that cannot finish now comes here (a pipe, a child, a futex, a sleep, the host). The call
-    // leaves the registers alone; the scheduler moves pc back to the svc and decides when the thread goes on. With host threads this is where a thread
-    // would release the lock of the layer and block on the host.
+    // leaves the registers alone; the scheduler moves pc back to the svc and decides when the thread goes on.
     pub(crate) fn wait_for(&mut self, what: Wait, deadline: Option<i64>) -> i64 {
         self.th.wait = what;
         self.th.deadline = deadline;
@@ -275,7 +287,7 @@ impl Proc {
                 if bitset == 0 || uaddr % 4 != 0 {
                     return err(ARMU_ERRNO_EINVAL);
                 }
-                let Some(cur) = self.mem.read_u32(uaddr) else { return err(ARMU_ERRNO_EFAULT) };
+                let Some(cur) = self.mem.load_u32(uaddr).or_else(|| self.mem.read_u32(uaddr)) else { return err(ARMU_ERRNO_EFAULT) };
                 if cur != val {
                     return err(ARMU_ERRNO_EAGAIN);
                 }
@@ -576,6 +588,8 @@ impl ArmuLinux {
         }
         p.add_thread(t);
         self.next_pid = self.next_pid.saturating_add(1);
+        #[cfg(armuser_sched_trace)]
+        self.trace(crate::trace::NEW, &[tid as u32]);
         (tid, After::Return)
     }
 

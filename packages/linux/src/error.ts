@@ -14,12 +14,13 @@
  * | `ERR_ARMUSER_FORMAT` | bytes that were stored are malformed or damaged, or a program that is no ELF file this layer loads |
  * | `ERR_ARMUSER_FINGERPRINT` | a snapshot is not of the build of the module it is restored into, or the build cannot be named |
  * | `ERR_ARMUSER_HOST` | a host function failed with no errno |
+ * | `ERR_ARMUSER_TIMEOUT` | something the library waits for did not come within the time given: a worker that does not attach or does not leave |
  * | `ERR_ARMUSER_INTERNAL` | the library or a module broke its own contract; nothing the caller did |
  * | `'ECONNREFUSED'`, `'ECONNRESET'`, `'EPIPE'` | a connection from outside: nobody listens at the port; it ended because the guest reset it or its session ended; its writing was closed |
  */
 export type ArmuserErrorCode =
   | 'ERR_ARMUSER_NOMEM' | 'ERR_ARMUSER_BUSY' | 'ERR_ARMUSER_UNIMPL' | 'ERR_ARMUSER_UNMAPPED' | 'ERR_ARMUSER_FORMAT' | 'ERR_ARMUSER_STATE'
-  | 'ERR_ARMUSER_FINGERPRINT' | 'ERR_ARMUSER_MODULE' | 'ERR_ARMUSER_HOST' | 'ERR_ARMUSER_INTERNAL' | 'ECONNREFUSED' | 'ECONNRESET' | 'EPIPE';
+  | 'ERR_ARMUSER_FINGERPRINT' | 'ERR_ARMUSER_MODULE' | 'ERR_ARMUSER_HOST' | 'ERR_ARMUSER_TIMEOUT' | 'ERR_ARMUSER_INTERNAL' | 'ECONNREFUSED' | 'ECONNRESET' | 'EPIPE';
 
 /** An error of the library. `code` is the contract, a string of an open set: a program tests it, never `instanceof` (`@armuser/core` has a class of its own, and so has a second copy of this package) and never `message`, which is for people and may change in any release. */
 export class ArmuserError extends Error {

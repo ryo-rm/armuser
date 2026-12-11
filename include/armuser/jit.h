@@ -84,7 +84,11 @@ void armu_jit_forget_slots(void);
 
 /* The settings of compiled code for an engine: a structure the caller fills, which begins with its size and grows only at its end, read as armu_config is
    (cpu.h; ARMU_ERR_SIZE). threshold: the entries of the run loop into a decoded page, at block boundaries, before the page is compiled; 0 compiles it at
-   the first. max_code_bytes: the emitted bytes of the engine's live compiled pages (armu_jit_counters.code_bytes) past which no further page is compiled; a
+   the first. The entries of all the engine's cpus add up, except with shared memory (Workers, above), where each cpu counts its own, with room for
+   1024 pages. A cpu's count of a page starts from a count the page shares among all cpus: the entries of the cpus that found the page's room taken,
+   and, once a worker compiled the page, the misses of that worker's code in it (armu_jit_counters.misses) and 65536 for each time it compiled the
+   page again; so a cpu on another worker may compile such a page at its first entry. A page whose room is taken is counted in the shared count
+   until that count passes the count of the page that has the room. max_code_bytes: the emitted bytes of the engine's live compiled pages (armu_jit_counters.code_bytes) past which no further page is compiled; a
    page refused so stays interpreted until it is decoded again. 0 is no limit. No page is evicted for the limit. */
 typedef struct {
   uint32_t size;            /* sizeof(armu_jit_config) as the caller compiled it: the first member in every version */

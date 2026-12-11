@@ -28,13 +28,15 @@ impl Proc {
     // The file the layer answers for an absolute path, or None for a path the host has.
     pub(crate) fn procfs_file(&self, path: &[u8]) -> Option<File> {
         if let Some(name) = path.strip_prefix(CPU) {
+            let processors = self.h.state().processors.get().max(1);
             let text = match name {
-                b"possible" | b"present" | b"online" => "0\n",
-                b"kernel_max" => KERNEL_MAX,
+                b"possible" | b"present" | b"online" if processors == 1 => "0\n".to_string(),
+                b"possible" | b"present" | b"online" => format!("0-{}\n", processors - 1),
+                b"kernel_max" => KERNEL_MAX.to_string(),
                 _ => return None,
             };
             return Some(File {
-                text: text.as_bytes().to_vec(),
+                text: text.into_bytes(),
                 answer: Answer { size: SYSFS_SIZE, uid: 0, gid: 0, magic: SYSFS_MAGIC, write_errno: ARMU_ERRNO_EIO, map_errno: ENODEV },
                 read_only_at_open: true,
             });

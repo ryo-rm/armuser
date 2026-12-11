@@ -1,11 +1,13 @@
 // A guest program for the end-to-end tests: threads, futexes and fault handlers against the raw system calls of AArch64 Linux, with no C library.
 // It is built by the clang and lld of Emscripten's LLVM (CMakeLists.txt). Each part prints one line, and packages/linux/test/threads.test.ts compares the lines
-// with what Linux prints. "threads crash" ends by a fault in a thread, and "threads deadlock" leaves every thread waiting.
+// with what Linux prints. "threads crash" ends by a fault in a thread, and "threads deadlock" leaves every thread waiting. "threads compute" runs four threads
+// of arithmetic alone, "threads count" the first part alone, "threads mixed" four threads of arithmetic that take a shared mutex now and then, and
+// "threads stuck" leaves three threads in ppoll for nothing, for the guest threads on host threads of tests/unit/linux/workers.cpp.
 typedef unsigned long u64;
 typedef long i64;
 typedef unsigned int u32;
 
-enum { NR_write = 64, NR_exit = 93, NR_exit_group = 94, NR_futex = 98, NR_nanosleep = 101, NR_sched_yield = 124, NR_tgkill = 131, NR_sigaltstack = 132,
+enum { NR_write = 64, NR_ppoll = 73, NR_exit = 93, NR_exit_group = 94, NR_futex = 98, NR_nanosleep = 101, NR_clock_gettime = 113, NR_sched_yield = 124, NR_tgkill = 131, NR_sigaltstack = 132,
        NR_rt_sigaction = 134, NR_getpid = 172, NR_gettid = 178 };
 enum { FUTEX_WAIT = 0, FUTEX_WAKE = 1, FUTEX_PRIVATE = 128 };
 enum { SIGILL = 4, SIGTRAP = 5, SIGUSR1 = 10, SIGSEGV = 11 };
@@ -211,6 +213,52 @@ static void wait_forever(void *arg) {
   (void) arg;
   futex(&never, FUTEX_WAIT, 0, 0);
 }
+// A wait for no descriptor and no time: the call runs again at every turn of its thread, and nothing ends it.
+static void poll_forever(void *arg) {
+  (void) arg;
+  sys(NR_ppoll, 0, 0, 0, 0, 8, 0);
+}
+
+// Arithmetic that touches no shared memory until its end: a linear congruential sequence, summed. tests/unit/linux/workers.cpp holds the sums.
+enum { COMPUTE_ROUNDS = 28000000 };
+static void compute(void *arg) {
+  struct thread *t = arg;
+  u64 x = t->id, sum = 0;
+  for (u64 i = 0; i < COMPUTE_ROUNDS; i++) {
+    x = x * 6364136223846793005ul + 1442695040888963407ul;
+    sum += x >> 33;
+  }
+  t->seen_id = sum;
+}
+
+// Mostly private arithmetic, with a short hold of the shared mutex every MIXED_ROUNDS rounds and a write of one byte to standard error every
+// MIXED_WRITE holds: the shape of a program whose threads share little.
+enum { MIXED_HOLDS = 5000, MIXED_ROUNDS = 1000, MIXED_WRITE = 64 };
+static void mixed(void *arg) {
+  struct thread *t = arg;
+  u64 x = t->id, sum = 0;
+  for (u64 h = 0; h < MIXED_HOLDS; h++) {
+    for (u64 i = 0; i < MIXED_ROUNDS; i++) {
+      x = x * 6364136223846793005ul + 1442695040888963407ul;
+      sum += x >> 33;
+    }
+    lock(&mutex);
+    counter = counter + 1;
+    unlock(&mutex);
+    if (h % MIXED_WRITE == 0) sys(NR_write, 2, (u64) ".", 1, 0, 0, 0);
+  }
+  t->seen_id = sum;
+}
+
+static void count_part(void) {
+  for (int i = 0; i < THREADS; i++) spawn(i, count);
+  for (int i = 0; i < THREADS; i++) join(i);
+  text("counter ");
+  number((i64) counter);
+  text(" ids");
+  for (int i = 0; i < THREADS; i++) text(" "), number((i64) threads[i].seen_id);
+  flush();
+}
 
 static int same(const char *a, const char *b) {
   while (*a && *a == *b) a++, b++;
@@ -228,14 +276,40 @@ static int run(u64 argc, char **argv) {
     join(0);
     return 1;
   }
+  if (argc > 1 && same(argv[1], "stuck")) {
+    spawn(0, poll_forever);
+    spawn(1, poll_forever);
+    poll_forever(0);
+    return 1;
+  }
+  if (argc > 1 && same(argv[1], "count")) {
+    count_part();
+    return 0;
+  }
+  if (argc > 1 && same(argv[1], "mixed")) {
+    for (int i = 0; i < THREADS; i++) spawn(i, mixed);
+    for (int i = 0; i < THREADS; i++) join(i);
+    text("mixed ");
+    number((i64) counter);
+    for (int i = 0; i < THREADS; i++) text(" "), number((i64) threads[i].seen_id);
+    flush();
+    return 0;
+  }
+  if (argc > 1 && same(argv[1], "compute")) {
+    for (int i = 0; i < THREADS; i++) spawn(i, compute);
+    for (int i = 0; i < THREADS; i++) join(i);
+    text("compute");
+    for (int i = 0; i < THREADS; i++) text(" "), number((i64) threads[i].seen_id);
+    // The CPU time of the process (CLOCK_PROCESS_CPUTIME_ID), which the layer counts by the host's clock.
+    i64 cpu[2] = {0, 0};
+    sys(NR_clock_gettime, 2, (u64) cpu, 0, 0, 0, 0);
+    text(" cpu ");
+    number(cpu[0] * 1000000000 + cpu[1]);
+    flush();
+    return 0;
+  }
 
-  for (int i = 0; i < THREADS; i++) spawn(i, count);
-  for (int i = 0; i < THREADS; i++) join(i);
-  text("counter ");
-  number((i64) counter);
-  text(" ids");
-  for (int i = 0; i < THREADS; i++) text(" "), number((i64) threads[i].seen_id);
-  flush();
+  count_part();
 
   spawn(0, take_turns);
   spawn(1, take_turns);

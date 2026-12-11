@@ -78,7 +78,9 @@ foreach(cfg IN LISTS ARMU_TLC_CONFIGS)
     endif()
     set(tag "")
   endif()
+  # A *Trace.tla is the check of recorded runs against the model it extends (tools/jit_trace.ts, tools/sched_trace.ts), which no configuration here runs.
   file(GLOB models ${dir}/*.tla)
+  list(FILTER models EXCLUDE REGEX "Trace\\.tla$")
   list(LENGTH models model_count)
   set(model "")
   foreach(m IN LISTS models)
@@ -93,3 +95,28 @@ foreach(cfg IN LISTS ARMU_TLC_CONFIGS)
   get_filename_component(dir_name ${dir} NAME)
   armu_tlc(${dir_name}/${model} ${config} ${expect} ${tag})
 endforeach()
+
+# The check of recorded runs of guest threads on workers against sched/ArmuserSched.tla (trace validation, tools/sched_trace.ts): the worker tests over
+# the Linux layer built with the record of its scheduling (armuser_linux_unit_trace, cmake/tests.cmake), each case in a process of its own, of
+# arithmetic on four workers, the mutex of the count part, a fault in a thread, threads that all wait in a futex or in ppoll, and steps of one
+# instruction, whose charges the model follows. Each run must reach its end within --max steps of the model, but that of the count part, which is
+# cut at its first 20000. A missing, empty, unconvertible or wrongly cut trace fails.
+# Native only: workers run in native builds.
+if(TARGET armuser_linux_unit_trace)
+  set(ARMU_SCHED_TRACE_CASES
+    test_four_threads_of_arithmetic_on_four_workers_compute_what_they_compute_alone
+    test_calls_handled_beside_workers_run_while_other_slices_run@20000
+    test_a_fault_in_a_thread_on_a_worker_ends_the_program_by_sigsegv
+    test_threads_that_all_wait_with_workers_attached_stop_as_a_deadlock
+    test_threads_stuck_in_a_call_that_runs_again_on_workers_stop_as_a_deadlock_in_a_step_without_a_budget
+    test_steps_of_one_instruction_on_workers_are_each_charged_one_slice_or_one_call)
+  set(ARMU_SCHED_TRACE_ARGS "")
+  foreach(c IN LISTS ARMU_SCHED_TRACE_CASES)
+    list(APPEND ARMU_SCHED_TRACE_ARGS --case ${c})
+  endforeach()
+  add_test(NAME proofs_sched_trace COMMAND node ${PROJECT_SOURCE_DIR}/tools/sched_trace.ts --java ${Java_JAVA_EXECUTABLE} --jar ${ARMU_EXT}/tla2tools.jar
+    --model ${CMAKE_CURRENT_SOURCE_DIR}/sched --out ${PROJECT_BINARY_DIR}/sched-trace --max 20000 --program $<TARGET_FILE:armuser_linux_unit_trace>
+    ${ARMU_SCHED_TRACE_ARGS})
+  set_tests_properties(proofs_sched_trace PROPERTIES LABELS "proofs;proofs-sched;sched-trace" FIXTURES_REQUIRED tla2tools TIMEOUT 1200
+    PROCESSORS ${ARMU_PROOF_PROCESSORS})
+endif()

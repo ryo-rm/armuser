@@ -1009,7 +1009,10 @@ impl Proc {
             if piece == 0 {
                 break;
             }
-            let Some(r) = self.mem.with_span_mut(at, piece, |span| h.read_span(hfd, &span)) else {
+            let Some(r) = self.mem.with_span_mut(at, piece, |span| {
+                let r = h.read_span(hfd, &span);
+                (r, u64::try_from(r).unwrap_or(0))
+            }) else {
                 return if total == 0 { err(ARMU_ERRNO_EFAULT) } else { total as i64 };
             };
             if r < 0 && total != 0 {
@@ -1053,8 +1056,9 @@ impl Proc {
         let copied = self.mem.with_span_mut(addr, k, |span| {
             let (head, tail) = buf.as_slices();
             let first = head.len().min(span.len());
-            span.copy_from(0, head.get(..first)?)?;
-            span.copy_from(first, tail.get(..span.len() - first)?)
+            let put = head.get(..first).zip(tail.get(..span.len() - first));
+            let copied = put.and_then(|(h, t)| span.copy_from(0, h).and_then(|()| span.copy_from(first, t)));
+            (copied, if copied.is_some() { k } else { 0 })
         });
         if copied.flatten().is_none() {
             return err(ARMU_ERRNO_EFAULT);
@@ -2192,13 +2196,14 @@ impl Proc {
         if n > self.max_fds() as u64 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let Some(mut table) = self.mem.read_vec(fds, n * 8) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(table) = self.mem.read_vec(fds, n * 8) else { return err(ARMU_ERRNO_EFAULT) };
         let deadline = limit.map(|span| self.deadline(span));
         let who = self.asker();
         let mut ready = 0i64;
         // One look at each epoll set for the whole call, however many of the descriptors lead to it.
         let mut looked = crate::events::Looked::new();
-        for entry in table.as_chunks_mut::<8>().0 {
+        let mut answers = Vec::with_capacity(table.len() / 8);
+        for entry in table.as_chunks::<8>().0 {
             // struct pollfd: fd (int), events (short), revents (short). A negative fd is skipped.
             let fd = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
             let events = u16::from_le_bytes([entry[4], entry[5]]);
@@ -2207,7 +2212,7 @@ impl Proc {
                 (false, None) => POLLNVAL,
                 (false, Some(f)) => crate::events::readiness_in(f, events, who, &mut looked),
             };
-            entry[6..8].copy_from_slice(&revents.to_le_bytes());
+            answers.push(revents);
             ready += (revents != 0) as i64;
         }
         if ready == 0 {
@@ -2217,8 +2222,11 @@ impl Proc {
                 return 0;
             }
         }
-        if self.put(fds, &table).is_none() {
-            return err(ARMU_ERRNO_EFAULT);
+        // Only revents, as a kernel writes: guest code on another cpu may store to the rest of the table meanwhile (armu_linux_worker_run).
+        for (i, revents) in (0u64..).zip(answers) {
+            if self.put(fds + i * 8 + 6, &revents.to_le_bytes()).is_none() {
+                return err(ARMU_ERRNO_EFAULT);
+            }
         }
         if let (Some(d), true) = (deadline, timeout != 0) {
             self.leave_time(timeout, d);
@@ -3353,7 +3361,7 @@ impl Proc {
         }
     }
 
-    // sched_getaffinity: the run has one cpu, and a kernel with one cpu answers with a mask of one word.
+    // sched_getaffinity: the processors of the configuration, at most 64, which a kernel answers with a mask of one word.
     fn sched_getaffinity(&mut self, pid: u64, size: u64, mask: u64) -> i64 {
         if pid != 0 && pid != self.pid as u64 && pid != self.th.tid as u64 {
             return self.limit("sched_getaffinity", "of another process", "");
@@ -3361,7 +3369,8 @@ impl Proc {
         if size < 8 || !size.is_multiple_of(8) {
             return err(ARMU_ERRNO_EINVAL);
         }
-        if self.put(mask, &1u64.to_le_bytes()).is_none() {
+        let processors = self.h.state().processors.get().clamp(1, 64);
+        if self.put(mask, &(u64::MAX >> (64 - processors)).to_le_bytes()).is_none() {
             return err(ARMU_ERRNO_EFAULT);
         }
         8

@@ -401,6 +401,12 @@ impl<'a> Page<'a> {
     pub fn jit_looked(self) -> &'a AtomicU64 {
         unsafe { &(*self.0.as_ptr()).looked }
     }
+    // jit/: with shared memory, the page's number among the decoded pages the engine made, by which a cpu counts its entries into the page
+    // (jit/heat.rs); a new one when the engine forgets its compiled code (control.rs, sweep). Written under mu.
+    #[cfg(all(feature = "jit", armuser_shared_memory))]
+    pub fn jit_serial(self) -> &'a AtomicU32 {
+        unsafe { &(*self.0.as_ptr()).serial }
+    }
     #[cfg(feature = "aot")]
     pub fn addr(self) -> usize {
         self.0.as_ptr() as usize
@@ -565,7 +571,9 @@ struct PageBox {
     // heat and want: with shared memory every worker writes them by a load and a store, and an update one loses to another only delays a compile
     // or leaves an entry out of the code, which then misses.
     #[cfg(feature = "aot")]
-    heat: AtomicU32, // jit/: entries at block boundaries while the page has no compiled code, then entries that missed
+    // jit/: entries at block boundaries while the page has no compiled code (with shared memory, those a cpu counted here: heat.rs), then
+    // entries that missed
+    heat: AtomicU32,
     #[cfg(feature = "aot")]
     want: [AtomicU32; PAGE_WORDS / 32], // jit/: a bit for each word the run loop asked to enter at
     #[cfg(feature = "aot")]
@@ -574,6 +582,8 @@ struct PageBox {
     jit_bytes: crate::jit::PerWorker<AtomicU32>, // Page::jit_bytes
     #[cfg(all(feature = "aot", armuser_shared_memory))]
     looked: AtomicU64, // Page::jit_looked: a bit for each of up to 64 workers
+    #[cfg(all(feature = "jit", armuser_shared_memory))]
+    serial: AtomicU32, // Page::jit_serial
 }
 // jit/: where compiled code reads the table index of a page's compiled code, from the page a slot holds (jit/emit.rs, E::link).
 #[cfg(feature = "aot")]
@@ -1258,6 +1268,8 @@ impl<'g> Pages<'g> {
         unsafe {
             (&raw mut (*p).link.page).write(true);
             (&raw mut (*p).geo).write(g);
+            #[cfg(all(feature = "jit", armuser_shared_memory))]
+            (&raw mut (*p).serial).write(AtomicU32::new(self.1.jit.page_serial()));
         }
         self.1.code_cache_bytes.fetch_add(g.page_bytes(), Relaxed);
         Some(PageBuf(p, &self.1.code_cache_bytes))

@@ -1,4 +1,4 @@
-# The Loom tests of the core (crates/core/src/engine/slots/loom_tests.rs): the sources of the core built again as a library of its own with Loom,
+# The Loom tests of the core (crates/core/src/engine/slots/loom_tests.rs) and of the board of the Linux layer's workers (board.rs): the sources of the core built again as a library of its own with Loom,
 # under RUSTFLAGS="--cfg loom --cfg armuser_shared_memory" (cmake/tests.cmake, rust_core_loom). A workspace of its own with its own lockfile, so that
 # no build of the repository's workspace resolves or fetches Loom.
 [package]
@@ -11,6 +11,11 @@ publish = false
 name = "armuser_core"
 path = "../../crates/core/src/lib.rs"
 
+# The board of the workers of the Linux layer (crates/linux/src/board.rs), built from its source with Loom (rust_linux_board_loom).
+[[test]]
+name = "board"
+path = "board.rs"
+
 [dependencies]
 loom = "=0.7.3"
 
@@ -22,6 +27,6 @@ jit = ["aot"]
 aot = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(armuser_kani_page_scratch)', 'cfg(armuser_freestanding)', 'cfg(armuser_code_allocator)', 'cfg(armuser_test_entries)', 'cfg(armuser_shared_memory)', 'cfg(armuser_jit_trace)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(armuser_kani_page_scratch)', 'cfg(armuser_freestanding)', 'cfg(armuser_code_allocator)', 'cfg(armuser_test_entries)', 'cfg(armuser_shared_memory)', 'cfg(armuser_jit_trace)', 'cfg(armuser_sched_trace)', 'cfg(loom)'] }
 
 [workspace]

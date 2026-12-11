@@ -162,9 +162,9 @@ fn filter(e: &RawEngine, t: &mut Table) -> Result<(), i32> {
     Ok(())
 }
 
-// No cpu of the engine runs (quiet): every decoded page forgets its compiled code and is looked up and counted again from nothing, the slots
-// of the pages' own code are free again, and every cpu starts its next run with an empty table of the pages compiled code continues in
-// (engine.rs, Pin::new). tell: the host is told of the slots (armu_jit_release) and they are free again; not after a restore, where the host of the
+// No cpu of the engine runs (quiet): every decoded page forgets its compiled code and is looked up and counted again from nothing (with shared memory,
+// a new serial: heat.rs), the slots of the pages' own code are free again, and every cpu starts its next run with an empty table of the pages compiled code
+// continues in (engine.rs, Pin::new). tell: the host is told of the slots (armu_jit_release) and they are free again; not after a restore, where the host of the
 // instance never had them and the map of the slots goes whole (after_restore).
 fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
     #[cfg(armuser_shared_memory)]
@@ -173,6 +173,8 @@ fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
         trace::put(trace::FORGET, &[p.addr() as u32]);
         Worker::each(|w| forget(p, w, e, tell));
         p.jit_looked().store(0, Relaxed);
+        #[cfg(feature = "jit")]
+        p.jit_serial().store(e.jit.page_serial(), Relaxed);
     });
     #[cfg(not(armuser_shared_memory))]
     g.each_page(|p| {

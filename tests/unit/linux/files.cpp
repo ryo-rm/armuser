@@ -655,6 +655,30 @@ TEST_CASE("test_read_and_write_of_a_file_move_the_whole_count_through_a_buffer_i
   CHECK_EQ(memcmp(g.get(area + len - 4096, 4096).data(), data.data() + len - 4096, 4096), 0);
 }
 
+// A read into a buffer of a lazy area whose pages are not neighbours in the block fills a copy: only the bytes the read moved go back, so a store
+// that guest code on another cpu made meanwhile to the rest of the buffer stays, as on a kernel.
+TEST_CASE("test_a_read_through_a_copy_of_a_lazy_buffer_leaves_the_bytes_it_did_not_move") {
+  Proc g;
+  const uint64_t len = 1 << 20, area = (1ull << 47) - len;
+  g.host.add("/in", false, "0123456789abcdef");
+  Guest c;
+  c.sys(NR_mmap, {0, len, 3, 0x22, ~0ull, 0}, 19)
+      .sys(NR_clock_gettime, {1, area + 0x1000}, 20)   // the second page has memory, the first not
+      .sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 21)     // descriptor 3
+      .sys(NR_read, {3, area + 0xf00, 0x200}, 22)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/in");
+  const uint64_t stored = 0x5354'4f52'4544'2121ull;
+  g.host.during_read = [&] { g.put(area + 0x1080, &stored, 8); };
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (int64_t) area);
+  CHECK_EQ(g.x(22), 16);
+  CHECK_EQ(memcmp(g.get(area + 0xf00, 16).data(), "0123456789abcdef", 16), 0);
+  CHECK_EQ(g.get64(area + 0x1080), stored);
+}
+
 namespace {
 
 constexpr uint64_t kAtEmptyPath = 0x1000, kAtSymlinkNofollow = 0x100;

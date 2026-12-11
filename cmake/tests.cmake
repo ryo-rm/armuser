@@ -261,9 +261,47 @@ if(ARMU_LLVM_BIN AND EXISTS ${ARMU_LLVM_BIN}/clang AND EXISTS ${ARMU_LLVM_BIN}/l
     target_link_options(armuser_so_unit PRIVATE -sINITIAL_MEMORY=268435456 -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sNODERAWFS=1)
   endif()
   armu_unit_tests(so armuser_so_unit TIMEOUT 600 ARGS ${ARMU_SO_DIR} FIXTURES so_built)
+  if(NOT EMSCRIPTEN)
+    # The guest of the threads on host threads (tests/unit/linux/workers.cpp): tests/e2e/guest/threads.c, which the WebAssembly builds also build for the e2e tests.
+    set(ARMU_NATIVE_GUEST ${PROJECT_BINARY_DIR}/e2e-guests/threads)
+    add_custom_command(OUTPUT ${ARMU_NATIVE_GUEST}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${PROJECT_BINARY_DIR}/e2e-guests
+      COMMAND ${ARMU_LLVM_BIN}/clang --target=aarch64-linux-gnu -march=armv8-a -O2 -ffreestanding -fno-builtin -fno-stack-protector -mno-outline-atomics -nostdlib
+        -Wall -Wextra -Werror -c ${PROJECT_SOURCE_DIR}/tests/e2e/guest/threads.c -o ${ARMU_NATIVE_GUEST}.o
+      COMMAND ${ARMU_LLVM_BIN}/lld -flavor gnu -static -o ${ARMU_NATIVE_GUEST} ${ARMU_NATIVE_GUEST}.o
+      DEPENDS ${PROJECT_SOURCE_DIR}/tests/e2e/guest/threads.c
+      VERBATIM)
+    add_custom_target(armuser_native_guest ALL DEPENDS ${ARMU_NATIVE_GUEST})
+    add_dependencies(armuser_linux_unit armuser_native_guest)
+    target_compile_definitions(armuser_linux_unit PRIVATE ARMU_THREADS_GUEST="${ARMU_NATIVE_GUEST}")
+    if(ARMUSER_BUILD_PROOFS)
+      # The worker tests over the Linux layer built with cfg(armuser_sched_trace) (crates/linux/src/trace.rs), which records what the stepping thread
+      # decides about the workers, in a target directory of its own. proofs/CMakeLists.txt checks their runs against proofs/sched (tools/sched_trace.ts).
+      set(ARMU_SCHED_TRACE_DIR ${PROJECT_BINARY_DIR}/cargo-sched-trace)
+      set(ARMU_SCHED_TRACE_ARGS ${ARMU_CARGO_ARGS})
+      list(FIND ARMU_SCHED_TRACE_ARGS --target-dir ARMU_SCHED_TRACE_AT)
+      math(EXPR ARMU_SCHED_TRACE_VALUE "${ARMU_SCHED_TRACE_AT} + 1")
+      list(REMOVE_AT ARMU_SCHED_TRACE_ARGS ${ARMU_SCHED_TRACE_AT} ${ARMU_SCHED_TRACE_VALUE})
+      set(ARMU_SCHED_TRACE_LINUX ${ARMU_SCHED_TRACE_DIR}/release/libarmuser_linux.a)
+      add_custom_target(armuser_linux_sched_trace
+        COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO} rustc -p armuser-linux --crate-type staticlib ${ARMU_SCHED_TRACE_ARGS} --target-dir ${ARMU_SCHED_TRACE_DIR}
+          ${ARMU_LINUX_FEATURES} -- --cfg=armuser_sched_trace
+        BYPRODUCTS ${ARMU_SCHED_TRACE_LINUX} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the Linux layer with the record of its scheduling" VERBATIM)
+      add_dependencies(armuser_linux_sched_trace armuser_rust)
+      add_executable(armuser_linux_unit_trace tests/unit/test_linux.cpp tests/unit/linux/workers.cpp)
+      add_dependencies(armuser_linux_unit_trace armuser_linux_sched_trace armuser_native_guest)
+      target_include_directories(armuser_linux_unit_trace PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
+      target_compile_definitions(armuser_linux_unit_trace PRIVATE ARMU_THREADS_GUEST="${ARMU_NATIVE_GUEST}" ${ARMU_COMPILED_DEFINITIONS})
+      target_link_libraries(armuser_linux_unit_trace PRIVATE ${ARMU_SCHED_TRACE_LINUX} doctest::doctest Threads::Threads ${ARMU_NATIVE_LIBS})
+    endif()
+  endif()
 else()
   # The loader's tests need Emscripten's clang and lld to build their libraries: without them the run fails instead of passing without the tests.
   add_test(NAME so COMMAND sh -c "echo 'the shared-object loader tests need the clang and lld of Emscripten (em-config LLVM_ROOT): not found' >&2; exit 1")
+  if(NOT EMSCRIPTEN)
+    # So do the tests of the threads on host threads, which need the same compiler for their guest.
+    add_test(NAME linux_workers_guest COMMAND sh -c "echo 'the tests of tests/unit/linux/workers.cpp need the clang and lld of Emscripten (em-config LLVM_ROOT) for their guest: not found' >&2; exit 1")
+  endif()
 endif()
 if(NOT EMSCRIPTEN)
   # The upstream Unicorn arm64 unit tests against the compatible API. Their source and the upstream headers are not part of the build: the test
@@ -395,7 +433,7 @@ if(EMSCRIPTEN)
   # The npm packages are the directories packages/NAME: their sources are tracked in packages/NAME/src, and armuser_js compiles them into packages/NAME/dist.
   # The wasm32 build writes what it builds into the same dist, and the LICENSE beside each package.json (git ignores both), so that pnpm pack in
   # packages/NAME takes dist, the one entry of its "files".
-  # @armuser/linux ships the plain 32-bit module, its fingerprint and the stand-in program of its ffi entry, @armuser/core the core alone, @armuser/node-api the
+  # @armuser/linux ships the plain 32-bit module, the plain module over a shared memory (armuser_linux_threads.wasm), their fingerprints and the stand-in program of its ffi entry, @armuser/core the core alone, @armuser/node-api the
   # library that stands for the node executable in the guest. The memory64 builds are not shipped: they need a runtime with memory64, and a snapshot is
   # tied to one build, so a second width would double what an install carries; they stay a build option. With ARMUSER_COMPILED_MODULES, @armuser/core and
   # @armuser/linux also ship their modules with compiled code (cmake/compiled_modules.cmake); without it, none is left in dist from an earlier build.
@@ -410,7 +448,7 @@ if(EMSCRIPTEN)
       ${ARMU_PACKAGE_STALE}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${ARMU_PACKAGES}/core/dist ${ARMU_PACKAGES}/linux/dist ${ARMU_PACKAGES}/node-api/dist
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_STANDALONE} ${ARMU_PACKAGES}/core/dist
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_PLAIN} ${PROJECT_BINARY_DIR}/ffi/armuser_ffi_musl.elf ${ARMU_PACKAGES}/linux/dist
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_PLAIN} ${ARMU_PLAIN_THREADS} ${PROJECT_BINARY_DIR}/ffi/armuser_ffi_musl.elf ${ARMU_PACKAGES}/linux/dist
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PROJECT_BINARY_DIR}/node-api/libnode_api.so ${ARMU_PACKAGES}/node-api/dist
       COMMAND ${CMAKE_COMMAND} -DMODULE=${ARMU_PLAIN} -DOUT=${ARMU_PACKAGES}/linux/dist/fingerprint.js -P ${PROJECT_SOURCE_DIR}/cmake/fingerprint.cmake
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PROJECT_SOURCE_DIR}/LICENSE ${ARMU_PACKAGES}/core
@@ -501,6 +539,34 @@ if(EMSCRIPTEN)
     DEPENDS ${PROJECT_SOURCE_DIR}/tests/e2e/guest/ffi_lib.c ${PROJECT_SOURCE_DIR}/tests/e2e/guest/ffi_dep.c
     VERBATIM)
   add_custom_target(armuser_guests ALL DEPENDS ${ARMU_GUEST_DIR}/threads ${ARMU_GUEST_DIR}/touch ${ARMU_GUEST_DIR}/libffi_lib.so ${ARMU_FFI_ELF} ${ARMU_NODE_API_LIB})
+  # The tests of the threads on host threads (tests/unit/linux/workers.cpp) on pthreads of a shared memory: the Linux layer built again with atomics and
+  # cfg(armuser_shared_memory), as the core is for the unit tests, which gives it workers. The guest above is read from the build tree (NODERAWFS).
+  # Its standard library is built with atomics too, so that std's own atomics and locks are those of a shared memory: on wasm64 as every module is
+  # (ARMU_BUILD_STD), and on wasm32 with the nightly of ARMU_NIGHTLY, as for armuser_linux_threads.wasm, in a target directory of its own.
+  if(ARMU_MEMORY64)
+    set(ARMU_SHARED_LINUX_DIR ${ARMU_SHARED_DIR})
+    set(ARMU_SHARED_LINUX_CARGO ${ARMU_CARGO} rustc ${ARMU_BUILD_STD})
+  else()
+    set(ARMU_SHARED_LINUX_DIR ${PROJECT_BINARY_DIR}/cargo-shared-linux)
+    set(ARMU_SHARED_LINUX_CARGO ${ARMU_CARGO} +${ARMU_NIGHTLY} rustc -Zbuild-std=core,alloc,std,panic_abort
+      --config profile.release.package.compiler_builtins.codegen-units=10000)
+  endif()
+  set(ARMU_SHARED_LINUX ${ARMU_SHARED_LINUX_DIR}/${ARMU_EM_TARGET}/release/libarmuser_linux.a)
+  add_custom_target(armuser_linux_shared
+    COMMAND ${ARMU_CARGO_RUN} ${ARMU_ATOMICS_ENV} ${ARMU_SHARED_LINUX_CARGO} -p armuser-linux --crate-type staticlib --release
+      --target-dir ${ARMU_SHARED_LINUX_DIR} --target ${ARMU_EM_TARGET} ${ARMU_FEATURES} ${ARMU_LINUX_FEATURES}
+    COMMAND ${ARMU_DROP_MEM} ${ARMU_SHARED_LINUX}
+    BYPRODUCTS ${ARMU_SHARED_LINUX} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the Linux layer and its standard library with atomics" VERBATIM)
+  add_dependencies(armuser_linux_shared armuser_core_shared)
+  add_executable(armuser_linux_workers tests/unit/test_linux.cpp tests/unit/linux/workers.cpp)
+  add_dependencies(armuser_linux_workers armuser_linux_shared armuser_guests)
+  target_include_directories(armuser_linux_workers PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
+  target_compile_definitions(armuser_linux_workers PRIVATE ARMU_THREADS_GUEST="${ARMU_GUEST_DIR}/threads")
+  target_link_libraries(armuser_linux_workers PRIVATE ${ARMU_SHARED_LINUX} doctest::doctest)
+  target_compile_options(armuser_linux_workers PRIVATE ${ARMU_UNIT_THREADS})
+  # Fixed memory, as for the unit tests. The pool holds the 4 workers a test attaches at most.
+  target_link_options(armuser_linux_workers PRIVATE ${ARMU_UNIT_THREADS} -sINITIAL_MEMORY=268435456 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=4 -sNODERAWFS=1)
+  armu_unit_tests(linux_workers armuser_linux_workers TIMEOUT 300 LABELS threads ARGS --source-file=*workers.cpp)
   if(NOT ARMU_MEMORY64)
     # The tests that live with what they test (tests/support/built.ts) find the guests and the tools of the build in build/guests of the repository, as they find the
     # pinned downloads in build/ext, with no environment variable: the guests above, the stand-in and the library of the packages, and llvm-bin, a link to the
@@ -732,7 +798,7 @@ endforeach()
 
 # The Rust surface of the three crates a Rust user depends on by git tag, as a user of the crates builds it (a native build only): the tests of the core through its safe API
 # (crates/core/tests/safe_api.rs, which the rust-proofs job of CI also runs under Miri), the host function of the layer that notifies the run it is called from
-# (crates/linux/tests/notify.rs, under Miri there too), the work of a record lock counted in records (crates/linux/src/lock.rs), the example in the documentation of each crate, and the documentation itself, which must build
+# (crates/linux/tests/notify.rs, under Miri there too), the work of a record lock counted in records (crates/linux/src/lock.rs), the board of the workers (crates/linux/src/board.rs), the example in the documentation of each crate, and the documentation itself, which must build
 # without a warning (a link to a name that is gone is one).
 if(NOT EMSCRIPTEN)
   set(ARMU_RUST_TEST ${ARMU_CARGO_RUN} ${ARMU_CARGO})
@@ -740,14 +806,17 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_safe_api COMMAND ${ARMU_RUST_TEST} test -p armuser-core --test safe_api ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_notify COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --test notify ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_lock COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib lock:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # The order of a stop request and the end of a run on the board of the workers (crates/linux/src/board.rs).
+  add_test(NAME rust_linux_board COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib board:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # Each field the decoders of a core read has a hostile case in tests/unit/linux/core_fields.inc.
   add_test(NAME rust_core_fields COMMAND ${ARMU_RUST_TEST} test -p armuser-elf -p armuser-linux --lib every_field ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # The areas of the plain module's allocator on memory of this process (crates/wasm/tests/areas.rs) and of its large path (crates/wasm/tests/large.rs).
-  add_test(NAME rust_wasm_areas COMMAND ${ARMU_RUST_TEST} test -p armuser-wasm --test areas --test large ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # The areas of the plain module's allocator on memory of this process (crates/wasm/tests/areas.rs), of its large path (crates/wasm/tests/large.rs) and its lock
+  # under threads (crates/wasm/tests/lock.rs).
+  add_test(NAME rust_wasm_areas COMMAND ${ARMU_RUST_TEST} test -p armuser-wasm --test areas --test large --test lock ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_doctests COMMAND ${ARMU_RUST_TEST} test --doc -p armuser-core -p armuser-elf -p armuser-linux ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set_tests_properties(rust_safe_api rust_linux_notify rust_linux_lock rust_core_fields rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
+  set_tests_properties(rust_safe_api rust_linux_notify rust_linux_lock rust_linux_board rust_core_fields rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
 
 # Loom on what the workers of a shared memory share (crates/core/src/engine/slots/loom_tests.rs): every interleaving of the slots of compiled code, the
@@ -760,6 +829,15 @@ if(ARMUSER_BUILD_PROOFS AND NOT EMSCRIPTEN)
     --target-dir ${PROJECT_BINARY_DIR}/rust-loom -- --nocapture loom_ WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_tests_properties(rust_core_loom PROPERTIES LABELS "proofs;proofs-core;loom" TIMEOUT 1800 PROCESSORS 2
     PASS_REGULAR_EXPRESSION "test result: ok\\. ${ARMU_LOOM_COUNT} passed" FAIL_REGULAR_EXPRESSION "(^|\n)test result: ok\\. 0 passed")
+  # Loom on the board of the Linux layer's workers (tests/loom/board.rs, crates/linux/src/board.rs): an assignment, a post, a stop request and the
+  # stop of the workers beside the thread that waits for them. In the same target directory, so the core is built once.
+  file(STRINGS ${PROJECT_SOURCE_DIR}/tests/loom/board.rs ARMU_LOOM_BOARD_TESTS REGEX "^#\\[test\\]$")
+  list(LENGTH ARMU_LOOM_BOARD_TESTS ARMU_LOOM_BOARD_COUNT)
+  add_test(NAME rust_linux_board_loom COMMAND ${ARMU_CARGO_RUN} "RUSTFLAGS=--cfg loom --cfg armuser_shared_memory" ${ARMU_CARGO} test --manifest-path tests/loom/Cargo.toml --test board
+    --release --locked --target-dir ${PROJECT_BINARY_DIR}/rust-loom -- --nocapture loom_ WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  set_tests_properties(rust_linux_board_loom PROPERTIES LABELS "proofs;proofs-sched;loom" TIMEOUT 900 PROCESSORS 2 RESOURCE_LOCK rust_loom
+    PASS_REGULAR_EXPRESSION "test result: ok\\. ${ARMU_LOOM_BOARD_COUNT} passed" FAIL_REGULAR_EXPRESSION "(^|\n)test result: ok\\. 0 passed")
+  set_tests_properties(rust_core_loom PROPERTIES RESOURCE_LOCK rust_loom)
 endif()
 
 # The public headers also work directly from a source checkout or archive. Use only its include directory.

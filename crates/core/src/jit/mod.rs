@@ -38,6 +38,8 @@ mod control;
 #[cfg(feature = "jit")]
 mod emit;
 mod exec;
+#[cfg(all(feature = "jit", armuser_shared_memory))]
+mod heat;
 // WebAssembly's floating-point instructions appear in compiled code with the feature wasm-float only (fp.rs).
 #[cfg(all(feature = "jit", feature = "wasm-float"))]
 mod fp;
@@ -69,6 +71,8 @@ pub(crate) use control::{engine_freed, Installed, Module};
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::Relaxed;
 use exec::exec_one;
+#[cfg(all(feature = "jit", armuser_shared_memory))]
+pub use heat::Heat;
 use key::key;
 #[cfg(all(armuser_test_entries, armuser_shared_memory))]
 pub use key::layout_of;
@@ -423,8 +427,10 @@ fn installed(m: &mut Mem, page: Page<'_>, base: u64, w: Worker) -> Option<u32> {
 #[cfg(armuser_shared_memory)]
 fn look(page: Page<'_>, w: Worker) -> bool {
     let bit = 1u64 << w.number();
+    // Tested before it is set: a read-modify-write at every entry of a page without compiled code is costly where other threads run, as every
+    // atomic access of a shared WebAssembly memory is sequentially consistent.
     #[cfg(not(armuser_jit_trace))]
-    return page.jit_looked().fetch_or(bit, Relaxed) & bit == 0;
+    return page.jit_looked().load(Relaxed) & bit == 0 && page.jit_looked().fetch_or(bit, Relaxed) & bit == 0;
     #[cfg(armuser_jit_trace)]
     {
         let t = trace::Hold::new();
@@ -448,8 +454,12 @@ fn jit_off(w: Worker) -> u32 {
 
 #[cfg(feature = "jit")]
 fn mark(want: &[AtomicU32; PAGE_WORDS / 32], k: usize) {
+    // Stored only when the bit is new: an entry at a word already asked for makes no atomic store, which costs as look says.
     if let Some(w) = want.get(k / 32) {
-        w.store(w.load(Relaxed) | 1 << (k % 32), Relaxed);
+        let v = w.load(Relaxed);
+        if v & 1 << (k % 32) == 0 {
+            w.store(v | 1 << (k % 32), Relaxed);
+        }
     }
 }
 
@@ -521,10 +531,21 @@ pub(crate) fn enter(st: &mut CpuState, m: &mut Mem, page: Page<'_>, base: u64, p
                 return None;
             }
             mark(want, k as usize);
-            let h = heat.load(Relaxed);
-            heat.store(h.wrapping_add(1), Relaxed);
-            if h & !LOOKED < j.threshold.load(Relaxed) {
-                return None;
+            #[cfg(not(armuser_shared_memory))]
+            {
+                let h = heat.load(Relaxed);
+                heat.store(h.wrapping_add(1), Relaxed);
+                if h & !LOOKED < j.threshold.load(Relaxed) {
+                    return None;
+                }
+            }
+            #[cfg(armuser_shared_memory)]
+            {
+                let s = page.jit_serial().load(Relaxed);
+                if m.jit_heat().enter(s, heat) <= j.threshold.load(Relaxed) {
+                    return None;
+                }
+                m.jit_heat().done(s);
             }
             heat.store(LOOKED, Relaxed);
             let Some((i, bytes)) = compile_page(m, page, base, 0, w) else {

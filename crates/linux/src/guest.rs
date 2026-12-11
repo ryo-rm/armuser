@@ -84,7 +84,7 @@ pub enum Touch {
 #[allow(unsafe_code)]
 mod blocks {
     struct Spare(core::cell::UnsafeCell<Vec<(usize, usize)>>);
-    unsafe impl Sync for Spare {} // the module runs on one thread
+    unsafe impl Sync for Spare {} // only the stepping thread makes and frees blocks (exec, fork, exit): workers hand system calls back
     static SPARE: Spare = Spare(core::cell::UnsafeCell::new(Vec::new()));
 
     pub unsafe fn get(size: usize) -> *mut u8 {
@@ -140,7 +140,7 @@ mod pool {
     const FRAME: usize = 4096;
     const PIECE: usize = 16 * FRAME;
     struct Pool(core::cell::UnsafeCell<Pieces<FRAME, PIECE>>);
-    unsafe impl Sync for Pool {} // the module runs on one thread
+    unsafe impl Sync for Pool {} // only the stepping thread: a run with a page source has no workers (workers.rs, dispatches)
     static POOL: Pool = Pool(core::cell::UnsafeCell::new(Pieces::new()));
 
     // A frame, of zeros when `zeroed`; null when the memory cannot grow.
@@ -632,6 +632,26 @@ impl GuestMem {
     pub fn read_u32(&self, addr: u64) -> Option<u32> {
         Some(u32::from_le_bytes(self.read_array(addr)?))
     }
+    // The aligned word at addr in the direct region, read with a host atomic load (acquire), as another cpu's atomic or release store of it is
+    // made (mem.h): a word that guest code on a worker may store to meanwhile. None outside the direct region, for a misaligned addr or a page no
+    // mapping has taken.
+    #[allow(unsafe_code)]
+    pub fn load_u32(&self, addr: u64) -> Option<u32> {
+        if self.frames.is_some() || !addr.is_multiple_of(4) {
+            return None;
+        }
+        let off = self.direct(addr, 4)??;
+        let at = self.host.wrapping_add(off);
+        if !(at as usize).is_multiple_of(4) {
+            return None;
+        }
+        // SAFETY: the 4 bytes at off lie in the direct region, which the run's mapping keeps (direct), and are aligned in the host. A cpu on a
+        // worker may store to them meanwhile: with an atomic or release store of the word, this load and that store are atomic accesses of one
+        // size, which Rust defines; with a plain store, a wider one (str x, stp, a vector store) or an atomic one of another size, the two race,
+        // which Rust leaves undefined. Like a racing plain access of the core (armuser_core vmem.rs), this relies on the hosts that run workers
+        // (native builds), where the load gives each byte a value the byte held.
+        Some(u32::from_le(unsafe { core::sync::atomic::AtomicU32::from_ptr(at as *mut u32) }.load(core::sync::atomic::Ordering::Acquire)))
+    }
     pub fn read_u64(&self, addr: u64) -> Option<u64> {
         Some(u64::from_le_bytes(self.read_array(addr)?))
     }
@@ -685,9 +705,11 @@ impl GuestMem {
         let len = usize::try_from(n).ok()?;
         Some(f(GuestSpan { ptr: self.host.wrapping_add(off), len, _mem: core::marker::PhantomData }))
     }
-    // The same for a large buffer that the host fills. The copy of a range in the lazy areas is written back without the pages that are still
-    // zeros and have no memory, so a buffer larger than what the host put into it takes memory for what the host put.
-    pub fn with_span_mut<R>(&mut self, addr: u64, n: u64, f: impl for<'a> FnOnce(GuestSpanMut<'a>) -> R) -> Option<R> {
+    // The same for a large buffer that the host fills: f returns its result and how many bytes from the start of the span it filled. Of the copy
+    // of a range in the lazy areas only those bytes are written back, without the pages that are still zeros and have no memory: a buffer larger
+    // than what the host put into it takes memory for what the host put, and keeps the rest as it is, which guest code on another cpu may store
+    // to meanwhile (armu_linux_worker_run).
+    pub fn with_span_mut<R>(&mut self, addr: u64, n: u64, f: impl for<'a> FnOnce(GuestSpanMut<'a>) -> (R, u64)) -> Option<R> {
         if self.frames.is_some() {
             let len = usize::try_from(n).ok()?;
             // Inside one page the host writes the frame itself, which the page gets now. A longer range is filled in a copy that is written
@@ -695,12 +717,12 @@ impl GuestMem {
             if n != 0 && n <= PAGE - addr % PAGE {
                 self.fr_check(addr, n)?;
                 let frame = self.fr_need(addr / PAGE)?;
-                return Some(f(GuestSpanMut { ptr: frame.wrapping_add((addr % PAGE) as usize), len, _mem: core::marker::PhantomData }));
+                return Some(f(GuestSpanMut { ptr: frame.wrapping_add((addr % PAGE) as usize), len, _mem: core::marker::PhantomData }).0);
             }
             let (ptr, copy) = self.fr_span(addr, n)?;
-            let Some(mut copy) = copy else { return Some(f(GuestSpanMut { ptr, len, _mem: core::marker::PhantomData })) };
-            let r = f(GuestSpanMut { ptr: copy.as_mut_ptr(), len: copy.len(), _mem: core::marker::PhantomData });
-            self.fr_write(addr, &copy, true)?;
+            let Some(mut copy) = copy else { return Some(f(GuestSpanMut { ptr, len, _mem: core::marker::PhantomData }).0) };
+            let (r, filled) = f(GuestSpanMut { ptr: copy.as_mut_ptr(), len: copy.len(), _mem: core::marker::PhantomData });
+            self.fr_write(addr, copy.get(..usize::try_from(filled).unwrap_or(usize::MAX).min(len))?, true)?;
             return Some(r);
         }
         let Some(off) = self.offset(addr, n) else {
@@ -708,22 +730,17 @@ impl GuestMem {
                 return None;
             }
             if let Some(ptr) = if n == 0 { Some(self.host) } else { self.far_run(addr, n) } {
-                return Some(f(GuestSpanMut { ptr, len: usize::try_from(n).ok()?, _mem: core::marker::PhantomData }));
+                return Some(f(GuestSpanMut { ptr, len: usize::try_from(n).ok()?, _mem: core::marker::PhantomData }).0);
             }
             let mut copy = self.read_vec(addr, n)?;
-            let r = f(GuestSpanMut { ptr: copy.as_mut_ptr(), len: copy.len(), _mem: core::marker::PhantomData });
-            let mut at = 0usize;
-            while at < copy.len() {
-                let k = ((PAGE - (addr + at as u64) % PAGE) as usize).min(copy.len() - at);
-                self.far_write(addr + at as u64, copy.get(at..at + k)?, true)?;
-                at += k;
-            }
+            let (r, filled) = f(GuestSpanMut { ptr: copy.as_mut_ptr(), len: copy.len(), _mem: core::marker::PhantomData });
+            filled_pieces(addr, &copy, filled, |at, piece| self.far_write(at, piece, true))?;
             return Some(r);
         };
         self.taken(off, n)?;
         self.expose(off, n)?;
         let len = usize::try_from(n).ok()?;
-        Some(f(GuestSpanMut { ptr: self.host.wrapping_add(off), len, _mem: core::marker::PhantomData }))
+        Some(f(GuestSpanMut { ptr: self.host.wrapping_add(off), len, _mem: core::marker::PhantomData }).0)
     }
 }
 
@@ -1690,6 +1707,19 @@ unsafe fn zero_page(a: *const u8) -> bool {
         any |= a.add(i).read();
     }
     any == 0
+}
+
+// The first filled bytes of copy, a copy of the guest bytes at addr, cut where a page ends, each piece given to put with its guest address: what
+// with_span_mut writes back of a copy of a range of the lazy areas.
+fn filled_pieces(addr: u64, copy: &[u8], filled: u64, mut put: impl FnMut(u64, &[u8]) -> Option<()>) -> Option<()> {
+    let end = usize::try_from(filled).unwrap_or(usize::MAX).min(copy.len());
+    let mut at = 0usize;
+    while at < end {
+        let k = ((PAGE - addr.wrapping_add(at as u64) % PAGE) as usize).min(end - at);
+        put(addr.wrapping_add(at as u64), copy.get(at..at + k)?)?;
+        at += k;
+    }
+    Some(())
 }
 
 impl GuestMem {
@@ -2965,11 +2995,34 @@ mod proofs {
                 unsafe { p.write(1) };
                 unsafe { p.add(len - 1).write(2) };
             }
-            s.copy_from(o, &[0u8; 8]).is_some() == (o + 8 <= len)
+            (s.copy_from(o, &[0u8; 8]).is_some() == (o + 8 <= len), n)
         });
         assert!(w.is_some() == ins);
         assert!(r.unwrap_or(true) && w.unwrap_or(true));
         kani::cover!(ins && n == 32);
+    }
+
+    // filled_pieces, which with_span_mut writes back of a copy of the lazy areas: the pieces are the first filled bytes of the copy (all of it
+    // when filled passes its end), in order, each inside one page and at the guest address of its first byte. Bound: a copy of 8 bytes, which
+    // may cross one end of a page, so at most two pieces.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn a_write_back_is_the_bytes_filled_page_by_page() {
+        let copy: [u8; 8] = kani::any();
+        let (addr, len, filled): (u64, usize, u64) = (kani::any(), kani::any(), kani::any());
+        kani::assume(len <= 8 && addr.checked_add(len as u64).is_some());
+        let mut next = 0usize;
+        let r = filled_pieces(addr, &copy[..len], filled, |at, piece| {
+            assert!(!piece.is_empty() && at == addr + next as u64);
+            assert!(at / PAGE == (at + piece.len() as u64 - 1) / PAGE);
+            for i in 0..piece.len() {
+                assert!(piece[i] == copy[next + i]);
+            }
+            next += piece.len();
+            Some(())
+        });
+        assert!(r.is_some() && next as u64 == filled.min(len as u64));
+        kani::cover!(filled < len as u64 && filled > 0 && addr % PAGE > PAGE - 4);
     }
 
     // A block of PAGES pages with a Book whose own bitmap is the two words given, and no host memory: for the harnesses of the bitmap check, which
@@ -3226,6 +3279,29 @@ mod proofs {
 
 // The core engine, one cpu and its register file, behind safe methods. eng, cpu and st come from armu_engine_new, armu_cpu_new and armu_cpu_state_ptr and stay
 // valid until the owner frees them.
+// A cpu that a worker of the board runs (board.rs, armu_linux_worker_run). The board gives it to one worker at a time and asks it to stop only while
+// that worker has it; the process frees it only after the board has stopped every worker (ArmuLinux::exit, workers.rs).
+#[derive(Clone, Copy)]
+pub(crate) struct Lent(*mut armuser_core::ffi::RawCpu);
+
+// SAFETY: cpu.h lets any thread run a cpu, one thread at a time, and any thread ask it to stop; the board hands the cpu to one worker at a time.
+#[allow(unsafe_code)]
+unsafe impl Send for Lent {}
+
+#[allow(unsafe_code)]
+impl crate::board::Cpu for Lent {
+    fn run(&self, budget: u64) -> crate::board::Ended {
+        let mut ev = armuser_core::ffi::RawEvent::default();
+        // SAFETY: a live cpu of the run (Lent), which the board lets this thread alone run.
+        let r = unsafe { armuser_core::ffi::armu_cpu_run(self.0, budget, 0, &mut ev) };
+        crate::board::Ended::of(r, &ev)
+    }
+    fn request_stop(&self) {
+        // SAFETY: a live cpu of the run (Lent); the call may come from any thread (cpu.h).
+        unsafe { armuser_core::ffi::armu_cpu_request_stop(self.0) };
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Core {
     eng: *mut armuser_core::ffi::RawEngine,
@@ -3283,6 +3359,10 @@ impl Core {
     // The engine of the cpu, for the memory that shows its pages on the page map of that engine.
     pub(crate) fn engine(&self) -> *mut armuser_core::ffi::RawEngine {
         self.eng
+    }
+    // The cpu, for a worker to run (board.rs): the stepping thread reads and writes nothing of it until the worker hands it back.
+    pub(crate) fn lend(&self) -> Lent {
+        Lent(self.cpu)
     }
     // Whether both name the same cpu.
     pub fn same(&self, other: &Core) -> bool {

@@ -34,7 +34,7 @@ enum Exit {
 }
 
 fn event(kind: u32, code: u32, addr: u64, insn: u32, size: u32) -> RawEvent {
-    RawEvent { kind, code, addr, insn, size, reserved: [0; 5] }
+    RawEvent { kind, code, addr, insn, size, ran: 0, reserved: [0; 4] }
 }
 
 // The kind of the event that finish makes for a run the host failed (no memory for decoded code): no event of the guest, so cpu_run_entered returns ARMU_ERR_NOMEM for it.
@@ -580,7 +580,11 @@ fn run_loop<const EXACT: bool>(
             }
         }
     };
-    finish(st, m, pc, exit)
+    // The instructions the run executed (cpu.h, armu_event.ran): those counted at the last check point, the straight line since, and the svc.
+    let ran = used.wrapping_add(if EXACT || pc < bstart { 0 } else { (pc - bstart) >> 2 }).wrapping_add(u64::from(matches!(exit, Exit::Syscall)));
+    let mut ev = finish(st, m, pc, exit);
+    ev.ran = ran;
+    ev
 }
 
 // The event of the run. pc is the instruction the run stopped at. The instruction word is read from the layout published last, without the lock.

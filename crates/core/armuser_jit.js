@@ -50,7 +50,10 @@ addToLibrary({
   armu_jit_worker: (first, count, numbers, workers, take) => {
     const t = wasmTable, from = first >>> 0, n = count >>> 0, at = Number(numbers) >>> 2, mine = armuJitWorker;
     if (mine !== null) {
-      if (Atomics.load(HEAPU32, at + 2 * mine.n) === mine.lo && Atomics.load(HEAPU32, at + 2 * mine.n + 1) === mine.hi) return mine.n;
+      // The words of the number, through the view taken with it: a shared memory keeps its buffer when it grows, so the view stays good, and a
+      // run, which asks this at its first entry into compiled code, does not refresh the views of the heap (growMemViews) twice for it.
+      const w = mine.at === at && mine.words.length === 2 ? mine.words : HEAPU32.subarray(at + 2 * mine.n, at + 2 * mine.n + 2);
+      if (Atomics.load(w, 0) === mine.lo && Atomics.load(w, 1) === mine.hi) return mine.n;
       for (let k = mine.first; k < mine.first + mine.count && k < Number(t.length); k++) t.set(armuJitIndex(k), null);
       armuJitWorker = null;
     }
@@ -66,7 +69,7 @@ addToLibrary({
     for (let k = 0; k < workers; k++) {
       if (Atomics.compareExchange(HEAPU32, at + 2 * k, 0, lo) !== 0) continue;
       Atomics.store(HEAPU32, at + 2 * k + 1, hi);
-      armuJitWorker = { n: k, lo, hi, first: from, count: n };
+      armuJitWorker = { n: k, lo, hi, first: from, count: n, at, words: HEAPU32.subarray(at + 2 * k, at + 2 * k + 2) };
       return k;
     }
     return 4294967295;

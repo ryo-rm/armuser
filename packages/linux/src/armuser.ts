@@ -14,7 +14,11 @@ export type ModuleSource = ArrayBuffer | ArrayBufferView | string | URL | Respon
 
 /** What `start` and `restore` take to name the module. */
 export interface LoadOptions {
-  /** The plain module `armuser_linux.wasm` of this package. */
+  /**
+   * The plain module `armuser_linux.wasm` of this package, or `armuser_linux_threads.wasm`, the plain module over a shared memory: the loader knows that one
+   * by the memory it imports and gives it a new shared memory with a maximum of 4 GiB. A host function of that module gets a copy of each buffer. That
+   * module exports mutable globals (its stack pointer and TLS base, which workers set for themselves), so its sessions have no `compactSnapshot`.
+   */
   module: ModuleSource;
   /**
    * The build fingerprint to use instead of the SHA-256 of the module bytes. Needed with a `WebAssembly.Module`, which cannot be hashed, and where
@@ -69,6 +73,12 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
    * `HOSTCALL_REGION_LO`, at most 2^47. A thread that branches to an address of it ends the step with a hostcall outcome. Default 0: no region.
    */
   hostcallRegionSize?: number;
+  /**
+   * armu_linux_config.processors (linux.h): the processors the guest is told of, a whole number from 1 to 64; any other value is a RangeError. Default 1.
+   * Only the plain module over a shared memory (`armuser_linux_threads.wasm`) takes more than 1: another module refuses it with an ArmuserError
+   * (ERR_ARMUSER_UNIMPL). A restore keeps the processors of the snapshot.
+   */
+  processors?: number;
 }
 
 /**
@@ -387,6 +397,16 @@ export interface Connection {
   writable: WritableStream<Uint8Array>;
 }
 
+/** What `Session.attachWorkers` takes as a worker: anything that posts a message with a transfer list, as a Node `Worker`, a web `Worker` and a `MessagePort` do. The list holds one MessagePort, which the worker answers on. */
+export interface WorkerLike {
+  postMessage(message: unknown, transfer: never[]): void;
+}
+/** The options of `Session.attachWorkers` and `detachWorkers`. */
+export interface AttachWorkersOptions {
+  /** How long to wait for the workers to attach or to leave, in milliseconds; 10000 by default. */
+  timeoutMs?: number;
+}
+
 /** A run in progress. A program receives a session and does not implement or subclass it; a later release adds members. */
 export interface Session {
   /**
@@ -402,7 +422,8 @@ export interface Session {
   /**
    * One step: runs the guest until its charges reach `budget` (default 0: no limit) and returns the outcome. It returns within the budget whatever the
    * guest does: instructions are charged, and 1024 for each system call and each turn of a waiting thread. After an exit, a signal or a stop every later
-   * step returns the same outcome. Throws an ArmuserError (ERR_ARMUSER_STATE) if the session is not running, and a RangeError unless `budget` is a whole number from 0 to 4294967295.
+   * step returns the same outcome. Throws an ArmuserError (ERR_ARMUSER_STATE) if the session is not running, one (ERR_ARMUSER_INTERNAL) when an attached
+   * worker overflowed its stack (`attachWorkers`), which fails the session, and a RangeError unless `budget` is a whole number from 0 to 4294967295.
    * A later release may take an options object in place of the number.
    */
   step(budget?: number): Outcome;
@@ -466,10 +487,48 @@ export interface Session {
    * (ERR_ARMUSER_UNIMPL) for a page that a fetching page source does not give at once, and what `sink` throws, which ends the file there.
    */
   writeCore(pid: number, sink: (offset: bigint, bytes: Uint8Array) => void): bigint;
-  /** Releases the process handle of the module. */
+  /**
+   * Releases the process handle of the module. With workers attached (`attachWorkers`) it takes them back first, blocking until none is attached. Throws
+   * an ArmuserError (ERR_ARMUSER_TIMEOUT) if one has not left within 10 seconds: the workers have then been asked to leave, those whose message was
+   * not yet taken will not attach, the session is still running and a later free tries again. Throws an ArmuserError (ERR_ARMUSER_INTERNAL) when a worker
+   * overflowed its stack: the session has failed, and a second free ends it. An `attachWorkers` or `detachWorkers` still in progress does not hold free
+   * back: free takes every worker back, the one being attached included, and the call in progress then neither calls the module nor posts again
+   * (`attachWorkers` rejects, `detachWorkers` resolves). So free cleans up after an error whatever is still pending.
+   */
   free(): void;
   /**
-   * Copies the state of the run. Throws an ArmuserError (ERR_ARMUSER_FINGERPRINT) if the build is not known. With `dropCodeCache` the decoded code of the
+   * Hands the run to `workers`, which then run its guest threads beside the thread that steps it, and resolves once the run counts every one of them
+   * (armu_linux_workers_attached). A worker is a Node `Worker` of worker_threads, a web `Worker` or a `MessagePort`: the embedder makes it and it stays the
+   * embedder's. Its script is `import '@armuser/linux/worker';`, which answers the message posted here and ignores the embedder's own; at the other end of a
+   * MessagePort, `answerAttach` of that entry does. Workers attach between steps, or while `drive` runs; a step goes on with the workers it has.
+   * Only a session of `armuser_linux_threads.wasm` takes workers, and only on a thread that can block, so a page steps it in a worker, not on its main
+   * thread. The guest sees `processors` of `start`, whatever the number of workers. A run with a page source, a fetch, a resident limit, `exactBudget`,
+   * first touches, a hostcall region or more than one process runs its threads on the stepping thread alone.
+   * The embedder keeps each attached worker's thread alive until `detachWorkers` or `free` has resolved: a worker whose thread is terminated, or traps,
+   * while it is attached never leaves, the next step that stops the workers blocks forever, and the session cannot be freed (linux.h, armu_linux_worker_run).
+   * Rejects with an ArmuserError, the workers of this call taken back, except that a worker of the call that entered stays attached when the taking back runs out of time,
+   * and the workers attached before still attached (a worker of the call that did
+   * attach makes every worker leave and those attached before attach again; one of them that has not attached again in time is let go, and the
+   * board keeps only the workers attached and those still on their way, which a later attach, detach or snapshot lets go once they are done): ERR_ARMUSER_UNIMPL for a module without a shared memory, a thread that cannot block,
+   * or a page that is not cross-origin isolated, whose memory cannot be posted; ERR_ARMUSER_BUSY past 64 workers, or while another attach or detach of
+   * the session runs; ERR_ARMUSER_STATE for a session that is not running; ERR_ARMUSER_TIMEOUT when a worker has not attached within `timeoutMs`
+   * (default 10000), which a worker whose script is not that entry, or whose message was not delivered, gives (when a worker of the call attached, taking
+   * the workers back and attaching the others again takes up to `timeoutMs` more, so the call settles within about twice `timeoutMs`); ERR_ARMUSER_INTERNAL for a worker
+   * that refused the message (a worker of another release) or trapped, and for one that overflowed its stack into the memory of the run, which fails
+   * the session. What a worker's `postMessage` throws, after the workers of the call are taken back. A TypeError for a worker without
+   * postMessage, a RangeError unless `timeoutMs` is a positive number.
+   */
+  attachWorkers(workers: readonly WorkerLike[], options?: AttachWorkersOptions): Promise<void>;
+  /**
+   * Asks the attached workers to leave and resolves once none is attached: each is then back in its event loop, and attaches again to this session or another.
+   * Snapshots need none attached. Nothing to do resolves at once. Rejects with an ArmuserError: ERR_ARMUSER_TIMEOUT when a worker has not left within
+   * `timeoutMs` (default 10000), ERR_ARMUSER_BUSY while another attach or detach of the session runs, ERR_ARMUSER_STATE for a session that failed,
+   * before or during the call, whose workers cannot be asked and are terminated by the embedder, and ERR_ARMUSER_INTERNAL when a worker overflowed its stack into the memory of
+   * the run, which fails the session.
+   */
+  detachWorkers(options?: AttachWorkersOptions): Promise<void>;
+  /**
+   * Copies the state of the run. Throws an ArmuserError (ERR_ARMUSER_FINGERPRINT) if the build is not known, and one (ERR_ARMUSER_STATE) while workers are attached to the run, and one (ERR_ARMUSER_INTERNAL) when a worker that left is found with its stack canary changed, which fails the session. With `dropCodeCache` the decoded code of the
    * guest is dropped first (include/armuser/linux.h, `armu_linux_drop_code_cache`): the snapshot has fewer non-zero bytes, and the run, or its restore, decodes
    * again what it executes, which costs its first steps some milliseconds. The default is false.
    */
@@ -477,16 +536,17 @@ export interface Session {
   /**
    * Takes a snapshot and passes it to `store`. The session is stopped from the call until `store` has resolved, and stays stopped: `step` throws. If `store`
    * throws or rejects, the session is running as it was and the returned promise rejects with the same error, so a snapshot that was not stored costs nothing.
-   * The snapshot is a copy, valid after `store` returns.
+   * Throws as `snapshot` does, ERR_ARMUSER_INTERNAL included, and the session then has failed. The snapshot is a copy, valid after `store` returns.
    */
   save(store: (snapshot: Snapshot) => void | Promise<void>, options?: SnapshotOptions): Promise<void>;
   /**
    * A compact snapshot of the run: what the layer keeps, and the guest pages apart, for a `restore` whose instance begins with the kept memory alone
    * and gets a page when the run first touches it. Only a session of the plain module started with `compactReserveBytes`. The decoded code is dropped.
    * The session goes on afterwards as a restore of the snapshot does, reading its pages from the returned snapshot, which must be kept for as long
-   * as the session steps; it has no second compact snapshot. Throws an ArmuserError by name, the session running as it was: ERR_ARMUSER_STATE for a session that is not running, a run
-   * without the reserve, or one that has a page source already; ERR_ARMUSER_NOMEM when the kept memory outgrew the reserve or there is no memory;
-   * ERR_ARMUSER_UNIMPL for a build without a compact snapshot, a module that exports a mutable global, or a run that records first touches.
+   * as the session steps; it has no second compact snapshot. Throws an ArmuserError by name, the session running as it was except for ERR_ARMUSER_INTERNAL: ERR_ARMUSER_STATE for a session that is not running, a run
+   * without the reserve, one that has a page source already, or one that workers are attached to; ERR_ARMUSER_NOMEM when the kept memory outgrew the reserve or there is no memory;
+   * ERR_ARMUSER_UNIMPL for a build without a compact snapshot, a module that exports a mutable global (`armuser_linux_threads.wasm` does), or a run
+   * that records first touches; ERR_ARMUSER_INTERNAL when a worker that left is found with its stack canary changed, which fails the session.
    */
   compactSnapshot(options?: CompactOptions): CompactSnapshot;
   /**
@@ -527,7 +587,8 @@ interface Exports {
   calloc(count: Pointer, size: Pointer): Pointer;
   free(ptr: Pointer): void;
   armu_version(): number;
-  armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint): Pointer;
+  // processors is a parameter of the module over a shared memory alone; another module drops it, as WebAssembly drops an argument a function does not declare.
+  armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, processors: number): Pointer;
   armu_wasm_linux_exec(p: Pointer, elf: Pointer, elfLen: Pointer, strings: Pointer, argc: number, envc: number): number;
   armu_wasm_linux_step(p: Pointer, budget: number, out: Pointer): number;
   armu_wasm_linux_charged(p: Pointer): bigint;
@@ -588,12 +649,17 @@ interface ModBase extends Underscored<Exports> {
 interface PlainMod extends ModBase {
   memory: WebAssembly.Memory;
   instance: WebAssembly.Instance;
+  /** The compiled module, and whether it is the module over a shared memory, whose memory the loader made and imported. */
+  module: WebAssembly.Module;
+  shared: boolean;
   /** Compiled code (include/armuser/jit.h), for a module built with it, else null. */
   compiled: Compiled | null;
 }
 interface GlueMod extends ModBase {
   memory?: undefined;
   instance?: undefined;
+  module?: undefined;
+  shared?: undefined;
   compiled?: undefined;
 }
 type Mod = PlainMod | GlueMod;
@@ -633,6 +699,7 @@ export const FETCH_FIRST: -65536 = -65536;
 const FETCH_REPEATS_MAX = 8;
 const YIELD_MS = 4;   // drive gives the event loop a turn once this many milliseconds of run time have passed since the last one
 const CALL_COST = 1024;   // ARMU_LINUX_CALL_COST: what a step is charged for a system call or the turn of a waiting thread
+const PROCESSORS_MAX = 64;   // armu_linux_config.processors: above 64 is ARMU_ERR_ARG (linux.h)
 
 // A pointer or a size that comes out of the module, as a Number. A wasm32 module hands an i32 over as a signed Number, so an address at or above 2 GiB
 // arrives negative: it is the unsigned value that indexes the memory. A memory64 module hands over a BigInt.
@@ -643,6 +710,8 @@ import { CpuStateImpl, STATE_SIZE } from '@armuser/core/cpu_state';
 import { ArmuserError, HostError } from './error.js';
 import { moduleRefusal } from '@armuser/core/module_version';
 import { PACKAGE_VERSION } from './version.js';
+import { copyingImports, decodeText, importsMemory, instantiateShared, keepSharedRun, type SharedExports } from './shared.js';
+import { attachWorkers, checkStacks, detachWorkers, releaseWorkers, workersPending } from './workers.js';
 export { ArmuserError, HostError };
 export type { ArmuserErrorCode } from './error.js';
 const isHostError = (e: unknown): e is Error => e instanceof HostError || (e as { name?: unknown } | null | undefined)?.name === 'HostError';
@@ -693,9 +762,10 @@ async function compile(module: ModuleSource, given: string | undefined): Promise
 
 // The imports of the plain module are the host table, as the module "armuser_host" (crates/wasm/src/lib.rs): each function is the armu_host function without
 // its user argument, with a pointer and a size as i32 in a wasm32 module and as i64 in a memory64 one, and a 64-bit value as i64. The host gets a view of
-// the module's memory for each buffer, valid during the call.
+// the module's memory for each buffer, valid during the call. The module over a shared memory imports its memory too, as env.memory, which the loader
+// makes, and its host functions get copies of the buffers (shared.ts).
 async function instantiatePlain(compiled: WebAssembly.Module, host: Host & DriveHooks, reserveMiB = 0): Promise<PlainMod> {
-  let memory: WebAssembly.Memory;
+  let memory!: WebAssembly.Memory;
   const view = (ptr: Pointer, len: Pointer): Uint8Array => new Uint8Array(memory.buffer, address(ptr), address(len));
   const imports = {
     armu_host_read: (fd: number, buf: Pointer, n: Pointer) => host.read(fd, view(buf, n)),
@@ -772,13 +842,20 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
   // A module built with compiled code (include/armuser/jit.h) imports the host functions of jit.h from env (compiled.ts).
   const has = compiledFeatures(compiled);
   const jit = has.aot ? new Compiled(has) : null;
-  const instance = await WebAssembly.instantiate(compiled, jit ? { armuser_host: imports, env: jit.imports() } : { armuser_host: imports });
+  const shared = importsMemory(compiled);
+  let instance: WebAssembly.Instance;
+  if (shared) {
+    const copying = copyingImports(host, () => new Uint8Array(memory.buffer), address);
+    ({ instance, memory } = await instantiateShared(compiled, { armuser_host: { ...imports, ...copying }, env: jit ? jit.imports() : {} }));
+  } else {
+    instance = await WebAssembly.instantiate(compiled, jit ? { armuser_host: imports, env: jit.imports() } : { armuser_host: imports });
+  }
   const x = instance.exports as unknown as Exports & Dyn;
   // Before any other call: a module of another release is not read as if it were this one's.
   if (typeof x.armu_version !== 'function') throw new ArmuserError('ERR_ARMUSER_MODULE', 'the module does not export armu_version: it is not a Linux layer of armuser');
   const refusal = moduleRefusal(x.armu_version() >>> 0, PACKAGE_VERSION);
   if (refusal !== null) throw new ArmuserError('ERR_ARMUSER_MODULE', refusal);
-  memory = x.memory;
+  if (!shared) memory = x.memory;
   // The reserve is set aside before the module has allocated anything, so before the probe below, which calls free (plain.rs, "The areas").
   if (reserveMiB !== 0) {
     if (!x.armu_wasm_compact_reserve) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module has no compact snapshot');
@@ -796,6 +873,8 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
   m = {
     memory,
     instance,
+    module: compiled,
+    shared,
     wide,
     compiled: jit,
     fetchPages: null,   // the function of restore that fetches pages (drive awaits it after a fetch outcome)
@@ -809,7 +888,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       const heap = new Uint8Array(memory.buffer);
       let end = ptr;
       while (heap[end] !== 0) end++;
-      return new TextDecoder().decode(heap.subarray(ptr, end));
+      return decodeText(heap, ptr, end);
     },
   } as PlainMod;
   for (const name of ['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'drop_code_cache', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
@@ -1003,6 +1082,16 @@ class SessionImpl implements Session {
     this.heap = null;
     this.words = null;
     m.holdsConnection = () => this.holdsConnection();
+    // What attaching workers needs (shared.ts): a pointer of the module over a shared memory is a Number, since that module is wasm32. A worker that
+    // damaged the memory of the run fails the session as a host failure does: nothing enters the module again, free() included.
+    if (m.shared) {
+      const fail = (): void => {
+        this.state = 'failed';
+        this.hostFailed = true;
+        this.dropInbound('the session failed');
+      };
+      keepSharedRun(this, { module: m.module, memory: m.memory, handle: p as number, exports: m.instance.exports as unknown as SharedExports, state: () => this.state, fail });
+    }
   }
   // A connection from outside is open and its reading end is not finished: what the guest wrote in this step is not in its stream yet (waitForHost pumps it).
   holdsConnection(): boolean {
@@ -1167,6 +1256,7 @@ class SessionImpl implements Session {
       // 1: no program was loaded, 2: a call from a host function, 3: a bad argument (crates/wasm/src/lib.rs).
       if (r === 3) throw new TypeError('the module took no outcome to write');
       if (r !== 0) throw new ArmuserError(r === 1 ? 'ERR_ARMUSER_STATE' : 'ERR_ARMUSER_BUSY', 'the module did not step the run');
+      if (m.shared) checkStacks(this);
       this.pump();
       return this.outcomeAt(ptr);
     } finally {
@@ -1384,7 +1474,7 @@ class SessionImpl implements Session {
         if (map.nameBytes === 0) continue;
         map.name = scratch(map.nameBytes, (ptr) => {
           check(m._armu_wasm_linux_memory_mapping_name(p, i, BigInt(map.start), big(ptr), map.nameBytes), 'the name of a mapping');
-          return new TextDecoder().decode(new Uint8Array(m.HEAPU8.buffer, ptr, map.nameBytes));
+          return decodeText(m.HEAPU8, ptr, ptr + map.nameBytes);
         });
       }
       for (const map of mappings) delete (map as Partial<typeof map>).nameBytes;
@@ -1424,6 +1514,7 @@ class SessionImpl implements Session {
   free(): void {
     this.idle('free');
     if (this.state === 'freed') return;
+    releaseWorkers(this);   // armu_linux_free ignores a call while workers are attached (linux.h)
     this.dropInbound('the session was freed');
     this.state = 'freed';   // a save still pending must not bring the session back to running
     if (!this.hostFailed) this.m._armu_wasm_linux_free(this.p);   // after a host failure the module's frames are half-run: the instance is dropped as it is
@@ -1436,6 +1527,7 @@ class SessionImpl implements Session {
     if (!this.m.instance) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only the plain module has a snapshot: the Emscripten module keeps state in JavaScript');
     if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: take the snapshot before save() or after it failed`);
     if (this.fingerprint === null) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', this.why ?? 'the build of this module is not known: give the fingerprint option with the module');
+    this.refuseWithWorkers('a snapshot');
     this.dropScratch();
     if (dropCodeCache && this.m._armu_wasm_linux_drop_code_cache(this.p) !== 0) throw new ArmuserError('ERR_ARMUSER_INTERNAL', 'the decoded code could not be dropped');
     const globals: Snapshot['globals'] = [];
@@ -1501,6 +1593,7 @@ class SessionImpl implements Session {
     if ((deflate !== undefined && typeof deflate !== 'function') || (inflate !== undefined && typeof inflate !== 'function')) throw new TypeError('deflate and inflate are functions');
     if (deflate !== undefined && inflate === undefined) throw new TypeError('deflate needs inflate: the session that goes on reads its groups back');
     if (m.pageSource) throw new ArmuserError('ERR_ARMUSER_STATE', 'the session has a page source already: it has no second compact snapshot');
+    this.refuseWithWorkers('a compact snapshot');
     this.dropScratch();
     for (const [name, value] of Object.entries(m.instance.exports)) {
       if (!(value instanceof WebAssembly.Global)) continue;
@@ -1594,6 +1687,21 @@ class SessionImpl implements Session {
     for (const page of kept) { head.set(heap.subarray(page * PAGE, page * PAGE + PAGE), at); at += PAGE; }
     return { format: COMPACT_FORMAT, head, groups };
   }
+  // Workers of the run (workers.ts). Between two steps; drive may be stepping the session meanwhile.
+  async attachWorkers(workers: readonly WorkerLike[], options?: AttachWorkersOptions): Promise<void> {
+    this.idle('attachWorkers');
+    return attachWorkers(this, workers, options);
+  }
+  async detachWorkers(options?: AttachWorkersOptions): Promise<void> {
+    this.idle('detachWorkers');
+    return detachWorkers(this, options);
+  }
+  // The stacks of attached workers and the board's marks of them are in the memory a snapshot copies (linux.h, "Snapshot and restore"): a snapshot needs none
+  // attached, nor on their way to attach.
+  refuseWithWorkers(what: string): void {
+    const attached = workersPending(this);
+    if (attached !== 0) throw new ArmuserError('ERR_ARMUSER_STATE', `${attached} workers are attached to the run: ${what} is taken once they have left`);
+  }
   // A call into the module that may run a host function or the page source, which can throw: as in a step, the module is then in the middle of a call for good.
   guarded<T>(f: () => T): T {
     this.stepping = true;
@@ -1656,7 +1764,7 @@ class SessionImpl implements Session {
         }
         const n = m._armu_wasm_linux_fetch_path(p, i, big(name), PATH_MAX);
         if (n < 0 || n > PATH_MAX) throw refused('armu_wasm_linux_fetch_path', n);
-        list.push({ kind: 'file', fd: v.getInt32(16, true), path: new TextDecoder().decode(m.HEAPU8.subarray(name, name + n)), offset: Number(v.getBigUint64(24, true)), length: Number(v.getBigUint64(32, true)), pid });
+        list.push({ kind: 'file', fd: v.getInt32(16, true), path: decodeText(m.HEAPU8, name, name + n), offset: Number(v.getBigUint64(24, true)), length: Number(v.getBigUint64(32, true)), pid });
       }
       return list;
     } finally {
@@ -1718,7 +1826,7 @@ class SessionImpl implements Session {
  */
 export function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session>;
 export async function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session> {
-  const { module, glue, fingerprint: given, host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, jit, aot, aotRecord, compile } = options;
+  const { module, glue, fingerprint: given, host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, processors = 1, jit, aot, aotRecord, compile } = options;
   const core = 'core' in options ? options.core : undefined;
   const { elf = new Uint8Array(0), argv = [], env = [] } = 'core' in options ? {} : options;
   if (core !== undefined && (typeof core?.read !== 'function' || !(typeof core.size === 'bigint' ? core.size >= 0n : Number.isSafeInteger(core.size) && core.size >= 0))) throw new TypeError('core is { size, read } with a size of whole bytes');
@@ -1731,13 +1839,15 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   // The module takes the size as a u32 of MiB, which the call would wrap: ARMU_LINUX_MEMORY_BYTES_MIN and ARMU_LINUX_MEMORY_BYTES_MAX of linux.h bound it here.
   const memoryMiB = wholeMiB('memoryBytes', memoryBytes, 1048576, 1099511627776);
   if (!Number.isInteger(hostcallRegionSize) || hostcallRegionSize < 0 || hostcallRegionSize > HOSTCALL_REGION_LO) throw new RangeError('hostcallRegionSize is a whole number of bytes from 0 to 2^47');
+  if (!Number.isInteger(processors) || processors < 1 || processors > PROCESSORS_MAX) throw new RangeError(`processors is a whole number from 1 to ${PROCESSORS_MAX}`);
   const code = { jit, aot, aotRecord, compile };
   checkCompiledOptions(code);
   const { m, fingerprint: print, why } = await load({ module, glue, fingerprint: given }, host, compactReserveMiB);
+  if (processors !== 1 && !m.shared) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only the plain module over a shared memory (armuser_linux_threads.wasm) tells the guest of more than one processor');
   // The entry points of the Linux layer take and return pointers and sizes as BigInt in a memory64 module and as Number in a wasm32 module. Emscripten's own
   // malloc, free and UTF8ToString take Numbers in both. The process handle is opaque: it only goes back to the module. At the boundary, wide says which module
   // this is, big converts what goes in, and Number converts a pointer that comes out.
-  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize));
+  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), processors);
   const big = typeof p === 'bigint' ? BigInt : Number;
   const s = new SessionImpl(m, p, print, why, host);
   // A program that cannot be loaded is no run: the session is freed and start rejects, with the code of the refusal.

@@ -195,9 +195,9 @@
    Host calls. With armu_linux_config.hostcall_region_size set, every process of the run has a hostcall region (cpu.h) and a thread that enters
    it ends the step with ARMU_LINUX_HOSTCALL: see "Host calls" below.
 
-   Host threads. The layer runs on one host thread, and two places are kept so that a build on host threads changes only them. All state of a run
-   is in armu_linux, and guest code enters it at one function per system call (ArmuLinux::syscall, crates/linux/src/lib.rs): one lock would be taken
-   there. Every wait starts in one function (Proc::wait_for, crates/linux/src/thread.rs): the lock would be released and the host thread blocked there. */
+   Host threads. The state of a run is touched by the thread in armu_linux_step alone: every system call, fault, signal and decision of the scheduler
+   is made there. Host threads in armu_linux_worker_run only run guest code, a slice of one guest thread at a time, and hand back what ended it
+   (see armu_linux_worker_run). Without them the step runs the guest code itself. */
 #ifndef ARMUSER_LINUX_H
 #define ARMUSER_LINUX_H
 #include <stddef.h>
@@ -249,12 +249,16 @@ typedef struct {
                            setting is state of the run: a snapshot restores it with the run. Any other value is ARMU_ERR_ARG. */
   uint64_t hostcall_region_size;  /* 0 = none, the default. Otherwise the bytes of the hostcall region of every process of the run, which begins at
                            ARMU_LINUX_HOSTCALL_REGION_LO: at most 2^47 (ARMU_ERR_ARG above). See "Host calls" below. */
+  uint32_t processors;  /* the processors the guest is told of: sched_getaffinity answers a mask of this many, and /sys/devices/system/cpu/online, possible
+                           and present the range 0 to processors - 1. 0 = 1, the default; above 64 is ARMU_ERR_ARG. It is not the number of host threads that run the
+                           guest: see armu_linux_worker_run. */
+  uint32_t reserved;    /* 0; anything else is ARMU_ERR_ARG */
 } armu_linux_config;
 /* The layout is checked where the language can, as in cpu.h. */
 #if defined(__cplusplus) && __cplusplus >= 201103L
-static_assert(sizeof(armu_linux_config) == 48 && offsetof(armu_linux_config, hostcall_region_size) == 40, "armu_linux_config is 48 bytes with no padding at its end");
+static_assert(sizeof(armu_linux_config) == 56 && offsetof(armu_linux_config, reserved) == 52, "armu_linux_config is 56 bytes with no padding at its end");
 #elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(armu_linux_config) == 48 && offsetof(armu_linux_config, hostcall_region_size) == 40, "armu_linux_config is 48 bytes with no padding at its end");
+_Static_assert(sizeof(armu_linux_config) == 56 && offsetof(armu_linux_config, reserved) == 52, "armu_linux_config is 56 bytes with no padding at its end");
 #endif
 #ifdef __cplusplus
 /* C++ has no designated members before C++20, and the braces `{ sizeof(armu_linux_config) }` draw -Wmissing-field-initializers. */
@@ -326,7 +330,8 @@ _Static_assert(sizeof(armu_linux_outcome) == 64, "armu_linux_outcome is 64 bytes
    required function (host.h), ARMU_ERR_NOMEM when the memory of the first process cannot be had. *out is NULL after an error. */
 int32_t armu_linux_new(const armu_linux_config *cfg, armu_linux **out);
 /* A call from a function of the host table, on the run that called it, is ignored, and so is one from the close that armu_linux_free itself calls
-   for each open file: the run is not freed twice, and the other entry points answer as from inside armu_linux_step. */
+   for each open file: the run is not freed twice, and the other entry points answer as from inside armu_linux_step. A call while
+   armu_linux_workers_attached is not 0 is ignored too, and the run stays as it was: stop the workers and call it again once they have left. */
 void armu_linux_free(armu_linux *p);
 /* Load the ELF file of n bytes, and its interpreter if it names one (read through the host), and build the initial stack: argc, argv, envp and the auxiliary vector. argv and envp are NULL-terminated arrays.
    argv[0] is also AT_EXECFN. Call it once, before armu_linux_step. On an error armu_linux_message names the reason. The codes: ARMU_ERR_FORMAT for a
@@ -371,6 +376,43 @@ uint64_t armu_linux_charged(const armu_linux *p);
    a call that follows ARMU_LINUX_WAIT asks again by itself. It names no descriptor: a thread asks again for what it waits for. It is the one
    function of this header that may be called while armu_linux_step is in progress: it leaves a mark and touches nothing else of the run. */
 void armu_linux_notify(armu_linux *p);
+/* Lends the calling host thread to the run as a worker, and returns when armu_linux_workers_stop is called: ARMU_OK then, ARMU_ERR_ARG for NULL,
+   ARMU_ERR_BUSY when 64 workers are attached, ARMU_ERR_STATE while a stop waits for the workers it asked to leave (see armu_linux_workers_stop)
+   and ARMU_ERR_UNIMPL in a WebAssembly build without shared memory. The calls that return other than ARMU_OK never attach. A worker waits
+   until armu_linux_step gives it a guest thread, runs that thread's cpu for a slice (armu_cpu_run), hands back the event that ended the slice and
+   waits again; it calls no function of the host table and touches nothing of the run but the board they share. armu_linux_step meanwhile gives each
+   runnable thread to a free worker instead of running it, handles the events the workers hand back as it handles the end of a slice it ran itself,
+   and blocks while every thread runs or waits. Before it handles a fault of a thread back from a worker, or a system call of one that changes the
+   process or reads a word that guest code may change at the same time (anything but sched_yield, gettid, getpid, write, clock_gettime, nanosleep,
+   clock_nanosleep, FUTEX_WAKE, FUTEX_REQUEUE and FUTEX_WAKE_BITSET of a private futex, and FUTEX_WAIT and FUTEX_WAIT_BITSET of a private futex
+   whose word the call reads with an atomic load), and before the end of a process, it stops every worker (armu_cpu_request_stop) and waits for
+   them. A thread inside a call that runs again until it can finish (a read that waits, ppoll) is not given to a worker: armu_linux_step makes the
+   call again itself while the workers run, whatever the call. Such a call writes to guest memory only what a kernel writes for it (the bytes a
+   read moved, the revents of ppoll), so what the threads on workers store meanwhile to the rest of its buffers stays. No guest code runs between two
+   steps: a step that ends at its budget waits for the slices it handed out, and any other end stops them. The budget holds as without workers: a
+   slice is given at most what is left of the budget, held against it until it ends and then charged what it ran (armu_event.ran), past what it
+   was given too: one call runs at most budget instructions on all its threads together, plus the core's slack (armu_cpu_run) on each worker,
+   and armu_linux_charged counts them. The CPU-time clocks count a slice on a worker by the host's monotonic clock, read by the stepping thread when it hands the slice out and when it takes its end back. A step with no worker
+   attached runs as it would without this function. Runs that stay on the stepping thread whatever is attached: more than one process,
+   exact_budget, first_touch_frames, a hostcall region, a page source, a resident limit (armu_linux_set_resident_limit). Workers come and go
+   between steps or during one: a step hands threads to the workers attached at that moment, and with none it runs them itself. A worker that does
+   not return from this call (its host thread trapped or was terminated) blocks forever the next armu_linux_step that stops the workers, and
+   armu_linux_workers_attached never reaches 0: the embedder keeps each worker's thread alive until its call has returned. */
+int32_t armu_linux_worker_run(armu_linux *p);
+/* Makes every armu_linux_worker_run attached to the run return once the slice it runs is handed back; a step goes on with the workers that are
+   left, or alone. Until the last of them has returned, a new armu_linux_worker_run returns ARMU_ERR_STATE at once; from then on the run takes
+   workers again. It asks only the workers attached when it is called: with none it does nothing, and a call of armu_linux_worker_run that
+   attaches after it is not asked. It does not wait: armu_linux_workers_attached tells when they have left. Any thread, at any time before
+   armu_linux_free; NULL is ignored. */
+void armu_linux_workers_stop(armu_linux *p);
+/* The workers attached to the run: the calls of armu_linux_worker_run that have attached and not yet returned. Once it reads 0 after a stop, no
+   worker that was attached touches the run again: armu_linux_free ignores a call before then, and a snapshot needs 0. It counts only calls already
+   inside armu_linux_worker_run: a host thread the embedder started for the run that has not called it yet is not counted, and attaches after a
+   stop that found 0. Before armu_linux_free the embedder makes sure that no such thread calls it later: it joins its threads, or calls
+   armu_linux_workers_stop again until every thread it started for the run has returned from armu_linux_worker_run. It is a count to poll and does
+   not block, so the embedder decides how long to wait for a worker. 0 for NULL and in a build without workers. Any thread, at any time before
+   armu_linux_free. */
+uint32_t armu_linux_workers_attached(const armu_linux *p);
 /* The text of the last ARMU_LINUX_STOP or ARMU_LINUX_SIGNAL outcome or failed armu_linux_exec, else "": a NUL-terminated string, never NULL (also from a function
    of the host table, while the run is in progress), valid until the next call on the handle or its free. It is for people and may change in any release: a
    program decides by the codes, the kind and the reason. */
@@ -378,8 +420,9 @@ const char *armu_linux_message(const armu_linux *p);
 
 /* Snapshot and restore.
    (A snapshot that leaves the guest pages out, for a restore that brings in only the pages the run touches, is paging.h, "Compact snapshot and the page source".)
-   A snapshot may be taken whenever armu_linux_step has returned, whatever it returned: between two calls nothing of the run is on the stack of the
-   embedder or in a host call. It is the copy of every byte of memory the layer allocates from, and nothing else: the layer holds no state outside
+   A snapshot may be taken whenever armu_linux_step has returned, whatever it returned, and armu_linux_workers_attached is 0: between two calls
+   nothing of the run is on the stack of the embedder or in a host call, and with no worker attached nothing is on the stack of a worker or
+   marked attached on the board the workers share, which is in that memory. It is the copy of every byte of memory the layer allocates from, and nothing else: the layer holds no state outside
    that memory, and the host table, the guest memories, the engines, the pipes and the queues of waiting threads are all inside it. A build in which the
    embedder can copy that memory has the property: the plain WebAssembly module of crates/wasm, whose snapshot is its linear memory, the handle
    armu_wasm_linux_new returned, and the values of its exported mutable globals. The module exports none: its one mutable global is the stack pointer of the

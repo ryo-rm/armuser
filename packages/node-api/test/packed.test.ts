@@ -22,7 +22,7 @@ const COMPILED = process.env.ARMUSER_COMPILED_MODULES !== 'OFF';
 const compiledFiles = (name: string): string[] => COMPILED ? [`dist/armuser_${name}_aot.wasm`, `dist/armuser_${name}_jit.wasm`] : [];
 const BUILT: Record<(typeof PACKAGES)[number], string[]> = {
   core: ['dist/armuser_core.wasm', ...compiledFiles('core'), 'dist/version.js'],
-  linux: ['dist/armuser_ffi_musl.elf', 'dist/armuser_linux.wasm', ...compiledFiles('linux'), 'dist/fingerprint.js', 'dist/version.js'],
+  linux: ['dist/armuser_ffi_musl.elf', 'dist/armuser_linux.wasm', 'dist/armuser_linux_threads.wasm', ...compiledFiles('linux'), 'dist/fingerprint.js', 'dist/version.js'],
   'node-api': ['dist/armuser_ffi_musl.elf.bin', 'dist/ld-musl-aarch64.so.1.COPYRIGHT', 'dist/ld-musl-aarch64.so.1.bin', 'dist/libnode_api.so', 'dist/libnode_api.so.bin'],
 };
 const manifest = (name: string): { version: string; dependencies?: Record<string, string> } => JSON.parse(fs.readFileSync(path.join(repo, 'packages', name, 'package.json'), 'utf8'));
@@ -146,6 +146,7 @@ describe.runIf(COMPILED)('the modules with compiled code as installed', () => {
     const names = await import(pathToFileURL(path.join(dist, 'fingerprint.js')).href) as Record<string, string>;
     const sha = (file: string): string => createHash('sha256').update(fs.readFileSync(path.join(dist, file))).digest('hex');
     expect(names.moduleFingerprint).toBe(sha('armuser_linux.wasm'));
+    expect(names.threadsModuleFingerprint).toBe(sha('armuser_linux_threads.wasm'));
     expect(names.jitModuleFingerprint).toBe(sha('armuser_linux_jit.wasm'));
     expect(names.aotModuleFingerprint).toBe(sha('armuser_linux_aot.wasm'));
   });
