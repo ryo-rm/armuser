@@ -92,31 +92,3 @@ export function hostArea(kind: HostKind) {
     return (io) => resources.use(nodeHost({ root: hostRoot, ...io }));
   });
 }
-
-export const jitTest = linuxTest
-  .extend('jitFiles', { scope: 'worker' }, async () => {
-    const { jitBuilt, jitKind } = await import('../../../tests/support/jit.ts');
-    return {
-      jit: jitBuilt(jitKind('armuser_linux_jit.wasm')), aot: jitBuilt(jitKind('armuser_linux_aot.wasm')),
-      oracle: jitBuilt('armuser_linux_aot.wasm'), guest: jitBuilt('jit_spawn'),
-    };
-  })
-  .extend('jitModules', { scope: 'worker' }, ({ jitFiles }) => ({ jit: new Uint8Array(fs.readFileSync(jitFiles.jit)), aot: new Uint8Array(fs.readFileSync(jitFiles.aot)) }))
-  .extend('compiledLinux', { scope: 'file' }, async ({ jitModules }) => {
-    const load = async (bytes: Uint8Array<ArrayBuffer>) => ({ bytes, module: await WebAssembly.compile(bytes), fingerprint: await fingerprint(bytes) });
-    return { jit: await load(jitModules.jit), aot: await load(jitModules.aot) };
-  })
-  .extend('plainJitBytes', { scope: 'worker' }, async () => {
-    const { plainBuilt } = await import('../../../tests/support/jit.ts');
-    return new Uint8Array(fs.readFileSync(plainBuilt()));
-  })
-  .extend('otherAotPath', { scope: 'worker' }, async () => {
-    const { jitBuilt, jitKind } = await import('../../../tests/support/jit.ts');
-    return jitBuilt(jitKind('armuser_linux_aot.wasm') === 'armuser_linux_aot.wasm' ? 'armuser_linux_aot_float.wasm' : 'armuser_linux_aot.wasm');
-  })
-  .extend('jitElf', { scope: 'worker' }, ({ jitFiles }) => new Uint8Array(fs.readFileSync(jitFiles.guest)))
-  .extend('jitGuests', { scope: 'worker' }, async () => {
-    const { jitBuilt } = await import('../../../tests/support/jit.ts');
-    const read = (name: string) => new Uint8Array(fs.readFileSync(jitBuilt(name)));
-    return { jit_frames: read('jit_frames'), jit_clean: read('jit_clean'), jit_link: read('jit_link') };
-  });

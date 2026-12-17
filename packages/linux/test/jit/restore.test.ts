@@ -5,7 +5,7 @@
 // recording (aotRecord), and the module with the installer alone running the recorded pages (aot). Every way prints what the run without
 // compiled code prints.
 import { expect } from 'vitest';
-import { jitTest as base } from '../fixtures.ts';
+import { jitTest as base } from './fixtures.ts';
 import { packAot, type AotPage } from '@armuser/core';
 import { drive, restore, start, type CompiledCodeOptions } from '@armuser/linux';
 import { COMPACT_FORMAT, compactPageSource } from '@armuser/linux/snapshot';

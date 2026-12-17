@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect } from 'vitest';
-import { jitTest as base } from '../fixtures.ts';
+import { jitTest as base } from './fixtures.ts';
 import { packAot, readAot, type AotPage } from '@armuser/core';
 import { drive, fingerprint, restore, start, type CompiledCodeOptions, type JitStats, type Outcome, type Session, type Snapshot } from '@armuser/linux';
 import { COMPACT_FORMAT, compactPageSource } from '@armuser/linux/snapshot';
