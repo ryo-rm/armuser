@@ -112,7 +112,7 @@ function(armu_sched_trace case test_case allow_prefix)
   add_test(NAME ${name}_record COMMAND armuser_linux_unit_trace --no-colors --test-case=${test_case})
   set_tests_properties(${name}_record PROPERTIES FIXTURES_REQUIRED "built;${name}_fresh" FIXTURES_SETUP ${name}_data
     ENVIRONMENT "ARMUSER_SCHED_TRACE=${dir}/SchedulerLog.tla" FAIL_REGULAR_EXPRESSION "${ARMU_SINGLE_CASE}")
-  add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -Xmx4g -XX:+UseParallelGC -Djava.io.tmpdir=${dir}/tmp -cp ${ARMU_EXT}/tla2tools.jar
+  add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -Xmx4g -Xss4m -XX:+UseParallelGC -Djava.io.tmpdir=${dir}/tmp -cp ${ARMU_EXT}/tla2tools.jar
     tlc2.TLC -workers 1 -difftrace -cleanup -metadir ${dir}/meta -config ArmuserSchedTrace.cfg ArmuserSchedTrace.tla WORKING_DIRECTORY ${dir})
   set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED "tla2tools;${name}_data" PROCESSORS ${ARMU_PROOF_PROCESSORS}
     PASS_REGULAR_EXPRESSION "Error: Invariant TraceNotDone is violated[.]")

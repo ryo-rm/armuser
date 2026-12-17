@@ -28,9 +28,11 @@ The largest `next event` in an exhausted TLC search identifies the first unmatch
 To replay the capture, copy the model and its three trace modules from `proofs/sched/` or `proofs/core/` beside the recording and configuration. Set `TLA2TOOLS` to the pinned jar and run the corresponding command there.
 
 ```sh
-java -Xmx4g -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -difftrace -config ArmuserSchedTrace.cfg ArmuserSchedTrace.tla
-java -Xmx8g -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -difftrace -config CoreJitTrace.cfg CoreJitTrace.tla
+java -Xmx4g -Xss4m -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -difftrace -config ArmuserSchedTrace.cfg ArmuserSchedTrace.tla
+java -Xmx8g -Xss4m -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -difftrace -config CoreJitTrace.cfg CoreJitTrace.tla
 ```
+
+TLC evaluates lookahead inside the balanced fold. At the recorder limits, the two searches together take at most 38 nested calls for compiled code and 42 for the scheduler. Each call uses multiple Java frames, so the replay commands reserve a 4 MiB thread stack.
 
 ## Build requirements
 
