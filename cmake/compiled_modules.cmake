@@ -335,7 +335,7 @@ if(NOT ARMU_MEMORY64)
     set_tests_properties(${name}_record PROPERTIES FIXTURES_REQUIRED "built;threads_bundles;${name}_fresh" FIXTURES_SETUP ${name}_data
       ENVIRONMENT "ARMUSER_JIT_TRACE=${dir}/JitLog.tla;ARMUSER_THREADS_BUNDLES=${ARMU_THREADS_BUNDLES}"
       FAIL_REGULAR_EXPRESSION "${ARMU_SINGLE_CASE}")
-    add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -Xmx8g -XX:+UseParallelGC -Djava.io.tmpdir=${dir}/tmp -cp ${ARMU_EXT}/tla2tools.jar
+    add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -Xmx8g -Xss4m -XX:+UseParallelGC -Djava.io.tmpdir=${dir}/tmp -cp ${ARMU_EXT}/tla2tools.jar
       tlc2.TLC -workers 1 -difftrace -cleanup -metadir ${dir}/meta -config CoreJitTrace.cfg CoreJitTrace.tla WORKING_DIRECTORY ${dir})
     set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED "tla2tools;${name}_data" PROCESSORS 2
       PASS_REGULAR_EXPRESSION "Error: Invariant TraceNotDone is violated[.]")

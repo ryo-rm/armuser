@@ -363,25 +363,42 @@ TEST_CASE("test_the_threads_of_a_run_on_a_worker_take_their_turns_in_the_same_or
   Guest c;
   build_turns(c);
   const std::vector<uint8_t> file = elf_of(c.code, kWords);
-  std::string out[2];
+  constexpr size_t kRoundInstructions = 2 * 2500 + 13;
+  constexpr size_t kSlice = 1u << 20;
+  constexpr size_t kRounds = 1000;
+  std::string before_wait;
+  size_t done = 0;
+  for (size_t instructions = kSlice; instructions < kRounds * kRoundInstructions; instructions += kSlice) {
+    const size_t rounds = instructions / kRoundInstructions;
+    for (char id : {'0', '1', '2'}) before_wait.append(rounds - done, id);
+    done = rounds;
+  }
+  before_wait.append(kRounds - done, '0');
   for (int profiled : {0, 1}) {
+    CAPTURE(profiled);
     Proc g;
     armu_linux_config cfg = config_for(&g.table);
     cfg.profile_period = profiled ? 10007 : 0;
     REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
     const char *argv[] = {"guest", nullptr};
     REQUIRE_EQ(armu_linux_exec(g.p, file.data(), file.size(), argv, argv + 1), ARMU_OK);
+    // Handling the second clone can stop the first child at any instruction checkpoint on a worker.
+    for (uint64_t i : {1u, 2u}) {
+      REQUIRE_EQ(g.step(ARMU_LINUX_CALL_COST), ARMU_LINUX_YIELD);
+      REQUIRE_NE(g.get32(kBuf + 8 * i), 0u);
+    }
     Workers w(g.p, 1);
     g.run();
     w.stop();
     REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
     for (int32_t r : w.results) CHECK_EQ(r, ARMU_OK);
     CHECK_GT(counts_of(g.p).slices, profiled ? 100u : 0u);
-    out[profiled] = g.host.out;
+    const auto &out = g.host.out;
+    REQUIRE_EQ(out.size(), 3 * kRounds);
+    CHECK_EQ(out.substr(0, before_wait.size()), before_wait);
+    // The parent's futex wait can interrupt a child on the worker before its sibling exits.
+    for (char id : {'0', '1', '2'}) CHECK_EQ(std::count(out.begin(), out.end(), id), kRounds);
   }
-  REQUIRE_EQ(out[0].size(), 3000u);
-  CHECK_GT(std::count_if(out[0].begin() + 1, out[0].end(), [&](const char &x) { return x != (&x)[-1]; }), 3);
-  CHECK_EQ(out[1], out[0]);
 }
 
 #endif

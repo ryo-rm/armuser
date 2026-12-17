@@ -27,15 +27,17 @@ LoggedSyscall(v) ==
 PostedTurns == SelectSeq(Positions, LAMBDA i : Kind(i) = "BEGIN" /\ Args(i)[2] = 2)
 ThreadNumbers == {Args(i)[1] : i \in {j \in Lines : Kind(j) \in {"BEGIN","POST"}}}
 TurnsByThread == [t \in ThreadNumbers |-> SelectSeq(PostedTurns, LAMBDA i : Args(i)[1] = t)]
-RECURSIVE FirstAfter(_, _, _, _), EndedAt(_)
-\* First handling turn strictly after the post at i, or one past the last turn.
+TurnEnds == SelectSeq(Positions, LAMBDA i : Kind(i) \in {"END","ENDED"})
+RECURSIVE FirstAfter(_, _, _, _)
 FirstAfter(seq, i, lo, hi) ==
     IF lo >= hi THEN lo ELSE LET m == (lo + hi) \div 2
         IN IF seq[m] <= i THEN FirstAfter(seq, i, m+1, hi) ELSE FirstAfter(seq, i, lo, m)
-EndedAt(i) == IF i > Len(Order) \/ Kind(i) = "END" THEN 0 ELSE IF Kind(i) = "ENDED" THEN i ELSE EndedAt(i+1)
+EndedAfter(i) ==
+    LET j == FirstAfter(TurnEnds, i, 1, Len(TurnEnds)+1)
+    IN IF j > Len(TurnEnds) \/ Kind(TurnEnds[j]) = "END" THEN 0 ELSE TurnEnds[j]
 Handling(i, t) == LET turns == TurnsByThread[t]
                       j == FirstAfter(turns, i, 1, Len(turns)+1)
-                  IN IF j > Len(turns) THEN 0 ELSE EndedAt(turns[j]+1)
+                  IN IF j > Len(turns) THEN 0 ELSE EndedAfter(turns[j])
 
 \* Allocate model thread numbers in clone order and word numbers in first-post order.
 Rank(seq, v) == LET hits == {i \in DOMAIN seq : seq[i] = v} IN IF hits = {} THEN 0 ELSE CHOOSE i \in hits : TRUE
