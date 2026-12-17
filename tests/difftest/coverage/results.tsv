@@ -1,0 +1,3 @@
+form	kind	cases	trials	pass	fail	skipped_native_fault	reject	first_fail_or_reject_reason	features	host_lacks	matched_sigill
+add	single	1	60	60	0	0	0				0
+convert	single	1	0	0	0	0	0		FEAT_BF16	FEAT_BF16	0

@@ -1,14 +1,10 @@
-// Preloaded (node --import) by every process that runs a test file of Node's own tests: it starts a guest and makes require() of a `.node` file load that
-// file into the guest through @armuser/node-api, so that the test's JavaScript runs unchanged against the add-on built for AArch64 Linux. The test's
-// child processes inherit it through NODE_OPTIONS and start their own guest. An eval Worker can skip this ESM preload.
-// The process is started with NODE_API_ROOT, the directory that is the root of the guest: musl, libnode_api.so and the add-ons at the paths they have here.
 import fs from 'node:fs';
 import path from 'node:path';
 import * as nodeApi from '@armuser/node-api';
 import { moduleOptions } from '@armuser/linux/host-node';
 import { hostFactory } from '../../../tests/support/hosts.ts';
 
-const root = process.env.NODE_API_ROOT!;
+const root = new URL(import.meta.url).searchParams.get('root')!;
 const guest = await nodeApi.start({
   ...moduleOptions(), elf: new Uint8Array(fs.readFileSync(new URL(import.meta.resolve('@armuser/linux/armuser_ffi_musl.elf')))), memoryBytes: 64 << 20,
   host: hostFactory('node', root)({ stderr: (b) => process.stderr.write(b), stdout: (b) => process.stdout.write(b) }),

@@ -1,9 +1,9 @@
 // @armuser/linux/ffi: the threads of a library run during calls and in step(), and at no other time; a call that must wait is async.
-import { beforeEach, describe, expect, test } from 'vitest';
-import { GuestEnded, type GuestProcess, type Library } from '@armuser/linux/ffi';
-import { HOST_KINDS, LIB, fn, useFfiRoot } from './ffi_guest.ts';
+import { describe, expect } from 'vitest';
+import { GuestEnded, type GuestProcess } from '@armuser/linux/ffi';
+import { HOST_KINDS, fn } from './ffi_guest.ts';
+import { ffiTest } from './fixtures.ts';
 
-const root = useFfiRoot();
 const MAX_STEPS = 1000;
 
 // Steps the guest until the condition holds; a guest that never gets there fails the test after MAX_STEPS steps, not at a timeout.
@@ -13,37 +13,32 @@ function stepUntil(guest: GuestProcess, done: () => boolean, budget: number): vo
 }
 
 describe.each(HOST_KINDS)('on the %s host', (kind) => {
-  let guest: GuestProcess, lib: Library, address: number;
-  // The address is looked up once, before a thread runs: dlsym is a call of the guest, and a call may give another thread a turn.
-  const counter = () => guest.memory.getBigInt64(address);
-
   describe('the threads of a library', () => {
-    beforeEach(async () => {
-      guest = await root.open(kind);
-      lib = guest.dlopen(LIB);
-      address = lib.dlsym('counter');
+    const test = ffiTest(kind).extend('counter', { auto: true }, ({ guest, lib }) => {
+      const address = lib.dlsym('counter');
+      return () => guest.memory.getBigInt64(address);
     });
 
-    test('wait for the embedder when no thread runs, with no deadline', () => {
+    test('wait for the embedder when no thread runs, with no deadline', ({ guest }) => {
       expect(guest.step()).toBe('wait');
       expect(guest.timeoutNs()).toBeNull();
     });
 
-    test('do not run between two calls', async () => {
+    test('do not run between two calls', async ({ lib, counter }) => {
       fn(lib, 'start_counter', [], 'i32')();
       const before = counter();
       await new Promise((resolve) => setImmediate(resolve));
       expect(counter()).toBe(before);
     });
 
-    test('run in step()', () => {
+    test('run in step()', ({ guest, lib, counter }) => {
       fn(lib, 'start_counter', [], 'i32')();
       const before = counter();
       expect(guest.step(1 << 20)).toBe('yield');
       expect(counter()).toBeGreaterThan(before);
     });
 
-    test('are seen by an ordinary call at the count step() reached', () => {
+    test('are seen by an ordinary call at the count step() reached', ({ guest, lib, counter }) => {
       fn(lib, 'start_counter', [], 'i32')();
       guest.step(1 << 20);
       const stepped = counter();
@@ -52,7 +47,7 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
     });
 
     // A call runs on its own thread: the layer gives another thread a turn when that thread gives its turn up (sched_yield, a wait) and not otherwise.
-    test('get a turn for each turn a call gives up', () => {
+    test('get a turn for each turn a call gives up', ({ guest, lib, counter }) => {
       fn(lib, 'start_counter', [], 'i32')();
       guest.step(1 << 20);
       const before = counter();
@@ -60,7 +55,7 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
       expect(counter() - before).toBeGreaterThanOrEqual(100n);
     });
 
-    test('get no turn in a call that never gives its own up', () => {
+    test('get no turn in a call that never gives its own up', ({ guest, lib, counter }) => {
       const neg = fn(lib, 'i64_neg', ['i64'], 'i64');
       fn(lib, 'start_counter', [], 'i32')();
       guest.step(1 << 20);
@@ -73,7 +68,7 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
     });
 
     // The call that joins the thread runs it to its end: the result is the last value it counted, and nothing of it is left to run.
-    test('run in the steps of a call that waits for them', () => {
+    test('run in the steps of a call that waits for them', ({ guest, lib, counter }) => {
       fn(lib, 'start_counter', [], 'i32')();
       guest.step(1 << 20);
       const stepped = counter();
@@ -84,9 +79,9 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
       expect(counter()).toBe(result);
     });
 
-    test('call a callback, which is answered in step() and calls the guest on that thread', () => {
+    test('call a callback, which is answered in step() and calls the guest on that thread', ({ guest, lib }) => {
       const seen: [boolean, bigint][] = [], neg = fn(lib, 'i64_neg', ['i64'], 'i64');
-      const cb = guest.callback({ parameters: ['i64'], result: 'i64' }, (v: bigint) => { seen.push([guest.callingTid !== guest.tid && guest.callingTid !== 0, v]); return neg(v) - 1n; });
+      using cb = guest.callback({ parameters: ['i64'], result: 'i64' }, (v: bigint) => { seen.push([guest.callingTid !== guest.tid && guest.callingTid !== 0, v]); return neg(v) - 1n; });
       expect(fn(lib, 'start_caller', ['pointer', 'i64'], 'i32')(cb.pointer, 20)).toBe(0);
       stepUntil(guest, () => seen.length > 0, 1 << 16);
       expect(seen).toEqual([[true, 20n]]);
@@ -95,9 +90,9 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
     });
 
     // The stand-in's thread returns from its call while the other thread is inside a call that its callback made: the result waits for that call.
-    test('that is inside a call made by a callback delay the return of the call that started it', () => {
+    test('that is inside a call made by a callback delay the return of the call that started it', ({ guest, lib }) => {
       const raise = fn(lib, 'raise_flag', ['i64'], 'i64'), order: string[] = [];
-      const relayed = guest.callback({ parameters: ['i64'], result: 'i64' }, (v: bigint) => { const r = raise(v); order.push('the call of the callback returned'); return r; });
+      using relayed = guest.callback({ parameters: ['i64'], result: 'i64' }, (v: bigint) => { const r = raise(v); order.push('the call of the callback returned'); return r; });
       expect(fn(lib, 'relay', ['pointer', 'i64'], 'i64')(relayed.pointer, 500n)).toBe(5n);
       order.push('relay returned');
       expect(order).toEqual(['the call of the callback returned', 'relay returned']);
@@ -110,29 +105,26 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
 
   describe('an async call', () => {
     // A host that does not sleep inside a step: the Node host for a millisecond or more, the memory host when it is told so.
-    beforeEach(async () => {
-      guest = await root.open(kind, {}, true);
-      lib = guest.dlopen(LIB);
-    });
+    const test = ffiTest(kind, true);
 
-    test('that must wait returns a promise that resolves with its result', async () => {
+    test('that must wait returns a promise that resolves with its result', async ({ lib }) => {
       const pending = fn(lib, 'nap', ['i64'], 'i64', { async: true })(5_000_000n);
       expect(pending).toBeInstanceOf(Promise);
       await expect(pending).resolves.toBe(0n);
     });
 
-    test('refuses another call while it is in progress with ERR_ARMUSER_BUSY', async () => {
+    test('refuses another call while it is in progress with ERR_ARMUSER_BUSY', async ({ lib }) => {
       const pending = fn(lib, 'nap', ['i64'], 'i64', { async: true })(5_000_000n);
       expect(() => fn(lib, 'i64_neg', ['i64'], 'i64')(1n)).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_BUSY', message: expect.stringMatching(/an async call of the guest is in progress/) }));
       await pending;
     });
 
-    test('leaves the guest usable once it has resolved', async () => {
+    test('leaves the guest usable once it has resolved', async ({ lib }) => {
       await fn(lib, 'nap', ['i64'], 'i64', { async: true })(5_000_000n);
       expect(fn(lib, 'i64_neg', ['i64'], 'i64')(1n)).toBe(-1n);
     });
 
-    test('is what a call needs when it waits: a synchronous one ends the guest by name', () => {
+    test('is what a call needs when it waits: a synchronous one ends the guest by name', ({ guest, lib }) => {
       const nap = () => fn(lib, 'nap', ['i64'], 'i64')(5_000_000n);
       expect(nap).toThrow(GuestEnded);
       expect(nap).toThrow(/the guest waits \d+ ns in a synchronous call: define the function with async: true/);

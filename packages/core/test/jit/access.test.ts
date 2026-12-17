@@ -1,35 +1,79 @@
-// Loads and stores of compiled code at the edges of each kind of memory (crates/core/src/jit/mem.rs, the shared functions READ and WRITE) against the
-// interpreter: the last bytes of a direct region and the page after it, a page of the page map next to another page, to a write-only page, to a read-only page and to
-// no page, a read-only direct region, and a frame region whose last page has no frame. Each access form runs at each address of the edge, from its own entry of one code
-// page: a branch to the next word, the form twice (the second finds what the first remembered), then a brk. Every way ends each run with the event, the cpu state and the bytes
-// around the edge of the interpreter, so a fault comes at the same instruction, with the same address and registers, and nothing of an access that
-// faults is stored. That a run takes the hit path of READ and WRITE is not observed: a miss gives the same results, and no counter of jitStats
-// tells the two apart (`insns` counts the instructions a miss completes too); the mutants that fail these tests are the ones that hit wrongly.
-import { beforeAll, expect, test } from 'vitest';
-import type { Core, CoreEvent, Engine } from '@armuser/core';
-import { WAYS, Ways, words } from './driver.ts';
+// @module-tag standard-jit
+import { createHash } from 'node:crypto';
+import { expect } from 'vitest';
+import type { AotPage, Core, CoreEvent, Engine } from '@armuser/core';
+import { coreTest as test } from '../fixtures.ts';
+import { trapAccessHelpers } from '../../../../tests/support/aot.ts';
+import { WAYS, core as makeCore, install, installed, words } from './driver.ts';
 
 const CODE = 0x10000, DIRECT = 0x100000, MAPPED = 0x200000, FRAMES = 0x300000, PAGE = 0x1000;
 const RW = { read: true, write: true };
-// Each form with x0 the address, loading into x1, x3, v1 to v4 and storing x2, x4, v2 to v5.
-const FORMS: Record<string, number> = {
-  ldrb: 0x39400001, strb: 0x39000002, ldrh: 0x79400001, strh: 0x79000002, ldrw: 0xb9400001, strw: 0xb9000002, ldrx: 0xf9400001, strx: 0xf9000002,
-  ldpw: 0x29400c01, stpw: 0x29001002, ldpx: 0xa9400c01, stpx: 0xa9001002, ldrd: 0xfd400001, strd: 0xfd000002, ldrq: 0x3dc00001, strq: 0x3d800002,
-  ldpq: 0xad400c01, stpq: 0xad001002, ld2: 0x4c408001, st2: 0x4c008002, ld4: 0x4c400001, st4: 0x4c000002,
-};
-const NAMES = Object.keys(FORMS);
-// b .+4 ends the block of the run's first instruction, so that the run loop enters the compiled code at the form.
-const program = Buffer.from(new Uint32Array(NAMES.flatMap((n, k) => [0x14000001, FORMS[n], FORMS[n], (0xd4200000 | (k << 5)) >>> 0])).buffer);
+type Form = { name: string; word: number; offset: number };
+function accessForms(): Form[] {
+  const forms: Form[] = [];
+  for (const [name, word] of Object.entries({
+    ldrb: 0x39400001, strb: 0x39000002, ldrh: 0x79400001, strh: 0x79000002, ldrw: 0xb9400001, strw: 0xb9000002, ldrx: 0xf9400001, strx: 0xf9000002,
+    ldrsbx: 0x39800001, ldrsbw: 0x39c00001, ldrshx: 0x79800001, ldrshw: 0x79c00001, ldrsw: 0xb9800001,
+    ldrB: 0x3d400001, strB: 0x3d000002, ldrH: 0x7d400001, strH: 0x7d000002, ldrS: 0xbd400001, strS: 0xbd000002,
+    ldrD: 0xfd400001, strD: 0xfd000002, ldrQ: 0x3dc00001, strQ: 0x3d800002,
+  })) {
+    const unscaled = word & ~0x01000000;
+    const width = name.endsWith('Q') ? 16 : 1 << (word >>> 30);
+    forms.push({ name, word: word | (1 << 10), offset: width },
+      { name: name + ' unscaled', word: unscaled | 0x1ff000, offset: -1 },
+      { name: name + ' pre', word: unscaled | 0x1ffc00, offset: -1 },
+      { name: name + ' post', word: unscaled | 0x1400, offset: 0 });
+    if (!(word & (1 << 26))) forms.push({ name: name + ' unprivileged', word: unscaled | 0x1ff800, offset: -1 });
+    for (const [extend, option] of Object.entries({ uxtw: 2, lsl: 3, sxtw: 6, sxtx: 7 })) for (const scaled of [0, 1]) {
+      forms.push({ name: name + ' ' + extend + (scaled ? ' scaled' : ''), word: unscaled | 0x260800 | (option << 13) | (scaled << 12), offset: scaled ? width : 1 });
+    }
+  }
+  for (const [name, word] of Object.entries({
+    ldpw: 0x29400c01, stpw: 0x29001002, ldpx: 0xa9400c01, stpx: 0xa9001002, ldpsw: 0x69400c01,
+    ldpS: 0x2d400c01, stpS: 0x2d001002, ldpD: 0x6d400c01, stpD: 0x6d001002, ldpQ: 0xad400c01, stpQ: 0xad001002,
+  })) {
+    const width = name.endsWith('Q') ? 16 : name.endsWith('x') || name.endsWith('D') ? 8 : 4;
+    const imm = word | (1 << 15);
+    forms.push({ name, word: imm, offset: width }, { name: name + ' pre', word: imm | 0x800000, offset: width },
+      { name: name + ' post', word: imm ^ 0x1800000, offset: 0 });
+    if (name !== 'ldpsw') forms.push({ name: name + ' non-temporal', word: imm & ~0x01000000, offset: width });
+  }
+  for (const [count, op] of [[2, 8], [3, 4], [4, 0]]) for (const load of [0, 1]) for (const q of [0, 1]) {
+    for (const size of [0, 1, 2, 3]) {
+      if (!q && size === 3) continue;
+      const name = (load ? 'ld' : 'st') + count + (q ? 'Q' : 'D') + (8 << size);
+      const word = 0x0c000000 | (q << 30) | (load << 22) | (op << 12) | (size << 10) | (load ? 1 : 2);
+      forms.push({ name, word, offset: 0 }, { name: name + ' post', word: word | 0x9f0000, offset: 0 },
+        { name: name + ' register post', word: word | 0x860000, offset: 0 });
+    }
+  }
+  for (const n of [1, 2, 3, 4]) for (const q of [0, 1]) for (const size of [0, 1, 2, 3]) {
+    const post = [0, 0x9f0000, 0x860000][(n + q + size) % 3];
+    const base = (q << 30) | post | 31;
+    const single = 0x0d000000 | base | (((n - 1) & 1) << 21) | (((n - 1) >> 1) << 13);
+    const tag = n + '_' + size + '_' + q;
+    forms.push({ name: 'ldR' + tag, word: single | 0x40c000 | (size << 10), offset: 0 });
+    for (const load of [0, 1]) {
+      const name = (load ? 'ld' : 'st') + tag;
+      forms.push({ name: name + ' lane', word: single | (load << 22) | [0x1c00, 0x5800, 0x9000, 0x8400][size], offset: 0 });
+      if (size === 0) forms.push({ name: name + ' contiguous', word: 0x0c000000 | base | (load << 22) | ([7, 10, 6, 2][n - 1] << 12), offset: 0 });
+    }
+  }
+  return forms;
+}
+const forms = accessForms();
+const program = Buffer.from(new Uint32Array(forms.flatMap(({ word }, k) => [0x14000001, word, word, 0xd4200000 | (k << 5)])).buffer);
+const codeSize = Math.ceil(program.length / PAGE) * PAGE;
 
 // A kind of memory: what it maps besides the code page, and the edges whose neighbourhood the runs access and compare.
 type Config = { name: string; setup: (core: Core, e: Engine) => void; edges: number[] };
-// The page map that every configuration has: two read-write pages, a write-only page, a read-only page, then no page.
 function pageMap(e: Engine): void {
+  e.map(MAPPED - PAGE, PAGE, {});
   e.map(MAPPED, 2 * PAGE, RW);
   e.map(MAPPED + 2 * PAGE, PAGE, { write: true });
   e.map(MAPPED + 3 * PAGE, PAGE, { read: true });
 }
-const MAP_EDGES = [MAPPED + PAGE, MAPPED + 2 * PAGE, MAPPED + 3 * PAGE, MAPPED + 4 * PAGE];
+const MAP_EDGES = [MAPPED, MAPPED + PAGE, MAPPED + 2 * PAGE, MAPPED + 3 * PAGE, MAPPED + 4 * PAGE];
 
 // What the tests reach below the package's API (engines.test.ts): the exports, the allocator and the address of an engine.
 type Raw = { x: Record<string, (...a: unknown[]) => unknown>; memory: WebAssembly.Memory; wide: boolean; malloc(n: number): number; big(n: number): number | bigint };
@@ -46,14 +90,16 @@ function frames(core: Core, e: Engine): void {
   if (rc !== 0) throw new Error(`armu_mem_map_frames: ${String(rc)}`);
 }
 const CONFIGS: Config[] = [
-  { name: 'direct region', setup: (_, e) => e.mapDirect(DIRECT, 3 * PAGE, RW), edges: [DIRECT + PAGE, DIRECT + 3 * PAGE] },
-  { name: 'write-only direct region', setup: (_, e) => e.mapDirect(DIRECT, 3 * PAGE, { write: true }), edges: [DIRECT + PAGE, DIRECT + 3 * PAGE] },
-  { name: 'read-only direct region', setup: (_, e) => e.mapDirect(DIRECT, 3 * PAGE, { read: true }), edges: [DIRECT + PAGE, DIRECT + 3 * PAGE] },
+  { name: 'direct region', setup: (_, e) => e.mapDirect(DIRECT, 3 * PAGE, RW), edges: [DIRECT, DIRECT + PAGE, DIRECT + 3 * PAGE, DIRECT + 2 ** 32] },
+  { name: 'write-only direct region', setup: (_, e) => e.mapDirect(DIRECT, 3 * PAGE, { write: true }), edges: [DIRECT, DIRECT + PAGE, DIRECT + 3 * PAGE] },
+  { name: 'read-only direct region', setup: (_, e) => e.mapDirect(DIRECT, 3 * PAGE, { read: true }), edges: [DIRECT, DIRECT + PAGE, DIRECT + 3 * PAGE] },
+  { name: 'execute-only direct region', setup: (_, e) => e.mapDirect(DIRECT, 3 * PAGE, { execute: true }), edges: [DIRECT, DIRECT + 3 * PAGE] },
+  { name: 'direct region at zero', setup: (_, e) => e.mapDirect(0, PAGE, RW), edges: [0, PAGE] },
   { name: 'page map', setup: () => {}, edges: [] },
-  { name: 'frame region', setup: frames, edges: [FRAMES + PAGE, FRAMES + 3 * PAGE] },
+  { name: 'frame region', setup: frames, edges: [FRAMES + PAGE, FRAMES + 3 * PAGE, FRAMES + 2 ** 32] },
 ];
 // The addresses of the runs around an edge: inside, across it and past it.
-const OFFSETS = [-64, -32, -17, -16, -9, -8, -5, -4, -3, -2, -1, 0, 1];
+const OFFSETS = [-64, -63, -48, -47, -32, -31, -24, -23, -16, -15, -8, -7, -4, -3, -2, -1, 0, 1];
 
 // The bytes around an edge that the host can read: those of the pages on either side that have memory.
 function around(e: Engine, edge: number): string {
@@ -70,49 +116,41 @@ const text = (ev: CoreEvent): string => JSON.stringify(ev, (_, v) => (typeof v =
 
 // Every run of the configuration: its form, address, event, cpu state and the bytes around its edge.
 function runAll(core: Core, c: Config): string[] {
-  const e = core.newEngine();
-  try {
-    e.map(CODE, PAGE, { read: true, execute: true });
-    e.write(CODE, program);
-    pageMap(e);
-    c.setup(core, e);
-    const edges = [...c.edges, ...MAP_EDGES];
-    const r = words(edges.length * 4 * PAGE, edges.length);
-    edges.forEach((edge, k) => {
-      for (const at of [edge - PAGE, edge]) {
-        try {
-          e.write(BigInt(at), new Uint8Array(r.buffer, k * 4 * PAGE, PAGE));
-        } catch {
-          // no memory there
-        }
+  using e = core.newEngine();
+  e.map(CODE, codeSize, { read: true, execute: true });
+  e.write(CODE, program);
+  pageMap(e);
+  c.setup(core, e);
+  const edges = [...c.edges, ...MAP_EDGES];
+  const r = words(edges.length * 4 * PAGE, edges.length);
+  edges.forEach((edge, k) => {
+    for (const at of [edge - PAGE, edge]) {
+      try {
+        e.write(BigInt(at), new Uint8Array(r.buffer, k * 4 * PAGE, PAGE));
+      } catch {
       }
-    });
-    const out: string[] = [];
-    const cpu = e.newCpu();
-    let run = 0;
-    for (const edge of edges) for (const off of OFFSETS) NAMES.forEach((name, k) => {
-      run++;
-      for (let n = 0; n < 31; n++) cpu.state.setX(n, BigInt(0x1000 * run + n));
-      for (let n = 0; n < 6; n++) cpu.state.setV(n, new Uint8Array(new Uint32Array([run, n, ~run, ~n]).buffer));
-      cpu.state.setX(0, BigInt(edge + off));
-      cpu.state.pc = BigInt(CODE + 16 * k);
-      const ev = cpu.run();
-      out.push(`${name} ${(edge + off).toString(16)} ${text(ev)} ${Buffer.from(cpu.state.save()).toString('hex')} ${around(e, edge)}`);
-    });
-    cpu.free();
-    return out;
-  } finally {
-    e.free();
-  }
+    }
+  });
+  const out: string[] = [];
+  using cpu = e.newCpu();
+  let run = 0;
+  for (const edge of edges) for (const off of OFFSETS) forms.forEach(({ name, offset }, k) => {
+    run++;
+    for (let n = 0; n < 31; n++) cpu.state.setX(n, BigInt(0x1000 * run + n));
+    for (let n = 0; n < 6; n++) cpu.state.setV(n, new Uint8Array(new Uint32Array([run, n, ~run, ~n]).buffer));
+    cpu.state.setX(0, BigInt(edge + off - offset));
+    cpu.state.setX(6, 1n);
+    cpu.state.pc = BigInt(CODE + 16 * k);
+    const ev = cpu.run();
+    out.push(`${name} ${(edge + off).toString(16)} ${text(ev)} ${createHash('sha256').update(cpu.state.save()).update(around(e, edge)).digest('hex')}`);
+  });
+  return out;
 }
 
-let ways: Ways;
-beforeAll(async () => { ways = await Ways.create(); });
-
-test.each(CONFIGS.map((c) => c.name))('%s', async (name) => {
+test.for(CONFIGS.map((c) => c.name))('%s', async (name, { ways }) => {
   const c = CONFIGS.find((x) => x.name === name) as Config;
   const r = await ways.run((core) => runAll(core, c));
-  expect(r.jit0.stats.compiled, 'the compiler compiled the code page').toBeGreaterThan(0);
+  expect(r.jit0.stats.compiled, 'the compiler compiled the code pages').toBeGreaterThan(0);
   expect(r.aot.stats.aotMatched, 'the installed compiled page ran').toBeGreaterThan(0);
   const want = r.interp.result;
   expect(want.some((l) => l.includes('"fault"') && !l.includes('"brk"')), 'some runs fault').toBe(true);
@@ -120,4 +158,91 @@ test.each(CONFIGS.map((c) => c.name))('%s', async (name) => {
     const at = r[way].result.findIndex((l, i) => l !== want[i]);
     expect(at === -1 ? '' : `${r[way].result[at]}\n  interpreted: ${want[at]}`, `${way}: the first run that differs`).toBe('');
   }
+});
+
+test.for(['direct', 'frame'])('%s loads and stores run with both access helpers trapped', async (mapping, { module, aotModule }) => {
+  const run = (core: Core): number => {
+    using e = core.newEngine();
+    e.map(CODE, codeSize, { read: true, execute: true });
+    e.write(CODE, program);
+    if (mapping === 'frame') frames(core, e);
+    else e.mapDirect(DIRECT, PAGE, RW);
+    using cpu = e.newCpu();
+    forms.forEach(({ name }, k) => {
+      cpu.state.pc = BigInt(CODE + 16 * k);
+      cpu.state.setX(0, BigInt((mapping === 'frame' ? FRAMES : DIRECT) + 128));
+      cpu.state.setX(6, 1n);
+      expect(cpu.run(), name).toMatchObject({ kind: 'fault', fault: 'brk' });
+    });
+    return e.jitStats().aotMatches;
+  };
+  const pages: AotPage[] = [];
+  run(await makeCore(module, 0, pages));
+  expect(run(await installed(install(pages.map((p) => ({ ...p, code: trapAccessHelpers(p.code) }))), aotModule))).toBeGreaterThan(0);
+});
+
+test.for(['direct', 'mapped'])('every store over compiled %s code agrees with the interpreter before and after invalidation', async (mapping, { module, oracleModule }) => {
+  const run = (core: Core): string[] => {
+    using e = core.newEngine();
+    e.map(CODE, codeSize, { read: true, execute: true });
+    e.write(CODE, program);
+    const rwx = { ...RW, execute: true };
+    if (mapping === 'direct') e.mapDirect(DIRECT, PAGE, rwx);
+    else e.map(DIRECT, PAGE, rwx);
+    using cpu = e.newCpu();
+    const out: string[] = [];
+    const at = (pc: number): string => { cpu.state.pc = BigInt(pc); return text(cpu.run()); };
+    const target = DIRECT + 16;
+    const victim = new Uint8Array(new Uint32Array([0x14000004, 0, 0, 0, 0xd28000e0, 0x1400003b]).buffer);
+    e.write(DIRECT + 256, new Uint8Array(new Uint32Array([0xd4200000]).buffer));
+    const executeVictim = (): string => {
+      cpu.state.setX(0, 99n);
+      return at(DIRECT) + ' ' + String(cpu.state.x(0));
+    };
+    forms.forEach(({ name, offset }, k) => {
+      if (!name.startsWith('st')) return;
+      e.write(DIRECT, victim);
+      const original = executeVictim();
+      cpu.state.setX(0, BigInt(target - offset));
+      cpu.state.setX(6, 1n);
+      const store = at(CODE + 16 * k);
+      const beforeFlush = executeVictim();
+      e.codeInvalidate(target, 4);
+      const afterFlush = executeVictim();
+      expect(afterFlush, name).not.toBe(original);
+      expect(beforeFlush, name).toBe(mapping === 'direct' ? original : afterFlush);
+      out.push(`${name} ${store} ${beforeFlush} ${afterFlush}`);
+    });
+    return out;
+  };
+  expect(run(await makeCore(module, 0))).toEqual(run(await makeCore(oracleModule, null)));
+});
+
+test.for(['frames', 'page map'])('short call crossing a page on %s', (mapping, { core }) => {
+  using e = core.newEngine();
+  if (mapping === 'frames') frames(core, e);
+  else e.map(FRAMES, PAGE * 3, RW);
+  e.map(CODE, 2 * PAGE, { ...RW, execute: true });
+  const code = (a: number[]): Uint8Array => new Uint8Array(new Uint32Array(a).buffer);
+  e.write(CODE, code([0x94000400, 0xd4200000])); // bl leaf; brk
+  e.write(CODE + PAGE, code([0xf9400020, 0xd65f03c0])); // ldr x0, [x1]; ret
+  const edge = FRAMES + PAGE - 4;
+  e.write(edge, code([17, 23]));
+  using cpu = e.newCpu();
+  const run = (addr: number): bigint => {
+    cpu.state.pc = BigInt(CODE);
+    cpu.state.setX(1, addr);
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    return cpu.state.x(0);
+  };
+  run(FRAMES);
+  e.jitEnable({ threshold: 0 });
+  expect(run(FRAMES)).toBe(0n);
+  expect(e.jitStats()).toMatchObject({ links: 0, insns: 3, pagesCompiled: 1 });
+  expect(run(edge)).toBe(0x1700000011n);
+  expect(e.jitStats().pagesCompiled).toBe(2);
+  const before = e.jitStats();
+  expect(run(edge)).toBe(0x1700000011n);
+  expect(e.jitStats().links - before.links).toBe(2);
+  expect(e.jitStats().insns - before.insns).toBe(3);
 });

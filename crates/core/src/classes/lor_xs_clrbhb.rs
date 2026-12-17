@@ -16,10 +16,10 @@ pub const TOP: u32 = super::top(&[0x08, 0x15]);
 pub const ENDS_BLOCK: bool = true;
 
 // Insn: b = the kind below. LDLAR and STLLR: a = log2 of the size, rd = Rt, rn = Rn.
-const LOAD: u8 = 0;
-const STORE: u8 = 1;
-const NOP: u8 = 2;
-const FENCE: u8 = 3;
+pub(crate) const LOAD: u8 = 0;
+pub(crate) const STORE: u8 = 1;
+pub(crate) const NOP: u8 = 2;
+pub(crate) const FENCE: u8 = 3;
 
 pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
     let mut i = Insn { op: Op::LOR_XS_CLRBHB, rd: (w & 31) as u8, rn: ((w >> 5) & 31) as u8, a: (w >> 30) as u8, ..EMPTY };

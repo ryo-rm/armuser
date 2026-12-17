@@ -11,7 +11,7 @@ publish = false
 categories = ["emulators", "no-std"]
 description = "The core of an AArch64 user-mode emulator: decoder, execution, memory and CPU state, with no dependencies and no panicking path"
 # Only the sources: the tests, the C inputs of the repository and anything in a build directory stay out of the package.
-include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES"]
 
 [lib]
 name = "armuser_core"
@@ -31,7 +31,7 @@ aot = []
 # cfg(armuser_shared_memory), set for the whole build with the target feature atomics (RUSTFLAGS="-Ctarget-feature=+atomics,+bulk-memory --cfg=armuser_shared_memory"):
 # several workers of a shared memory run cpus of one engine, and compiled code is each worker's (src/jit/mod.rs). A stable compiler does not tell the
 # crate of the target feature, so the cfg says it; a compiler that tells refuses atomics without it.
-# cfg(armuser_test_entries), set for this crate alone by the test build (cmake/tests.cmake): the two C entries of tests/include/core/decode.h and, with wasm-relaxed-simd, armu_test_jit_relaxed_skew and armu_test_jit_installed (cmake/compiled_modules.cmake sets it for the relaxed kinds), which no released library exports.
+# cfg(armuser_wasm_workers), set for a shared Emscripten core that links without pthreads: worker numbers come directly from armu_jit_worker.
 # cfg(armuser_freestanding), set for this crate alone: it is the whole Rust part of the link and supplies the panic handler. Leave it off when a crate
 # that uses std links the core.   cargo rustc --release -p armuser-core --crate-type staticlib -- --cfg=armuser_freestanding
 

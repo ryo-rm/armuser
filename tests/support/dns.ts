@@ -65,6 +65,11 @@ export async function startDns(asked: string[] = []): Promise<{ udpPort: number;
       }
     });
   });
-  const udpPort = await bind(udp), tcpPort = await listen(tcp);
-  return { udpPort, tcpPort, stop: async () => { await Promise.all([close(udp), close(tcp)]); } };
+  const stop = async () => { await Promise.all([close(udp), close(tcp)]); };
+  try {
+    return { udpPort: await bind(udp), tcpPort: await listen(tcp), stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
 }

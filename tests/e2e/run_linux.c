@@ -11,7 +11,7 @@
    a clock costs a microsecond and a sleep passes at once, as under the JavaScript hosts of timers.c.
    With --core-every N the run is cut after every step of N instructions: the core file of the program is written (armu_linux_core_write), the run is
    freed, and a new run started from the core (armu_linux_exec_core) goes on, so the output must be that of the run without cuts.
-   The other two hand a run to another build (tests/e2e/core/across.mjs): --stop-at N CORE writes the core file CORE at the first cut after N
+   The other two hand a run to another build (packages/linux/test/integration/core_across.test.ts): --stop-at N CORE writes the core file CORE at the first cut after N
    instructions, the output so far to CORE.out, and succeeds when that output begins the recorded one; --from-core CORE starts from CORE in place of
    PROGRAM, with the output of CORE.out before what it prints. */
 #include <dirent.h>

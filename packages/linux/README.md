@@ -14,32 +14,88 @@ Install [@armuser/linux from npm](https://www.npmjs.com/package/@armuser/linux) 
 npx @armuser/linux --root DIR ./program args...
 ```
 
-`./program` is a file of this machine; for a dynamically linked one, `DIR` holds its dynamic linker and libraries, such as an unpacked arm64 root file system of a distribution. `DIR` is the directory the guest sees as `/`. Installed, the command is `armuser`. The guest has 64 MiB and an empty environment unless the command says otherwise: `--memory SIZE` (a whole number of MiB from 1 MiB to 1 TiB, in bytes or with K, M or G), `--env NAME=VALUE` (repeatable), `--argv0 NAME`. The exit status is the guest's, 128 plus the signal for a guest a signal killed, 125 for a stop, a usage error or a missing root (the reason is printed), 126 for a program that cannot be run and 127 for one that is not there.
+`./program` is a file of this machine; for a dynamically linked one, `DIR` holds its dynamic linker and libraries, such as an unpacked arm64 root file system of a distribution. `DIR` is the directory the guest sees as `/`; `--help` lists the options, and `--module FILE` (or the environment variable `ARMUSER_MODULE`) runs another build of the module. Installed, the command is `armuser`. The guest has 64 MiB and an empty environment unless the command says otherwise: `--memory SIZE` (a whole number of MiB from 1 MiB to 1 TiB, in bytes or with K, M or G), `--env NAME=VALUE` (repeatable), `--argv0 NAME`. The exit status is the guest's, 128 plus the signal for a guest a signal killed, a fault the guest does not handle is the kill by its signal (139 for a null dereference), 125 for a stop, a usage error or a missing root (the reason is printed), 126 for a program that cannot be run and 127 for one that is not there.
+
+Use `--direct-mmap` (or `directMmap: true` with `start` or `run`) to try the direct memory block for large private anonymous read/write mappings. An eligible mapping that fits returns a lower guest address and takes its pages immediately, which can increase peak memory. Guest accesses inside the block can still succeed after `munmap`, and guest stores that rewrite code require instruction-cache maintenance. The option defaults to off. See [the placement contract in linux.h](https://github.com/ryo-rm/armuser/blob/main/include/armuser/linux.h).
 
 ## Code
+
+To start a command and read its output as it writes it, `spawn` of `@armuser/linux/host-memory` runs a program of a memory file system in a new guest (no Node API, so it also runs in a worker). It returns at once an object with `stdout` and `stderr` as web `ReadableStream`s of bytes and `outcome`, a promise of how the run ended:
+
+```js
+import fs from 'node:fs';
+import { moduleOptions } from '@armuser/linux/host-node';
+import { MemoryFs, spawn } from '@armuser/linux/host-memory';
+const root = new MemoryFs();
+root.add('/program', 'file', { bytes: fs.readFileSync('program') });
+const child = spawn({ ...moduleOptions(), fs: root, argv: ['/program'], stdin: new TextEncoder().encode('input\n') });
+const [stdout, outcome] = await Promise.all([new Response(child.stdout).bytes(), child.outcome]);
+// stdout is bytes; outcome is { kind: 'exit', code }, { kind: 'signal', ... }, { kind: 'stop', ... } or { kind: 'yield' } when the budget ended the run
+```
+
+The standard output of one command is a stream, and the standard input of another takes one, so commands are connected on the host with no shell, each in a guest and a root of its own. When the first ends, the second reads the end of file. When the second ends, the stream it reads is cancelled: that closes the read end of the pipe, so the first gets EPIPE and SIGPIPE at its next write and dies of it, as `yes | head` does under a shell. A command that never writes again is not ended by that; `signal`, `await using` and `budget` end a command. Any web `TransformStream` (`CompressionStream`, `TextDecoderStream`) can sit between two commands. `await using` ends a command that is still running at the end of its scope, by an exception as well, and frees its guest. Here `sort` is given lines, its output is compressed by the platform, and `zcat` reads that and prints the sorted lines, given a static arm64 BusyBox:
+
+```js
+import fs from 'node:fs';
+import { moduleOptions } from '@armuser/linux/host-node';
+import { MemoryFs, spawn } from '@armuser/linux/host-memory';
+const busybox = fs.readFileSync('busybox');
+const command = (argv, stdin) => {
+  const root = new MemoryFs();
+  root.add('/bin', 'dir');
+  root.add('/bin/busybox', 'file', { bytes: busybox });
+  return spawn({ ...moduleOptions(), fs: root, argv: ['/bin/busybox', ...argv], stdin });
+};
+await using sort = command(['sort'], new TextEncoder().encode('pear\napple\npear\n'));
+await using zcat = command(['zcat'], sort.stdout.pipeThrough(new CompressionStream('gzip')));
+const output = await new Response(zcat.stdout).text();
+```
+
+A command that waits for a standard input with nothing in it, or for room in a full pipe, is not run and does not poll: nothing steps its guest until the stream moves. The guest runs in short slices, so that aborting `signal` ends it and frees it within a few milliseconds even while it computes on, and commands that share an event loop take turns every 4 ms of run time. Each standard stream is a pipe of 65536 bytes: while that much of what a command wrote is unread, its next write waits, and then the whole write is taken, so a stream holds at most 65536 bytes plus one write of the command, in pieces of at most 65536 bytes. Its standard error goes to the console of the host and never makes the command wait, unless you pass `stderr: 'pipe'` (a stream that you must read, or the command stalls when it is full) or `'ignore'`. `stdin` may be bytes or a stream. The program is named by its path in the root (`argv[0]`, or `path`); the root may declare files by their size and bring their contents with `fetchFile`, as `memoryHost` does.
+`await using` needs a runtime with explicit resource management; Wrangler's esbuild leaves it as it is when its target supports `using`, and lowers it otherwise.
+
+A root stored with `armuser --root DIR --write-assets OUT` is read by `readRoot` of `@armuser/linux/assets`, which gives `fs` and `fetchFile`, from any web-standard fetch of the directory OUT: an object with a `fetch` method, such as a Workers assets binding, or a function from a URL to a promise of a `Response`. `OUT` is empty or a directory an earlier run wrote, and `readRoot` keeps every fetched file, including preloads, for the lifetime of the source object. Allow for all of them in the Worker’s memory limit. `spawn` fetches the program and its ELF interpreter before starting it. A Worker whose assets the platform serves itself serves these files to anyone who asks; the example sets `runWorkerFirst`.
+
+```js
+await readRoot(env.ASSETS)                              // a Worker's assets binding
+await readRoot((url) => fetch(base + url.pathname))     // plain fetch, where base is the URL of the directory OUT
+```
+
+For control, use `run`, which resolves to the outcome alone and takes any host, or `start`, `step` and `drive` for a run in steps:
 
 ```js
 import fs from 'node:fs';
 import { run } from '@armuser/linux';
 import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
-const host = nodeHost({ root: 'DIR' });
+using host = nodeHost({ root: 'DIR' });
 const r = await run({ ...moduleOptions(), elf: fs.readFileSync('program'), argv: ['program'], host });
-host.dispose();   // closes what a run ended by a host failure left open, which would keep the process alive
 // r is { kind: 'exit', code }, { kind: 'signal', signal, ... } or { kind: 'stop', reason, message, ... }
 ```
 
-In a worker, import `@armuser/linux/armuser_linux.wasm` and pass it as `module`, with `fingerprint` set to `moduleFingerprint` of `@armuser/linux/fingerprint`; the repository's `examples/worker-server` and `examples/worker-command` are projects to copy.
+The declarations (`armuser.d.ts`) document `start`, `step` and `drive` for a run in steps, snapshots, host calls (a guest that calls the embedder and is called by it) and the host interface.
+
+Sessions, Node hosts and the process, libraries and callbacks from `@armuser/linux/ffi` support `using`. Declare the owner first so its handles are released before it.
+
+In a worker, import `@armuser/linux/armuser_linux.wasm` and pass it as `module`, with `fingerprint` set to `moduleFingerprint` of `@armuser/linux/fingerprint` when the run takes snapshots (the fingerprint names the build in a snapshot, and with a `WebAssembly.Module` nothing else is checked against it, so `spawn` needs none); the repository's `examples/worker-server` and `examples/worker-command` are projects to copy.
 
 ## Small memory
 
-A compact snapshot keeps the state of the layer apart from the guest pages, and `restore` begins with that kept memory alone (lazy restore). A page comes from the page source when the guest first touches it (demand paging); in a worker the pages are fetched in parts, those one request touched first stored first. Under a resident limit, pages that still equal the snapshot are evicted at the end of a step and come back when touched. Pages the guest wrote stay resident without swap. With swap, the layer can evict those pages too. Resident bytes can still exceed the limit after a step if a swap write fails or the step has to keep pages while it waits for a fetch.
+Lazy restore: a compact snapshot (`session.compactSnapshot()` of a run started with `compactReserveBytes`) keeps the state of the layer apart from the guest pages, and `restore` begins with that kept memory alone. Demand paging: a page comes from the page source when the guest first touches it. In a worker the pages are fetched in parts (`readSnapshotParts` of `@armuser/linux/snapshot`), and `writeSnapshotParts` stores first the parts that one request touched first.
+
+Resident limit (`residentLimitBytes` of `restore`, `session.setResidentLimit`): at the end of a step, pages that still equal the snapshot are evicted, and they come back when touched; no access fails or waits because of the limit. Pages the guest wrote stay resident unless swap is given, so without swap the resident bytes can stay above the limit. With `swapOut`, the layer can also evict pages the guest wrote by saving them to the store. Resident bytes can still exceed the limit after a step if a swap write fails or the step has to keep pages while it waits for a fetch.
 
 | Program | Guest memory held at most, at start | WebAssembly memory at start | Stored snapshot | WebAssembly memory at restore | Pages the first request brings in | WebAssembly memory at the end | Under a resident limit |
 |---|---|---|---|---|---|---|---|
-| busybox 1.37.0 (static), `nc` server, 16 MiB guest memory, in workerd, 2 requests | 4 MiB | 35 MiB | 2 MiB | 3 MiB | 100 | 9 MiB | none |
-| Ruby 3.4.13 `TCPServer` server, 256 MiB guest memory, on Node, 51 requests | 24 MiB | 283 MiB | 15 MiB | 6 MiB | 400 | 16 MiB | limit 3 MiB, no swap: at most 6 MiB resident, 15 MiB at the end |
+| busybox 1.37.0 (static), `nc` server, 16 MiB guest memory, in workerd, 2 requests | 4 MiB | 24 MiB | 2 MiB | 3 MiB | 100 | 9 MiB | none |
+| Ruby 3.4.13 `TCPServer` server, 256 MiB guest memory, on Node, 51 requests | 24 MiB | 42 MiB | 15 MiB | 6 MiB | 400 | 15 MiB | limit 3 MiB, no swap: at most 6 MiB resident, 14 MiB at the end |
 
-Each size and count is an upper bound that the tests of the repository assert; the conditions are in its README, under "Small memory". This reduces what is brought into the instance, not what the program needs: WebAssembly memory never shrinks, so the pages a program keeps in use must fit in the memory the runtime gives an isolate, and a program that keeps hundreds of MiB in use does not fit.
+Each size and count is an upper bound that `examples/worker-server/test/memory.test.ts` and `examples/node-program/test/ruby_network.test.ts` of the repository assert on the 32-bit module, with the memory host and a page of 4 KiB; the WebAssembly memory is that of the module, without the JavaScript heap of the runtime. "At start" is the run from its start until every thread waits, where the snapshot is taken, in workerd for BusyBox and on Node for Ruby, with a reserve of 16 MiB for the kept state; the busybox guest is restored inside workerd from parts of 64 KiB.
+
+This reduces what is brought into the instance, not what the program needs. WebAssembly memory grows and never shrinks, so the pages a program keeps in use, its working set, must fit in the memory the runtime gives an isolate. A program that keeps hundreds of MiB in use does not fit, however it is restored.
+
+To see it for your program: `armuser --memory-report` prints the mappings of every process in the layout of `/proc/PID/smaps`, `armuser --first-touch FILE` writes the pages each call chain touched first as folded stacks, and from code `session.memoryReport()` and `session.firstTouch()` give the same, which `@armuser/linux/diagnostics` turns into text, and `session.pageSourceTotals()` counts what the page source brought in and evicted. To measure the table again, in a checkout of the repository run `pnpm --filter armuser-worker-server exec vitest run test/memory.test.ts` and read the line that begins with `measured:`.
+
+To debug a crash, `armuser --core FILE` writes an ELF core file when a signal that dumps core kills the program, and `session.writeCore(pid, sink)` writes one between two steps. `lldb program -c FILE` opens it with the registers, the memory and a backtrace. A run can also start from a core file: `armuser --from-core FILE` or `start({ core })`. It brings pages in from the file as the program touches them. A core written by armuser, from any build, carries on from where it was written.
 
 ## Threads on workers
 
@@ -52,14 +108,12 @@ import { Worker } from 'node:worker_threads';
 import { drive, start } from '@armuser/linux';
 import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
 const workers = Array.from({ length: 4 }, () => new Worker(new URL('./guest-worker.mjs', import.meta.url)));
-const host = nodeHost({ root: 'DIR' });
+using host = nodeHost({ root: 'DIR' });
 const threadsModule = new URL(import.meta.resolve('@armuser/linux/armuser_linux_threads.wasm'));
-const session = await start({ ...moduleOptions(threadsModule), elf: fs.readFileSync('program'), argv: ['program'], host, processors: 4 });
+using session = await start({ ...moduleOptions(threadsModule), elf: fs.readFileSync('program'), argv: ['program'], host, processors: 4 });
 await session.attachWorkers(workers);
 const r = await drive(session);
 await session.detachWorkers();
-session.free();
-host.dispose();
 await Promise.all(workers.map((w) => w.terminate()));
 ```
 
@@ -80,11 +134,10 @@ const elf = new Uint8Array(await (await fetch('program')).arrayBuffer());
 // One worker for each core but the stepping thread's, at most 64.
 const count = Math.min(64, Math.max(1, navigator.hardwareConcurrency - 1));
 const workers = Array.from({ length: count }, () => new Worker(new URL('./guest-worker.ts', import.meta.url), { type: 'module' }));
-const session = await start({ module, elf, argv: ['program'], host: memoryHost(), processors: count });
+using session = await start({ module, elf, argv: ['program'], host: memoryHost(), processors: count });
 await session.attachWorkers(workers);
 const r = await drive(session);
 await session.detachWorkers();
-session.free();
 for (const w of workers) w.terminate();
 ```
 
@@ -92,13 +145,131 @@ for (const w of workers) w.terminate();
 
 - Each worker takes a block of the run's memory: a 64 KiB stack, its thread-local storage and a 16-byte canary under the stack, which a step checks; a changed canary fails the session. The block of a worker that trapped is not given back. At most 64 workers attach.
 - Keep each worker's thread alive until `detachWorkers` or `free` has resolved. A worker that is terminated, or traps, while attached never leaves, and the next step that stops the workers blocks for good.
-- Attaching is refused with `ERR_ARMUSER_UNIMPL` for another module, for a thread that cannot block (the main thread of a page) and for a page that is not cross-origin isolated.
+- Attaching is refused with `ERR_ARMUSER_UNIMPL` for another module, for a thread that cannot block (the main thread of a page), when `crossOriginIsolated` is false, or when the `SharedArrayBuffer` constructor is unavailable.
 - The stepping thread keeps the host functions: the host is called only from it. It also keeps the threads of a run with a page source, a fetch, a resident limit, `exactBudget`, first touches, a hostcall region, or more than one process.
 - While workers are attached, `snapshot`, `save` and `compactSnapshot` fail with `ERR_ARMUSER_STATE`: detach first. This module has no compact snapshot.
 - A run with workers is not reproducible: which thread runs when, and so the order of racing threads and the CPU-time clocks, follow the host's scheduling. Use the default module for a run that must repeat.
 - A snapshot belongs to one module: the fingerprint of this one is `threadsModuleFingerprint`, and a snapshot does not restore in the default module or the other way round.
 
-Measured on wasm32, Node 26.14.0, Apple M4 Pro, the interpreter, with other work on the machine and the memory host: a guest of four threads of arithmetic ran in 1.00 s with no worker and 0.26 s with four workers (median of five runs). A guest whose threads contend for one lock got slower: 4.6 ms alone, 12 ms with four workers. Measure your own guest before you choose.
+Measure your guest with and without workers before choosing a module.
+
+## Compiled code
+
+Two more modules in each package run guest code compiled to WebAssembly. The module is chosen when it is loaded: the default modules are unchanged and hold none of this.
+
+| Module | Import specifiers | Holds | Size (wasm32) |
+|---|---|---|---|
+| default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter | 341.1 KiB, 1311.8 KiB |
+| jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code | 700.7 KiB, 1673.8 KiB |
+| aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code | 418.0 KiB, 1390.1 KiB |
+
+To check these sizes, build the wasm32 preset with `-DARMUSER_COMPILED_MODULES=ON` and run `wc -c packages/core/dist/armuser_core{,_jit,_aot}.wasm packages/linux/dist/armuser_linux{,_jit,_aot}.wasm` from the repository root. Divide each byte count by 1024.
+
+The run loop counts entries into each decoded 4 KiB guest page at block boundaries, including branches within the page. The default threshold is 30000 page entries. Compilation starts on the following entry. A threshold of 0 compiles on the first entry. A low threshold compiles cold pages and can make a workload slower than the interpreter. With shared memory each CPU counts locally for up to 1024 pages. Pages competing for the same table position also use a shared count. Displacing a page discards its local count, so it can take additional entries to warm up.
+
+Use `jit: {}` or `--jit default` to enable the compiler at the default threshold. Set an explicit threshold and live code byte limit with `jit: { threshold, maxCodeBytes }` or the command-line options `--jit` and `--jit-max-code-bytes`. The byte limit is per engine (per process in `@armuser/linux`), with 0 for unlimited. If a page's first compilation exceeds the available budget, that worker interprets it until the page is decoded again or its slot is reset, for example by calling `jitEnable` again. A refused extension keeps its previous compiled entries. The compiler remembers the size of an over-budget extension and can retry when its inputs change or enough bytes become available. jit needs a runtime that lets a program compile WebAssembly, such as Node; elsewhere `loadCore` refuses the core's jit module, and the Linux layer the option `jit`, with `ERR_ARMUSER_NO_COMPILE`; use the aot module there.
+
+The runtime compiler starts at the requested words, including the one that triggered compilation. It follows fallthrough, direct branches within the page and the return addresses of calls. Dispatch to a word without an entry counts as a miss. The interpreter resumes at that word. The compiler remembers that entry and batches misses before rebuilding the page. `jitStats().pagesCompiled` includes successful rebuilds and each member of a page group.
+
+aot runs pages compiled earlier where nothing can be compiled, such as Cloudflare Workers. Record the pages on a host that can compile (`aotRecord`), pack them with `packAot` of `@armuser/core` into bundle modules, and install those, compiled by the program, with the option `aot`. Recording includes static entries across the whole page so another run can enter cold functions. Recorded modules carry their dispatch entries through runtime rebuilds and group promotions. A bundle is tied to the compiler's version, the pointer width, `wasmFloat`, the engine's guest features and the layout, which the jit and aot modules of one package version share, so a bundle recorded with the jit module installs in the aot module; one that differs in any of them is refused with `ERR_ARMUSER_MODULE`, whose message names the field. A page runs installed code only if the bundle holds its key and its words are the recorded ones; any other page is interpreted (or compiled, with jit on). `jitStats().aotMatches` counts lookups whose key and instruction words matched, before slot allocation and module loading.
+
+The core takes the same options; [@armuser/core](https://www.npmjs.com/package/@armuser/core) has an example that records pages on one engine and installs them on another.
+
+The Linux layer takes the same options in `start`, `run` and `restore`; with a compiled `WebAssembly.Module`, as in a worker, also the module's own fingerprint (`jitModuleFingerprint` or `aotModuleFingerprint` of `@armuser/linux/fingerprint`):
+
+```js
+import fs from 'node:fs';
+import { run } from '@armuser/linux';
+import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
+import { jitModuleFingerprint } from '@armuser/linux/fingerprint';
+using host = nodeHost({ root: 'DIR' });
+const r = await run({ ...moduleOptions(import.meta.resolve('@armuser/linux/armuser_linux_jit.wasm')), fingerprint: jitModuleFingerprint,
+  jit: {}, elf: fs.readFileSync('program'), argv: ['program'], host });
+```
+
+The command, with `M` the `dist` directory of the installed `@armuser/linux` (`node_modules/@armuser/linux/dist`): compile, record into a bundle, then run from it with the module that has no compiler (`--jit-stats` prints the counters to stderr):
+
+```sh
+armuser --root DIR --module M/armuser_linux_jit.wasm --jit default ./program args...
+armuser --root DIR --module M/armuser_linux_jit.wasm --jit default --aot-record program.aot.wasm ./program args...
+armuser --root DIR --module M/armuser_linux_aot.wasm --aot program.aot.wasm --jit-stats ./program args...
+```
+
+A worker: record the worker's program with the second command on Node, put `program.aot.wasm` beside `src/index.ts` of a copy of `examples/worker-command` of the [repository](https://github.com/ryo-rm/armuser), and there import the aot module and the bundle, which the bundler gives as compiled modules, and pass the bundle to `start`:
+
+```ts
+import module from '@armuser/linux/armuser_linux_aot.wasm';
+import { aotModuleFingerprint } from '@armuser/linux/fingerprint';
+import bundle from './program.aot.wasm';
+// start({ module, fingerprint: aotModuleFingerprint, aot: [bundle], elf: ..., argv: COMMAND, ... })
+```
+
+Declare the bundle's type in `src/aot.d.ts`, or the type check fails: `declare module '*.aot.wasm' { const bundle: WebAssembly.Module; export default bundle; }`.
+
+The static libraries have the same functions under Emscripten (see [the core from C](https://github.com/ryo-rm/armuser/blob/main/examples/core-c/README.md)).
+
+Times are medians of three runs on an Apple M4 Pro with macOS, Node 26.14.0, wasm32 modules and a compilation threshold of 64.
+
+| Program | Interpreter | jit | aot |
+|---|---|---|---|
+| `bench/jit/a_int.c`, integer loop | 2.85 s | 0.32 s | |
+| `bench/jit/b_mem.c`, loads and stores | 2.15 s | 0.67 s | |
+| `bench/jit/c_fib.c`, recursive calls | 2.63 s | 0.49 s | |
+| Lua 5.4 (Alpine), `bench/jit/real/work/loop.lua 3000000`, command line | 12.2 s | 3.2 s | 3.7 s |
+
+In the Lua benchmark, Node's peak resident set size (RSS) was 170 to 172 MB interpreted, 270 to 298 MB with jit and 297 to 310 MB with aot.
+
+To repeat the measurements from the repository root after the wasm32 build, use these commands.
+
+- Run `sh bench/jit/build.sh`, then `node bench/jit/run.mjs NAME --reps 3` for each of `a_int`, `b_mem` and `c_fib`. Append `--module packages/core/dist/armuser_core_jit.wasm --jit 64` for the jit column.
+- For Lua, set `ROOT` to the guest root described at the top of `bench/jit/real/bench.mjs`. Use the shell function below to time the CLI. Record the bundle once, then repeat the last three commands three times. Read elapsed time and maximum resident set size in bytes from macOS `time -l` and divide bytes by 1,000,000 for MB.
+
+```sh
+run_lua() {
+  /usr/bin/time -l node packages/linux/dist/host-node/run.js --root "$ROOT" --memory 64M \
+    --argv0 /usr/bin/lua5.4 --env PATH=/usr/bin:/bin --env HOME=/root "$@" \
+    "$ROOT/usr/bin/lua5.4" /work/loop.lua 3000000
+}
+run_lua --module packages/linux/dist/armuser_linux_jit.wasm --jit 64 --aot-record build/loop.wasm
+run_lua --module packages/linux/dist/armuser_linux.wasm
+run_lua --module packages/linux/dist/armuser_linux_jit.wasm --jit 64
+run_lua --module packages/linux/dist/armuser_linux_aot.wasm --aot build/loop.wasm
+```
+
+Reducing the compiler thread pool with `--v8-pool-size` or disabling the optimizing compiler with `--liftoff-only` can lower peak memory use at the cost of longer runs.
+
+Compiled code lives in the runtime's code space, outside the module's memory and outside the bounds of [Small memory](#small-memory), and a page is decoded whole before it is compiled. Each engine with jit on also keeps 256 KiB of the module's memory; in `@armuser/linux`, each process has an engine. `maxCodeBytes` bounds the emitted bytes, not what the runtime makes of them. The loader reserves 16384 entries of the function table for compiled pages (`jitSlots` of `loadCore`; fixed in `@armuser/linux`). An installed bundle takes a slot for each of its pages when its first page is entered. `pagesNoSlot` counts runtime page compilations and extensions refused for lack of slots. When an installed module lacks slots, the counter increases immediately if runtime compilation is off. With compilation enabled, only a fallback compilation that also lacks a slot increases the counter. A refused extension keeps its previous code.
+
+Loader failures. A custom loader must complete synchronously and never throw or trap through WebAssembly. It must undo partial table writes before returning a nonzero refusal from `armu_jit_load`. See [jit.h](https://github.com/ryo-rm/armuser/blob/main/include/armuser/jit.h) for failure codes and the worker and release contracts. The core releases the slot and byte reservation, interprets the page and backs off after repeated failures. Check `loadFailures` and `lastFailure` in the statistics for the count and most recent stage.
+
+What differs. A guest that follows the architecture gets the same results and events at the same instructions. Where a run with a budget stops is not promised beyond the bound of `cpu.h`: a run with `exact` (`cpu.run`) or `exactBudget` (`start`) is interpreted, as are breakpoints and block events. After a store to code without the cache maintenance the architecture asks for, a cpu may run old instructions of the whole page. A snapshot holds no compiled code. With `@armuser/linux` it holds no settings either: give `jit` or `aot` to `restore` again. With the core, call `engine.afterRestore()` before any cpu runs; the engine keeps its `jit` settings, and code compiled ahead of time runs again only after `engine.aotInstall(bundles)`.
+
+Floating point. The jit and aot modules of the packages are built with the feature `wasm-float`: they use WebAssembly's float operations only where the result and flags equal those of the integer kernels. The default modules use integer arithmetic only.
+
+## Where it runs
+
+| Artifact | Where the tests run it |
+|---|---|
+| `armuser_linux.wasm`, 32-bit memory | Node 24.19 and 26; workerd, the runtime of Cloudflare Workers |
+| `armuser_linux_jit.wasm`, `armuser_linux_aot.wasm` ([compiled code](#compiled-code)) | Node 26; the two `_aot` modules also in workerd, with code compiled on Node |
+| `armuser_linux_threads.wasm` ([threads on workers](#threads-on-workers)) | Node 26, on `worker_threads` |
+
+CTest runs the browser suite in Chromium, Firefox and WebKit on wasm32 and wasm64. With compiled modules enabled, it checks Linux JIT execution, Linux AOT replay and the relaxed SIMD core JIT. Only wasm32 builds the shared Linux module. Its worker tests check main-thread refusal, refusal to attach on a non-isolated page without COOP or COEP, and computation with workers and transferred ports. CI also tests Cloudflare Workers locally in workerd.
+
+## Limits
+
+- No kernel: the Linux layer implements what is internal to guest processes (memory, threads, signals, descriptors, system calls) and reaches the outside only through the host table in `include/armuser/host.h`. No devices beyond what a host serves.
+- `/proc` and `/sys` hold only the few files about the process and the processor that the layer answers itself (`crates/linux/src/procfs.rs`); every other path goes to the host.
+- Network: loopback sockets between the processes of one run; TCP connections and datagrams to addresses outside it that the host carries for the guest (none unless the embedder lists them; a guest resolves names through the name server of its `/etc/resolv.conf` this way); the connect of a guest to a local socket path that the host answers (`ARMU_HOST_STREAM_UNIX`; none unless the embedder serves it); and the connections the embedder makes to a server of the guest (`armu_linux_conn_open`, `Session.connect`).
+- No EL1, EL2 or EL3 (no translation tables), and no PAC, BTI, SVE, SME or MTE.
+- The JIT and AOT modules in `@armuser/linux` use private memory. The shared-memory module `armuser_linux_threads.wasm` and the native libraries run the interpreter.
+- A system call the layer does not implement stops the run and names itself, except the few it answers with ENOSYS as a kernel does; none is answered with a guess.
+
+## What is supported
+
+- Instructions: ARMv8.0-A with AdvSIMD, and the features listed in `crates/core/src/features.rs`. A feature appears in the ID registers and the hwcaps only when every instruction form of it is implemented and was compared with hardware (CI runs a smoke corpus only; the full hardware gate is run by hand before a release); other instructions stop by name. In a checkout of the repository, `grep -h 'pub const REPORTS' crates/core/src/classes/*.rs` lists the features reported.
+- System calls: in a checkout of the repository, `cargo run -q -p armuser-linux --example syscalls` prints, for every AArch64 Linux system call, whether the layer answers it, routes it to the host, or stops at it, and ends with the count.
+- Programs that run in the tests (`examples/node-program/test/`, and `tests/e2e/linux/cxx.cpp`): static busybox; dynamically linked busybox, xz and a C++ program with exceptions on musl; coreutils, grep, sed, gawk, dash, xz, tar and gzip on glibc; Lua, Perl, Python, Ruby, PHP, Node, SQLite and git. All are packages pinned by URL and SHA-256 (`cmake/tests.cmake`, `tests/e2e/inputs.cmake`); processes, threads, signals, `dlopen` and TLS are among what they exercise.
 
 ## Entry points
 
@@ -106,11 +277,12 @@ Measured on wasm32, Node 26.14.0, Apple M4 Pro, the interpreter, with other work
 - `@armuser/linux/snapshot`: the stored forms of a snapshot and their page supply (`compactPageSource`, `writeSnapshotParts`, `readSnapshotParts`).
 - `@armuser/linux/diagnostics`: the memory report and the record of first touches as text (smaps layout, folded stacks, symbol names).
 - `@armuser/linux/host-node`: `nodeHost`, `moduleOptions` (the module this package ships) and `coreOptions` (the module of `@armuser/core`, a dependency of this package). To resume a regular file or directory kept open across a snapshot, supply `nodeHost({ root, fileIdentity })` on both runs. The callback receives the open OS descriptor and returns the file's persistent generation or `undefined`. Without that identity, the first operation that needs the restored handle stops the guest. A run can resume with fresh standard streams, and files opened after resume use the current root.
-- `@armuser/linux/host-memory`: `memoryHost` and `MemoryFs`, files in memory and virtual time, so that a run is reproducible.
+- `@armuser/linux/host-memory`: `memoryHost` and `MemoryFs`, files in memory and virtual time, so that a run is reproducible; and `spawn`, a command started in a new guest with its standard streams as web streams and how it ended as a promise.
+- `@armuser/linux/assets`: `readRoot`, the root that `armuser --root DIR --write-assets OUT` stored as static assets, as `spawn` and `memoryHost` take it (a Worker's assets binding, or any `fetch`).
 - `@armuser/linux/worker`: the one-line script of a worker that runs guest threads (`import '@armuser/linux/worker';`), and `answerAttach` for a `MessagePort`. See [Threads on workers](#threads-on-workers).
 - `@armuser/linux/ffi`: functions of an arm64 Linux shared library called from JavaScript, through the stand-in program `@armuser/linux/armuser_ffi_musl.elf`.
 - `@armuser/linux/armuser_linux.wasm`: the module, for a bundler or a worker that imports it.
-- `@armuser/linux/armuser_linux_jit.wasm`: the module with the compiler (the options `jit`, `aot` and `aotRecord` of `start`, `run` and `restore`, `session.jitStats()`, the command's `--jit` and `--aot-record`), for a runtime that lets a program compile WebAssembly.
+- `@armuser/linux/armuser_linux_jit.wasm`: the module with the compiler (the options `jit`, `aot` and `aotRecord` of `start`, `run` and `restore`, `session.jitStats()`, the command's `--jit` and `--aot-record`), for a runtime that lets a program compile WebAssembly. Use `jit: {}` or `--jit default` for the default threshold of 30000 page entries at block boundaries.
 - `@armuser/linux/armuser_linux_aot.wasm`: the module that runs code compiled ahead of time alone (the option `aot`, the command's `--aot`), for a runtime that does not, such as a worker.
 - `@armuser/linux/armuser_linux_threads.wasm`: the interpreter over a shared memory, for guest threads on workers (`processors`, `session.attachWorkers`, `session.detachWorkers`).
 - `@armuser/linux/fingerprint`: the fingerprint of each module, which a snapshot records (`moduleFingerprint`, `jitModuleFingerprint`, `aotModuleFingerprint`, `threadsModuleFingerprint`).
@@ -119,4 +291,4 @@ The declarations (`.d.ts`) document each function. The host table a host of your
 
 ## Licence
 
-MIT, see `LICENSE`, whose third-party notices (the Rust runtime libraries, Arm's BSD notice for the encoding table) go with any copy of the module.
+See `LICENSE` for the MIT licence. Include `THIRD-PARTY-NOTICES` with any copy of the module.

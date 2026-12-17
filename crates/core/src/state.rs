@@ -298,10 +298,25 @@ impl<W: LockWord> Lock<W> {
         }
     }
     pub fn lock(&self) -> Guard<'_, W> {
-        while self.word.swap(1, Acquire) != 0 {
+        loop {
+            if let Some(g) = self.try_lock() {
+                return g;
+            }
             while self.word.load(Relaxed) != 0 {
                 W::spin();
             }
+        }
+    }
+    pub fn lock_for_change(&self, can_wait: bool) -> Option<Guard<'_, W>> {
+        if can_wait {
+            Some(self.lock())
+        } else {
+            self.try_lock()
+        }
+    }
+    fn try_lock(&self) -> Option<Guard<'_, W>> {
+        if self.word.swap(1, Acquire) != 0 {
+            return None;
         }
         // Every hold writes a number of its own under the lock (PairMutex of proofs/core/CoreExcl.tla). A second holder would overwrite it, and the
         // release of the first one would find the number of the other.
@@ -309,11 +324,11 @@ impl<W: LockWord> Lock<W> {
         let hold = HOLDS.fetch_add(1, Relaxed);
         #[cfg(debug_assertions)]
         self.owner.store(hold, Relaxed);
-        Guard {
+        Some(Guard {
             lock: self,
             #[cfg(debug_assertions)]
             hold,
-        }
+        })
     }
 }
 impl<W: LockWord> Drop for Guard<'_, W> {

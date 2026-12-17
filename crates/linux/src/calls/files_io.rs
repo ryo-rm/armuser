@@ -279,7 +279,8 @@ impl Proc {
                 if a[1] != 0 {
                     return err(ARMU_ERRNO_ESPIPE);
                 }
-                if !plain_file(&fout) || fout.status.get() as u64 & O_APPEND != 0 {
+                let stream = !fout.reopen && fout.special.is_none() && fout.hfd.get() >= 0;
+                if (!stream && !plain_file(&fout)) || fout.status.get() as u64 & O_APPEND != 0 {
                     return err(ARMU_ERRNO_EINVAL);
                 }
                 let off = match self.splice_offset(a[3]) {
@@ -369,7 +370,7 @@ impl Proc {
             }
         };
         if w < 0 {
-            return w as i64;
+            return self.host_write_error(out, w, 0, nonblock);
         }
         if w == 0 {
             return self.stop(ARMU_STOP_HOST, "splice: the host wrote 0 bytes");

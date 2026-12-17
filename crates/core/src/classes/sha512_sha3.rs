@@ -14,10 +14,10 @@ const SHA512H: u8 = 0;
 const SHA512H2: u8 = 1;
 const SHA512SU0: u8 = 2;
 const SHA512SU1: u8 = 3;
-const EOR3: u8 = 4;
-const BCAX: u8 = 5;
-const RAX1: u8 = 6;
-const XAR: u8 = 7;
+pub(crate) const EOR3: u8 = 4;
+pub(crate) const BCAX: u8 = 5;
+pub(crate) const RAX1: u8 = 6;
+pub(crate) const XAR: u8 = 7;
 
 pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
     let mut i = Insn { op: Op::SHA512_SHA3, rd: (w & 31) as u8, rn: ((w >> 5) & 31) as u8, rm: ((w >> 16) & 31) as u8, ..EMPTY };

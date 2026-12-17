@@ -18,13 +18,13 @@ const argon2 = await loadAddon(fs.readFileSync('argon2.linux-arm64-musl.node'));
 
 In a worker the bytes are an import of the file (Wrangler imports a name that ends in `.bin` as bytes): `import addon from './argon2.bin'; const argon2 = await loadAddon(addon);`. The package brings musl, its own guest layer and the module of `@armuser/linux`, and the add-on's promises settle with nothing for you to call. A shared library that the add-on names and the package does not hold (`libstdc++`, `libgcc_s`) is a file of the guest: `loadAddon(addon, { files: { '/usr/lib/libstdc++.so.6': bytes } })`. Before a guest starts, every such library that is needed and not given rejects at once, named as a path of `files`, with an `ArmuserError` of code `ERR_ARMUSER_STATE`. `unloadAddon(argon2)` ends the guest.
 
-An add-on's methods can return promises. If the top-level export itself has a `then` method or accessor, `loadAddon` closes the guest and rejects with `ERR_ARMUSER_STATE`. Use the synchronous `require(path)` on a guest from `start` to receive that export directly. Use the same entry for a Proxy that changes the value of `then` between reads.
+An add-on's methods can return promises. If the top-level export itself has a `then` method or accessor, `loadAddon` closes the guest and rejects with `ERR_ARMUSER_STATE`. Use the synchronous `require(path)` on a guest from `start` to receive that export directly. Use the same entry for a Proxy that changes the value of `then` between reads. With `using guest = await start(options)`, scope exit runs the guest's cleanup hooks and finalizers.
 
 `start` and `restore` are the lower entry: several add-ons in one guest, another host, snapshots and the stepping of the guest. The declarations document them, `NodeApiGuest` and the limits. Which add-ons of Node's own tests (`test/js-native-api` and `test/node-api`) pass, and why the others fail, is the table of `packages/node-api/test/node_tests.test.ts` in the repository.
 
 ## Licence
 
-Armuser's code is licensed under the MIT licence in `LICENSE`.
+Armuser's code is licensed under the MIT licence in `LICENSE`. See `THIRD-PARTY-NOTICES` for the Node.js headers used to generate `libnode_api.so`.
 
 `dist/ld-musl-aarch64.so.1.bin` is the C library and dynamic linker from Alpine's AArch64 `musl-1.2.6-r3` package. Musl's MIT licence and component notices are in `dist/ld-musl-aarch64.so.1.COPYRIGHT`. Alpine built this binary with GCC 15.2.0 and linked compiler runtime code into it. [Alpine build recipe](https://github.com/alpinelinux/aports/blob/8f79d39391b46d6dbf1800fb68b8212a21d5ee2e/main/musl/APKBUILD) · [Alpine build log](https://build.alpinelinux.org/buildlogs/build-3-24-aarch64/main/musl/musl-1.2.6-r3.log)
 

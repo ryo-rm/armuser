@@ -1,4 +1,3 @@
-// expect: E0624
 // What a cpu keeps from one run to the next is reached by the core alone: code outside cannot take the pages a cpu remembers and give
 // them to a cpu of another engine.
 #![forbid(unsafe_code)]

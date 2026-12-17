@@ -1,5 +1,5 @@
 # Code outside the core, under forbid(unsafe_code), that must not compile: each file of src/bin is one entry that the core keeps closed, with the
-# error it must fail with on its first line (run.cmake checks it with `cargo check`; `ok.rs` must compile, so that a failure is not a broken setup).
+# error required by cmake/tests.cmake. ok.rs must compile.
 [package]
 name = "armuser-compile-fail"
 version = "0.0.0"

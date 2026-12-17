@@ -26,7 +26,7 @@ use crate::jit::{AotEntry, JitStats};
 use crate::memory::{CodeEntry, Extent};
 use crate::safe::{Error, Event, Features, Hwcaps, Prot, RunFlags};
 use crate::state::*;
-use crate::vmem::{Frames, Remembered, Span, Vol};
+use crate::vmem::{FrameView, Frames, Remembered, Span, View, Vol};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::marker::PhantomData;
@@ -56,6 +56,8 @@ use self::{calloc as armu_code_calloc, free as armu_code_free};
 // A type whose all-zero bytes are a value, that owns nothing, and that calloc aligns: 8 bytes is what the core asks of the embedder's
 // calloc, and what every type it places in such a block needs (ALLOCATED below). Emscripten's allocator gives no more on wasm32.
 pub unsafe trait Zeroed: Copy {}
+#[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+unsafe impl Zeroed for crate::jit::BoundSpan {}
 unsafe impl Zeroed for u8 {}
 unsafe impl Zeroed for u64 {}
 unsafe impl Zeroed for Extent {}
@@ -66,6 +68,8 @@ unsafe impl Zeroed for u32 {}
 unsafe impl Zeroed for crate::jit::AotEntry {}
 #[cfg(feature = "aot")]
 unsafe impl Zeroed for crate::jit::Module {}
+#[cfg(any(feature = "jit", test))]
+unsafe impl Zeroed for charges::Account {}
 
 // n zeroed elements from calloc, freed on drop. Indexing goes through the slice, so it is checked.
 #[cfg(not(kani))]
@@ -389,15 +393,60 @@ impl<'a> Page<'a> {
     pub fn jit(self, w: crate::jit::Worker) -> (&'a AtomicU32, &'a AtomicU32, &'a [AtomicU32; PAGE_WORDS / 32]) {
         unsafe { (w.of(&(*self.0.as_ptr()).jit), &(*self.0.as_ptr()).heat, &(*self.0.as_ptr()).want) }
     }
-    // The emitted bytes of the page's own compiled code, whose slot the engine releases with the page; 0 when its slot is one of an
-    // installed module or none. With shared memory, those of the worker w.
     #[cfg(feature = "aot")]
     #[inline(always)]
     pub fn jit_bytes(self, w: crate::jit::Worker) -> &'a AtomicU32 {
         unsafe { w.of(&(*self.0.as_ptr()).jit_bytes) }
     }
-    // With shared memory: the workers that looked the page up among the installed modules, a bit each (jit/mod.rs, LOOKED).
-    #[cfg(all(feature = "aot", armuser_shared_memory))]
+    #[cfg(feature = "aot")]
+    pub fn forget_jit_charge(self, w: crate::jit::Worker) -> u32 {
+        #[cfg(feature = "jit")]
+        {
+            self.group_threshold(w).store(0, Relaxed);
+            self.rebuild(w).store(0, Relaxed);
+            self.rejected(w).store(0, Relaxed);
+        }
+        self.jit_bytes(w).swap(0, Relaxed)
+    }
+    #[cfg(feature = "jit")]
+    pub fn rebuild(self, w: crate::jit::Worker) -> &'a AtomicU32 {
+        unsafe { w.of(&(*self.0.as_ptr()).rebuild) }
+    }
+    #[cfg(feature = "jit")]
+    pub fn rejected(self, w: crate::jit::Worker) -> &'a AtomicU64 {
+        unsafe { w.of(&(*self.0.as_ptr()).rejected) }
+    }
+    #[cfg(feature = "jit")]
+    pub fn group_threshold(self, w: crate::jit::Worker) -> &'a core::sync::atomic::AtomicU8 {
+        unsafe { w.of(&(*self.0.as_ptr()).group_threshold) }
+    }
+    #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+    pub fn clear_operands(self) {
+        // A quiet sweep has stopped every CPU that could use the previous binding.
+        unsafe {
+            let empty = crate::jit::EMPTY_OPERANDS.as_ptr().cast_mut();
+            let p = (*self.0.as_ptr()).operands.swap(empty, Relaxed);
+            if p != empty {
+                free(p.cast());
+            }
+        }
+    }
+    #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+    pub fn bind_operands(self) -> usize {
+        unsafe {
+            let cell = &(*self.0.as_ptr()).operands;
+            let p = cell.load(Relaxed);
+            if p != crate::jit::EMPTY_OPERANDS.as_ptr().cast_mut() {
+                return p as usize;
+            }
+            let p: *mut crate::jit::OperandSpan = calloc(64, core::mem::size_of::<crate::jit::OperandSpan>()).cast();
+            if !p.is_null() {
+                cell.store(p, Relaxed);
+            }
+            p as usize
+        }
+    }
+    #[cfg(feature = "aot")]
     pub fn jit_looked(self) -> &'a AtomicU64 {
         unsafe { &(*self.0.as_ptr()).looked }
     }
@@ -568,11 +617,7 @@ struct PageBox {
     // whose function table it indexes (jit/mod.rs, Worker).
     #[cfg(feature = "aot")]
     jit: crate::jit::PerWorker<AtomicU32>,
-    // heat and want: with shared memory every worker writes them by a load and a store, and an update one loses to another only delays a compile
-    // or leaves an entry out of the code, which then misses.
     #[cfg(feature = "aot")]
-    // jit/: entries at block boundaries while the page has no compiled code (with shared memory, those a cpu counted here: heat.rs), then
-    // entries that missed
     heat: AtomicU32,
     #[cfg(feature = "aot")]
     want: [AtomicU32; PAGE_WORDS / 32], // jit/: a bit for each word the run loop asked to enter at
@@ -580,14 +625,28 @@ struct PageBox {
     mpage: AtomicU64, // jit/: of a page of the code table, its page number + 1 (Table::filter); 0 for a page of a slot
     #[cfg(feature = "aot")]
     jit_bytes: crate::jit::PerWorker<AtomicU32>, // Page::jit_bytes
-    #[cfg(all(feature = "aot", armuser_shared_memory))]
+    #[cfg(feature = "aot")]
     looked: AtomicU64, // Page::jit_looked: a bit for each of up to 64 workers
+    #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+    operands: AtomicPtr<crate::jit::OperandSpan>,
     #[cfg(all(feature = "jit", armuser_shared_memory))]
     serial: AtomicU32, // Page::jit_serial
+    #[cfg(feature = "jit")]
+    group_threshold: crate::jit::PerWorker<core::sync::atomic::AtomicU8>,
+    #[cfg(feature = "jit")]
+    rebuild: crate::jit::PerWorker<AtomicU32>,
+    #[cfg(feature = "jit")]
+    rejected: crate::jit::PerWorker<AtomicU64>,
 }
+#[cfg(all(feature = "jit", not(armuser_shared_memory)))]
+pub(crate) const OPERAND_OFF: u32 = core::mem::offset_of!(PageBox, operands) as u32;
+#[cfg(all(feature = "jit", armuser_shared_memory))]
+pub(crate) const OPERAND_OFF: u32 = 0;
 // jit/: where compiled code reads the table index of a page's compiled code, from the page a slot holds (jit/emit.rs, E::link).
 #[cfg(feature = "aot")]
 pub(crate) const JIT_OFF: u32 = core::mem::offset_of!(PageBox, jit) as u32;
+#[cfg(feature = "aot")]
+pub(crate) const WANT_OFF: u32 = core::mem::offset_of!(PageBox, want) as u32;
 const _: () = assert!(
     core::mem::align_of::<PageBox>() >= core::mem::align_of::<Rec>() && core::mem::align_of::<PageBox>() >= core::mem::align_of::<AtomicPtr<Rec>>()
 );
@@ -614,6 +673,7 @@ unsafe fn free_retired(
     slabs: *mut *mut Slab,
     #[cfg(feature = "aot")] eng: &RawEngine,
     #[cfg(feature = "aot")] filter: &mut Block<u32>,
+    #[cfg(feature = "aot")] charges: &mut Charges,
 ) -> usize {
     if (*p).page {
         return free_page(
@@ -623,6 +683,8 @@ unsafe fn free_retired(
             eng,
             #[cfg(feature = "aot")]
             filter,
+            #[cfg(feature = "aot")]
+            charges,
         );
     }
     free(p as *mut c_void);
@@ -636,6 +698,7 @@ unsafe fn free_page(
     slabs: *mut *mut Slab,
     #[cfg(feature = "aot")] eng: &RawEngine,
     #[cfg(feature = "aot")] filter: &mut Block<u32>,
+    #[cfg(feature = "aot")] charges: &mut Charges,
 ) -> usize {
     #[cfg(armuser_jit_trace)]
     trace::put(trace::FREE_PAGE, &[trace::id(p)]);
@@ -651,9 +714,16 @@ unsafe fn free_page(
         }
     }
     #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
-    crate::jit::freed(eng, filter, (*p).jit.load(Relaxed), (*p).mpage.load(Relaxed), (*p).jit_bytes.load(Relaxed));
+    crate::jit::freed(eng, filter, charges, (*p).jit.load(Relaxed), (*p).mpage.load(Relaxed), (*p).jit_bytes.load(Relaxed));
     #[cfg(all(feature = "aot", armuser_shared_memory))]
-    crate::jit::freed(eng, filter, &(*p).jit, (*p).mpage.load(Relaxed), &(*p).jit_bytes);
+    crate::jit::freed(eng, filter, charges, &(*p).jit, (*p).mpage.load(Relaxed), &(*p).jit_bytes);
+    #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+    {
+        let bank = (*p).operands.load(Relaxed);
+        if bank != crate::jit::EMPTY_OPERANDS.as_ptr().cast_mut() {
+            free(bank.cast());
+        }
+    }
     armu_code_free(p as *mut c_void);
     bytes
 }
@@ -720,6 +790,8 @@ pub struct SlotsRef {
 
 // An immutable snapshot of the address space. Every change builds a new one (NewLayout) and publishes it (MuGuard::install).
 pub struct Layout {
+    pub(crate) direct_view: View,
+    pub(crate) frame_view: FrameView,
     gen: u64,     // publication number, rises by one per layout
     pub dlo: u64, // direct region [dlo, dlo + dsize); dsize = 0 when none
     pub dsize: u64,
@@ -780,6 +852,8 @@ impl NewLayout {
             *to = *from;
         }
         let l = Layout {
+            direct_view: View::NONE,
+            frame_view: FrameView::NONE,
             gen: 0,
             dlo: base.dlo,
             dsize: base.dsize,
@@ -799,6 +873,8 @@ impl NewLayout {
     // No region, no extent, no breakpoint.
     pub(crate) fn empty() -> Option<NewLayout> {
         NewLayout::boxed(Layout {
+            direct_view: View::NONE,
+            frame_view: FrameView::NONE,
             gen: 0,
             dlo: 0,
             dsize: 0,
@@ -959,6 +1035,10 @@ pub struct Table {
     // empty until the engine first enters compiled code.
     #[cfg(feature = "aot")]
     pub filter: Block<u32>,
+    #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+    pub(crate) spans: Block<crate::jit::BoundSpan>,
+    #[cfg(feature = "aot")]
+    pub(crate) charges: Charges,
 }
 
 // What mu guards.
@@ -1007,6 +1087,7 @@ pub struct MuGuard<'e> {
 }
 // The holder of op: the one thread that may change the address space.
 pub struct Change<'e> {
+    pub(crate) can_wait: bool,
     eng: &'e RawEngine,
     _g: Guard<'e>,
 }
@@ -1025,8 +1106,13 @@ impl RawEngine {
     pub fn lock(&self) -> MuGuard<'_> {
         MuGuard { _g: self.mu.lock(), eng: self }
     }
-    pub(crate) fn change(&self) -> Change<'_> {
-        Change { _g: self.op.lock(), eng: self }
+    pub(crate) fn change(&self) -> Option<Change<'_>> {
+        #[cfg(feature = "aot")]
+        let can_wait = !crate::jit::loading_here(self);
+        #[cfg(not(feature = "aot"))]
+        let can_wait = true;
+        let guard = self.op.lock_for_change(can_wait)?;
+        Some(Change { _g: guard, eng: self, can_wait })
     }
     // armu_code_cache_bytes.
     pub fn code_cache_bytes(&self) -> u64 {
@@ -1085,6 +1171,12 @@ impl<'e> MuGuard<'e> {
     fn sh(&self) -> *mut Shared {
         self.eng.sh.get()
     }
+    // Plain runtime modules live only in this engine. Its epoch has a stable
+    // address and no concurrent writer in a single-threaded instance.
+    #[cfg(any(all(feature = "jit", not(armuser_shared_memory)), all(test, not(loom), not(kani))))]
+    pub(crate) fn code_epoch(&self) -> (usize, u64) {
+        unsafe { ((&raw const (*self.sh()).epoch) as usize, (*self.sh()).epoch) }
+    }
     // The current layout, the code table, and the maker and retirer of decoded pages and slot tables.
     pub(crate) fn parts(&mut self) -> (&Layout, &mut Table, Pages<'_>) {
         unsafe { (&(*(*self.sh()).cur).l, &mut (*self.sh()).table, Pages(self.sh(), self.eng)) }
@@ -1133,6 +1225,8 @@ impl<'e> MuGuard<'e> {
                     self.eng,
                     #[cfg(feature = "aot")]
                     &mut (*sh).table.filter,
+                    #[cfg(feature = "aot")]
+                    &mut (*sh).table.charges,
                 );
                 n = n.saturating_sub(1);
             }
@@ -1179,7 +1273,9 @@ impl<'e> MuGuard<'e> {
         true
     }
     // Make nl the current layout and return its generation. host is memory it names that the engine is to own.
-    pub(crate) fn install(&mut self, _op: &Change<'e>, nl: NewLayout, host: Option<HostAlloc>) -> u64 {
+    pub(crate) fn install(&mut self, _op: &Change<'e>, mut nl: NewLayout, host: Option<HostAlloc>) -> u64 {
+        nl.direct_view = View::of(&nl);
+        nl.frame_view = FrameView::of(&nl);
         unsafe {
             let sh = self.sh();
             let n = nl.0;
@@ -1266,6 +1362,9 @@ impl<'g> Pages<'g> {
             return None;
         }
         unsafe {
+            #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+            (*p).operands.store(crate::jit::EMPTY_OPERANDS.as_ptr().cast_mut(), Relaxed);
+
             (&raw mut (*p).link.page).write(true);
             (&raw mut (*p).geo).write(g);
             #[cfg(all(feature = "jit", armuser_shared_memory))]
@@ -1508,24 +1607,24 @@ impl MuGuard<'_> {
     }
     // f for every decoded page of the engine: those the slots of the current layout hold, those of the code table, and the retired ones,
     // whose records no cpu reads any more but whose slot of compiled code the page still owns until it is freed.
-    pub(crate) fn each_page(&mut self, mut f: impl FnMut(Page<'_>)) {
+    pub(crate) fn each_page(&mut self, mut f: impl FnMut(Page<'_>, &mut Charges)) {
         unsafe {
             let sh = self.sh();
             let mut p = (*sh).live;
             while let Some(pg) = NonNull::new(p) {
-                f(Page(pg, PhantomData));
+                f(Page(pg, PhantomData), &mut (*sh).table.charges);
                 p = (*p).next;
             }
             for c in (*sh).table.code.iter().take((*sh).table.ncode as usize) {
                 if let Some(pg) = NonNull::new(c.code.0) {
-                    f(Page(pg, PhantomData));
+                    f(Page(pg, PhantomData), &mut (*sh).table.charges);
                 }
             }
             let mut r = (*sh).retired;
             while !r.is_null() {
                 if (*r).page {
                     if let Some(pg) = NonNull::new(r as *mut PageBox) {
-                        f(Page(pg, PhantomData));
+                        f(Page(pg, PhantomData), &mut (*sh).table.charges);
                     }
                 }
                 r = (*r).next;
@@ -1544,9 +1643,35 @@ pub(crate) mod trace;
 #[cfg(feature = "aot")]
 pub(crate) use slots::*;
 
+#[cfg(any(feature = "jit", test))]
+mod charges;
+#[cfg(feature = "jit")]
+pub(crate) use charges::{Charges, GROUP};
+#[cfg(all(feature = "aot", not(feature = "jit")))]
+pub(crate) struct Charges;
+
+#[cfg(all(feature = "aot", not(feature = "jit")))]
+impl Charges {
+    pub(crate) const EMPTY: Self = Self;
+    pub(crate) fn retire(&mut self, charge: u32) -> u64 {
+        u64::from(charge)
+    }
+}
+
 // The instance's slots, and the functions of jit/ on them.
 #[cfg(feature = "aot")]
 static SLOTS: Slots = Slots::new();
+
+#[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+#[no_mangle]
+pub extern "C" fn armu_private_jit_bound(count: u32) -> *const u32 {
+    SLOTS.bound_ptr(count != 0)
+}
+
+#[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+pub(crate) fn slots_contain(first: u32, count: u32) -> bool {
+    SLOTS.contains(first, count)
+}
 
 /// `armu_jit_slots`: the range of slots of the instance, once.
 #[cfg(feature = "aot")]
@@ -1577,7 +1702,7 @@ pub(crate) fn slots_give(first: u32, n: u32) {
 }
 #[cfg(all(feature = "aot", armuser_shared_memory))]
 pub(crate) fn slots_release(first: u32, n: u32, empty: impl FnMut(u32, u32)) {
-    SLOTS.release(first, n, crate::api::jit_worker, empty)
+    SLOTS.release(first, n, &crate::api::JsWorker(None), empty)
 }
 #[cfg(all(feature = "aot", armuser_shared_memory))]
 pub(crate) fn slots_drain(w: crate::jit::Worker, empty: impl FnMut(u32)) {
@@ -1585,16 +1710,20 @@ pub(crate) fn slots_drain(w: crate::jit::Worker, empty: impl FnMut(u32)) {
 }
 #[cfg(all(feature = "aot", armuser_shared_memory))]
 pub(crate) fn slots_worker(take: bool) -> Option<u32> {
-    SLOTS.worker(take, crate::api::jit_worker)
+    SLOTS.worker(take, &crate::api::JsWorker(None))
+}
+#[cfg(all(feature = "aot", armuser_shared_memory))]
+pub(crate) fn slots_worker_asked(take: bool, e: &RawEngine) -> (Option<u32>, bool) {
+    SLOTS.worker_asked(take, &crate::api::JsWorker(Some(e)))
 }
 #[cfg(all(feature = "aot", armuser_shared_memory))]
 pub(crate) fn slots_still_held<G>(w: crate::jit::Worker, g: G) -> Option<G> {
-    SLOTS.still_held(w.number(), crate::api::jit_worker, g)
+    SLOTS.still_held(w.number(), &crate::api::JsWorker(None), g)
 }
 // With shared memory: the calling worker gives its number back (Slots::give_back), after sweep(w) forgot its code in every engine.
 #[cfg(all(feature = "aot", armuser_shared_memory))]
 pub(crate) fn slots_give_back(sweep: impl FnOnce(crate::jit::Worker)) {
-    SLOTS.give_back(crate::api::jit_worker, |w| sweep(crate::jit::Worker::numbered(w)))
+    SLOTS.give_back(&crate::api::JsWorker(None), |w| sweep(crate::jit::Worker::numbered(w)))
 }
 // With shared memory: the engines of the instance, linked by RawEngine::next from FIRST_ENGINE under the lock ENGINES. engine_new puts an engine
 // in, engine_free takes it out before it frees it; each_engine holds the lock across f, so an engine it reaches is not freed meanwhile. The lock
@@ -1655,11 +1784,18 @@ impl CpuShared {
 // what is in it is what a run of this cpu put there.
 pub struct Kept {
     pub(crate) near: Remembered, // the pages of the page map the cpu remembers (vmem.rs, Near)
-    code: KeptCode,              // the decoded page the cursor of its run loop is in
+    #[cfg(feature = "aot")]
+    jit: crate::jit::ContextCache,
+    code: KeptCode, // the decoded page the cursor of its run loop is in
 }
 impl Kept {
     // Of a cpu that has not run.
-    const NONE: Kept = Kept { near: Remembered::NONE, code: KeptCode { page: null_mut(), base: 0, gen: 0 } };
+    const NONE: Kept = Kept {
+        #[cfg(feature = "aot")]
+        jit: crate::jit::ContextCache::EMPTY,
+        near: Remembered::NONE,
+        code: KeptCode { page: null_mut(), base: 0, gen: 0 },
+    };
 }
 
 // The decoded page the cursor of a cpu's run loop is in (null: none) and the guest address of its first word, with the generation of
@@ -1748,6 +1884,14 @@ pub struct Running<'a> {
     sh: &'a CpuShared,
     kept: *mut Kept,
     eng: &'a RawEngine,
+}
+#[cfg(feature = "aot")]
+impl Running<'_> {
+    pub(crate) fn pin_with_context(&mut self) -> ((Pin<'_>, Cursor<'_>, u32), &mut crate::jit::ContextCache) {
+        // The running claim owns all three disjoint parts of Kept. Pin accesses near, Cursor accesses code.
+        let cache = unsafe { &mut (*self.kept).jit };
+        (Pin::new(self), cache)
+    }
 }
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -2011,6 +2155,10 @@ unsafe fn engine_write(e: *mut RawEngine, l: NewLayout, features: u64, geo: Geo)
                     ncode: 0,
                     #[cfg(feature = "aot")]
                     filter: Block::empty(),
+                    #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+                    spans: Block::empty(),
+                    #[cfg(feature = "aot")]
+                    charges: Charges::EMPTY,
                 },
                 hook: None,
                 epoch: 0,
@@ -2102,6 +2250,8 @@ unsafe fn engine_drop(e: *mut RawEngine) {
             eng,
             #[cfg(feature = "aot")]
             &mut (*sh).table.filter,
+            #[cfg(feature = "aot")]
+            &mut (*sh).table.charges,
         );
     }
     let mut p = (*sh).live;
@@ -2114,6 +2264,8 @@ unsafe fn engine_drop(e: *mut RawEngine) {
             eng,
             #[cfg(feature = "aot")]
             &mut (*sh).table.filter,
+            #[cfg(feature = "aot")]
+            &mut (*sh).table.charges,
         );
         p = n;
     }
@@ -2126,6 +2278,8 @@ unsafe fn engine_drop(e: *mut RawEngine) {
             eng,
             #[cfg(feature = "aot")]
             &mut (*sh).table.filter,
+            #[cfg(feature = "aot")]
+            &mut (*sh).table.charges,
         );
     }
     let mut r = (*sh).retired;
@@ -2138,6 +2292,8 @@ unsafe fn engine_drop(e: *mut RawEngine) {
             eng,
             #[cfg(feature = "aot")]
             &mut (*sh).table.filter,
+            #[cfg(feature = "aot")]
+            &mut (*sh).table.charges,
         );
         r = n;
     }
@@ -2275,6 +2431,7 @@ impl Engine {
         Hwcaps { hwcap: words[0], hwcap2: words[1] }
     }
     /// `armu_engine_set_hostcall_region`: a fetch from `[lo, lo + size)` ends the run with `ARMU_EV_HOSTCALL`.
+    /// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
     pub fn set_hostcall_region(&self, lo: u64, size: u64) -> Result<(), Error> {
         Error::check(crate::memory::set_hostcall_region(self.raw(), lo, size))
     }
@@ -2284,12 +2441,14 @@ impl Engine {
     }
     /// `armu_mem_map_direct` with zeroed memory that the engine allocates and keeps: the direct region `[lo, lo + size)`. Each call allocates
     /// new memory, so the region cannot grow through this method: a second call is `ARMU_ERR_ARG`.
+    /// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
     pub fn map_direct(&self, lo: u64, size: u64, prot: Prot) -> Result<(), Error> {
         Error::check(crate::memory::map_direct(self.raw(), lo, size, prot.bits()))
     }
     /// `armu_mem_map_frames` on a [`FrameTable`]: the frame region `[lo, lo + 4096 * table.pages())`, whose pages get their memory one
     /// by one. The region lasts as long as the engine, so the engine is returned in a form that borrows the table; on an `ARMU_ERR_*`
     /// code the engine comes back unchanged.
+    /// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
     pub fn map_frames(self, lo: u64, table: &FrameTable, prot: Prot) -> Result<EngineWithFrames<'_>, (Engine, Error)> {
         let size = (table.n as u64).saturating_mul(PAGE);
         // The table and its frames are valid until the table is dropped, which the borrow puts after the engine; a frame leaves the
@@ -2300,18 +2459,22 @@ impl Engine {
         }
     }
     /// `armu_mem_region_set_exec`: makes pages of a direct region or a frame region mapped without [`Prot::X`] executable, or not executable again.
+    /// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
     pub fn region_set_exec(&self, addr: u64, size: u64, exec: bool) -> Result<(), Error> {
         Error::check(crate::memory::region_set_exec(self.raw(), addr, size, exec))
     }
     /// `armu_mem_map` with zeroed memory that the engine owns: pages of the page map at `[addr, addr + size)`.
+    /// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
     pub fn map(&self, addr: u64, size: u64, prot: Prot) -> Result<(), Error> {
         Error::check(crate::memory::map(self.raw(), addr, size, prot.bits()))
     }
     /// `armu_mem_unmap`: takes the pages of the range out of the page map.
+    /// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
     pub fn unmap(&self, addr: u64, size: u64) -> Result<(), Error> {
         Error::check(crate::memory::unmap(self.raw(), addr, size))
     }
     /// `armu_mem_protect`: changes the [`Prot`] of mapped pages of the page map.
+    /// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
     pub fn protect(&self, addr: u64, size: u64, prot: Prot) -> Result<(), Error> {
         Error::check(crate::memory::protect(self.raw(), addr, size, prot.bits()))
     }
@@ -2382,16 +2545,25 @@ impl Engine {
     }
 }
 
-/// The settings of compiled code for an engine ([`Engine::jit_enable`], `armu_jit_config`); [`JitConfig::default`] compiles a page at its
-/// first entry and sets no limit on the code.
+#[cfg(any(feature = "jit", test))]
+pub(crate) const DEFAULT_JIT_THRESHOLD: u32 = 30_000;
+
+/// The settings of compiled code for an engine ([`Engine::jit_enable`], `armu_jit_config`).
+/// The default allows 30000 page entries before compilation and sets no limit on emitted code.
 #[cfg(feature = "jit")]
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JitConfig {
     /// The entries of the run loop into a decoded page before the page is compiled: 0 compiles it at the first.
     pub threshold: u32,
     /// The emitted bytes of the live compiled pages past which no page is compiled; 0 is no limit.
     pub max_code_bytes: u64,
+}
+#[cfg(feature = "jit")]
+impl Default for JitConfig {
+    fn default() -> Self {
+        Self { threshold: DEFAULT_JIT_THRESHOLD, max_code_bytes: 0 }
+    }
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -2722,3 +2894,6 @@ mod proofs {
         kani::cover!(g.chunks() == 32 && slab_pick(g, used) == Some((31, u32::MAX)));
     }
 }
+
+#[cfg(all(test, not(loom), not(kani)))]
+mod epoch_tests;

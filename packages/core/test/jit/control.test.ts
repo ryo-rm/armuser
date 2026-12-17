@@ -1,3 +1,4 @@
+// @module-tag standard-jit
 // Control flow, invalidation and slow memory paths of compiled code (jit/) against the interpreter, at budgets 0, 1, 7 and 1000, with
 // the code in a direct region and in the page map. The directed program leaves its pages through the shared link (constant and register
 // targets, a fall-through into the next page), calls a page that shares an entry of the page map's table of code pages with another
@@ -5,10 +6,11 @@
 // rewrites code, its own page and another, with and without a flush. At each system call the host rewrites, invalidates, unmaps or
 // protects code, or aims a probe at read-only, unmapped or page-crossing addresses. The random programs mix integer and FP arithmetic,
 // loads and stores, branches and calls over four pages. Every way stops with the events, final state, data and code of the interpreter.
-import { beforeAll, describe, expect, test } from 'vitest';
+import { describe, expect, inject } from 'vitest';
 import { packAot, type Core } from '@armuser/core';
 import { createHash } from 'node:crypto';
-import { SOAK, WAYS, Ways, aotSection } from './driver.ts';
+import { coreTest as test } from '../fixtures.ts';
+import { WAYS, aotSection } from './driver.ts';
 import { withIndex } from '../../../../tests/support/aot.ts';
 
 const u = (x: number): number => x >>> 0;
@@ -169,56 +171,53 @@ const w32 = (ws: number[]): Uint8Array => new Uint8Array(new Uint32Array(ws).buf
 
 // One run of prog: the events (yields left out: compiled code may yield at other instructions) with pc and registers, and what it leaves.
 function run(core: Core, prog: Uint8Array, where: Where, budget: number, hostActs: boolean): Outcome {
-  const e = core.newEngine();
-  try {
-    if (where === 'direct') { e.mapDirect(CODE, CODESZ, RW); e.regionSetExec(CODE, CODESZ, true); } else e.map(CODE, CODESZ, RWX);
-    e.map(DATA, 0x2000, RW); e.map(RO, 0x1000, R); e.map(ALIAS, 0x1000, RWX); e.map(DATA2, 0x1000, RW);
-    e.write(ALIAS, w32([MOVZW(0, 77), RET]));
-    e.write(DATA2 + 8, new Uint8Array(new BigUint64Array([0x1234567n]).buffer));
-    e.write(CODE, prog);
-    const cpu = e.newCpu(), st = cpu.state;
-    st.pc = BigInt(CODE);
-    const events: string[] = [];
-    let fix: (() => void) | null = null, yields = 0;
-    const noexec = (a: number): void => (where === 'direct' ? e.regionSetExec(a, 0x1000, false) : e.protect(a, 0x1000, RW));
-    const exec = (a: number): void => (where === 'direct' ? e.regionSetExec(a, 0x1000, true) : e.protect(a, 0x1000, RWX));
-    for (let guard = 0; guard < 5e6; guard++) {
-      const ev = budget ? cpu.run({ budget }) : cpu.run();
-      if (ev.kind === 'yield') { yields++; continue; }
-      const f = ev as { fault?: string; imm?: number; addr?: bigint; size?: number };
-      events.push(`${ev.kind}:${f.fault ?? f.imm ?? ''}:${f.addr?.toString(16) ?? ''}:${f.size ?? ''}:pc=${st.pc.toString(16)}:x12=${st.x(12).toString(16)}:x21=${st.x(21)}:x0=${st.x(0).toString(16)}`);
-      if (ev.kind === 'fault' && ev.fault === 'brk') break;
-      if (ev.kind === 'syscall' && hostActs) {
-        const i = Number(st.x(21));
-        switch (i % 11) {
-          case 1: e.write(P(1), w32([MOVZW(0, 1000 + i)])); break;
-          case 2: e.write(P(1), w32([MOVZW(0, 1500 + i)])); e.codeInvalidate(P(1), 4); break;
-          case 3: noexec(P(1)); fix = () => exec(P(1)); break;
-          case 4: if (where !== 'direct') { e.unmap(P(1), 0x1000); e.map(P(1), 0x1000, RWX); } e.write(P(1), w32([MOVZW(0, 2000 + i), ADDWI(0, 0, 1), RET])); break;
-          case 5: e.write(P(2), w32([MOVZW(0, 3000 + i)])); e.codeInvalidate(P(2), 4); break;
-          case 6: e.write(P(4), w32([ADDWI(0, 0, i)])); e.codeInvalidate(P(4), 4); break;
-          case 7: st.setX(26, BigInt(RO)); fix = () => st.setX(26, BigInt(DATA)); break;
-          case 8: st.setX(27, BigInt(GAP - 4)); fix = () => st.setX(27, BigInt(DATA + 8)); break;
-          case 9: st.setX(26, BigInt(RO - 4)); fix = () => st.setX(26, BigInt(DATA)); break;
-          case 10: noexec(P(0)); fix = () => exec(P(0)); break;
-        }
-      } else if (ev.kind === 'fault' && fix) { fix(); fix = null; }
-      else if (ev.kind !== 'syscall') { events.push('unexpected'); break; }
-    }
-    return { events: events.join('\n'), yields, state: h(st.save()), data: h(Buffer.concat([e.read(DATA, 0x2000), e.read(DATA2, 0x1000)])), code: h(e.read(CODE, CODESZ)) };
-  } finally {
-    e.free();
+  using e = core.newEngine();
+  if (where === 'direct') { e.mapDirect(CODE, CODESZ, RW); e.regionSetExec(CODE, CODESZ, true); } else e.map(CODE, CODESZ, RWX);
+  e.map(DATA, 0x2000, RW); e.map(RO, 0x1000, R); e.map(ALIAS, 0x1000, RWX); e.map(DATA2, 0x1000, RW);
+  e.write(ALIAS, w32([MOVZW(0, 77), RET]));
+  e.write(DATA2 + 8, new Uint8Array(new BigUint64Array([0x1234567n]).buffer));
+  e.write(CODE, prog);
+  using cpu = e.newCpu();
+  const st = cpu.state;
+  st.pc = BigInt(CODE);
+  const events: string[] = [];
+  let fix: (() => void) | null = null, yields = 0;
+  const noexec = (a: number): void => (where === 'direct' ? e.regionSetExec(a, 0x1000, false) : e.protect(a, 0x1000, RW));
+  const exec = (a: number): void => (where === 'direct' ? e.regionSetExec(a, 0x1000, true) : e.protect(a, 0x1000, RWX));
+  for (let guard = 0; guard < 5e6; guard++) {
+    const ev = budget ? cpu.run({ budget }) : cpu.run();
+    if (ev.kind === 'yield') { yields++; continue; }
+    const f = ev as { fault?: string; imm?: number; addr?: bigint; size?: number };
+    events.push(`${ev.kind}:${f.fault ?? f.imm ?? ''}:${f.addr?.toString(16) ?? ''}:${f.size ?? ''}:pc=${st.pc.toString(16)}:x12=${st.x(12).toString(16)}:x21=${st.x(21)}:x0=${st.x(0).toString(16)}`);
+    if (ev.kind === 'fault' && ev.fault === 'brk') break;
+    if (ev.kind === 'syscall' && hostActs) {
+      const i = Number(st.x(21));
+      switch (i % 11) {
+        case 1: e.write(P(1), w32([MOVZW(0, 1000 + i)])); break;
+        case 2: e.write(P(1), w32([MOVZW(0, 1500 + i)])); e.codeInvalidate(P(1), 4); break;
+        case 3: noexec(P(1)); fix = () => exec(P(1)); break;
+        case 4: if (where !== 'direct') { e.unmap(P(1), 0x1000); e.map(P(1), 0x1000, RWX); } e.write(P(1), w32([MOVZW(0, 2000 + i), ADDWI(0, 0, 1), RET])); break;
+        case 5: e.write(P(2), w32([MOVZW(0, 3000 + i)])); e.codeInvalidate(P(2), 4); break;
+        case 6: e.write(P(4), w32([ADDWI(0, 0, i)])); e.codeInvalidate(P(4), 4); break;
+        case 7: st.setX(26, BigInt(RO)); fix = () => st.setX(26, BigInt(DATA)); break;
+        case 8: st.setX(27, BigInt(GAP - 4)); fix = () => st.setX(27, BigInt(DATA + 8)); break;
+        case 9: st.setX(26, BigInt(RO - 4)); fix = () => st.setX(26, BigInt(DATA)); break;
+        case 10: noexec(P(0)); fix = () => exec(P(0)); break;
+      }
+    } else if (ev.kind === 'fault' && fix) { fix(); fix = null; }
+    else if (ev.kind !== 'syscall') { events.push('unexpected'); break; }
   }
+  return { events: events.join('\n'), yields, state: h(st.save()), data: h(Buffer.concat([e.read(DATA, 0x2000), e.read(DATA2, 0x1000)])), code: h(e.read(CODE, CODESZ)) };
 }
 
-let ways: Ways;
-beforeAll(async () => { ways = await Ways.create(); });
-
-const programs: [string, Uint8Array, boolean][] = [['directed', directed(), true]];
-for (let s = 1; s <= 96 * SOAK; s++) programs.push([`random ${s}`, random(s), false]);
+const seeds = Array.from({ length: 96 * inject('jit').soak }, (_, i) => i + 1);
+const programs: [string, Uint8Array, boolean][] = [
+  ['directed', directed(), true],
+  ...seeds.map((s): [string, Uint8Array, boolean] => [`random ${s}`, random(s), false]),
+];
 const cases = programs.flatMap(([name, prog, acts]) => (['direct', 'pagemap'] as const).flatMap((where) => [0, 1, 7, 1000].map((budget) => [name, where, budget, prog, acts] as const)));
 
-test.each(cases)('%s, %s, budget %i', async (_name, where, budget, prog, acts) => {
+test.for(cases)('%s, %s, budget %i', async ([_name, where, budget, prog, acts], { ways }) => {
   const r = await ways.run((core) => run(core, prog, where, budget, acts));
   expect(r.interp.stats.compiled, 'the oracle way interpreted').toBe(0);
   const events = r.interp.result.events.split('\n');
@@ -265,7 +264,7 @@ describe('bundles that do not fit', () => {
     uninstantiable: (b: Uint8Array[]): [WebAssembly.Module[], Uint8Array] => [compiled(b.map((m) => { const v = aotSection(m); return withIndex(MISSING_IMPORT, new Uint8Array(v.buffer, v.byteOffset, v.byteLength)); })), directed()],
     rewritten: (b: Uint8Array[]): [WebAssembly.Module[], Uint8Array] => [compiled(b), rewritten],
   };
-  test.each(Object.keys(variants) as (keyof typeof variants)[])('%s', async (variant) => {
+  test.for(Object.keys(variants) as (keyof typeof variants)[])('%s', async (variant, { ways }) => {
     await ways.run((core) => run(core, directed(), 'pagemap', 0, true));
     const [aot, prog] = variants[variant](packAot(ways.recorded, { maxPages: 4 }));
     const r = await ways.run((core) => run(core, prog, 'pagemap', 7, true), aot);
@@ -278,7 +277,7 @@ describe('bundles that do not fit', () => {
     expect(got).toEqual(want);
   });
 
-  test('altered', async () => {
+  test('altered', async ({ ways }) => {
     const page = BigInt(P(2));
     await ways.run((core) => run(core, rewritten, 'pagemap', 0, true));
     const newKey = ways.recorded.find((p) => p.base === page)?.key as string;
@@ -299,27 +298,23 @@ describe('bundles that do not fit', () => {
 // A run without ARMU_RUN_EXACT executes at most 1024 instructions more than its budget (cpu.h, armu_cpu_run), also where compiled code
 // leaves every page for another (the shared link): a loop whose every taken branch goes to the other page of two yields at least as often
 // as that bound allows, on every way.
-test.each([1, 7, 1000])('the budget holds across pages, budget %i', async (budget) => {
+test.for([1, 7, 1000])('the budget holds across pages, budget %i', async (budget, { ways }) => {
   const a = new Asm(CODE, 0x2000);
   // P0: subs x21, x21, #1; b.eq end; b P1. P1: add x12, x12, #1; b P0
   a.put(mov64(21, 20000)).label('top').put(SUBSXI(21, 21, 1)).ref((o) => BCOND(0, o), 'end').ref(B, P(1)).label('end').put(BRK);
   a.at(P(1)).put(ADDXI(12, 12, 1)).ref(B, 'top');
   const prog = a.done();
   const yields = (core: Core, exact: boolean, b: number): number => {
-    const e = core.newEngine();
-    try {
-      e.map(CODE, 0x2000, RWX);
-      e.write(CODE, prog);
-      const cpu = e.newCpu();
-      cpu.state.pc = BigInt(CODE);
-      let n = 0;
-      for (;;) {
-        const ev = cpu.run({ budget: b, exact });
-        if (ev.kind !== 'yield') return n;
-        n++;
-      }
-    } finally {
-      e.free();
+    using e = core.newEngine();
+    e.map(CODE, 0x2000, RWX);
+    e.write(CODE, prog);
+    using cpu = e.newCpu();
+    cpu.state.pc = BigInt(CODE);
+    let n = 0;
+    for (;;) {
+      const ev = cpu.run({ budget: b, exact });
+      if (ev.kind !== 'yield') return n;
+      n++;
     }
   };
   const r = await ways.run((core) => yields(core, false, budget));
@@ -327,4 +322,152 @@ test.each([1, 7, 1000])('the budget holds across pages, budget %i', async (budge
   const total = 1000 * (await ways.run((core) => yields(core, true, 1000))).interp.result;
   expect(r.jit0.stats.compiled).toBeGreaterThan(0);
   for (const way of WAYS) expect(r[way].result, way).toBeGreaterThanOrEqual(Math.floor(total / (budget + 1024)) - 1);
+});
+
+test.for(['veneer', 'callee', 'unmap', 'fault', 'lr', 'store', 'self', 'protect', 'unrelated'])('short call through a veneer: %s', (change, { core }) => {
+  using e = core.newEngine({ jit: { threshold: 64 } });
+  e.map(CODE, 0x3000, RWX);
+  e.map(DATA, 4096, RW);
+  e.write(CODE, w32([BL(4096), BRK, BRK]));
+  e.write(P(1), w32([B(4096)]));
+  const store = change === 'store' || change === 'self';
+  const op = store ? STRX(0, 1, 0) : LDRX(change === 'lr' ? 30 : 0, 1, 0);
+  e.write(P(2), w32([op, RET, MOVZX(0, 42), RET]));
+  e.write(DATA, w32([change === 'lr' ? CODE + 8 : 17, 0]));
+  using cpu = e.newCpu();
+  const s = cpu.state;
+  const reset = (): void => {
+    s.pc = BigInt(CODE);
+    s.setX(0, 9n);
+    s.setX(1, BigInt(DATA));
+  };
+  for (let i = 0; i < 256; i++) {
+    reset();
+    cpu.run();
+  }
+  expect(e.jitStats().pagesCompiled).toBeGreaterThan(0);
+  const links = e.jitStats().links;
+  reset();
+  expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+  expect(s.pc).toBe(BigInt(CODE + (change === 'lr' ? 8 : 4)));
+  if (change === 'lr') expect(e.jitStats().links - links).toBe(2);
+  else {
+    expect(e.jitStats().links).toBe(links);
+    if (store) expect(e.read(DATA, 8)).toEqual(w32([9, 0]));
+    else expect(s.x(0)).toBe(17n);
+  }
+  const end = CODE + (change === 'lr' ? 8 : 4);
+  for (const [budget, pc, count] of [[1, P(1), 1], [2, P(2), 2], [3, end, 4], [4, end, 4], [5, end, 4]]) {
+    reset();
+    const before = e.jitStats().insns;
+    expect(cpu.run({ budget })).toMatchObject(budget === 5 ? { kind: 'fault', fault: 'brk' } : { kind: 'yield', reason: 'budget' });
+    expect(e.jitStats().insns - before).toBe(count);
+    expect(s.pc).toBe(BigInt(pc));
+    expect(s.x(30)).toBe(BigInt(change === 'lr' && count === 4 ? end : CODE + 4));
+    cpu.requestStop();
+    expect(cpu.run()).toEqual({ kind: 'yield', reason: 'stop-request' });
+    expect(s.pc).toBe(BigInt(pc));
+  }
+  reset();
+  if (change === 'lr') return;
+  if (change === 'unrelated') {
+    for (let i = 0; i < 128; i++) {
+      s.pc = BigInt(P(1));
+      cpu.run();
+    }
+    e.map(P(3), 4096, RWX);
+    e.write(P(3), w32([BRK]));
+    s.pc = BigInt(P(3));
+    cpu.run();
+    e.write(P(3), w32([BRK]));
+    reset();
+    const before = e.jitStats();
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    expect(s.x(0)).toBe(17n);
+    expect(e.jitStats().links).toBeGreaterThan(before.links);
+    expect(e.jitStats().misses).toBe(before.misses);
+    for (let round = 0; round < 5; round++) {
+      if (round) {
+        s.pc = BigInt(P(3));
+        cpu.run();
+        e.write(P(3), w32([BRK]));
+      }
+      for (let i = 0; i < 80; i++) {
+        reset();
+        cpu.run();
+      }
+      const hot = e.jitStats().links;
+      reset();
+      expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+      expect(s.x(0)).toBe(17n);
+      if (!round) expect(e.jitStats().links).toBe(hot);
+    }
+    expect(e.jitStats().pagesCompiled - before.pagesCompiled).toBe(2);
+    return;
+  }
+  if (change === 'self') {
+    s.setX(1, BigInt(P(1)));
+    s.setX(0, BigInt(B(4104)));
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    reset();
+  }
+  if (change === 'veneer') e.write(P(1), w32([B(4104)]));
+  if (change === 'callee') e.write(P(2), w32([MOVZX(0, 42)]));
+  if (change === 'unmap' || change === 'protect') {
+    if (change === 'unmap') e.unmap(P(2), 4096);
+    else e.protect(P(2), 4096, RW);
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'fetch', addr: BigInt(P(2)) });
+    return;
+  }
+  if (change === 'fault' || change === 'store') {
+    s.setX(1, BigInt(GAP));
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: change === 'store' ? 'write' : 'read', addr: BigInt(GAP) });
+    expect(s.pc).toBe(BigInt(P(2)));
+    return;
+  }
+  expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+  expect(s.x(0)).toBe(42n);
+});
+
+test.for([
+  ['ldrb', 0x39400020, 0xefn], ['ldrh', 0x79400020, 0xcdefn], ['ldrw', LDRW(0, 1, 0), 0x89abcdefn],
+  ['sp', LDRX(0, 31, 0), 0x1234567889abcdefn], ['ldrzr', LDRX(31, 1, 0), 0x76543210n],
+  ['strb', STRB(0, 1, 0), 0x89abcd10n], ['strh', STRH(0, 1, 0), 0x89ab3210n], ['strw', STRW(0, 1, 0), 0x76543210n],
+  ['strzr', STRX(31, 1, 0), 0n], ['direct code', STRX(0, 1, 0), 0x76543210n],
+] as const)('short call straight to a leaf: %s', ([name, op, expected], { core }) => {
+  using e = core.newEngine();
+  e.mapDirect(CODE, 8192, RWX);
+  e.map(DATA, 8192, RW);
+  e.write(CODE, w32([BL(4096), BRK]));
+  e.write(P(1), w32([op, RET]));
+  using cpu = e.newCpu();
+  const s = cpu.state;
+  const addr = name === 'direct code' ? P(1) + 32 : DATA;
+  const run = (value: bigint): void => {
+    e.write(DATA, w32([0x89abcdef, 0x12345678]));
+    s.pc = BigInt(CODE);
+    s.sp = BigInt(DATA);
+    s.setX(0, value);
+    s.setX(1, BigInt(name === 'sp' ? GAP : addr));
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+  };
+  run(1n);
+  e.jitEnable({ threshold: 0 });
+  run(0x76543210n);
+  expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, links: 0, insns: 3 });
+  expect(s.sp).toBe(BigInt(DATA));
+  if (name.startsWith('str') || name === 'direct code') {
+    expect(e.read(addr, 8)).toEqual(w32([Number(expected), name === 'strzr' || name === 'direct code' ? 0 : 0x12345678]));
+  } else expect(s.x(0)).toBe(expected);
+  if (name === 'direct code') {
+    run(2n);
+    expect(e.read(addr, 8)).toEqual(w32([2, 0]));
+    expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, links: 0, insns: 6 });
+  }
+  if (name === 'ldrzr') {
+    s.pc = BigInt(CODE);
+    s.setX(1, GAP);
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'read', addr: BigInt(GAP) });
+    expect(s.pc).toBe(BigInt(P(1)));
+  }
 });

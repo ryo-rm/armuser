@@ -1,5 +1,3 @@
-// The interpreter side of the difftest, shared by difftest.cpp and replay.cpp. It drives the core only through the public C API
-// (include/armuser/); the decoder is called directly because the gate's REJECT status and the corpus filter are defined on it.
 // Guest addresses are the oracle's (kScr, kJit in trial.h) so pc-relative forms and pointer values in registers match; the bytes behind them are
 // one host buffer, the direct region [kScr, kJit + kJitSize) ("sandbox"), the same in native and wasm32 builds. The native gate (difftest.cpp) also runs the core
 // on the oracle's own memory ("identity": guest address == host address, one direct region from an address the oracle's host chooses, oracle_host.h), so a trial in which the oracle CPU touched
@@ -24,13 +22,11 @@ static bool host_alloc() { g_host = (uint8_t *) calloc(1, kRegionSize); return g
 
 struct Interp { armu_engine *e = nullptr; armu_cpu *c = nullptr; };
 
-// A fresh engine per case: the decoded code of the previous case's stub is dropped with the old engine. id_lo = 0: the sandbox. Else the identity region
-// [id_lo, kJit + kJitSize); its slot table is size / 4096 pointers.
-static bool interp_open(Interp &I, uint64_t id_lo) {
+static bool interp_open(Interp &I, uint64_t id_lo, uint64_t id_hi = 0) {
   armu_config cfg = ARMU_CONFIG_INIT;
   const uint32_t rwx = ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X;
   return armu_engine_new(&cfg, &I.e) == ARMU_OK && armu_cpu_new(I.e, &I.c) == ARMU_OK &&
-         (id_lo ? armu_mem_map_direct(I.e, id_lo, kJit + kJitSize - id_lo, (void *) (uintptr_t) id_lo, rwx) : armu_mem_map_direct(I.e, kScr, kRegionSize, g_host, rwx)) == ARMU_OK;
+         (id_lo ? armu_mem_map_direct(I.e, id_lo, id_hi - id_lo, (void *) (uintptr_t) id_lo, rwx) : armu_mem_map_direct(I.e, kScr, kRegionSize, g_host, rwx)) == ARMU_OK;
 }
 static void interp_close(Interp &I) {
   if (I.c) armu_cpu_free(I.c);

@@ -393,6 +393,46 @@ TEST_CASE("a_read_waits_for_the_host_or_says_EAGAIN_and_sees_the_end") {
   CHECK_EQ(g.revents(), 1 | 4);           // readable for the end, writable still
 }
 
+TEST_CASE("a_stream_send_resumes_after_a_partial_host_write") {
+  const uint64_t calls[] = {NR_write, NR_writev, kSendto, kSendmsg, NR_sendmmsg};
+  for (auto nr : calls) {
+    CAPTURE(nr);
+    Net g;
+    g.table.write = [](void *u, int32_t fd, const void *buf, size_t n) -> int32_t {
+      Stream *s = stream_of(u, fd);
+      if (!s) return kTable.write(u, fd, buf, n);
+      if (s->full) return -ARMU_ERRNO_EAGAIN;
+      if (s->out.empty()) {
+        n = n > 2 ? 2 : n;
+        s->full = true;
+      }
+      s->out.append((const char *) buf, n);
+      return (int32_t) n;
+    };
+    Guest c;
+    c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16});
+    if (nr == NR_writev) c.sys(nr, {3, kIov, 2}, 19);
+    else if (nr == kSendmsg || nr == NR_sendmmsg) c.sys(nr, {3, kMessage, nr == NR_sendmmsg ? 1ull : 0ull, 0}, 19);
+    else c.sys(nr, {3, kPath, 4, 0, 0, 0}, 19);
+    c.sys(NR_write, {1, kPath, 4}, 20).finish();
+    g.start(c);
+    put_addresses(g);
+    g.put_str(kPath, "ping");
+    const uint64_t parts[] = {kPath, 3, kPath + 3, 1}, msg[] = {0, 0, kIov, 2, 0, 0, 0, 0};
+    g.put(kIov, parts, sizeof(parts));
+    g.put(kMessage, msg, sizeof(msg));
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    CHECK_EQ(g.w.only().out, "pi");
+    g.w.only().full = false;
+    REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.w.only().out, "ping");
+    CHECK_EQ(g.x(19), nr == NR_sendmmsg ? 1 : 4);
+    if (nr == NR_sendmmsg) CHECK_EQ(g.get32(kMessage + 56), 4u);
+    CHECK_EQ(g.x(20), 4);
+    CHECK_EQ(g.host.out, "ping");
+  }
+}
+
 TEST_CASE("a_write_waits_for_room_of_the_host_or_says_EAGAIN") {
   Net g;
   g.w.first_full = true;

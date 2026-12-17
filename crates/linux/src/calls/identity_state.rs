@@ -138,7 +138,7 @@ pub(crate) fn set_groups(p: &mut Proc, mut list: Vec<u32>) -> bool {
 // The limits of the resources a kernel gives a new process by itself; the others are unlimited.
 pub(crate) fn default_limit(p: &Proc, resource: usize) -> (u64, u64) {
     match resource {
-        RLIMIT_STACK => ((p.size / 8).min(8 << 20), INFINITY),
+        RLIMIT_STACK => (crate::default_stack_limit(p.size), INFINITY),
         4 => (0, INFINITY),                                // RLIMIT_CORE
         RLIMIT_NOFILE => (MAX_FDS as u64, MAX_FDS as u64), // the layer's table
         RLIMIT_MEMLOCK => (8 << 20, 8 << 20),

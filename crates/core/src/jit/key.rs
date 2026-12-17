@@ -11,8 +11,7 @@ use crate::state::*;
 // returns MISS. A page with a word in the hostcall region has no key (memory.rs, fill_whole). Two pages with the same key run the same
 // code: a guest that finds two pages with the same key gets the compiled code of the other page's words, which it could have written
 // itself.
-// VERSION is bumped whenever the code generated for any word changes, so that no code compiled before is installed for it.
-pub const VERSION: u64 = 6;
+pub const VERSION: u64 = 20;
 const P1: u64 = 0x9e37_79b9_7f4a_7c15;
 const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
 const P3: u64 = 0x1656_67b1_9e37_79f9;
@@ -20,9 +19,9 @@ const P3: u64 = 0x1656_67b1_9e37_79f9;
 // for the one does not link with the other's, and the workers that get compiled code (engine/slots.rs, WORKERS), so that code made by a build
 // with another number is refused.
 #[cfg(armuser_shared_memory)]
-const LAYOUT: [u64; 8] = layout(crate::engine::WORKERS as u64);
+const LAYOUT: [u64; 9] = layout(crate::engine::WORKERS as u64);
 #[cfg(armuser_shared_memory)]
-const fn layout(workers: u64) -> [u64; 8] {
+const fn layout(workers: u64) -> [u64; 9] {
     [
         crate::engine::JIT_OFF as u64,
         core::mem::size_of::<CpuState>() as u64,
@@ -32,16 +31,18 @@ const fn layout(workers: u64) -> [u64; 8] {
         CODE_MAP_SIZE as u64,
         0x5348_4152_4544, // "SHARED"
         workers,
+        crate::engine::WANT_OFF as u64 - 4 * crate::engine::WORKERS as u64 + 4 * workers,
     ]
 }
 #[cfg(not(armuser_shared_memory))]
-const LAYOUT: [u64; 6] = [
+const LAYOUT: [u64; 7] = [
     crate::engine::JIT_OFF as u64,
     core::mem::size_of::<CpuState>() as u64,
     core::mem::offset_of!(CpuState, v) as u64,
     crate::vmem::JIT_CODE as u64,
     crate::vmem::NEAR_ENTRY as u64,
     CODE_MAP_SIZE as u64,
+    crate::engine::WANT_OFF as u64,
 ];
 
 /// What the key of a page holds besides its words and the frame region, for an engine that leaves out the features `off` (`armu_aot_header`).
@@ -85,8 +86,7 @@ pub fn layout_of(workers: u32) -> u64 {
 }
 
 pub fn key(words: &[u32; PAGE_WORDS], off: u64, frames: bool) -> (u64, u64) {
-    let [l0, l1, l2, l3, l4, l5, ..] = LAYOUT;
-    let fixed = [VERSION, core::mem::size_of::<usize>() as u64, cfg!(feature = "wasm-float") as u64, off, l0, l1, l2, l3, l4, l5, frames as u64];
+    let fixed = [VERSION, core::mem::size_of::<usize>() as u64, cfg!(feature = "wasm-float") as u64, off, mark(LAYOUT), frames as u64];
     let (mut a, mut b) = (P1, P2);
     let mut mix = |w: u64| {
         a = (a ^ w).wrapping_mul(P1);

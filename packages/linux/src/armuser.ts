@@ -54,6 +54,16 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
    */
   firstTouchFrames?: number;
   /**
+   * armu_linux_config.profile_period (diagnostics.h, "Profile"): sample every thread each time it has run this many instructions, and every system call,
+   * into a profile in pprof's format. Read it with `Session.profile()`. A whole number from 1 to 2^53 - 1. Default 0: off, and nothing costs anything.
+   */
+  profilePeriod?: number;
+  /**
+   * armu_linux_config.profile_limit (diagnostics.h, "Profile"): the most bytes of tables the profile holds; samples past it are dropped and counted in the
+   * profile. A whole number from 0 to 2^53 - 1, at most 4 GiB - 1 on the wasm32 module. With profiling enabled a nonzero limit must be at least 864 bytes for the sample types. Default 0: 64 MiB.
+   */
+  profileLimitBytes?: number;
+  /**
    * armu_linux_config.exact_budget (linux.h, "The turns"). Default false: a step may run up to 1024 instructions more than its budget, and where a thread's
    * turn ends, so how threads and processes interleave, may depend on how the steps split the run (every process still computes the same result). With true
    * the schedule is a function of the instructions the guest ran alone: the same system calls in the same order whatever the steps are. It costs CPU
@@ -61,6 +71,11 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
    * was taken from.
    */
   exactBudget?: boolean;
+  /** Prefer the direct region for eligible private anonymous read/write mappings of at least 1 MiB (linux.h, armu_linux_set_direct_mmap).
+   * A mapping that fits returns a lower address and takes its pages immediately, which can increase peak memory. Guest accesses can still
+   * reach the block after munmap, and rewriting code there requires instruction-cache maintenance. Ignored with first-touch recording
+   * or a page source. Default false. */
+  directMmap?: boolean;
   /**
    * For a run that `Session.compactSnapshot` will be asked of: the address space, in bytes, that the plain module sets aside, before it allocates
    * anything, for what a compact snapshot keeps (the state of the layer; not the guest pages and not the decoded code). The start fails by name
@@ -130,6 +145,14 @@ export interface DriveOptions {
    * the host without this function stops by name. A host call is charged 1024, as a system call is.
    */
   hostcall?: (event: HostcallEvent, session: Session) => void | Promise<void>;
+}
+
+/** How `Session.profile` reads the profile. */
+export interface ProfileOptions {
+  /** Leave the addresses without names. Default false. */
+  raw?: boolean;
+  /** Empty the profile after it is read. Default false. */
+  clear?: boolean;
 }
 
 export interface RunOptions extends StartOptions, DriveOptions {
@@ -408,7 +431,7 @@ export interface AttachWorkersOptions {
 }
 
 /** A run in progress. A program receives a session and does not implement or subclass it; a later release adds members. */
-export interface Session {
+export interface Session extends Disposable {
   /**
    * "running"; "saving" while the function of `save` has not settled; "saved" once it resolved; "failed" once an exception left a step (a HostError
    * or any other exception of a host function, or a trap of the module): the module stopped in the middle of a call, so nothing runs or copies it
@@ -458,6 +481,14 @@ export interface Session {
   memoryReport(): MemoryReport;
   /** The record of first touches (linux.h, "First touch"), or null for a run started without `firstTouchFrames`. */
   firstTouch(): FirstTouch | null;
+  /**
+   * The profile of the run (diagnostics.h, "Profile") as the bytes of pprof's profile.proto, not compressed, which `go tool pprof` and Perfetto open: or null
+   * for a run started without `profilePeriod`. Between two steps, and after the run ended. Its functions are named from the symbol tables of the ELF files
+   * the guest mapped (`symbolizeProfile` of `@armuser/linux/diagnostics`), read through the host as the guest would read them, and the program the run
+   * started with from its bytes; `raw` leaves the addresses alone, for a symbolizer of your own. Each call reads the files again within a total byte budget. Further files use their name
+   * and offset. `clear` empties the profile once it is read and named (armu_linux_profile_clear), so a long run is taken in windows.
+   */
+  profile(options?: ProfileOptions): Uint8Array | null;
   /** After an outcome of kind 'hostcall': the event (armu_linux_hostcall), or null when no step has returned one. Between two steps. Throws an ArmuserError (ERR_ARMUSER_STATE) on a session that is not "running". */
   hostcall(): HostcallEvent | null;
   /**
@@ -496,6 +527,8 @@ export interface Session {
    * (`attachWorkers` rejects, `detachWorkers` resolves). So free cleans up after an error whatever is still pending.
    */
   free(): void;
+  /** Calls `free()` at scope exit. */
+  [Symbol.dispose](): void;
   /**
    * Hands the run to `workers`, which then run its guest threads beside the thread that steps it, and resolves once the run counts every one of them
    * (armu_linux_workers_attached). A worker is a Node `Worker` of worker_threads, a web `Worker` or a `MessagePort`: the embedder makes it and it stays the
@@ -510,8 +543,9 @@ export interface Session {
    * and the workers attached before still attached (a worker of the call that did
    * attach makes every worker leave and those attached before attach again; one of them that has not attached again in time is let go, and the
    * board keeps only the workers attached and those still on their way, which a later attach, detach or snapshot lets go once they are done): ERR_ARMUSER_UNIMPL for a module without a shared memory, a thread that cannot block,
-   * or a page that is not cross-origin isolated, whose memory cannot be posted; ERR_ARMUSER_BUSY past 64 workers, or while another attach or detach of
-   * the session runs; ERR_ARMUSER_STATE for a session that is not running; ERR_ARMUSER_TIMEOUT when a worker has not attached within `timeoutMs`
+   * or when shared memory cannot be posted (crossOriginIsolated is false or the SharedArrayBuffer constructor is unavailable);
+   * ERR_ARMUSER_BUSY past 64 workers, or while another attach or detach of the session runs; ERR_ARMUSER_STATE for a session that is not running;
+   * ERR_ARMUSER_TIMEOUT when a worker has not attached within `timeoutMs`
    * (default 10000), which a worker whose script is not that entry, or whose message was not delivered, gives (when a worker of the call attached, taking
    * the workers back and attaching the others again takes up to `timeoutMs` more, so the call settles within about twice `timeoutMs`); ERR_ARMUSER_INTERNAL for a worker
    * that refused the message (a worker of another release) or trapped, and for one that overflowed its stack into the memory of the run, which fails
@@ -588,10 +622,11 @@ interface Exports {
   free(ptr: Pointer): void;
   armu_version(): number;
   // processors is a parameter of the module over a shared memory alone; another module drops it, as WebAssembly drops an argument a function does not declare.
-  armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, processors: number): Pointer;
+  armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, profilePeriod: bigint, profileLimit: bigint, processors: number): Pointer;
   armu_wasm_linux_exec(p: Pointer, elf: Pointer, elfLen: Pointer, strings: Pointer, argc: number, envc: number): number;
   armu_wasm_linux_step(p: Pointer, budget: number, out: Pointer): number;
   armu_wasm_linux_charged(p: Pointer): bigint;
+  armu_wasm_linux_host_failed?(p: Pointer): void;
   armu_wasm_linux_notify(p: Pointer): void;
   armu_wasm_linux_free(p: Pointer): void;
   armu_wasm_linux_after_restore(p: Pointer): number;
@@ -603,6 +638,7 @@ interface Exports {
   armu_wasm_linux_set_resident_limit(p: Pointer, mib: number): number;
   armu_wasm_linux_set_swap_out(p: Pointer): number;
   armu_wasm_linux_page_source_totals(p: Pointer, out: Pointer): number;
+  armu_wasm_linux_set_direct_mmap?(p: Pointer, enabled: number): number;
   armu_wasm_linux_message(p: Pointer): Pointer;
   armu_wasm_linux_conn_open(p: Pointer, port: number): number;
   armu_wasm_linux_conn_read(p: Pointer, conn: number, buf: Pointer, n: Pointer): number;
@@ -624,18 +660,21 @@ interface Exports {
   armu_wasm_linux_mem_read(p: Pointer, pid: number, addr: bigint, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_mem_write(p: Pointer, pid: number, addr: bigint, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_core_write(p: Pointer, pid: number, size: Pointer): number;
+  armu_wasm_linux_profile_write(p: Pointer, size: Pointer): number;
+  armu_wasm_linux_profile_clear(p: Pointer): number;
   armu_wasm_linux_exec_core(p: Pointer, size: bigint): number;
 }
 // The same entries by the names the session calls them: underscore first, as Emscripten names them.
 type Underscored<T> = { [K in keyof T as K extends `armu_wasm_${infer R}` ? `_armu_wasm_${R}` : never]: T[K] };
 // What a session drives: the entries, the allocator and the memory view, and what the loader keeps for the run.
 interface ModBase extends Underscored<Exports> {
+  inStep?: Pointer;
+  hostError?: { error: unknown };
   wide: boolean;
   fetchPages: FetchPages | null;
   fetched: { block: number; page: number; count: number; bytes: Uint8Array }[] | null;
   pageSource: PageSource | null;
   swapOut: SwapOut | null;
-  // The sink of the core file being written (Session.writeCore): 0, or an ARMU_ERR_* code that ends the file.
   coreSink?: ((offset: bigint, bytes: Uint8Array) => number) | null;
   // The read function of the core file the session started from (start with core): 0, or an ARMU_ERR_* code.
   coreSource?: ((offset: bigint, dst: Uint8Array) => number) | null;
@@ -712,6 +751,8 @@ import { moduleRefusal } from '@armuser/core/module_version';
 import { PACKAGE_VERSION } from './version.js';
 import { copyingImports, decodeText, importsMemory, instantiateShared, keepSharedRun, type SharedExports } from './shared.js';
 import { attachWorkers, checkStacks, detachWorkers, releaseWorkers, workersPending } from './workers.js';
+import { nameProfile } from './profile_symbols.js';
+import { buildId, SYMBOL_FILE_BYTES_MAX as MAPPED_FILE_MAX } from './elf_symbols.js';
 export { ArmuserError, HostError };
 export type { ArmuserErrorCode } from './error.js';
 const isHostError = (e: unknown): e is Error => e instanceof HostError || (e as { name?: unknown } | null | undefined)?.name === 'HostError';
@@ -843,12 +884,31 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
   const has = compiledFeatures(compiled);
   const jit = has.aot ? new Compiled(has) : null;
   const shared = importsMemory(compiled);
+  // Coerce results inside the guard too. An invalid i64 result otherwise throws
+  // in the Wasm import adapter after the JavaScript function has returned.
+  const guarded = (functions: Record<string, (...args: never[]) => number | bigint>): WebAssembly.ModuleImports =>
+    Object.fromEntries(Object.entries(functions).map(([name, call]) => {
+      const i64 = name === 'armu_host_seek' || name === 'armu_host_clock';
+      const failure = i64 ? BigInt(ARMU_ERR_HOST) : ARMU_ERR_HOST;
+      return [name, (...args: never[]) => {
+        if (m.hostError) return failure;
+        try {
+          const value = call(...args);
+          return i64 ? BigInt.asIntN(64, value as bigint) : (value as number) | 0;
+        } catch (error) {
+          if (m.inStep === undefined || !m._armu_wasm_linux_host_failed) throw error;
+          m.hostError = { error };
+          m._armu_wasm_linux_host_failed(m.inStep);
+          return failure;
+        }
+      }];
+    }));
   let instance: WebAssembly.Instance;
   if (shared) {
     const copying = copyingImports(host, () => new Uint8Array(memory.buffer), address);
-    ({ instance, memory } = await instantiateShared(compiled, { armuser_host: { ...imports, ...copying }, env: jit ? jit.imports() : {} }));
+    ({ instance, memory } = await instantiateShared(compiled, { armuser_host: guarded({ ...imports, ...copying }), env: jit ? jit.imports() : {} }));
   } else {
-    instance = await WebAssembly.instantiate(compiled, jit ? { armuser_host: imports, env: jit.imports() } : { armuser_host: imports });
+    instance = await WebAssembly.instantiate(compiled, jit ? { armuser_host: guarded(imports), env: jit.imports() } : { armuser_host: guarded(imports) });
   }
   const x = instance.exports as unknown as Exports & Dyn;
   // Before any other call: a module of another release is not read as if it were this one's.
@@ -891,7 +951,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       return decodeText(heap, ptr, end);
     },
   } as PlainMod;
-  for (const name of ['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'drop_code_cache', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of ['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of [...INBOUND, ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of PAGE_SOURCE) (m as PlainMod & Dyn)[`_armu_wasm_${name}`] = x[`armu_wasm_${name}`];
   for (const name of FETCH) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
@@ -927,15 +987,14 @@ const FETCH = ['fetch_requests', 'fetch_path'];
 const FETCH_REQUESTS_MAX = 16, FETCH_REQUEST_BYTES = 48, FETCH_PAGES = 1;
 const PAGE_SOURCE = ['compact_reserve', 'kept_end', 'linux_block_read', 'linux_set_page_source', 'linux_set_resident_limit', 'linux_set_swap_out', 'linux_page_source_totals'];
 // The errors of cpu.h that the entry points of the compact snapshot return, by name; what an entry refuses with is an ArmuserError that says which entry and why.
-const ARMU_ERR_UNIMPL = -4101, ARMU_ERR_HOST = -4106;
+const ARMU_ERR_UNIMPL = -4101, ARMU_ERR_STATE = -4105, ARMU_ERR_HOST = -4106;
 const ERR_NAMES: Record<string, string> = { '-4097': 'ARMU_ERR_ARG', '-4099': 'ARMU_ERR_NOMEM', '-4100': 'ARMU_ERR_BUSY', '-4101': 'ARMU_ERR_UNIMPL', '-4105': 'ARMU_ERR_STATE', '-4106': 'ARMU_ERR_HOST' };
 const ERR_WORDS: Record<string, string> = { '-4097': 'bad argument', '-4099': 'no memory', '-4100': 'busy', '-4101': 'not implemented', '-4105': 'not now', '-4106': 'a host function failed' };
 // The loader checks every value before these entries, so ARMU_ERR_ARG from one is the state of the run (linux.h: no reserve, a page source already, a run that ended).
 const ERR_CODES: Record<string, ArmuserErrorCode> = { '-4097': 'ERR_ARMUSER_STATE', '-4099': 'ERR_ARMUSER_NOMEM', '-4100': 'ERR_ARMUSER_BUSY', '-4101': 'ERR_ARMUSER_UNIMPL', '-4105': 'ERR_ARMUSER_STATE', '-4106': 'ERR_ARMUSER_HOST' };
 // What an entry of the module refuses with: the code of its status; a status without a code is a defect.
 const refused = (entry: string, r: number, more = ''): ArmuserError => new ArmuserError(ERR_CODES[r] ?? 'ERR_ARMUSER_INTERNAL', `${entry}: ${ERR_WORDS[r] ?? 'failed'} (${ERR_NAMES[r] ?? r})${more}`);
-// The entry points of the host calls and of guest memory by address (linux.h, "Host calls"), and of the core file (diagnostics.h): both modules have them.
-const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write', 'exec_core'];
+const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write', 'exec_core', 'profile_write', 'profile_clear'];
 const INBOUND = ['conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close'];
 const EAGAIN = 11, SHUT_RD = 0, SHUT_WR = 1, SHUT_RESET = 3;
 const ERRNO: Record<number, string> = { 9: 'EBADF', 12: 'ENOMEM', 24: 'EMFILE', 32: 'EPIPE', 104: 'ECONNRESET', 111: 'ECONNREFUSED' };
@@ -1047,6 +1106,7 @@ class SessionImpl implements Session {
   pumping: boolean;
   again: boolean;
   driving: boolean;
+  turned: number | undefined;
   waitNs: number | null;
   stepNo: number;
   pokedInStep: boolean;
@@ -1057,6 +1117,7 @@ class SessionImpl implements Session {
   viewed: ArrayBufferLike | null;
   heap: Uint8Array | null;
   words: DataView | null;
+  program: { name: string; bytes: Uint8Array; buildId: string } | null;
   constructor(m: Mod, p: Pointer, print: string | null, why: string | undefined, host: Host & DriveHooks) {
     this.m = m;
     this.p = p;
@@ -1064,12 +1125,14 @@ class SessionImpl implements Session {
     this.fingerprint = print;
     this.why = why;
     this.hostFailed = false;
+    this.program = null;
     this.state = 'running';
     this.inbound = new Set();   // the connections from outside that are open or being made
     this.wakers = new Set();    // what ends a wait of drive when a connection has something for the guest
     this.stepping = false;
     this.pumping = false;   // pump is running: enqueue calls pull, which pokes, and a second pump would see the slots the first one is freeing
     this.again = false;
+    this.turned = undefined;
     this.driving = false;   // drive is stepping the session: a second drive would step it as well, and the two would take each other's outcomes
     this.waitNs = null;   // after a step that returned a wait: its timeoutNs
     this.stepNo = 0;   // the steps that returned anything but a fetch: the system call or page fault that is being fetched for, which DriveHooks.supplyFile is told
@@ -1225,6 +1288,59 @@ class SessionImpl implements Session {
     this.views();
     return this.words!.getBigUint64(at, true);
   }
+  profile({ raw = false, clear = false }: ProfileOptions = {}): Uint8Array | null {
+    this.idle('profile');
+    if (this.state === 'freed' || this.state === 'failed') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}`);
+    const m = this.m, at = this.scratch(), big = typeof this.p === 'bigint' ? BigInt : Number;
+    const pieces: Uint8Array[] = [];
+    m.coreSink = (_offset, bytes) => {
+      pieces.push(bytes.slice());
+      return 0;
+    };
+    this.stepping = true;
+    let r: number;
+    try {
+      r = m._armu_wasm_linux_profile_write(this.p, big(at));
+    } finally {
+      this.stepping = false;
+      m.coreSink = null;
+    }
+    if (r === ARMU_ERR_STATE) return null;
+    if (r !== 0) throw refused('armu_linux_profile_write', r);
+    const out = new Uint8Array(pieces.reduce((n, b) => n + b.length, 0));
+    let offset = 0;
+    for (const b of pieces) {
+      out.set(b, offset);
+      offset += b.length;
+    }
+    const named = raw ? out : nameProfile(out, (path, buildId, take) => this.mappedFile(path, buildId, take));
+    if (clear) {
+      const c = m._armu_wasm_linux_profile_clear(this.p);
+      if (c !== 0) throw refused('armu_linux_profile_clear', c);
+    }
+    return named;
+  }
+  mappedFile(path: string, buildId: string, take: (size: number) => boolean): Uint8Array | null {
+    if (this.program !== null && path === this.program.name && buildId === this.program.buildId) return take(this.program.bytes.byteLength) ? this.program.bytes : null;
+    const host = this.host, name = new TextEncoder().encode(path), st = new Uint8Array(96);
+    if (host.stat(name, 0, st) < 0) return null;
+    const view = new DataView(st.buffer);
+    const size = Number(view.getBigUint64(8, true)), mode = view.getUint32(40, true);
+    if ((mode & 0o170000) !== 0o100000 || size > MAPPED_FILE_MAX || !take(size)) return null;
+    const fd = host.open(name, 0, 0);
+    if (fd < 0) return null;
+    try {
+      const bytes = new Uint8Array(size);
+      for (let at = 0; at < size;) {
+        const n = host.read(fd, bytes.subarray(at));
+        if (n <= 0) return n === 0 ? bytes.subarray(0, at) : null;
+        at += n;
+      }
+      return bytes;
+    } finally {
+      host.close(fd);
+    }
+  }
   // What enters the module, or reads its memory, is refused while a step runs: a host function runs inside the step, and the run it would free, copy
   // or step again is in the middle of a call (linux.h: between two calls of armu_linux_step). notify() and connect() are what a host function may call.
   idle(what: string): void {
@@ -1242,15 +1358,17 @@ class SessionImpl implements Session {
     try {
       let r: number;
       try {
+        m.inStep = this.p;
         r = m._armu_wasm_linux_step(this.p, budget, big(ptr));
+        const failure = m.hostError ?? m.compiled?.recordError;
+        if (failure) throw failure.error;
       } catch (e) {
-        // An exception of a host function, or a trap, unwound the frames of the module: its state is that of the middle of a call, for good. Nothing
-        // enters the module again, free() included.
         this.state = 'failed';
         this.hostFailed = true;
         this.dropInbound('the session failed');
         throw e;
       } finally {
+        m.inStep = undefined;
         this.stepping = false;
       }
       // 1: no program was loaded, 2: a call from a host function, 3: a bad argument (crates/wasm/src/lib.rs).
@@ -1511,6 +1629,7 @@ class SessionImpl implements Session {
       m._free(ptr);
     }
   }
+  [Symbol.dispose](): void { this.free(); }
   free(): void {
     this.idle('free');
     if (this.state === 'freed') return;
@@ -1826,7 +1945,8 @@ class SessionImpl implements Session {
  */
 export function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session>;
 export async function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session> {
-  const { module, glue, fingerprint: given, host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, processors = 1, jit, aot, aotRecord, compile } = options;
+  const { module, glue, fingerprint: given, host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, profilePeriod = 0, profileLimitBytes = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, processors = 1, jit, aot, aotRecord, compile } = options;
+  if (options.directMmap !== undefined && typeof options.directMmap !== 'boolean') throw new TypeError('directMmap is a boolean');
   const core = 'core' in options ? options.core : undefined;
   const { elf = new Uint8Array(0), argv = [], env = [] } = 'core' in options ? {} : options;
   if (core !== undefined && (typeof core?.read !== 'function' || !(typeof core.size === 'bigint' ? core.size >= 0n : Number.isSafeInteger(core.size) && core.size >= 0))) throw new TypeError('core is { size, read } with a size of whole bytes');
@@ -1835,7 +1955,10 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   // A number the layer would refuse as a bad argument is one here, before the module is touched (an ARMU_ERR_ARG is a RangeError).
   if (![0, 32, 64, 128, 256, 512, 1024].includes(codeChunkInsns)) throw new RangeError('codeChunkInsns is 0, 32, 64, 128, 256, 512 or 1024');
   if (!Number.isInteger(firstTouchFrames) || firstTouchFrames < 0 || firstTouchFrames > 128) throw new RangeError('firstTouchFrames is a whole number from 0 to 128');
+  if (!Number.isSafeInteger(profilePeriod) || profilePeriod < 0) throw new RangeError('profilePeriod is a whole number from 0 to 2^53 - 1');
+  if (!Number.isSafeInteger(profileLimitBytes) || profileLimitBytes < 0) throw new RangeError('profileLimitBytes is a whole number from 0 to 2^53 - 1');
   const compactReserveMiB = wholeMiB('compactReserveBytes', compactReserveBytes, 0, 4293918720);
+  if (profilePeriod !== 0 && profileLimitBytes > 0 && profileLimitBytes < 864) throw new RangeError('profileLimitBytes must be 0 or at least 864 for the sample types');
   // The module takes the size as a u32 of MiB, which the call would wrap: ARMU_LINUX_MEMORY_BYTES_MIN and ARMU_LINUX_MEMORY_BYTES_MAX of linux.h bound it here.
   const memoryMiB = wholeMiB('memoryBytes', memoryBytes, 1048576, 1099511627776);
   if (!Number.isInteger(hostcallRegionSize) || hostcallRegionSize < 0 || hostcallRegionSize > HOSTCALL_REGION_LO) throw new RangeError('hostcallRegionSize is a whole number of bytes from 0 to 2^47');
@@ -1843,19 +1966,28 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   const code = { jit, aot, aotRecord, compile };
   checkCompiledOptions(code);
   const { m, fingerprint: print, why } = await load({ module, glue, fingerprint: given }, host, compactReserveMiB);
+  if (!m.wide && profileLimitBytes > 0xffffffff) throw new RangeError('profileLimitBytes exceeds 4 GiB - 1 on wasm32');
   if (processors !== 1 && !m.shared) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only the plain module over a shared memory (armuser_linux_threads.wasm) tells the guest of more than one processor');
   // The entry points of the Linux layer take and return pointers and sizes as BigInt in a memory64 module and as Number in a wasm32 module. Emscripten's own
   // malloc, free and UTF8ToString take Numbers in both. The process handle is opaque: it only goes back to the module. At the boundary, wide says which module
   // this is, big converts what goes in, and Number converts a pointer that comes out.
-  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), processors);
+  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), BigInt(profilePeriod), BigInt(profileLimitBytes), processors);
   const big = typeof p === 'bigint' ? BigInt : Number;
   const s = new SessionImpl(m, p, print, why, host);
+  if (core === undefined) s.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };
   // A program that cannot be loaded is no run: the session is freed and start rejects, with the code of the refusal.
   const refuse = (code: ArmuserErrorCode | (string & {}), message: string): ArmuserError => {
     if (s.state === 'running') s.free();
     return new ArmuserError(code, message);
   };
   if (!p) throw new ArmuserError('ERR_ARMUSER_NOMEM', messageOf(s) || 'the module could not make a run');
+  if (options.directMmap) {
+    const status = m._armu_wasm_linux_set_direct_mmap?.(p, 1) ?? ARMU_ERR_UNIMPL;
+    if (status < 0) {
+      s.free();
+      throw refused('armu_wasm_linux_set_direct_mmap', status);
+    }
+  }
   applyCompiled(s, code);
   if (core !== undefined) return startCore(s, core, refuse);
   const strings = new TextEncoder().encode([...argv, ...env].map((x) => x + '\0').join(''));
@@ -2182,7 +2314,8 @@ export async function drive(session: Session, options: DriveOptions = {}): Promi
 }
 
 async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: DriveOptions, turn: { next(): Promise<void> }): Promise<RunOutcome> {
-  let executed = 0, last = clock(), asked: string | null = null, repeats = 0;
+  let executed = 0, asked: string | null = null, repeats = 0;
+  session.turned ??= clock();
   for (;;) {
     if (signal?.aborted) throw signal.reason;
     if (budget !== undefined && executed >= budget) return { kind: 'yield' };
@@ -2198,7 +2331,7 @@ async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: Dr
         return stopOutcome('host', `the guest waits ${outcome.timeoutNs === null ? 'for the host' : `${outcome.timeoutNs} ns`} and the host has no wait()`);
       }
       await session.wait(signal);
-      last = clock();
+      await turnIfDue(session, turn);
       continue;
     }
     // A page source or a host answered FETCH_FIRST and the layer took it (linux.h, "Fetch"): what it lists is fetched, all together, and the step is made
@@ -2212,7 +2345,7 @@ async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: Dr
       if (repeats >= FETCH_REPEATS_MAX) return stopOutcome('host', `the run asks again for what ${repeats} rounds in a row brought it: ${describe(requests[0])}`);
       const why = await fetchRound(session, requests, signal);
       if (why !== null) return stopOutcome('host', why);
-      last = clock();
+      session.turned = clock();
       continue;
     }
     if (outcome.kind === 'hostcall') {
@@ -2221,17 +2354,20 @@ async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: Dr
       // The guest ran up to the call, which may be most of the slice: the step is charged what the layer charged it, the call's cost included.
       executed += session.charged();
       await hostcall(event!, session);
-      last = clock();
+      session.turned = clock();
       continue;
     }
     if (outcome.kind !== 'yield') return outcome;
     executed += slice;
-    const now = clock();
-    if (!(now > last && now - last < YIELD_MS)) {
-      await turn.next();
-      last = clock();
-    }
+    await turnIfDue(session, turn);
   }
+}
+
+async function turnIfDue(session: SessionImpl, turn: { next(): Promise<void> }): Promise<void> {
+  const now = clock();
+  if (now > session.turned! && now - session.turned! < YIELD_MS) return;
+  await turn.next();
+  session.turned = clock();
 }
 
 const describe = (q: FetchRequest | undefined): string => (q === undefined ? 'nothing' : q.kind === 'pages' ? `${q.count} pages from page ${q.page} of block ${q.block}` : `${q.length} bytes at ${q.offset} of ${q.path}`);

@@ -92,17 +92,17 @@ pub(crate) struct Thread {
     // What the signal calls keep per thread (calls/hooks.rs).
     pub sigevents: crate::syscall::calls::sigevents_state::PerThread,
     pub worker: Worker, // the thread's cpu is with a host thread of armu_linux_worker_run, or back from it with an event (lib.rs)
+    pub prof_left: u64,
+    pub prof_ns: u64,
+    pub slice_rest: u64,
 }
 
 // Where the guest code of a thread runs (linux.h, armu_linux_worker_run).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Worker {
     None, // on the stepping thread, as without workers
-    // A worker runs it: the stepping thread reads and writes nothing of its cpu. began is the host's monotonic clock when the slice was handed out,
-    // given the instructions of the slice.
-    Running { began: i64, given: u64 },
-    // The worker handed it back: what ended the slice is handled at the thread's next turn. ns is the host time from the hand-out to the take.
-    Posted { ended: crate::board::Ended, ns: u64 },
+    Running { began: i64, piece: i64, given: u64, left: u64 },
+    Posted { ended: crate::board::Ended, began: i64, ns: u64, given: u64, left: u64 },
 }
 
 impl Thread {
@@ -128,6 +128,9 @@ impl Thread {
             comm: [0; 16],
             sigevents: Default::default(),
             worker: Worker::None,
+            prof_left: 0,
+            prof_ns: 0,
+            slice_rest: 0,
         })
     }
     pub fn parked(&self) -> bool {
@@ -600,6 +603,7 @@ impl ArmuLinux {
             return self.exit(self.cur, wstatus);
         }
         crate::syscall::calls::hooks::thread_exit(p);
+        p.profile_flush(false);
         p.thread_leaves();
         let more = p.drop_thread();
         // The exit may have woken a thread: the turns in a row that ended waiting count again from none.

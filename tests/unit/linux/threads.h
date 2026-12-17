@@ -62,3 +62,37 @@ inline void robust_head(Proc &g, uint64_t at, uint64_t first, uint64_t offset, u
 }
 inline void put_u64(Proc &g, uint64_t at, uint64_t v) { g.put(at, &v, 8); }
 inline void put_u32(Proc &g, uint64_t at, uint32_t v) { g.put(at, &v, 4); }
+
+inline void build_turns(Guest &c) {
+  constexpr uint64_t kRounds = 1000, kRound = 2500, kIdx = kBuf + 0x100, kOut = kBuf + 0x1000;
+  const auto work = [&](uint64_t id) {
+    c.mov(19, kRounds);
+    const size_t round = c.code.size();
+    c.mov(0, kRound);
+    c.raw({0xf1000400u, 0x54000001u | (((uint32_t) -1) & 0x7ffffu) << 5});   // subs x0, x0, #1; b.ne .-4
+    c.mov(9, kIdx);
+    c.raw({ldr(10, 9, 0)});
+    c.mov(11, kOut);
+    c.mov(12, '0' + id);
+    c.raw({0x8b0a016bu, 0x3900016cu, 0x9100054au, str(10, 9, 0)});   // add x11, x11, x10; strb w12, [x11]; add x10, x10, #1; str x10, [x9]
+    c.raw({0xf1000673u});                                             // subs x19, x19, #1
+    c.code.push_back(0x54000001u | ((uint32_t) (round - c.code.size()) & 0x7ffffu) << 5);   // b.ne round
+  };
+  for (uint64_t i = 1; i < 3; i++) {
+    thread(c, 0, kStacks - (i - 1) * 0x10000, kBuf + 8 * i);
+    work(i);
+    c.sys(NR_exit, {0});
+    c.parent();
+  }
+  work(0);
+  for (uint64_t i = 1; i < 3; i++) {
+    const size_t top = c.code.size();
+    c.mov(9, kBuf + 8 * i);
+    c.raw({0xb9400122u, 0x34000002u | 7u << 5, 0xaa0903e0u, 0xd2800001u, 0xd2800003u, 0xd2800c48u, 0xd4000001u});
+    back(c, top);
+  }
+  c.mov(9, kIdx);
+  c.raw({ldr(2, 9, 0)});
+  c.sys(NR_write, {1, kOut});
+  c.finish();
+}

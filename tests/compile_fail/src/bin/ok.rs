@@ -1,4 +1,3 @@
-// expect: ok
 // The open side of the same names: what the examples next to this file try, minus the closed entry.
 #![forbid(unsafe_code)]
 use armuser_core::__private::engine::{Layout, PageRef, RawEngine};

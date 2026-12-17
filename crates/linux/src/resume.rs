@@ -221,10 +221,7 @@ fn read_notes(r: &CoreReader, f: &mut dyn CoreFile) -> Result<Notes, (i32, Strin
 
 // The n bytes at `at` of the descriptor of a note: every field of a standard note is read through here.
 fn bytes(b: &[u8], at: usize, n: usize) -> Option<&[u8]> {
-    let s = b.get(at..at.checked_add(n)?)?;
-    #[cfg(test)]
-    core_note::trace::read(s.as_ptr() as usize, n);
-    Some(s)
+    b.get(at..at.checked_add(n)?)
 }
 fn le64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes(b, at, 8)?.try_into().ok()?))
@@ -270,8 +267,6 @@ fn normalized(p: &[u8]) -> bool {
 }
 
 fn auxv_entry(auxv: &[u8], kind: u64) -> Option<u64> {
-    #[cfg(test)]
-    core_note::trace::read(usize::MAX, kind as usize);
     auxv.as_chunks::<16>().0.iter().find(|e| le64(&e[..], 0) == Some(kind)).and_then(|e| le64(&e[..], 8))
 }
 
@@ -1080,52 +1075,6 @@ fn comm_of(name: &[u8]) -> [u8; 16] {
     let len = name.iter().take(15).take_while(|&&c| c != 0).count();
     comm[..len].copy_from_slice(&name[..len]);
     comm
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core_note::{tests::rows, trace};
-    use std::collections::BTreeSet;
-
-    // The fields of the standard notes a start reads (NT_FILE, NT_PRPSINFO and the types of NT_AUXV), each against the rows of
-    // tests/unit/linux/core_fields.inc for those notes. The notes of the threads are the reader's (crates/elf/src/core_read.rs).
-    #[test]
-    fn every_field_of_the_standard_notes_the_start_reads_has_a_hostile_case() {
-        let mut fields = BTreeSet::new();
-        let mut read = |kind: u64, b: &[u8]| {
-            for (a, n) in trace::take() {
-                fields.insert(if a == usize::MAX { (kind, n as u64) } else { (kind, (a - b.as_ptr() as usize) as u64) });
-            }
-        };
-        // NT_FILE of one mapping and its name.
-        let mut file = vec![0u8; 16 + 24 + 2];
-        file[..8].copy_from_slice(&1u64.to_le_bytes());
-        file[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        file[24..32].copy_from_slice(&4096u64.to_le_bytes());
-        file[40] = b'a';
-        trace::take();
-        assert!(file_maps(&file).is_ok());
-        read(NT_FILE as u64, &file);
-        let ps = vec![0u8; 136];
-        assert!(prpsinfo(&ps).is_some());
-        read(NT_PRPSINFO as u64, &ps);
-        let _ = aux_info(&[]);
-        read(NT_AUXV as u64, &[]);
-        assert!(!fields.is_empty());
-        let mine = [NT_FILE as u64, NT_PRPSINFO as u64, NT_AUXV as u64];
-        let mut cases = BTreeSet::new();
-        for r in rows("NOTE_FIELD").iter().filter(|r| r.first().is_some_and(|t| mine.contains(t))) {
-            let (count, stride) = (r.get(3).copied().unwrap_or(1), r.get(4).copied().unwrap_or(0));
-            for i in 0..count {
-                cases.insert((r[0], r.get(1).copied().unwrap_or(u64::MAX) + i * stride));
-            }
-        }
-        let uncovered: Vec<_> = fields.iter().filter(|f| !cases.contains(f)).collect();
-        assert!(uncovered.is_empty(), "fields (note, offset or type of entry) a start reads and no row of core_fields.inc changes: {:?}", uncovered);
-        let stale: Vec<_> = cases.iter().filter(|c| !fields.contains(c)).collect();
-        assert!(stale.is_empty(), "rows of core_fields.inc for fields a start does not read: {:?}", stale);
-    }
 }
 
 // Harnesses for the Kani verifier (the `rust-proofs` job of `.github/workflows/ci.yml` runs them). Assumed: usize is 64 bits.

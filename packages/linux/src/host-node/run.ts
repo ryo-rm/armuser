@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE] [--jit THRESHOLD] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)
+// node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--direct-mmap] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--profile FILE [--profile-period N] [--profile-raw]] [--module FILE] [--jit THRESHOLD|default] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)
 // Runs an AArch64 Linux program, static or dynamically linked (its libraries are files of DIR). ELF is a file of this machine. DIR is the directory the guest sees as "/". Without --root the guest sees no files.
 // The exit status is the guest's. A guest that a signal killed exits with 128 plus the signal, as a shell reports it (a fault that the guest does not handle
 // is the kill by SIGSEGV and the like: 139). The statuses of docker run, env and timeout otherwise: 125 for a failure of armuser itself (a usage error, a root
@@ -8,12 +8,17 @@
 // The guest starts with an empty environment (no PATH, no HOME): --env NAME=VALUE gives it one variable, and may be repeated. --memory SIZE sets the guest memory: bytes, or a number with K, M or G of 1024, 1 MiB to 1 TiB
 // (default 64M: a larger program is killed by the out-of-memory stop). --argv0 NAME is the name the program is started as (argv[0]; default the path of ELF on this
 // machine), the path it has in DIR for a program that looks at it.
+// --direct-mmap requests direct placement for eligible anonymous mappings (linux.h, armu_linux_set_direct_mmap).
 // --memory-report prints, to stderr when the run is over, the mappings of every process in the layout of /proc/PID/smaps and the totals (linux.h, "Memory report").
 // --first-touch FILE records the first touch of every page of guest memory (the run is slower) and writes the pages per call chain to FILE as folded stacks,
 // the lines "frame;frame;frame bytes" that flame-graph viewers read; --first-touch-calls FILE writes the bytes that mmap, brk and mremap asked for the same way;
 // --first-touch-frames N sets the depth of a chain (default 32). Names come from the symbol tables of the ELF files the guest mapped.
+// --profile FILE samples every thread each --profile-period N instructions (default 100000) and every system call, and writes the profile to FILE when the run
+// is over, or when it fails, in pprof's format (Session.profile; diagnostics.h, "Profile"), with the functions named from the symbol tables of the ELF files
+// the guest mapped, so `go tool pprof -top FILE` and Perfetto show the names with no tool installed. --profile-raw leaves the addresses alone, for a
+// symbolizer of debug information: `go tool pprof` built with one, with PPROF_BINARY_PATH set to the root (DIR).
 // Compiled code needs a module built with it (--module; linux.h, "Compiled code"). --jit THRESHOLD compiles a page into WebAssembly after THRESHOLD entries
-// (0: at the first), and --jit-max-code-bytes N stops compiling once the live compiled pages of a process hold N bytes. --aot-record FILE writes the pages
+// (0 at the first, --jit default after 30000 entries), and --jit-max-code-bytes N stops compiling once the live compiled pages of a process hold N bytes. --aot-record FILE writes the pages
 // compiled, when the run is over, to FILE as one bundle module (packAot of @armuser/core); it needs --jit. --aot-max-pages N and --aot-max-bytes N bound each
 // module; when that makes more than one, they are the files FILE with -0, -1, ... before the extension. --aot FILE runs the code of the bundle module FILE,
 // with or without --jit, and may be repeated; a file that is no bundle, or one made for another build, is refused. A page that two files hold runs from the
@@ -22,6 +27,8 @@
 // to FILE when a signal whose default action dumps core kills it (Session.writeCore), which a debugger opens with ELF.
 // --from-core FILE starts the program from the ELF core file FILE in place of ELF and its arguments, which the core holds (start with core; diagnostics.h,
 // "Starting from a core file"): a core that armuser wrote goes on where it was written, and the pages of the file are read when the guest touches them.
+// armuser --root DIR --write-assets OUT writes the files of DIR as static assets into the directory OUT (a new one, an empty one, or the output of an earlier run, which it replaces) and prints how many it wrote, in place of running a
+// program: the root of a Worker, which readRoot of @armuser/linux/assets reads (src/assets/format.ts).
 // Options end at ELF: what follows is the guest's argument list, flags included. --opt=value is --opt value.
 // --module FILE (or the environment variable ARMUSER_MODULE) runs the module FILE, a plain armuser_linux.wasm. The default is
 // dist/armuser_linux.wasm of the package (the wasm32 build writes it in a checkout: cmake --build --preset wasm32 --target armuser_package).
@@ -31,17 +38,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 import { packAot, type AotPage } from '@armuser/core';
-import { ArmuserError, run, type RunOutcome, type Session } from '../armuser.js';
+import { ArmuserError, drive, start, type RunOutcome, type Session } from '../armuser.js';
 import { foldedStacks, memoryReportText, symbolizer } from '../memory.js';
-import { moduleOptions, nodeHost } from './host.js';
+import { nameProfile } from '../profile_symbols.js';
+import { buildId, SYMBOL_FILE_BYTES_MAX } from '../elf_symbols.js';
+import { writeAssets } from './assets.js';
+import { HostError, moduleOptions, nodeHost } from './host.js';
 
-const USAGE = 'usage: armuser [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--module FILE]'
-  + ' [--jit THRESHOLD] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)\n';
+const USAGE = 'usage: armuser [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--direct-mmap] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--profile FILE [--profile-period N] [--profile-raw]] [--module FILE]'
+  + ' [--jit THRESHOLD|default] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)\n'
+  + '       armuser --root DIR --write-assets OUT\n';
 const OPTIONS = {
   root: { type: 'string' }, env: { type: 'string', multiple: true, default: [] }, memory: { type: 'string', default: '64M' }, argv0: { type: 'string' },
-  'memory-report': { type: 'boolean', default: false }, 'first-touch': { type: 'string' }, 'first-touch-calls': { type: 'string' },
-  'first-touch-frames': { type: 'string', default: '32' }, module: { type: 'string' }, help: { type: 'boolean', short: 'h' },
-  jit: { type: 'string' }, 'jit-max-code-bytes': { type: 'string' }, aot: { type: 'string', multiple: true, default: [] }, 'aot-record': { type: 'string' }, 'aot-max-pages': { type: 'string' }, 'aot-max-bytes': { type: 'string' }, 'jit-stats': { type: 'boolean', default: false }, core: { type: 'string' }, 'from-core': { type: 'string' },
+  'direct-mmap': { type: 'boolean', default: false }, 'memory-report': { type: 'boolean', default: false }, 'first-touch': { type: 'string' }, 'first-touch-calls': { type: 'string' },
+  'first-touch-frames': { type: 'string', default: '32' }, profile: { type: 'string' }, 'profile-period': { type: 'string' }, 'profile-raw': { type: 'boolean', default: false }, module: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+  jit: { type: 'string' }, 'jit-max-code-bytes': { type: 'string' }, aot: { type: 'string', multiple: true, default: [] }, 'aot-record': { type: 'string' }, 'aot-max-pages': { type: 'string' }, 'aot-max-bytes': { type: 'string' }, 'jit-stats': { type: 'boolean', default: false }, core: { type: 'string' }, 'from-core': { type: 'string' }, 'write-assets': { type: 'string' },
 } satisfies ParseArgsOptionsConfig;
 // What a run ended with, as the exit status of this command. An outcome is the RunOutcome of the API (armuser.ts): the guest's own code, 128 plus the number of
 // the signal that killed it, and 125 for a stop (or a run that did not end). An ArmuserError that start throws for a program it cannot run is 126, any other error 125.
@@ -100,18 +111,31 @@ const { aot: aotFiles, 'aot-record': recordFile, 'jit-stats': jitStats, core: co
 // A whole number written in decimal digits, at most max, or null.
 const whole = (text: string | undefined, max: number): number | null => (text !== undefined && /^\d+$/.test(text) && Number(text) <= max ? Number(text) : null);
 const maxPages = whole(values['aot-max-pages'], Number.MAX_SAFE_INTEGER), maxBytes = whole(values['aot-max-bytes'], Number.MAX_SAFE_INTEGER);
-const threshold = whole(values.jit, 0xffffffff), maxCodeBytes = whole(values['jit-max-code-bytes'], Number.MAX_SAFE_INTEGER);
+const profileFile = values.profile, profilePeriod = whole(values['profile-period'] ?? '100000', Number.MAX_SAFE_INTEGER), profileRaw = values['profile-raw'];
+const threshold = values.jit === 'default' ? undefined : whole(values.jit, 0xffffffff), maxCodeBytes = whole(values['jit-max-code-bytes'], Number.MAX_SAFE_INTEGER);
 // A variable is NAME=VALUE with a name: the other forms are a typo that would give the guest nothing.
-if (!Number.isInteger(frames) || frames < 1 || frames > 128 || memorySize === null
+if (!Number.isInteger(frames) || frames < 1 || frames > 128 || memorySize === null || profilePeriod === null || profilePeriod < 1
+  || (profileFile === undefined && (values['profile-period'] !== undefined || profileRaw))
   || (values.jit !== undefined && threshold === null) || (recordFile !== undefined && values.jit === undefined)
   || (maxPages !== null ? maxPages < 1 : values['aot-max-pages'] !== undefined) || (maxBytes !== null ? maxBytes < 1 : values['aot-max-bytes'] !== undefined)
   || (recordFile === undefined && (values['aot-max-pages'] !== undefined || values['aot-max-bytes'] !== undefined)) || (values['jit-max-code-bytes'] !== undefined && (maxCodeBytes === null || values.jit === undefined))
-  || env.some((e) => !/^[^=]+=/.test(e)) || (fromCore === undefined ? args.length === 0 : args.length !== 0 || env.length !== 0 || argv0 !== undefined)) usage();
+  || env.some((e) => !/^[^=]+=/.test(e)) || (values['write-assets'] !== undefined ? root === undefined || args.length !== 0 : fromCore === undefined ? args.length === 0 : args.length !== 0 || env.length !== 0 || argv0 !== undefined)) usage();
 // A file or a directory the command line names that is not there is the user's mistake, not a failure of the program: one line and a status, no stack.
 const missing: (what: string, e: unknown, status?: number) => never = (what, e, status = STATUS_OWN_FAILURE) => {
   process.stderr.write(`armuser: ${what}: ${(e as NodeJS.ErrnoException).code === 'ENOENT' ? 'no such file or directory' : (e as NodeJS.ErrnoException).code === 'ENOTDIR' ? 'not a directory' : (e as NodeJS.ErrnoException).message}\n`);
   process.exit(status);
 };
+if (values['write-assets'] !== undefined) {
+  try {
+    process.stdout.write(`assets: ${await writeAssets(root!, values['write-assets'])} files of ${root}\n`);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') missing(`--root ${root}`, e);
+    process.stderr.write(`armuser: ${(e as Error).message}\n`);
+    process.exit(STATUS_OWN_FAILURE);
+  }
+  process.exit(0);
+}
 let elf;
 try {
   elf = fromCore === undefined ? fs.readFileSync(args[0]) : undefined;
@@ -129,11 +153,9 @@ try {
 } catch (e) {
   missing(`--root ${root}`, e);
 }
-// The bytes of a file the guest mapped, for the names of its functions: the program is the file given here, any other path is a file of the guest's root.
-// The guest chose the name and may have put anything there since: only a regular file of the root, of a size an ELF file has, is read.
-const SYMBOL_FILE_MAX = 1 << 30;
-const readFile = (name: string): Uint8Array | null => {
-  if (elf !== undefined && name === args[0]) return elf;
+let programId: string | undefined;
+const readFile = (name: string, id?: string, take?: (size: number) => boolean): Uint8Array | null => {
+  if (elf !== undefined && name === (argv0 ?? args[0]) && (id === undefined || id === (programId ??= buildId(elf)))) return take && !take(elf.byteLength) ? null : elf;
   if (realRoot === undefined || !name.startsWith('/')) return null;
   let fd;
   try {
@@ -142,7 +164,15 @@ const readFile = (name: string): Uint8Array | null => {
     // O_NONBLOCK: the open of a FIFO would wait for a writer.
     fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     const st = fs.fstatSync(fd);
-    return st.isFile() && st.size <= SYMBOL_FILE_MAX ? fs.readFileSync(fd) : null;
+    if (!st.isFile() || st.size > SYMBOL_FILE_BYTES_MAX || (take && !take(st.size))) return null;
+    const bytes = Buffer.alloc(st.size);
+    let at = 0;
+    while (at < bytes.length) {
+      const n = fs.readSync(fd, bytes, at, bytes.length - at, null);
+      if (n === 0) break;
+      at += n;
+    }
+    return bytes.subarray(0, at);
   } catch {
     return null;
   } finally {
@@ -181,11 +211,25 @@ const dumped = (session: Session, outcome: RunOutcome): void => {
     fs.closeSync(fd);
   }
 };
+let profileWritten = false;
+const profiled = (session: Session): void => {
+  if (profileFile === undefined || profileWritten) return;
+  profileWritten = true;
+  let profile;
+  try {
+    profile = session.profile({ raw: true });
+  } catch (e) {
+    process.stderr.write(`armuser: no profile written: ${e instanceof Error ? e.message : String(e)}\n`);
+    return;
+  }
+  if (profile !== null) fs.writeFileSync(profileFile, profileRaw ? profile : nameProfile(profile, readFile));
+};
 const ended = async (session: Session, outcome: RunOutcome): Promise<void> => {
   dumped(session, outcome);
   packed();
   if (jitStats) process.stderr.write(JSON.stringify(session.jitStats()) + '\n');
   if (report) process.stderr.write(memoryReportText(session.memoryReport()));
+  profiled(session);
   const touch = session.firstTouch();
   if (touch === null) return;
   const symbolize = symbolizer(session.memoryReport(), readFile);
@@ -237,11 +281,28 @@ if (fromCore !== undefined) {
     missing(`--from-core ${fromCore}`, e);
   }
 }
-let outcome;
+let outcome: RunOutcome;
 try {
-  const common = { ...loaded, memoryBytes: memorySize, host, firstTouchFrames: wanted ? frames : 0,
-    jit: threshold === null ? undefined : { threshold, maxCodeBytes: maxCodeBytes ?? 0 }, aot, aotRecord, ended: report || wanted || jitStats || recordFile !== undefined || coreFile !== undefined ? ended : undefined };
-  outcome = await run(core !== undefined ? { ...common, core } : { ...common, elf: elf!, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env });
+  const common = { ...loaded, memoryBytes: memorySize, directMmap: values['direct-mmap'], host, firstTouchFrames: wanted ? frames : 0, profilePeriod: profileFile === undefined ? 0 : profilePeriod,
+    jit: threshold === null ? undefined : { threshold, maxCodeBytes: maxCodeBytes ?? 0 }, aot, aotRecord };
+  const session = await start(core !== undefined ? { ...common, core } : { ...common, elf: elf!, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env });
+  try {
+    let failed = false;
+    try {
+      outcome = await drive(session);
+    } catch (e) {
+      if (!(e instanceof HostError || (e as { name?: unknown } | null)?.name === 'HostError')) throw e;
+      outcome = { kind: 'stop', reason: 'host', message: (e as Error).message, pid: 0 };
+      failed = true;
+    }
+    if (failed) profiled(session);
+    else if (report || wanted || jitStats || recordFile !== undefined || coreFile !== undefined || profileFile !== undefined) await ended(session, outcome);
+  } catch (e) {
+    profiled(session);
+    throw e;
+  } finally {
+    if (session.state !== 'freed') session.free();
+  }
 } catch (e) {
   // The guest loader and the host, including the output files written at the end of a run.
   host.dispose();

@@ -1,8 +1,3 @@
-// The comparisons of the forms of forms_fp.test.ts and of an integer loop in workerd, which relaxed.test.ts and workerd.test.ts run with `workerd test` after
-// tests/support/workerd.ts strips the types of this file and of the two it imports and writes an entry that imports the modules: the interpreter of the
-// installer alone built without wasm-float (workerd refuses the loader of a module with the compiler) against the installer alone built with wasm-float
-// (and with wasm-relaxed-simd, for `relaxed`), running the pages recorded on Node. workerd compiles no module at run time, so the entry imports every module
-// compiled already. A difference, a run without installed code or, for `relaxed`, an engine whose check did not pass throws; else the report.
 import { loadCore, type Core, type Engine, type EngineOptions } from '@armuser/core';
 import { FORMS, OREC, REC, code, runs } from './fp_records.ts';
 import { INTEGER_RECORD, firstDiff, integerInput, integerLoop, runLoop } from './loop.ts';
@@ -29,9 +24,11 @@ export async function compare(oracleModule: WebAssembly.Module, aotModule: WebAs
   Promise<{ fused: boolean; lanes: Record<string, number> }> {
   const oracle = await loadCore({ module: oracleModule });
   const aot = await loadCore({ module: aotModule });
-  const probe = aot.newEngine();
-  const fused = (probe.aotHeader().features & (1n << 63n)) !== 0n;
-  probe.free();
+  let fused: boolean;
+  {
+    using probe = aot.newEngine();
+    fused = (probe.aotHeader().features & (1n << 63n)) !== 0n;
+  }
   if (relaxed && !fused) throw new Error('the check of relaxed SIMD did not pass in workerd');
   const lanes: Record<string, number> = {};
   for (const name of forms) {

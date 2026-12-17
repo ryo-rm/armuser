@@ -1,7 +1,3 @@
-// A guest of tests/e2e/guest/jit_spawn.c in workerd, which tests/support/workerd.ts runs with `workerd test` (workerd.test.ts): once on the interpreter of the
-// Linux module with the installer alone built without wasm-float, once on the module built with wasm-float with the bundles recorded on Node installed. workerd compiles
-// no module at run time, so the entry imports both modules and the bundles compiled already. A difference of the output or the outcome, installed code that did not
-// run or a page compiled in workerd throws; else the report.
 import { drive, start, type Outcome } from '@armuser/linux';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 
@@ -13,14 +9,10 @@ async function ran(module: WebAssembly.Module, fingerprint: string, elf: Uint8Ar
   fs.add('/app/g', 'file', { mode: 0o755, bytes: elf });
   const out: string[] = [];
   const host = memoryHost({ fs, stdin: new Uint8Array(), stdout: (b) => out.push(new TextDecoder().decode(b)), stderr: () => {} });
-  const session = await start({ module, fingerprint, elf, argv: ['/app/g', mode], host, memoryBytes: 64 << 20, ...(aot ? { aot } : {}) });
-  try {
-    const outcome = await drive(session);
-    const stats = session.jitStats();
-    return { outcome, out: out.join(''), matched: stats.aotMatches, compiled: stats.pagesCompiled, mismatched: stats.aotMismatches };
-  } finally {
-    session.free();
-  }
+  using session = await start({ module, fingerprint, elf, argv: ['/app/g', mode], host, memoryBytes: 64 << 20, ...(aot ? { aot } : {}) });
+  const outcome = await drive(session);
+  const stats = session.jitStats();
+  return { outcome, out: out.join(''), matched: stats.aotMatches, compiled: stats.pagesCompiled, mismatched: stats.aotMismatches };
 }
 
 /** The guest `elf` in `mode` on the interpreter of `oracle` and on `aot` with `bundles` installed; the two runs. */

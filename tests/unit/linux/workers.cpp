@@ -7,7 +7,9 @@
 #include <fstream>
 #include <iterator>
 #include <thread>
+#include "../thread_wait.h"
 #include "../linux_fixture.h"
+#include "threads.h"
 
 namespace {
 
@@ -30,12 +32,12 @@ struct Workers {
   std::vector<int32_t> results;
   Workers(armu_linux *run, size_t n) : p(run), results(n, -1) {
     for (size_t i = 0; i < n; i++) threads.emplace_back([this, i] { results[i] = armu_linux_worker_run(p); });
-    while (armu_linux_workers_attached(p) != n) std::this_thread::yield();
+    wait_while([&] { return armu_linux_workers_attached(p) != n; });
   }
   ~Workers() { stop(); }
   void stop() {
     armu_linux_workers_stop(p);
-    while (armu_linux_workers_attached(p) != 0) std::this_thread::yield();
+    wait_while([&] { return armu_linux_workers_attached(p) != 0; });
     for (std::thread &t : threads)
       if (t.joinable()) t.join();
   }
@@ -118,18 +120,19 @@ TEST_CASE("test_threads_that_call_armu_linux_worker_run_late_return_to_stops_rep
   armu_linux_config cfg = config_for(&g.table);
   REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
   constexpr int kThreads = 4;
-  std::atomic<int> returned{0};
+  Progress released, returned;
   std::vector<int32_t> results(kThreads, -1);
   std::vector<std::thread> threads;
   for (int i = 0; i < kThreads; i++)
     threads.emplace_back([&, i] {
-      std::this_thread::sleep_for(std::chrono::milliseconds(2 * i));
+      released.wait(i);
       results[i] = armu_linux_worker_run(g.p);
-      returned.fetch_add(1);
+      returned.advance();
     });
   while (returned.load() != kThreads) {
     armu_linux_workers_stop(g.p);
-    std::this_thread::yield();
+    if (released.load() < kThreads - 1) released.advance();
+    returned.wait_until(kThreads, std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
   }
   CHECK_EQ(armu_linux_workers_attached(g.p), 0u);
   armu_linux_free(g.p);
@@ -204,7 +207,7 @@ TEST_CASE("test_four_threads_of_arithmetic_on_four_workers_compute_what_they_com
     CHECK_GE(c.most, 2u);
     CHECK_LT(on_workers_took, alone_took);
   } else {
-    MESSAGE("5 threads on ", cores(), " cores: neither the slices at once (", c.most, ") nor the time is checked");
+    skipped_for_cores = true;
   }
 }
 
@@ -250,7 +253,7 @@ TEST_CASE("test_a_step_with_workers_is_charged_at_most_its_budget") {
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.host.out, kComputed);
   if (5 <= cores()) CHECK_GE(counts_of(g.p).most, 2u);
-  else MESSAGE("5 threads on ", cores(), " cores: the slices at once are not checked");
+  else skipped_for_cores = true;
 }
 
 TEST_CASE("test_the_parts_of_the_threads_guest_print_on_workers_what_they_print_alone") {
@@ -286,7 +289,7 @@ TEST_CASE("test_calls_handled_beside_workers_run_while_other_slices_run") {
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_NE(g.host.out.find("counter 80000 ids 1 2 3 4\n"), std::string::npos);
   if (5 <= cores()) CHECK_GT(c.beside, 0u);
-  else MESSAGE("5 threads on ", cores(), " cores: the calls handled beside the slices are not checked; handled ", c.beside);
+  else skipped_for_cores = true;
 }
 
 TEST_CASE("test_a_fault_in_a_thread_on_a_worker_ends_the_program_by_sigsegv") {
@@ -356,6 +359,31 @@ TEST_CASE("test_a_slice_on_a_worker_is_charged_what_it_ran_past_what_it_was_give
     if (charged > 1 && charged != ARMU_LINUX_CALL_COST) past++;
   }
   CHECK_GT(past, 0);
+}
+
+TEST_CASE("test_the_threads_of_a_run_on_a_worker_take_their_turns_in_the_same_order_with_a_profile") {
+  Guest c;
+  build_turns(c);
+  const std::vector<uint8_t> file = elf_of(c.code, kWords);
+  std::string out[2];
+  for (int profiled : {0, 1}) {
+    Proc g;
+    armu_linux_config cfg = config_for(&g.table);
+    cfg.profile_period = profiled ? 10007 : 0;
+    REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+    const char *argv[] = {"guest", nullptr};
+    REQUIRE_EQ(armu_linux_exec(g.p, file.data(), file.size(), argv, argv + 1), ARMU_OK);
+    Workers w(g.p, 1);
+    g.run();
+    w.stop();
+    REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+    for (int32_t r : w.results) CHECK_EQ(r, ARMU_OK);
+    CHECK_GT(counts_of(g.p).slices, profiled ? 100u : 0u);
+    out[profiled] = g.host.out;
+  }
+  REQUIRE_EQ(out[0].size(), 3000u);
+  CHECK_GT(std::count_if(out[0].begin() + 1, out[0].end(), [&](const char &x) { return x != (&x)[-1]; }), 3);
+  CHECK_EQ(out[1], out[0]);
 }
 
 #endif

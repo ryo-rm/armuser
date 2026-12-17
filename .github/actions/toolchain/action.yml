@@ -3,7 +3,7 @@ description: The tools of mise.toml (the one mise-action of the repository), the
 
 inputs:
   preset:
-    description: "native, wasm32 or wasm64; 'none' installs the tools of mise.toml only (and the nightly Rust toolchain if `nightly` says so)."
+    description: "native, wasm32, wasm64 or wasi32; 'none' installs the tools of mise.toml only (and the nightly Rust toolchain if `nightly` says so)."
     default: 'none'
   tools:
     description: "The tools of mise.toml to install, separated by spaces; empty installs every tool of the file."
@@ -37,6 +37,13 @@ runs:
         install_args: ${{ inputs.tools }}
         version: 2026.12.3
 
+    - name: Install bsdtar for the Debian example tests
+      if: runner.os == 'Linux' && inputs.preset == 'wasm32'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends libarchive-tools
+
     - name: AArch64 guest compiler for the x86-64 Linux SDK
       if: runner.os == 'Linux' && runner.arch == 'X64' && (inputs.preset == 'wasm32' || inputs.preset == 'wasm64' || (inputs.preset == 'native' && inputs.emscripten == 'true'))
       shell: bash
@@ -67,7 +74,7 @@ runs:
       with:
         path: build/ext
         # The preset is in the key: the presets fetch different files, and a key is saved once, so one shared key would freeze on whatever the first job to finish fetched.
-        key: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'tests/e2e/inputs.cmake') }}
+        key: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'cmake/wasmtime.cmake', 'tests/e2e/inputs.cmake') }}
         # An older cache is safe to restore: cmake/fetch.cmake checks every file by its hash and fetches the rest.
         restore-keys: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-
 

@@ -292,7 +292,31 @@ pub unsafe extern "C" fn armu_event_text(c: *const RawCpu, buf: *mut u8, n: usiz
     len
 }
 
+/// `armu_cpu_call_chain`: the program counter of a cpu that does not run and the return addresses of its frame records.
+#[no_mangle]
+pub unsafe extern "C" fn armu_cpu_call_chain(c: *mut RawCpu, out: *mut u64, cap: usize, n: *mut usize) -> i32 {
+    if c.is_null() || n.is_null() || (out.is_null() && cap != 0) {
+        return ARMU_ERR_ARG;
+    }
+    *n = 0;
+    let gate = RawCpu::gate(c);
+    let Some(held) = gate.enter_call() else { return ARMU_ERR_BUSY };
+    let (pc, fp) = {
+        let st = RawCpu::state(c);
+        (st.pc, st.x[29])
+    };
+    let eng = gate.engine();
+    let out = if cap == 0 { &mut [][..] } else { core::slice::from_raw_parts_mut(out, cap) };
+    *n = crate::chain::call_chain(pc, fp, out, |addr| {
+        let mut record = [0u8; 16];
+        (memory::read(eng, addr, Vol::of_slice(&mut record)) == ARMU_OK).then_some(record)
+    });
+    drop(held);
+    ARMU_OK
+}
+
 /// `armu_engine_set_hostcall_region`: the address range whose fetch is `ARMU_EV_HOSTCALL`.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
 #[no_mangle]
 pub unsafe extern "C" fn armu_engine_set_hostcall_region(e: *mut RawEngine, lo: u64, size: u64) -> i32 {
     if e.is_null() {
@@ -302,6 +326,7 @@ pub unsafe extern "C" fn armu_engine_set_hostcall_region(e: *mut RawEngine, lo: 
 }
 
 /// `armu_engine_set_breakpoints`: the addresses a run stops at before it executes them.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
 #[no_mangle]
 pub unsafe extern "C" fn armu_engine_set_breakpoints(e: *mut RawEngine, addrs: *const u64, n: usize) -> i32 {
     if e.is_null() || (addrs.is_null() && n != 0) {
@@ -334,6 +359,7 @@ pub unsafe extern "C" fn armu_cpu_run(c: *mut RawCpu, budget: u64, flags: u32, e
 // ---- mem.h ----
 
 /// `armu_mem_map_direct`: the direct region, on memory of the caller.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
 #[no_mangle]
 pub unsafe extern "C" fn armu_mem_map_direct(e: *mut RawEngine, lo: u64, size: u64, host: *mut c_void, prot: u32) -> i32 {
     if e.is_null() || host.is_null() || size > usize::MAX as u64 {
@@ -343,6 +369,7 @@ pub unsafe extern "C" fn armu_mem_map_direct(e: *mut RawEngine, lo: u64, size: u
 }
 
 /// `armu_mem_map_frames`: the frame region, on a table and on frames of the caller.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
 #[no_mangle]
 pub unsafe extern "C" fn armu_mem_map_frames(e: *mut RawEngine, lo: u64, size: u64, frames: *const *mut c_void, prot: u32) -> i32 {
     // The table is one pointer per page and an object of the caller's: a size whose table would not fit the address space names none.
@@ -353,7 +380,36 @@ pub unsafe extern "C" fn armu_mem_map_frames(e: *mut RawEngine, lo: u64, size: u
     memory::frames(&*e, lo, size, Frames::from_raw(frames as *const *mut u8, n), prot)
 }
 
+/// Maps the permanently backed pieces of an owned Linux guest region.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if another layout change holds the lock.
+///
+/// # Safety
+/// The table and its populated frames must outlive the engine. Publish whole
+/// 64 KiB pieces (relative to `lo`, clipped at the end). Publish the first
+/// page pointer of each piece last. A reader that sees it may use the whole piece.
+/// All page pointers in a piece must address consecutive read-write pages of
+/// the same allocation. Each published pointer must keep its value until
+/// the engine is freed, including across guest exec.
+pub unsafe fn map_fixed_frames(e: *mut RawEngine, lo: u64, size: u64, frames: &[core::sync::atomic::AtomicPtr<u8>]) -> i32 {
+    let Some(e) = e.as_ref() else { return ARMU_ERR_ARG };
+    let mut table = Frames::from_raw(frames.as_ptr().cast(), frames.len());
+    table.fixed = true;
+    memory::frames(e, lo, size, table, ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X)
+}
+
+/// Notifies the compiled engines after the first frame of a fixed piece was published.
+/// # Safety
+/// `e` must be the live engine that owns the frame region.
+pub unsafe fn published_fixed_pieces(e: *mut RawEngine, lo: u64, size: u64) {
+    #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+    if let Some(e) = e.as_ref() {
+        crate::jit::published(e, lo, size);
+    }
+    let _ = (e, lo, size);
+}
+
 /// `armu_mem_region_set_exec`: the executable ranges of a direct region or a frame region mapped without `ARMU_PROT_X`.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
 #[no_mangle]
 pub unsafe extern "C" fn armu_mem_region_set_exec(e: *mut RawEngine, addr: u64, size: u64, exec: u32) -> i32 {
     if e.is_null() || exec > 1 {
@@ -363,6 +419,7 @@ pub unsafe extern "C" fn armu_mem_region_set_exec(e: *mut RawEngine, addr: u64, 
 }
 
 /// `armu_mem_map`: pages of the page map, on memory of the caller or of the engine.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
 #[no_mangle]
 pub unsafe extern "C" fn armu_mem_map(e: *mut RawEngine, addr: u64, size: u64, prot: u32, host: *mut c_void) -> i32 {
     if e.is_null() || (!host.is_null() && size > usize::MAX as u64) {
@@ -371,6 +428,7 @@ pub unsafe extern "C" fn armu_mem_map(e: *mut RawEngine, addr: u64, size: u64, p
     memory::edit(&*e, Mode::Map, addr, size, prot, if host.is_null() { None } else { Some(Span::from_raw(host as *mut u8, size)) })
 }
 /// `armu_mem_unmap`: takes pages out of the page map.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
 #[no_mangle]
 pub unsafe extern "C" fn armu_mem_unmap(e: *mut RawEngine, addr: u64, size: u64) -> i32 {
     if e.is_null() {
@@ -379,6 +437,7 @@ pub unsafe extern "C" fn armu_mem_unmap(e: *mut RawEngine, addr: u64, size: u64)
     memory::edit(&*e, Mode::Unmap, addr, size, 0, None)
 }
 /// `armu_mem_protect`: changes the permissions of pages of the page map.
+/// A loader callback on this engine gets `ARMU_ERR_BUSY` if the change would wait.
 #[no_mangle]
 pub unsafe extern "C" fn armu_mem_protect(e: *mut RawEngine, addr: u64, size: u64, prot: u32) -> i32 {
     if e.is_null() {
@@ -588,6 +647,12 @@ pub unsafe extern "C" fn armu_engine_hwcaps(e: *const RawEngine, words: *mut u64
     ARMU_OK
 }
 
+#[cfg(armuser_test_entries)]
+#[no_mangle]
+pub extern "C" fn armu_test_scalar_helpers() -> u32 {
+    crate::vmem::SCALAR_HELPERS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 // ---- tests/include/core/decode.h ----
 // Built only with cfg(armuser_test_entries), which the test build of cmake/tests.cmake sets: the released libraries do not export these two (the entries of wasm-relaxed-simd below add two more).
 
@@ -641,6 +706,14 @@ pub unsafe extern "C" fn armu_test_jit_installed(e: *mut RawEngine) -> u32 {
 #[no_mangle]
 pub extern "C" fn armu_test_jit_take_numbers(n: u32) {
     crate::engine::numbers_take(n);
+}
+
+#[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
+static ASKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(all(armuser_test_entries, feature = "aot", armuser_shared_memory))]
+#[no_mangle]
+pub extern "C" fn armu_test_jit_asks() -> u32 {
+    ASKS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 // For tests/unit/test_threads.cpp: frees the engine, whose cpus are all freed, and makes a new one of the same feature set and form of pages at
@@ -716,28 +789,121 @@ extern "C" {
 // The host fills count slots from slot with the module of code (a page's), or with the instance of the installed module `module` when code is
 // empty: whether it did.
 #[cfg(feature = "aot")]
-pub(crate) fn jit_load(e: &RawEngine, slot: u32, count: u32, code: &[u8], module: u32) -> bool {
+pub(crate) fn jit_load(e: &RawEngine, w: crate::jit::Worker, slot: u32, count: u32, code: &[u8], module: u32) -> crate::jit::Load {
+    if count == 0 || (!code.is_empty() && count > crate::jit::MAX_RUNTIME_SLOTS) {
+        return crate::jit::Load::Refused;
+    }
     let p = if code.is_empty() { core::ptr::null() } else { code.as_ptr() };
-    #[cfg(not(armuser_jit_trace))]
-    unsafe {
-        armu_jit_load(e as *const RawEngine as *mut c_void, slot, count, p, code.len(), module) == ARMU_OK
-    }
+    let result = e.jit.try_load(w, || unsafe { armu_jit_load(e as *const RawEngine as *mut c_void, slot, count, p, code.len(), module) });
     #[cfg(armuser_jit_trace)]
-    {
-        let ok = unsafe { armu_jit_load(e as *const RawEngine as *mut c_void, slot, count, p, code.len(), module) == ARMU_OK };
-        crate::engine::trace::put(crate::engine::trace::LOAD, &[slot, count, ok as u32]);
-        ok
-    }
+    crate::engine::trace::put(crate::engine::trace::LOAD, &[slot, count, (result == crate::jit::Load::Loaded) as u32]);
+    result
 }
 #[cfg(feature = "aot")]
 pub(crate) fn jit_release(e: &RawEngine, slot: u32, count: u32) {
     unsafe { armu_jit_release(e as *const RawEngine as *mut c_void, slot, count) }
 }
-// The number the host gives the calling worker, which reserved the slots [first, first + count) in its table; numbers are the words the host
-// claims numbers in, two for each of the workers, and take says whether a worker without one claims one. u32::MAX for none.
 #[cfg(all(feature = "aot", armuser_shared_memory))]
-pub(crate) fn jit_worker(first: u32, count: u32, numbers: &[core::sync::atomic::AtomicU32], take: bool) -> u32 {
-    unsafe { armu_jit_worker(first, count, numbers.as_ptr().cast::<u32>().cast_mut(), (numbers.len() / 2) as u32, take as u32) }
+pub(crate) struct JsWorker<'a>(pub Option<&'a RawEngine>);
+#[cfg(all(feature = "aot", armuser_shared_memory, target_os = "emscripten", not(armuser_wasm_workers)))]
+extern "C" {
+    fn pthread_key_create(key: *mut u32, destructor: Option<unsafe extern "C" fn(*mut c_void)>) -> i32;
+    fn pthread_key_delete(key: u32) -> i32;
+    fn pthread_getspecific(key: u32) -> *mut c_void;
+    fn pthread_setspecific(key: u32, value: *const c_void) -> i32;
+}
+#[cfg(all(feature = "aot", armuser_shared_memory, target_os = "emscripten", not(armuser_wasm_workers)))]
+static KEY_FAILURES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "aot")]
+pub fn worker_key_failures() -> u64 {
+    #[cfg(all(armuser_shared_memory, target_os = "emscripten", not(armuser_wasm_workers)))]
+    return KEY_FAILURES.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(all(armuser_shared_memory, target_os = "emscripten", not(armuser_wasm_workers))))]
+    0
+}
+
+#[cfg(all(feature = "aot", armuser_shared_memory, target_os = "emscripten", not(armuser_wasm_workers)))]
+static KEPT_KEYS: [core::sync::atomic::AtomicU32; 3] = [const { core::sync::atomic::AtomicU32::new(0) }; 3];
+#[cfg(all(feature = "aot", armuser_shared_memory, target_os = "emscripten", not(armuser_wasm_workers)))]
+static KEY_RETRY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(all(feature = "aot", armuser_shared_memory))]
+impl crate::engine::HostWorker for JsWorker<'_> {
+    fn ask(&self, first: u32, count: u32, numbers: &[core::sync::atomic::AtomicU32], take: bool) -> u32 {
+        #[cfg(armuser_test_entries)]
+        ASKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let n = unsafe { armu_jit_worker(first, count, numbers.as_ptr().cast::<u32>().cast_mut(), (numbers.len() / 2) as u32, take as u32) };
+        if let Some(e) = self.0 {
+            if n == u32::MAX - 1 || n == u32::MAX - 2 {
+                e.jit.failed(if n == u32::MAX - 1 { 5 } else { 7 });
+                return u32::MAX;
+            }
+        }
+        n
+    }
+    #[cfg(all(target_os = "emscripten", not(armuser_wasm_workers)))]
+    fn kept(&self) -> Option<crate::engine::KeptWorker> {
+        use crate::engine::{KeptNumber, KeptWorker};
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        if KEY_RETRY.load(Acquire) != u32::MAX {
+            return None;
+        }
+        let mut v = [0usize; 3];
+        for (k, out) in KEPT_KEYS.iter().zip(v.iter_mut()) {
+            let key = k.load(Relaxed);
+            *out = unsafe { pthread_getspecific(key) } as usize;
+        }
+        match v.map(|x| x as u32) {
+            [u32::MAX, freed, _] => Some(KeptWorker::Refused { freed }),
+            [n, lo, hi] if lo != 0 => Some(KeptWorker::Number(KeptNumber { n, lo, hi })),
+            _ => None,
+        }
+    }
+    #[cfg(all(target_os = "emscripten", not(armuser_wasm_workers)))]
+    fn keep(&self, k: Option<crate::engine::KeptWorker>) {
+        use crate::engine::KeptWorker;
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        let v = match k {
+            Some(KeptWorker::Number(k)) => [k.n, k.lo, k.hi],
+            Some(KeptWorker::Refused { freed }) => [u32::MAX, freed, 0],
+            None => [0; 3],
+        }
+        .map(|x| x as usize);
+        let skip = KEY_RETRY.load(Relaxed);
+        if skip != u32::MAX {
+            if k.is_none() {
+                return;
+            }
+            if skip != 0 {
+                KEY_RETRY.store(skip - 1, Relaxed);
+                return;
+            }
+            let mut made = [0u32; 3];
+            for i in 0..made.len() {
+                if unsafe { pthread_key_create(&mut made[i], None) } != 0 {
+                    for key in &made[..i] {
+                        unsafe { pthread_key_delete(*key) };
+                    }
+                    KEY_FAILURES.fetch_add(1, Relaxed);
+                    KEY_RETRY.store(63, Relaxed);
+                    return;
+                }
+            }
+            for (slot, key) in KEPT_KEYS.iter().zip(made) {
+                slot.store(key, Relaxed);
+            }
+            KEY_RETRY.store(u32::MAX, Release);
+        }
+        for (key, x) in KEPT_KEYS.iter().zip(v) {
+            unsafe { pthread_setspecific(key.load(Relaxed), x as *const c_void) };
+        }
+    }
+    #[cfg(any(not(target_os = "emscripten"), armuser_wasm_workers))]
+    fn kept(&self) -> Option<crate::engine::KeptWorker> {
+        None
+    }
+    #[cfg(any(not(target_os = "emscripten"), armuser_wasm_workers))]
+    fn keep(&self, _k: Option<crate::engine::KeptWorker>) {}
 }
 // ARMU_OK when the words of a page are those the host recorded for the function `function` of the installed module `module` (jit.h,
 // armu_aot_compare).
@@ -780,39 +946,88 @@ pub unsafe extern "C" fn armu_jit_step(st: *mut CpuState, ctx: *mut JitCtx, k: u
 }
 
 /// The settings of compiled code for an engine (`armu_jit_config`): a structure the caller fills, which grows at its end (cpu.h, armu_config).
-#[cfg(feature = "jit")]
+#[cfg(any(feature = "jit", test))]
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct RawJitConfig {
     pub size: u32,
     pub threshold: u32,
     pub max_code_bytes: u64,
 }
-#[cfg(feature = "jit")]
+#[cfg(any(feature = "jit", test))]
+impl Default for RawJitConfig {
+    fn default() -> Self {
+        Self { size: 0, threshold: crate::engine::DEFAULT_JIT_THRESHOLD, max_code_bytes: 0 }
+    }
+}
+#[cfg(any(feature = "jit", test))]
 /// The sizes a shorter `RawJitConfig` may have: the end of a member.
 pub const JIT_CONFIG_MEMBER_ENDS: [usize; 3] = [4, 8, core::mem::size_of::<RawJitConfig>()];
+
+/// A complete configuration, including the optional flags of `armu_jit_group_config`.
+#[cfg(any(feature = "jit", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawJitGroupConfig {
+    pub base: RawJitConfig,
+    pub flags: u64,
+}
+
+#[cfg(any(feature = "jit", test))]
+impl RawJitGroupConfig {
+    /// Copy the members supplied by the caller and normalize size for reuse by another engine.
+    /// # Safety
+    /// A non-null cfg must point to a readable size and the number of bytes it declares.
+    pub unsafe fn read(cfg: *const RawJitConfig) -> Result<Self, i32> {
+        if cfg.is_null() {
+            return Err(ARMU_ERR_ARG);
+        }
+        let size = cfg.cast::<u32>().read_unaligned() as usize;
+        let ours = core::mem::size_of::<Self>();
+        if size > 65536 || (size < ours && !JIT_CONFIG_MEMBER_ENDS.contains(&size)) {
+            return Err(ARMU_ERR_SIZE);
+        }
+        let mut c = Self::default();
+        core::ptr::copy_nonoverlapping(cfg.cast::<u8>(), (&mut c as *mut Self).cast::<u8>(), size.min(ours));
+        if c.flags > 1 || (ours..size).any(|at| cfg.cast::<u8>().add(at).read() != 0) {
+            return Err(ARMU_ERR_SIZE);
+        }
+        c.base.size = ours as u32;
+        Ok(c)
+    }
+}
+
+#[test]
+fn jit_config_defaults_an_omitted_threshold() {
+    let mut cfg = RawJitConfig { size: 4, threshold: 0, max_code_bytes: 0 };
+    assert_eq!(unsafe { RawJitGroupConfig::read(&cfg) }.unwrap().base.threshold, 30_000);
+    cfg.size = 8;
+    assert_eq!(unsafe { RawJitGroupConfig::read(&cfg) }.unwrap().base.threshold, 0);
+}
+
+#[test]
+fn jit_config_requires_complete_members() {
+    let mut cfg = RawJitGroupConfig::default();
+    for size in 0..=24 {
+        cfg.base.size = size;
+        assert_eq!(
+            unsafe { RawJitGroupConfig::read(core::ptr::addr_of!(cfg).cast()) }.err(),
+            if [4, 8, 16, 24].contains(&size) { None } else { Some(ARMU_ERR_SIZE) }
+        );
+    }
+}
 
 /// `armu_jit_enable`: the engine compiles its hot pages from now on, with the settings of cfg.
 #[cfg(feature = "jit")]
 #[no_mangle]
 pub unsafe extern "C" fn armu_jit_enable(e: *mut RawEngine, cfg: *const RawJitConfig) -> i32 {
-    if e.is_null() || cfg.is_null() {
+    if e.is_null() {
         return ARMU_ERR_ARG;
     }
-    // As armu_engine_new reads armu_config: the size first, the members a shorter structure lacks as 0, a longer one only with zeros past ours.
-    let size = (cfg as *const u32).read_unaligned() as usize;
-    let ours = core::mem::size_of::<RawJitConfig>();
-    if size < core::mem::size_of::<u32>() || size > 65536 || (size < ours && !JIT_CONFIG_MEMBER_ENDS.contains(&size)) {
-        return ARMU_ERR_SIZE;
+    match RawJitGroupConfig::read(cfg) {
+        Ok(c) => crate::jit::enable_groups(&*e, c.base.threshold, c.base.max_code_bytes, c.flags == 1),
+        Err(r) => r,
     }
-    let mut c = RawJitConfig::default();
-    core::ptr::copy_nonoverlapping(cfg as *const u8, &mut c as *mut RawJitConfig as *mut u8, size.min(ours));
-    for at in ours..size {
-        if (cfg as *const u8).add(at).read() != 0 {
-            return ARMU_ERR_SIZE;
-        }
-    }
-    crate::jit::enable(&*e, c.threshold, c.max_code_bytes)
 }
 
 /// `armu_jit_disable`: the engine compiles no more pages and forgets the pages it compiled.
@@ -931,7 +1146,12 @@ pub struct RawJitStats {
     pub aot_loads: u64,
     pub aot_mismatches: u64,
     pub pages_no_slot: u64,
-    pub reserved: [u64; 6],
+    pub worker_refusals: u64,
+    pub load_failures: u64,
+    pub last_failure: u64,
+    pub failure_serial: u64,
+    pub reserved: [u64; 2],
+    pub worker_key_failures: u64,
 }
 
 /// `armu_jit_stats`: the counters of the engine into out, whose size member the caller set.
@@ -965,7 +1185,12 @@ pub unsafe extern "C" fn armu_jit_stats(e: *const RawEngine, out: *mut RawJitSta
         aot_loads: s.aot_loads,
         aot_mismatches: s.aot_mismatches,
         pages_no_slot: s.pages_no_slot,
-        reserved: [0; 6],
+        worker_refusals: s.worker_refusals,
+        load_failures: s.load_failures,
+        last_failure: s.last_failure,
+        failure_serial: s.failure_serial,
+        reserved: [0; 2],
+        worker_key_failures: s.worker_key_failures,
     };
     core::ptr::copy_nonoverlapping(&r as *const RawJitStats as *const u8, out as *mut u8, size.min(ours));
     core::ptr::write_bytes((out as *mut u8).add(size.min(ours)), 0, size - size.min(ours));

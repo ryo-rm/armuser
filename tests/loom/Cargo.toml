@@ -27,6 +27,6 @@ jit = ["aot"]
 aot = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(armuser_kani_page_scratch)', 'cfg(armuser_freestanding)', 'cfg(armuser_code_allocator)', 'cfg(armuser_test_entries)', 'cfg(armuser_shared_memory)', 'cfg(armuser_jit_trace)', 'cfg(armuser_sched_trace)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(armuser_kani_page_scratch)', 'cfg(armuser_freestanding)', 'cfg(armuser_code_allocator)', 'cfg(armuser_test_entries)', 'cfg(armuser_shared_memory)', 'cfg(armuser_wasm_workers)', 'cfg(armuser_jit_trace)', 'cfg(armuser_sched_trace)', 'cfg(loom)'] }
 
 [workspace]

@@ -1,31 +1,19 @@
 // A shell of the guest that makes links out of its root and uses them with the commands a script would, through the Linux layer and the Node host of the
 // command: nothing beside the root is read, created or changed, and nothing of it reaches the output. The host-table half of this is in the tests of
 // @armuser/linux (host_node_escape).
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, expect, test } from 'vitest';
-import { BUSYBOX_STATIC, pinned } from '../../../tests/support/pinned.ts';
-import { MARK, boundary, type Boundary } from '../../../tests/support/root_boundary.ts';
-import { armuser } from './command.ts';
+import { expect } from 'vitest';
+import { programTest as test } from './fixtures.ts';
+import { MARK, boundary } from '../../../tests/support/root_boundary.ts';
 
-let dir: string, work: string, b: Boundary;
-beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-escape-'));
-  work = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-escape-busybox-'));
-  b = boundary(dir);
-});
-afterEach(() => {
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.rmSync(work, { recursive: true, force: true });
-});
-
-test('a shell that links out of its root reads and changes nothing there', async () => {
-  execFileSync('tar', ['-xzf', pinned(BUSYBOX_STATIC), '-C', work, 'bin/busybox.static'], { stdio: 'ignore' });
+test('a shell that links out of its root reads and changes nothing there', async ({ armuser, tempDir, staticBusybox }) => {
+  const dir = path.join(tempDir, 'boundary');
+  fs.mkdirSync(dir);
+  const b = boundary(dir);
   fs.mkdirSync(path.join(b.root, 'bin'));
   const busybox = path.join(b.root, 'bin', 'busybox');
-  fs.renameSync(path.join(work, 'bin', 'busybox.static'), busybox);
+  fs.renameSync(staticBusybox, busybox);
   fs.chmodSync(busybox, 0o755);
   for (const applet of ['cat', 'chmod', 'chown', 'cp', 'echo', 'ln', 'ls', 'mkdir', 'mv', 'rm', 'sh', 'touch']) fs.symlinkSync('busybox', path.join(b.root, 'bin', applet));
   const { outside, secret, victim } = b;

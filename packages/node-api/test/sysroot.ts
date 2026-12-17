@@ -1,13 +1,13 @@
+import type { RunChild } from '../../../tests/support/child.ts';
 // The Alpine sysroot for building test add-ons, and the musl runtime for guest roots.
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pinned } from '../../../tests/support/pinned.ts';
 
 /** Unpacks the pinned Alpine packages into `into`, without the files of the package manager (the names that start with a dot). */
-export function unpackPackages(into: string, packages: string[]): void {
+export async function unpackPackages(into: string, packages: string[], runChild: RunChild): Promise<void> {
   fs.mkdirSync(into, { recursive: true });
-  for (const p of packages) execFileSync('tar', ['-xzf', pinned(p), '-C', into, '--exclude', '.*'], { stdio: 'ignore' });
+  for (const p of packages) await runChild('tar', ['-xzf', pinned(p), '-C', into, '--exclude', '.*']);
 }
 
 /** Puts the musl runtime shipped with the package under its guest paths. */

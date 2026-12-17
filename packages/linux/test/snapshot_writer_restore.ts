@@ -7,7 +7,7 @@ import { pinnedIdentity } from './snapshot_run.ts';
 
 const [root, saved, file, originalInode] = process.argv.slice(2);
 const fileIdentity = file === 'unverified' ? undefined : pinnedIdentity(3, file === 'replacement' ? 2n : 1n);
-const host = nodeHost({ root, fileIdentity });
+using host = nodeHost({ root, fileIdentity });
 if (file === 'replacement') {
   // Model a host that reused the public inode number. The file identity still comes from the opened replacement.
   const fstat = host.fstat;
@@ -17,5 +17,5 @@ if (file === 'replacement') {
     return r;
   };
 }
-const session = await restore({ ...moduleOptions(), host, snapshot: deserialize(fs.readFileSync(saved)) });
-try { console.log(JSON.stringify(await drive(session))); } finally { session.free(); host.dispose(); }
+using session = await restore({ ...moduleOptions(), host, snapshot: deserialize(fs.readFileSync(saved)) });
+console.log(JSON.stringify(await drive(session)));

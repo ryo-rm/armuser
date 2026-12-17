@@ -1140,6 +1140,22 @@ impl Proc {
         self.wait_for(Wait::Retry, None)
     }
 
+    pub(crate) fn host_write_error(&mut self, f: &File, r: i32, done: u64, nonblock: bool) -> i64 {
+        if r == -ARMU_ERRNO_EPIPE {
+            self.broken_pipe();
+        } else if !nonblock {
+            if let Some(wait) = self.host_waits(f, r) {
+                self.th.wrote = done;
+                return wait;
+            }
+        }
+        if done == 0 {
+            r as i64
+        } else {
+            done as i64
+        }
+    }
+
     fn write(&mut self, fd: u64, addr: u64, n: u64) -> i64 {
         let Some(f) = self.data_file(fd) else { return err(ARMU_ERRNO_EBADF) };
         if f.pipe.is_some() && !f.writes() {
@@ -1190,9 +1206,8 @@ impl Proc {
             return hfd as i64;
         }
         let h = self.h;
-        // As read: the pieces are the layer's, the count is the call's.
         let want = self.mem.reach(addr, n.min(IO_MAX));
-        let mut total = 0u64;
+        let mut total = std::mem::take(&mut self.th.wrote).min(want);
         while total < want {
             let at = addr + total;
             let piece = self.mem.room(at, want - total);
@@ -1202,19 +1217,11 @@ impl Proc {
             let Some(r) = self.mem.with_span(at, piece, |span| h.write_span(hfd, &span)) else {
                 return if total == 0 { err(ARMU_ERRNO_EFAULT) } else { total as i64 };
             };
-            if r < 0 && total != 0 {
-                break;
-            }
-            if total == 0 {
-                if let Some(waits) = self.host_waits(&f, r) {
-                    return waits;
-                }
+            if r < 0 {
+                return self.host_write_error(&f, r, total, false);
             }
             f.write_done(r);
-            if r <= 0 {
-                if r < 0 && total == 0 {
-                    return r as i64;
-                }
+            if r == 0 {
                 break;
             }
             total += r as u64;
@@ -1281,7 +1288,8 @@ impl Proc {
         if was < 0 {
             return was;
         }
-        let at = self.h.seek(hfd, offset, ARMU_HOST_SEEK_SET);
+        let resume = offset.saturating_add(self.th.wrote as i64);
+        let at = self.h.seek(hfd, resume, ARMU_HOST_SEEK_SET);
         if at < 0 {
             return at;
         }
@@ -1358,7 +1366,7 @@ impl Proc {
                 self.th.wait = Wait::None;
                 self.th.deadline = None;
                 self.after = After::Return;
-                return total;
+                return total.saturating_add(std::mem::take(&mut self.th.wrote) as i64);
             }
             if r < 0 {
                 return if total != 0 { total } else { r };
@@ -1435,7 +1443,7 @@ impl Proc {
     fn copy_files(&mut self, input: &File, inf: i32, output: &File, outf: i32, n: u64) -> i64 {
         let n = n.min(COPY_MAX);
         let mut buf = vec![0u8; 65536];
-        let mut total = 0i64;
+        let mut total = std::mem::take(&mut self.th.wrote).min(n) as i64;
         while (total as u64) < n {
             let want = (n - total as u64).min(buf.len() as u64) as usize;
             let Some(window) = buf.get_mut(..want) else { break };
@@ -1463,7 +1471,7 @@ impl Proc {
                     if w == 0 {
                         return self.stop(ARMU_STOP_HOST, "copy of a file: the host wrote 0 bytes");
                     }
-                    return if total != 0 { total } else { w as i64 };
+                    return self.host_write_error(output, w, total as u64, false);
                 }
                 done += w as usize;
                 total = total.saturating_add(w as i64);
@@ -1534,9 +1542,10 @@ impl Proc {
             if was < 0 {
                 return was;
             }
-            let (mut a, mut b) = (offsets[0].unwrap_or(was), offsets[1].unwrap_or(was));
+            let mut total = std::mem::take(&mut self.th.wrote).min(n) as i64;
+            let mut a = offsets[0].unwrap_or(was).saturating_add(total);
+            let mut b = offsets[1].unwrap_or(was).saturating_add(total);
             let mut buf = vec![0u8; 65536];
-            let mut total = 0i64;
             while (total as u64) < n {
                 let want = (n - total as u64).min(buf.len() as u64) as usize;
                 let Some(window) = buf.get_mut(..want) else { break };
@@ -1556,15 +1565,15 @@ impl Proc {
                 }
                 let w = self.h.write(inf, chunk);
                 if w <= 0 {
-                    if total == 0 && w < 0 {
-                        total = w as i64;
+                    if w < 0 {
+                        total = self.host_write_error(&output, w, total as u64, false);
                     }
                     break;
                 }
                 (a, b, total) = (a + w as i64, b + w as i64, total + w as i64);
             }
             // The position of the file is where it was, except that a copy without an offset moves it past what it copied.
-            let end = if offsets[0].is_none() && total > 0 { was + total } else { was };
+            let end = if offsets.contains(&None) && total > 0 { was.saturating_add(total) } else { was };
             self.fetch_at_position(inf);
             if self.h.seek(inf, end, ARMU_HOST_SEEK_SET) < 0 {
                 return self.stop(ARMU_STOP_HOST, "copy_file_range: the host did not move the file back to its position");
@@ -1586,7 +1595,8 @@ impl Proc {
         for (i, (hfd, at)) in [(inf, offsets[0]), (outf, offsets[1])].into_iter().enumerate() {
             if let Some(at) = at {
                 was[i] = self.h.seek(hfd, 0, ARMU_HOST_SEEK_CUR);
-                if was[i] < 0 || self.h.seek(hfd, at, ARMU_HOST_SEEK_SET) < 0 {
+                let resume = at.saturating_add(self.th.wrote.min(n) as i64);
+                if was[i] < 0 || self.h.seek(hfd, resume, ARMU_HOST_SEEK_SET) < 0 {
                     return if was[i] < 0 { was[i] } else { err(ARMU_ERRNO_EIO) };
                 }
             }
@@ -3509,7 +3519,12 @@ impl Proc {
                             f.touched.set(f.touched.get().wrapping_add(1));
                         }
                     }
+                    let again = self.th.resumed;
+                    let at = if self.h.state().profile_period.get() != 0 { Some(self.profile_at()) } else { None };
                     let r = (call.run)(self, a);
+                    if let Some(at) = &at {
+                        self.profile_call(at, name, again);
+                    }
                     for pipe in used.iter().filter_map(|f| f.pipe.as_ref()) {
                         pipe.note();
                     }

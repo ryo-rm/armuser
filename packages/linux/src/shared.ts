@@ -112,7 +112,7 @@ export function copyingImports(host: Host, heap: () => Uint8Array, address: (v: 
 /** The bytes [start, end) of a memory as text. A decoder of the web may refuse a view of a SharedArrayBuffer: that one is copied first. */
 export function decodeText(heap: Uint8Array, start: number, end: number): string {
   const bytes = heap.subarray(start, end);
-  return new TextDecoder().decode(typeof SharedArrayBuffer === 'function' && heap.buffer instanceof SharedArrayBuffer ? bytes.slice() : bytes);
+  return new TextDecoder().decode(heap.buffer instanceof ArrayBuffer ? bytes : bytes.slice());
 }
 
 /** What the stepping instance of a module over a shared memory exports that the code attaching workers calls (crates/wasm/src/lib.rs, the worker recipe). */

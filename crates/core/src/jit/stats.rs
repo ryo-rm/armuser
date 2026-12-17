@@ -1,8 +1,10 @@
 // What an engine holds of compiled code besides its decoded pages: the settings (jit.h, armu_jit_enable), the switches, and the counters
 // that armu_jit_stats reads.
 
+use super::Worker;
 use crate::engine::sync::{count_add as add, count_sub as sub};
-#[cfg(feature = "jit")]
+#[cfg(armuser_shared_memory)]
+use crate::engine::WORKERS;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::Relaxed;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
@@ -10,12 +12,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 #[cfg(all(feature = "jit", feature = "wasm-float"))]
 pub(super) const COUNT: bool = option_env!("ARMU_JIT_COUNT").is_some();
 
-// The counters, by their place in EngineJit::counts: pages compiled, pages the compiler or the host refused, pages not compiled for
-// max_code_bytes, compiled pages whose slot was released, entries from the run loop into compiled code, instructions completed there,
-// transfers from one compiled page to another without the run loop, entries at a word that is not an entry of the code, decoded pages
-// looked up among the installed modules, those that found their code, the module instances the host made, and the pages whose key was
-// installed and whose words were not the recorded ones (mod.rs, installed), and the pages that stayed interpreted because the range of slots
-// had no room (engine/slots.rs, Slots::take).
 pub(super) const COMPILED: usize = 0;
 pub(super) const REFUSED: usize = 1;
 pub(super) const OVER_BUDGET: usize = 2;
@@ -29,16 +25,28 @@ pub(super) const AOT_MATCHES: usize = 9;
 pub(super) const AOT_LOADS: usize = 10;
 pub(super) const AOT_MISMATCHES: usize = 11;
 pub(super) const NO_SLOT: usize = 12;
-const COUNTS: usize = 13;
+pub(super) const WORKER_REFUSALS: usize = 13;
+pub(super) const LOAD_FAILURES: usize = 14;
+const COUNTS: usize = 15;
+static FAILURES: AtomicU64 = AtomicU64::new(0);
+#[cfg(armuser_shared_memory)]
+const LINE: usize = 8;
 
 // Of an engine (engine.rs, RawEngine::jit). on: the run loop enters compiled code (compiling is on, or modules are installed); the
 // address of the code table's filter (engine.rs, Table::filter), which compiled stores read, 0 before the engine first enters compiled
 // code; the emitted bytes of the pages compiled for this engine that hold a slot (with shared memory, and of those a worker is loading), and how
 // many they are.
 pub struct EngineJit {
+    #[cfg(not(armuser_shared_memory))]
+    pub(super) spans: AtomicUsize,
+    #[cfg(not(armuser_shared_memory))]
+    pub(super) span_mask: AtomicUsize,
     pub(crate) on: AtomicBool,
     #[cfg(feature = "jit")]
     pub(super) compile: AtomicBool,
+    #[cfg(feature = "jit")]
+    pub(super) groups: AtomicBool,
+    pub(super) loading: super::PerWorker<AtomicBool>,
     #[cfg(feature = "jit")]
     pub(super) threshold: AtomicU32,
     #[cfg(feature = "jit")]
@@ -51,7 +59,11 @@ pub struct EngineJit {
     pub(super) filter: AtomicUsize,
     pub(super) code_bytes: AtomicU64,
     pub(super) live: AtomicU64,
+    pub(super) retry: super::PerWorker<AtomicU32>,
+    pub(crate) last_failure: AtomicU64,
     pub(super) counts: [AtomicU64; COUNTS],
+    #[cfg(armuser_shared_memory)]
+    hot: [AtomicU64; LINE * (WORKERS + 1)],
     // With shared memory: the engine's number among those the instance made, by which a worker tells it from an engine freed before at the
     // same address (jit.h, armu_jit_engine_serial).
     #[cfg(armuser_shared_memory)]
@@ -60,12 +72,29 @@ pub struct EngineJit {
 // With shared memory: the serial of the last engine made.
 #[cfg(armuser_shared_memory)]
 static SERIALS: AtomicU64 = AtomicU64::new(0);
+#[derive(PartialEq, Eq)]
+pub(crate) enum Load {
+    Loaded,
+    Refused,
+    Deferred,
+}
+
 impl EngineJit {
     pub fn new() -> EngineJit {
         EngineJit {
             on: AtomicBool::new(false),
+            #[cfg(not(armuser_shared_memory))]
+            spans: AtomicUsize::new(0),
+            #[cfg(not(armuser_shared_memory))]
+            span_mask: AtomicUsize::new(0),
             #[cfg(feature = "jit")]
             compile: AtomicBool::new(false),
+            #[cfg(feature = "jit")]
+            groups: AtomicBool::new(false),
+            #[cfg(not(armuser_shared_memory))]
+            loading: AtomicBool::new(false),
+            #[cfg(armuser_shared_memory)]
+            loading: [const { AtomicBool::new(false) }; WORKERS],
             #[cfg(feature = "jit")]
             threshold: AtomicU32::new(0),
             #[cfg(feature = "jit")]
@@ -77,7 +106,14 @@ impl EngineJit {
             filter: AtomicUsize::new(0),
             code_bytes: AtomicU64::new(0),
             live: AtomicU64::new(0),
+            #[cfg(not(armuser_shared_memory))]
+            retry: AtomicU32::new(0),
+            #[cfg(armuser_shared_memory)]
+            retry: [const { AtomicU32::new(0) }; WORKERS],
+            last_failure: AtomicU64::new(0),
             counts: [const { AtomicU64::new(0) }; COUNTS],
+            #[cfg(armuser_shared_memory)]
+            hot: [const { AtomicU64::new(0) }; LINE * (WORKERS + 1)],
             #[cfg(armuser_shared_memory)]
             serial: crate::engine::sync::next_serial(&SERIALS),
         }
@@ -93,13 +129,59 @@ impl EngineJit {
         self.pages.store(s, Relaxed);
         s
     }
+    pub(crate) fn try_load(&self, w: Worker, load: impl FnOnce() -> i32) -> Load {
+        let retry = w.of(&self.retry);
+        let state = retry.load(Relaxed);
+        if state & 255 != 0 {
+            retry.store(state - 1, Relaxed);
+            return Load::Deferred;
+        }
+        let result = load();
+        if !(1..=8).contains(&result) {
+            retry.store(0, Relaxed);
+            return if result == 0 { Load::Loaded } else { Load::Refused };
+        }
+        self.failed(result as u8);
+        let streak = ((state >> 8) + 1).min(7);
+        retry.store((streak << 8) | ((1 << (streak - 1)) - 1), Relaxed);
+        Load::Refused
+    }
+
+    pub(crate) fn failed(&self, kind: u8) {
+        let serial = FAILURES.fetch_add(256, Relaxed).wrapping_add(256);
+        self.last_failure.fetch_max(serial | u64::from(kind), Relaxed);
+        self.bump(LOAD_FAILURES, 1);
+    }
     pub(super) fn bump(&self, k: usize, n: u64) {
         if let Some(c) = self.counts.get(k) {
             add(c, n);
         }
     }
+    #[inline(always)]
+    pub(super) fn bump_by(&self, w: Worker, k: usize, n: u64) {
+        #[cfg(armuser_shared_memory)]
+        if let Some(c) = self.hot(w.number() as usize % WORKERS, k) {
+            add(c, n);
+            return;
+        }
+        let _ = w;
+        self.bump(k, n);
+    }
     pub(super) fn count(&self, k: usize) -> u64 {
-        self.counts.get(k).map_or(0, |c| c.load(Relaxed))
+        let c = self.counts.get(k).map_or(0, |c| c.load(Relaxed));
+        #[cfg(armuser_shared_memory)]
+        let c = (0..WORKERS).filter_map(|w| self.hot(w, k)).fold(c, |s, h| s.wrapping_add(h.load(Relaxed)));
+        c
+    }
+    #[cfg(armuser_shared_memory)]
+    #[inline(always)]
+    fn hot(&self, w: usize, k: usize) -> Option<&AtomicU64> {
+        let j = k.wrapping_sub(ENTRIES);
+        if j > LINKS - ENTRIES {
+            return None;
+        }
+        let skew = (self.hot.as_ptr() as usize / 8).wrapping_neg() % LINE;
+        self.hot.get(skew + LINE * w + j)
     }
     // A page's compiled code of n bytes got a slot, or gave its slot back. With shared memory the bytes were counted by reserve.
     #[cfg(feature = "jit")]

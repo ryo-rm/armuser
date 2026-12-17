@@ -1,8 +1,8 @@
 -------------------------- MODULE ArmuserSchedTrace --------------------------
 (* The check of a run of the code against ArmuserSched.tla (trace validation): a behaviour of the model whose steps are the events the stepping
-   thread recorded, in their order (crates/linux/src/trace.rs records them, tools/sched_trace.ts turns them into Trace). TLC searches for such a
-   behaviour: the trace is accepted when a state with l past its last event is reached, which TraceNotDone, violated, reports; the run prints the
-   highest event matched (Reached), so a trace that the model cannot follow names the first event no behaviour takes.
+   thread recorded, in their order (crates/linux/src/trace.rs records them and ArmuserSchedTraceData folds them). TLC searches for such a
+   behaviour. Reaching a state with l past the last event violates TraceNotDone and accepts the trace. On exhaustion the highest event printed
+   by Reached is the first one no behaviour takes. Its raw index names the observation in SchedulerLog.Order.
 
    Each event is one step of the model, with what the code recorded asserted of it:
      "iter"    one iteration of the loop of ArmuLinux::steps (Step): its thread is CurT, LoopTop takes the branch the code took (ran.k, and the
@@ -22,15 +22,12 @@
    of the loop at the budget lets the slices out run out or returns (Budgeted, which the code records only by the posts and the end of the step
    that follow), and the other arguments of a system call (the values compared) are any that UserCalls allows and the later events agree with. A thread's number is the
    model's: the initial thread is 1, and each thread clone makes takes the next; futex words are numbered in the order the trace names them. *)
-\* ArmuserSchedTraceData, which the converter writes for each trace, defines Trace, the sequence of the events. Trace is a definition, not a constant
-\* the configuration overrides: TLC computes a definition without variables once, an override at each use.
-EXTENDS ArmuserSched, ArmuserSchedTraceData, TLC
+EXTENDS ArmuserSchedTraceBounds, ArmuserSched
 
 VARIABLE l
 
 Length == Len(Trace)
 Ev(i) == Trace[i]
-TVars == <<vars, l>>
 
 After(x) ==
   /\ waiting' = x.w
@@ -70,16 +67,17 @@ SilentStore ==
   /\ "store" \in Ops /\ Storing(S) # {}
   /\ \E a \in Addrs \ {ctid[u] : u \in Ids} : StoreOf(CHOOSE t \in Storing(S) : TRUE, a)
 
-TInit == Init /\ l = 1 /\ TLCSet(1, 0)
+TInit == CompleteInput /\ Init /\ l = 1
+
+Reached == LET i == Ev(l).raw IN
+    (l = 1 \/ l > TLCGet(1)) => (TLCSet(1, l) /\ PrintT(<<"next event", l, "raw", i, Kind(i), Args(i)>>))
 TNext ==
   /\ l <= Length
+  /\ Reached
   /\ \/ Match(Ev(l)) /\ l' = l + 1
      \/ SilentStore /\ UNCHANGED l
      \/ Budgeted /\ UNCHANGED l
-TSpec == TInit /\ [][TNext]_TVars
 
 \* Violated when the whole trace is matched: the outcome the check expects.
 TraceNotDone == l <= Length
-\* Prints each new highest count of events matched; the last line printed is the prefix of the trace the model follows.
-Reached == l - 1 > TLCGet(1) => (TLCSet(1, l - 1) /\ PrintT(<<"matched", l - 1>>))
 =============================================================================

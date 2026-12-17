@@ -1,16 +1,12 @@
 // Connections from outside the run to a server of the guest (include/armuser/linux.h, "Connections from outside"), through Session.connect.
 // tests/e2e/linux/inbound.c is the server: with the test as its client it prints what it printed on a Linux kernel with a client on the kernel's loopback.
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
+import { linuxTest as base } from './fixtures.ts';
 import { ArmuserError, drive, restore, start, type Session } from '@armuser/linux';
 import { moduleFingerprint as fingerprint } from '@armuser/linux/fingerprint';
-import { memoryHost } from '@armuser/linux/host-memory';
 import { nodeHost } from '@armuser/linux/host-node';
-import { ending } from '../../../tests/support/hosts.ts';
-import { buildProgram, kernelOutput } from '../../../tests/support/linux_programs.ts';
-import { shippedModule } from './module.ts';
+import { ending, type hostFactory } from '../../../tests/support/hosts.ts';
+import { kernelOutput } from '../../../tests/support/linux_programs.ts';
 
 const encoder = new TextEncoder();
 const isRefusal = (code: string, message?: RegExp) => expect.objectContaining({ name: 'ArmuserError', code, ...(message && { message: expect.stringMatching(message) }) });
@@ -53,21 +49,15 @@ async function dial(session: Session, port: number): Promise<Client> {
   }
 }
 
-let module: WebAssembly.Module, work: string, server: Buffer;
-beforeAll(async () => {
-  module = await shippedModule();
-  work = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-inbound-'));
-  server = buildProgram('inbound', work);
-});
-afterAll(() => fs.rmSync(work, { recursive: true, force: true }));
+const serverTest = base.extend('server', ({ program }) => program('inbound'));
 
 // Starts the guest and steps it to its end in the background. `ended` resolves to what it printed and how it ended; the session is the test's to free,
 // once it has read what its connections still hold.
-async function serving(host: typeof nodeHost | typeof memoryHost, argv: string[]) {
+async function serving(module: WebAssembly.Module, server: Uint8Array, makeHost: ReturnType<typeof hostFactory>, argv: string[], signal: AbortSignal) {
   const out: Buffer[] = [];
   const sink = (chunk: Uint8Array) => { out.push(Buffer.from(chunk)); };
-  const session = await start({ module, elf: server, argv, host: host({ stdin: new Uint8Array(0), stdout: sink, stderr: sink }) });
-  return { session, ended: drive(session).then((r) => Buffer.concat(out).toString('latin1') + ending(r)) };
+  const session = await start({ module, elf: server, argv, host: makeHost({ stdin: new Uint8Array(0), stdout: sink, stderr: sink }) });
+  return { session, ended: drive(session, { signal }).then((r) => Buffer.concat(out).toString('latin1') + ending(r)) };
 }
 
 // The client of tests/e2e/linux/inbound.c, as its child plays it on a kernel. What the layer shows the server is what the recording holds, so the
@@ -115,28 +105,29 @@ async function script(session: Session) {
   await control.writer.close();
 }
 
-describe.each([['Node', nodeHost], ['memory', memoryHost]] as const)('on the %s host', (_, host) => {
-  test('a server sees of a client outside the run what Linux shows it of a client on the loopback', async () => {
-    const guest = await serving(host, ['/bin/inbound', 'outside']);
-    try {
-      await script(guest.session);
-      await expect(guest.ended).resolves.toBe(kernelOutput('inbound'));
-    } finally {
-      guest.session.free();
-    }
+describe.each([['Node', 'node'], ['memory', 'memory']] as const)('on the %s host', (_, kind) => {
+  serverTest('a server sees of a client outside the run what Linux shows it of a client on the loopback', async ({ module, server, hostsFor, signal }) => {
+    const guest = await serving(module, server, hostsFor(kind), ['/bin/inbound', 'outside'], signal);
+    using session = guest.session;
+    await script(session);
+    await expect(guest.ended).resolves.toBe(kernelOutput('inbound'));
   });
 });
 
 describe('a connection to the server of a guest that echoes what it reads', () => {
-  let guest: Awaited<ReturnType<typeof serving>>;
-  beforeAll(async () => { guest = await serving(nodeHost, ['/bin/inbound', 'serve']); });
-  afterAll(async () => {
-    guest.session.free();
-    await guest.ended.catch(() => {});   // the step after the session was freed fails
+  const test = serverTest.extend('guest', async ({ module, server, hostsFor }, { onCleanup }) => {
+    const controller = new AbortController();
+    const guest = await serving(module, server, hostsFor('node'), ['/bin/inbound', 'serve'], controller.signal);
+    onCleanup(async () => {
+      controller.abort();
+      await guest.ended.catch(() => {});
+      guest.session.free();
+    });
+    return guest;
   });
 
   // The guest sends back what it reads, 256 bytes at a time, and nobody reads here yet: each direction fills, and the write waits.
-  test('waits for the guest in both directions', async () => {
+  test('waits for the guest in both directions', async ({ guest }) => {
     const c = await dial(guest.session, 7010);
     const much = 'm'.repeat(400000);
     let wrote = false;
@@ -150,7 +141,7 @@ describe('a connection to the server of a guest that echoes what it reads', () =
   });
 
   // The run is still going when the session is freed: a connection that is open ends with an error that says so.
-  test('that is open when the session is freed ends with an error that says so', async () => {
+  test('that is open when the session is freed ends with an error that says so', async ({ guest }) => {
     const idle = await dial(guest.session, 7010);
     guest.session.free();
     await expect(idle.reader.read()).rejects.toThrow(isRefusal('ECONNRESET', /the session was freed/));
@@ -159,7 +150,7 @@ describe('a connection to the server of a guest that echoes what it reads', () =
   });
 });
 
-test('a listener is in a snapshot and a connection from outside is not: the restored guest reads a reset and accepts again', async () => {
+serverTest('a listener is in a snapshot and a connection from outside is not: the restored guest reads a reset and accepts again', async ({ module, server }) => {
   const out: Buffer[] = [];
   const makeHost = () => nodeHost({ stdin: new Uint8Array(0), stdout: (b) => { out.push(Buffer.from(b)); }, stderr: () => {} });
   const steps = (session: Session) => {
@@ -168,7 +159,8 @@ test('a listener is in a snapshot and a connection from outside is not: the rest
       if (kind !== 'yield') return kind;
     }
   };
-  const session = await start({ module, fingerprint, elf: server, argv: ['/bin/inbound', 'serve'], host: makeHost() });
+  using host = makeHost();
+  using session = await start({ module, fingerprint, elf: server, argv: ['/bin/inbound', 'serve'], host });
   expect(steps(session)).toBe('wait');   // in accept
   const first = new Client(await session.connect(7010));
   await first.write('one');
@@ -178,13 +170,13 @@ test('a listener is in a snapshot and a connection from outside is not: the rest
   expect(await first.read(3)).toBe('one');
   session.free();
 
-  const restored = await restore({ module, fingerprint, host: makeHost(), snapshot });
+  using restoredHost = makeHost();
+  using restored = await restore({ module, fingerprint, host: restoredHost, snapshot });
   expect(steps(restored)).toBe('wait');  // read the reset, closed, and accepts again
   const second = new Client(await restored.connect(7010));
   await second.write('quit');
   await second.writer.close();
   expect(steps(restored)).toBe('exit');
   expect(await second.readToEnd()).toBe('quit');
-  restored.free();
   expect(Buffer.concat(out).toString('latin1')).toBe('read = one\nread = ECONNRESET\nread = quit\nread = \n');
 });

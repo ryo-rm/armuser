@@ -1,4 +1,3 @@
-// expect: E0616
 // The hook of a run stays in the context after the run; safe code must not copy it out and call it after the cpu is gone.
 #![forbid(unsafe_code)]
 use armuser_core::__private::engine::cpu_parts;

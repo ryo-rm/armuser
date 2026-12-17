@@ -79,7 +79,7 @@ export interface NetworkRoute {
 }
 
 /** The Node host: the table, the `wait` that `drive` awaits, and what the embedder calls on it. */
-export interface NodeHost extends Host, DriveHooks {
+export interface NodeHost extends Host, DriveHooks, Disposable {
   /** As in `DriveHooks`, and always there: `drive` waits with it. */
   wait: NonNullable<DriveHooks['wait']>;
   /**
@@ -89,6 +89,8 @@ export interface NodeHost extends Host, DriveHooks {
    * a run is over, or a socket left open keeps the process alive. The host serves no run afterwards.
    */
   dispose(): void;
+  /** Calls `dispose()` at scope exit. */
+  [Symbol.dispose](): void;
 }
 
 // Linux errno numbers (asm-generic) of the codes Node reports for a file operation. The numbers of this machine's errno differ, so the table is fixed.
@@ -734,6 +736,7 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
       return 0;
     }),
     // Not a function of the table (`Host`): closes what the host still holds for a run that is over.
+    [Symbol.dispose](): void { this.dispose(); },
     dispose() {
       for (const [fd, f] of [...open]) {
         open.delete(fd);
@@ -1008,7 +1011,7 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
     }),
     // A sleep shorter than a timer can measure is waited for here; a longer one is handed back (a wait outcome), and wait() sets the timer.
     sleep: (ns) => {
-      if (ns >= 1000000n) return -ERRNO.EAGAIN;
+      if (ns >= 1000000n || typeof SharedArrayBuffer !== 'function') return -ERRNO.EAGAIN;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(ns) / 1e6);
       return 0;
     },

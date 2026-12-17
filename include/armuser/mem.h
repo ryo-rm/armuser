@@ -12,6 +12,8 @@
    Check point. A running cpu notices a change to the page map or to decoded code only at a check point: a taken branch or a 4 KiB page crossing (the places where a run
    without ARMU_RUN_EXACT checks its budget, cpu.h). A block (ARMU_EV_BLOCK) is a different unit: it also ends at an instruction that can fault.
    Sharing. The page map and the code cache belong to the engine. The functions below may be called from any thread, except from inside a hook callback, which may call armu_mem_read only.
+   Inside armu_jit_load, armu_aot_compare or armu_jit_recorded, a mapping or permission change on that engine returns
+   ARMU_ERR_BUSY if another layout change holds the lock or the change would wait for a check point.
    A change is visible to the calling thread when the call returns, and to other cpus at their next check point: a running cpu keeps the pages of
    the page map it has reached, and their host memory, until then. unmap, a replacing map and a protect that removes
    permissions also wait until every running cpu has passed a check point, so the caller may free the host memory when the call returns. The wait
@@ -43,6 +45,7 @@ typedef void (*armu_mem_hook_fn)(void *user, armu_cpu *c, uint32_t kind, uint64_
    The region may be as large as the address space: the engine allocates one pointer per 4096 bytes of size and touches those of the pages code ran in.
    The engine walks no part of the table, so its work for an invalidation, a grow or armu_engine_free does not grow with size; allocating the table
    costs what the allocator charges for a zeroed block of one pointer per 4096 bytes. */
+/* In a loader callback on this engine (see Sharing), ARMU_ERR_BUSY if another change holds the layout lock. */
 int32_t armu_mem_map_direct(armu_engine *e, uint64_t lo, uint64_t size, void *host, uint32_t prot);
 /* The frame region [lo, lo + size). frames is a table of size / 4096 pointers of the caller's, one for each 4 KiB page of the region: the 4096 bytes
    of host memory that the page has, its frame, or NULL while the page has none. The table and the frames are the caller's and stay valid until
@@ -79,6 +82,7 @@ int32_t armu_mem_map_direct(armu_engine *e, uint64_t lo, uint64_t size, void *ho
    armu_code_invalidate; not by guest stores), and a page gets decoded code only while it has a frame.
    armu_mem_read and armu_mem_write over a page without a frame return ARMU_ERR_NO_FRAME and transfer nothing. The memory hook is not called for
    accesses to the region. */
+/* In a loader callback on this engine (see Sharing), ARMU_ERR_BUSY if another change holds the layout lock. */
 int32_t armu_mem_map_frames(armu_engine *e, uint64_t lo, uint64_t size, void *const *frames, uint32_t prot);
 /* Executable ranges of a direct region or a frame region made without ARMU_PROT_X, for an embedder that places code anywhere in the region and must not run its data.
    exec = 1 makes the pages of [addr, addr + size) executable, exec = 0 makes them not executable again; the pages outside the ranges made executable
@@ -92,6 +96,7 @@ int32_t armu_mem_map_frames(armu_engine *e, uint64_t lo, uint64_t size, void *co
    until every running cpu has passed a check point, as a armu_mem_protect that removes permissions: when it returns, no cpu executes an instruction
    of the range. A call that changes nothing returns at once. Growing the region keeps the ranges, and the new tail is not executable. Code in a
    range is invalidated as elsewhere in the region (ic ivau, armu_mem_write, armu_code_invalidate; not by guest stores). */
+/* In a loader callback on this engine (see Sharing), ARMU_ERR_BUSY if another change holds the layout lock or this change would wait for a check point. */
 int32_t armu_mem_region_set_exec(armu_engine *e, uint64_t addr, uint64_t size, uint32_t exec);
 /* armu_mem_map: 4 KiB pages at any 64-bit address; addr and size are multiples of 4096, size > 0, and a range may end at 2^64. prot may be 0. host NULL = zeroed memory
    owned by the engine, freed by the engine when no page uses it; otherwise host is the caller's and must stay valid until unmap, a replacing map or armu_engine_free.
@@ -102,8 +107,11 @@ int32_t armu_mem_region_set_exec(armu_engine *e, uint64_t addr, uint64_t size, u
    invalidate that code. The writing cpu itself, like the others, runs the old instructions until its next check point or an ic ivau, also after an isb. A map that overlaps the direct region is ARMU_ERR_ARG, and so is a armu_mem_map_direct that overlaps a map.
    armu_mem_unmap: pages in the range that are not mapped are ignored. armu_mem_protect: every page of the range must be mapped (ARMU_ERR_UNMAPPED, nothing changed).
    Neither touches the direct region (ARMU_ERR_ARG if the range overlaps it; armu_mem_region_set_exec is its one protection change). */
+/* In a loader callback on this engine (see Sharing), ARMU_ERR_BUSY if another change holds the layout lock or this change would wait for a check point. */
 int32_t armu_mem_map(armu_engine *e, uint64_t addr, uint64_t size, uint32_t prot, void *host);
+/* In a loader callback on this engine (see Sharing), ARMU_ERR_BUSY if another change holds the layout lock or this change would wait for a check point. */
 int32_t armu_mem_unmap(armu_engine *e, uint64_t addr, uint64_t size);
+/* In a loader callback on this engine (see Sharing), ARMU_ERR_BUSY if another change holds the layout lock or this change would wait for a check point. */
 int32_t armu_mem_protect(armu_engine *e, uint64_t addr, uint64_t size, uint32_t prot);
 /* Host access: ignores prot, reaches the direct region and the page map, and crosses from one to the other. If any byte is unmapped it returns ARMU_ERR_UNMAPPED and
    transfers nothing; if a byte lies in a page of the frame region that has no frame it returns ARMU_ERR_NO_FRAME and transfers nothing (of the two, the

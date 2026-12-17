@@ -2,6 +2,13 @@
   "rules": {
     "unicorn/no-useless-spread": "off",
     "unicorn/no-new-array": "off",
-    "no-unused-vars": ["error", { "argsIgnorePattern": "^_", "ignoreRestSiblings": true }]
-  }
+    "no-unused-vars": ["error", { "argsIgnorePattern": "^_", "ignoreRestSiblings": true, "ignoreUsingDeclarations": true }]
+  },
+  "overrides": [{
+    "files": [
+      "tests/support/base.ts", "tests/support/fixtures.ts", "packages/node-api/test/fixtures.ts",
+      "packages/linux/test/outside.test.ts", "packages/linux/test/resolve.test.ts", "packages/linux/test/workers.test.ts"
+    ],
+    "rules": { "no-empty-pattern": ["error", { "allowObjectPatternsAsParameters": true }] }
+  }]
 }

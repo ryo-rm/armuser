@@ -1,4 +1,3 @@
-// expect: E0505
 // An engine with a frame region borrows its frame table: the table, and the frames a cpu reaches through it, cannot go while the engine exists.
 #![forbid(unsafe_code)]
 use armuser_core::{Engine, FrameTable, Prot};

@@ -67,3 +67,9 @@ describe('a guest process', () => {
     expectTypeOf([guest.errno, guest.callDepth, guest.callingTid, guest.pid, guest.tid, lib.handle]).items.toBeNumber();
   });
 });
+
+test('supports synchronous disposal', () => {
+  expectTypeOf<Callback>().toExtend<Disposable>();
+  expectTypeOf<Library>().toExtend<Disposable>();
+  expectTypeOf<GuestProcess>().toExtend<Disposable>();
+});

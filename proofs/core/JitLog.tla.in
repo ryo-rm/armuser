@@ -1,0 +1,27 @@
+------------------------------- MODULE JitLog -------------------------------
+EXTENDS Integers
+Dropped == 0
+BundleGuestPages == <<9,10>>
+R(k,a,b,c,d) == <<k,1,a,b,c,d,0,0>>
+Records == <<
+  R(13,1,2,0,0), R(1,1,2,0,0), R(7,1,3,9,0),     \* 1 cpu, run, decode
+  R(8,1,3,0,0), R(9,1,0,0,0), R(5,1,2,0,0),      \* 4 retire, raise, check
+  R(6,1,2,0,0), R(45,1,0,0,0), R(15,3,0,0,0),    \* 7 pass, collect, free
+  R(44,1,3,0,0), R(33,1,0,-1,0), R(32,1,0,0,0),  \* 10 install, compare, quiet
+  R(36,1,0,0,0), R(37,1,0,0,0), R(38,1,3,0,0),   \* 13 raise, drop, end
+  R(16,1,0,0,0), R(22,3,0,0,0), R(20,0,0,0,0),   \* 16 worker, enter, drain
+  R(23,3,0,1,0), R(24,1,1,0,0), R(25,0,0,0,0),   \* 19 look, found, compare
+  R(17,2,0,5,0), R(17,1,0,5,0), R(24,1,0,0,0),   \* 22 take two, take one, miss
+  R(2,1,0,0,0), R(3,1,0,0,0), R(39,1,0,0,0),     \* 25 end, idle, restore
+  R(34,0,2,1,0), R(35,3,0,0,0), R(41,0,0,0,0),   \* 28 hold, forget, slots
+  R(40,1,0,0,0), R(7,1,4,10,0), R(15,4,0,0,0),    \* 31 restore end, decode second, free second
+  R(44,1,1,0,0), R(38,1,1,0,0), R(21,5,1,1,0),    \* 34 enable, end, load single
+  R(28,3,0,80,0), R(27,3,0,5,0), R(30,5,0,0,0),   \* 37 bytes, slot, call
+  R(22,4,0,0,0), R(23,4,0,1,0), R(17,2,0,6,0),    \* 40 enter second, look, take pair
+  R(21,6,2,1,0), R(46,3,0,7,5), R(47,3,0,-2,80),  \* 43 load pair, slot swap, charge swap
+  R(16,0,0,0,0), R(19,5,1,1,0), R(18,5,1,0,0),    \* 46 known worker, release old, give
+  R(28,4,0,-2,0), R(27,4,0,6,0), R(28,4,0,-3,0),  \* 49 trigger bytes, slot, wrong account
+  R(47,3,0,-2,40)                                 \* 52 wrong previous charge
+>>
+Order == <<@order@>>
+=============================================================================

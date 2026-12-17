@@ -2,6 +2,12 @@
 use crate::classes;
 use crate::generated::a64_encodings::{ENCODINGS, MID, START};
 
+macro_rules! ldst_offset_ops {
+    () => {
+        Op::LDRB_OFF | Op::LDRH_OFF | Op::LDRW_OFF | Op::LDRX_OFF | Op::STRB_OFF | Op::STRH_OFF | Op::STRW_OFF | Op::STRX_OFF
+    };
+}
+
 macro_rules! ops {
     ([$($class:ident $module:ident,)*] $($v:ident $name:literal,)*) => {
         // NONE and BAD must stay the two smallest values: the run loop tests `op <= BAD` once per instruction.
@@ -9,11 +15,11 @@ macro_rules! ops {
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         #[repr(u16)]
-        pub enum Op { $($v,)* $($class,)* }
+        pub enum Op { $($v,)* $($class,)* LDRB_OFF, LDRH_OFF, LDRW_OFF, LDRX_OFF, STRB_OFF, STRH_OFF, STRW_OFF, STRX_OFF }
         impl Op {
             // The name a stop message gives the operation.
             pub fn name(self) -> &'static str {
-                match self { $(Op::$v => $name,)* $(Op::$class => stringify!($class),)* }
+                match self { $(Op::$v => $name,)* $(Op::$class => stringify!($class),)* ldst_offset_ops!() => "LDST" }
             }
         }
         // The operations of the classes, as a pattern for the run loop's match.
@@ -188,7 +194,21 @@ pub fn decode_for(w: u32, pc: u64, off: u64) -> Result<Insn, &'static str> {
             return Err(text);
         }
     }
-    decode(w, pc)
+    let mut i = decode(w, pc)?;
+    if i.op == Op::LDST && i.c == 0 {
+        i.op = match (i.b, i.a) {
+            (1, 0) => Op::LDRB_OFF,
+            (1, 1) => Op::LDRH_OFF,
+            (1, 2) => Op::LDRW_OFF,
+            (1, 3) => Op::LDRX_OFF,
+            (0, 0) => Op::STRB_OFF,
+            (0, 1) => Op::STRH_OFF,
+            (0, 2) => Op::STRW_OFF,
+            (0, 3) => Op::STRX_OFF,
+            _ => Op::LDST,
+        };
+    }
+    Ok(i)
 }
 
 // The decoder of everything the classes leave. On its own it also knows some words a class takes first; decode_exhaustive.rs lists them.
@@ -224,7 +244,7 @@ pub(crate) fn decode_rest(w: u32, pc: u64) -> Result<Insn, &'static str> {
             // data processing, immediate
             match bits(w, 25, 23) {
                 0 | 1 => {
-                    // ADR / ADRP
+                    i.a = 1;
                     let imm = sext(((bits(w, 23, 5) << 2) | bits(w, 30, 29)) as u64, 21);
                     i.imm = if sf != 0 { (pc & !0xfff).wrapping_add((imm << 12) as u64) as i64 } else { pc.wrapping_add(imm as u64) as i64 };
                     ok!(i, MOVI);

@@ -42,12 +42,25 @@ const fn workers(v: Option<&str>) -> usize {
     n
 }
 
-// The number the host gives the calling worker (api.rs, jit_worker), which reserved the slots [first, first + count) in its table; numbers are
-// the words the host claims numbers in, and take says whether a worker without one claims one. u32::MAX for none.
 #[cfg(armuser_shared_memory)]
-pub(crate) trait HostWorker: Fn(u32, u32, &[AtomicU32], bool) -> u32 {}
+pub(crate) trait HostWorker {
+    fn ask(&self, first: u32, count: u32, numbers: &[AtomicU32], take: bool) -> u32;
+    fn kept(&self) -> Option<KeptWorker>;
+    fn keep(&self, k: Option<KeptWorker>);
+}
 #[cfg(armuser_shared_memory)]
-impl<F: Fn(u32, u32, &[AtomicU32], bool) -> u32> HostWorker for F {}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum KeptWorker {
+    Number(KeptNumber),
+    Refused { freed: u32 },
+}
+#[cfg(armuser_shared_memory)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct KeptNumber {
+    pub n: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
 
 pub(crate) struct Slots {
     lock: Lock,
@@ -58,6 +71,8 @@ pub(crate) struct Slots {
     pending: AtomicU64,
     #[cfg(armuser_shared_memory)]
     numbers: [AtomicU32; 2 * WORKERS],
+    #[cfg(armuser_shared_memory)]
+    freed: AtomicU32,
 }
 // [first, first + count) and its map; count 0 before armu_jit_slots and after a restore. With shared memory, the owner of each slot in use, and
 // for each worker the bits of its slots that another thread freed.
@@ -75,6 +90,10 @@ unsafe impl Sync for Slots {}
 #[cfg(loom)]
 unsafe impl Send for SlotRange {}
 impl SlotRange {
+    fn contains(&self, first: u32, count: u32) -> bool {
+        count > 0 && first >= self.first && u64::from(first) + u64::from(count) <= u64::from(self.first) + u64::from(self.count)
+    }
+
     const NONE: SlotRange = SlotRange {
         first: 0,
         count: 0,
@@ -96,6 +115,8 @@ impl Slots {
             pending: AtomicU64::new(0),
             #[cfg(armuser_shared_memory)]
             numbers: [const { AtomicU32::new(0) }; 2 * WORKERS],
+            #[cfg(armuser_shared_memory)]
+            freed: AtomicU32::new(0),
         }
     }
     #[cfg(loom)]
@@ -107,6 +128,8 @@ impl Slots {
             pending: AtomicU64::new(0),
             #[cfg(armuser_shared_memory)]
             numbers: core::array::from_fn(|_| AtomicU32::new(0)),
+            #[cfg(armuser_shared_memory)]
+            freed: AtomicU32::new(0),
         }
     }
 
@@ -144,10 +167,32 @@ impl Slots {
         ARMU_OK
     }
 
+    #[cfg(not(armuser_shared_memory))]
+    pub(crate) fn bound_ptr(&self, count: bool) -> *const u32 {
+        self.range.with(|r| unsafe {
+            if count {
+                &raw const (*r).count
+            } else {
+                &raw const (*r).first
+            }
+        })
+    }
+
+    #[cfg(not(armuser_shared_memory))]
+    pub(crate) fn contains(&self, first: u32, count: u32) -> bool {
+        let _g = self.lock.lock();
+        self.range.with(|r| unsafe { &*r }.contains(first, count))
+    }
+
     // Whether the instance has its range.
     pub(crate) fn ready(&self) -> bool {
         let _g = self.lock.lock();
         self.range.with(|r| unsafe { &*r }.count != 0)
+    }
+
+    #[cfg(armuser_shared_memory)]
+    fn advance_freed(&self) {
+        self.freed.store(self.freed.load(SeqCst).saturating_add(1), SeqCst);
     }
 
     // After a restore: the range and the map are those of the instance that wrote the snapshot, and go.
@@ -156,12 +201,17 @@ impl Slots {
         self.range.with_mut(|r| unsafe { *r = SlotRange::NONE });
         // The numbers are those of the writer's workers, or of this instance's before the restore: each worker asks again, and finds that its
         // number went (armu_jit_worker).
+        #[cfg(armuser_jit_trace)]
+        let t = super::trace::Hold::new();
+        #[cfg(armuser_jit_trace)]
+        t.put(super::trace::FORGET_SLOTS, &[]);
         #[cfg(armuser_shared_memory)]
         {
             self.pending.store(0, SeqCst);
             for n in self.numbers.iter() {
                 n.store(0, SeqCst);
             }
+            self.advance_freed();
         }
     }
 
@@ -231,7 +281,7 @@ impl Slots {
     // emptied at once (empty: the host empties them in its table); those of another worker are marked pending for it. Either way they are free
     // again. Slots outside the range are no one's.
     #[cfg(armuser_shared_memory)]
-    pub(crate) fn release(&self, first: u32, n: u32, host: impl HostWorker, mut empty: impl FnMut(u32, u32)) {
+    pub(crate) fn release(&self, first: u32, n: u32, host: &impl HostWorker, mut empty: impl FnMut(u32, u32)) {
         let here = self.worker(false, host);
         let mine = {
             let _g = self.lock.lock();
@@ -256,6 +306,9 @@ impl Slots {
     #[cfg(armuser_shared_memory)]
     #[inline(always)]
     fn release_in(&self, r: &mut SlotRange, first: u32, n: u32, here: Option<u32>) -> u32 {
+        if !r.contains(first, n) {
+            return 0;
+        }
         let words = r.count.div_ceil(64) as usize;
         let mut mine = 0;
         for s in first..first.saturating_add(n) {
@@ -321,25 +374,73 @@ impl Slots {
     // worker's table (jit.h, armu_jit_worker). take: a worker without a number takes one. None before armu_jit_slots, for a worker without a
     // number that does not take one or finds none free, and when the host could not reserve the range.
     #[cfg(armuser_shared_memory)]
-    pub(crate) fn worker(&self, take: bool, host: impl HostWorker) -> Option<u32> {
+    pub(crate) fn worker(&self, take: bool, host: &impl HostWorker) -> Option<u32> {
+        self.worker_asked(take, host).0
+    }
+    #[cfg(armuser_shared_memory)]
+    pub(crate) fn worker_asked(&self, take: bool, host: &impl HostWorker) -> (Option<u32>, bool) {
+        #[cfg(armuser_jit_trace)]
+        let t = super::trace::Hold::new();
+        let known = match host.kept() {
+            Some(KeptWorker::Number(k)) if self.holds(k) => Some(Some(k.n)),
+            Some(KeptWorker::Refused { freed }) if !take || freed == self.freed.load(SeqCst) => Some(None),
+            _ => None,
+        };
+        if let Some(w) = known {
+            #[cfg(armuser_jit_trace)]
+            t.put(super::trace::WORKER, &[take as u32, w.unwrap_or(u32::MAX)]);
+            return (w, false);
+        }
+        #[cfg(armuser_jit_trace)]
+        drop(t);
         let _g = self.lock.lock();
         let (first, count) = self.range.with(|r| {
             let r = unsafe { &*r };
             (r.first, r.count)
         });
         if count == 0 {
-            return None;
+            #[cfg(armuser_jit_trace)]
+            super::trace::put(super::trace::WORKER, &[take as u32, u32::MAX]);
+            return (None, false);
         }
-        let w = host(first, count, &self.numbers, take);
+        let freed = self.freed.load(SeqCst);
+        let w = host.ask(first, count, &self.numbers, take);
+        let refused = take && w >= WORKERS as u32;
+        let all_taken = || self.numbers.iter().step_by(2).all(|lo| lo.load(SeqCst) != 0);
+        host.keep(match self.token(w) {
+            Some(k) => Some(KeptWorker::Number(k)),
+            None if refused && freed != u32::MAX && all_taken() => Some(KeptWorker::Refused { freed }),
+            None => None,
+        });
         #[cfg(armuser_jit_trace)]
         super::trace::put(super::trace::WORKER, &[take as u32, w]);
-        (w < WORKERS as u32).then_some(w)
+        ((w < WORKERS as u32).then_some(w), refused)
+    }
+
+    #[cfg(armuser_shared_memory)]
+    fn holds(&self, k: KeptNumber) -> bool {
+        (k.n < WORKERS as u32)
+            && self
+                .numbers
+                .get(2 * k.n as usize..2 * k.n as usize + 2)
+                .is_some_and(|p| matches!(p, [lo, hi] if lo.load(SeqCst) == k.lo && hi.load(SeqCst) == k.hi))
+    }
+
+    #[cfg(armuser_shared_memory)]
+    fn token(&self, w: u32) -> Option<KeptNumber> {
+        if w >= WORKERS as u32 {
+            return None;
+        }
+        match self.numbers.get(2 * w as usize..2 * w as usize + 2)? {
+            [lo, hi] => Some(KeptNumber { n: w, lo: lo.load(SeqCst), hi: hi.load(SeqCst) }),
+            _ => None,
+        }
     }
 
     // With shared memory: g, the guard of a lock taken before this one (an engine's mu: control.rs, forget_worker), while the worker that calls
     // still holds the number w; None once it does not, as after a restore beside give_back, so that its sweep leaves alone the cells of w.
     #[cfg(armuser_shared_memory)]
-    pub(crate) fn still_held<G>(&self, w: u32, host: impl HostWorker, g: G) -> Option<G> {
+    pub(crate) fn still_held<G>(&self, w: u32, host: &impl HostWorker, g: G) -> Option<G> {
         (self.worker(false, host) == Some(w)).then_some(g)
     }
 
@@ -350,20 +451,26 @@ impl Slots {
     // still_held). The slots other threads freed for w stay pending for the number: the next worker with it empties them at its next entry, in
     // a fresh table that holds nothing there, and takes none of them before.
     #[cfg(armuser_shared_memory)]
-    pub(crate) fn give_back(&self, host: impl HostWorker, sweep: impl FnOnce(u32)) {
-        let Some(w) = self.worker(false, &host) else { return };
+    pub(crate) fn give_back(&self, host: &impl HostWorker, sweep: impl FnOnce(u32)) {
+        let Some(w) = self.worker(false, host) else { return };
         sweep(w);
         let _g = self.lock.lock();
         let (first, count) = self.range.with(|r| {
             let r = unsafe { &*r };
             (r.first, r.count)
         });
-        if count == 0 || host(first, count, &self.numbers, false) != w {
+        if count == 0 {
+            return;
+        }
+        let still = host.ask(first, count, &self.numbers, false) == w;
+        host.keep(None);
+        if !still {
             return;
         }
         if let Some([lo, hi]) = self.numbers.get(2 * w as usize..2 * w as usize + 2) {
             hi.store(0, SeqCst);
             lo.store(0, SeqCst);
+            self.advance_freed();
         }
     }
 

@@ -638,14 +638,20 @@ impl Proc {
         if let Some(refusal) = self.exec_refusal(&file, interp.as_deref()) {
             return refusal;
         }
+        let fresh = if self.vforked == Vforked::Borrows {
+            let Ok(fresh) = Proc::bare(self.h, self.size, self.uid, self.gid, self.code_chunk_insns) else { return err(ARMU_ERRNO_ENOMEM) };
+            Some(fresh)
+        } else {
+            None
+        };
+        self.profile_flush(true);
+        self.profile_sync();
+        self.space = self.h.state().new_space();
         // The segments go while the space is still the one they were attached in: a borrowing child hands the parent's space back.
         if !self.detach_all() {
             return self.limit("shmdt", SEGMENTS_OVER, "");
         }
-        // The child of a vfork that borrows its parent's address space leaves it to the scheduler, which hands it back when the call is over, and
-        // loads the program into a space of its own.
-        if self.vforked == Vforked::Borrows {
-            let Ok(mut fresh) = Proc::bare(self.h, self.size, self.uid, self.gid, self.code_chunk_insns) else { return err(ARMU_ERRNO_ENOMEM) };
+        if let Some(mut fresh) = fresh {
             self.swap_space(&mut fresh);
             self.lent = Some(fresh);
         }
@@ -705,6 +711,9 @@ impl ArmuLinux {
         let detail = self.detail.take();
         // The initial process is the first, with the pid of its program or of the core the run started from.
         let first = self.procs.first().map_or(FIRST_PID, |p| p.pid);
+        for p in self.procs.iter_mut().enumerate().filter(|(k, _)| i == 0 || *k == i).map(|(_, p)| p) {
+            p.profile_flush(true);
+        }
         if i == 0 {
             self.procs.truncate(1);
             self.zombies.clear();

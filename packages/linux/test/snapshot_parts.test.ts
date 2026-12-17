@@ -1,7 +1,8 @@
 // The guest pages of a compact snapshot read asynchronously (compactFetchPages), and stored as files whose parts a reader fetches by name into a bounded
 // cache (writeSnapshotParts, readSnapshotParts), over synthetic heads: no module, no runtime.
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
+import { linuxTest as test } from './fixtures.ts';
 import type { CompactSnapshot } from '@armuser/linux';
 import { COMPACT_FORMAT, compactFetchPages, compactPageSource, readSnapshotParts, writeSnapshotParts, type WritePartsOptions } from '@armuser/linux/snapshot';
 
@@ -42,61 +43,62 @@ function snapshot(listed = [0, 5, 9], { deflated = [] }: { deflated?: number[] }
 }
 
 describe('compactFetchPages', () => {
-  let s: CompactSnapshot, asked: [number, number][];
-  const read = async (offset: number, length: number) => { asked.push([offset, length]); return s.groups.slice(offset, offset + length); };
-  beforeEach(() => { s = snapshot(); asked = []; });
+  const sTest = test
+    .extend('s', () => snapshot())
+    .extend('asked', () => [] as [number, number][])
+    .extend('read', ({ asked, s }) => async (offset: number, length: number) => { asked.push([offset, length]); return s.groups.slice(offset, offset + length); });
 
-  test('reads the group that the pages lie in', async () => {
+  sTest('reads the group that the pages lie in', async ({ s, read, asked }) => {
     const fetchPages = compactFetchPages({ head: s.head, groups: read });
     expect(values(await fetchPages(0, 21, 2, signal))).toEqual([2]);
     expect(asked).toEqual([[GROUP_BYTES, GROUP_BYTES]]);
   });
 
-  test('reads nothing for a page in no group, which is zero', async () => {
+  sTest('reads nothing for a page in no group, which is zero', async ({ s, read, asked }) => {
     const fetchPages = compactFetchPages({ head: s.head, groups: read });
     expect(values(await fetchPages(0, 40, 1, signal))).toEqual([0]);
     expect(asked).toEqual([]);
   });
 
-  test('reads the groups of a range across groups, and leaves the pages of no group zero', async () => {
+  sTest('reads the groups of a range across groups, and leaves the pages of no group zero', async ({ s, read, asked }) => {
     const across = await compactFetchPages({ head: s.head, groups: read })(0, 22, 16, signal);
     expect([across[0], across[2 * PAGE], across[15 * PAGE]]).toEqual([2, 0, 3]);   // pages 22 and 37 are of two groups, page 24 of none
     expect(asked).toHaveLength(2);
   });
 
-  test('gives the pages that the synchronous page source gives, for every page', async () => {
+  sTest('gives the pages that the synchronous page source gives, for every page', async ({ s, read }) => {
     const fetchPages = compactFetchPages({ head: s.head, groups: read }), source = compactPageSource(s);
     for (let page = 0; page < 64; page += 16) expect(await fetchPages(0, page, 16, signal)).toEqual((source(0, page, 16) as Uint8Array).slice());
   });
 
-  test('rejects with the rejection of groups', async () => {
+  sTest('rejects with the rejection of groups', async ({ s }) => {
     await expect(compactFetchPages({ head: s.head, groups: async () => { throw new Error('the store said 500'); } })(0, 0, 1, signal)).rejects.toThrow('the store said 500');
   });
 
-  test('rejects with a TypeError when groups returns the wrong length', async () => {
+  sTest('rejects with a TypeError when groups returns the wrong length', async ({ s }) => {
     await expect(compactFetchPages({ head: s.head, groups: async () => new Uint8Array(3) })(0, 0, 1, signal)).rejects.toThrow(TypeError);
   });
 
-  test('rejects with a RangeError for a page outside the block', async () => {
+  sTest('rejects with a RangeError for a page outside the block', async ({ s }) => {
     await expect(compactFetchPages({ head: s.head, groups: async () => new Uint8Array(0) })(0, 63, 2, signal)).rejects.toThrow(RangeError);
   });
 
-  test('refuses a head that is too short with ERR_ARMUSER_FORMAT', () => {
+  sTest('refuses a head that is too short with ERR_ARMUSER_FORMAT', ({ s }) => {
     expect(() => compactFetchPages({ head: s.head.subarray(0, 50), groups: async () => new Uint8Array(0) })).toThrow(expect.objectContaining({ name: 'ArmuserError', code: 'ERR_ARMUSER_FORMAT' }));
   });
 
-  test('refuses groups that is not a function with a TypeError', () => {
+  sTest('refuses groups that is not a function with a TypeError', ({ s }) => {
     expect(() => compactFetchPages({ head: s.head, groups: s.groups as never })).toThrow(TypeError);
   });
 
   describe('over a snapshot with a deflated group', () => {
-    beforeEach(() => { s = snapshot([0, 5, 9], { deflated: [1] }); });
+    const deflatedTest = sTest.extend('s', () => snapshot([0, 5, 9], { deflated: [1] }));
 
-    test('refuses it by name without inflate', () => {
+    deflatedTest('refuses it by name without inflate', ({ s, read }) => {
       expect(() => compactFetchPages({ head: s.head, groups: read })).toThrow(expect.objectContaining({ name: 'TypeError', message: expect.stringMatching(/inflate/) }));
     });
 
-    test('inflates it with inflate, which may return a promise', async () => {
+    deflatedTest('inflates it with inflate, which may return a promise', async ({ s, read }) => {
       const fetchPages = compactFetchPages({ head: s.head, groups: read }, { inflate: async (bytes, size) => inflateRawSync(bytes, { maxOutputLength: size }) });
       expect(values(await fetchPages(0, 20, 4, signal))).toEqual([2]);
       expect(values(await fetchPages(0, 36, 1, signal))).toEqual([3]);
@@ -119,36 +121,34 @@ async function stored(s: CompactSnapshot, options?: WritePartsOptions) {
 }
 
 describe('writeSnapshotParts', () => {
-  let s: CompactSnapshot;
-  beforeEach(() => { s = snapshot(); });
+  const sTest = test.extend('s', () => snapshot());
 
-  test('writes the head, the order and the groups in parts of partBytes', async () => {
+  sTest('writes the head, the order and the groups in parts of partBytes', async ({ s }) => {
     const { files } = await stored(s, { partBytes: 10000 });
     expect([...files.keys()]).toEqual(['head.bin', 'order.bin', 'part-0.bin', 'part-1.bin', 'part-2.bin', 'part-3.bin', 'part-4.bin']);
     expect(files.get('head.bin')).toEqual(s.head);
     expect([...files.values()].slice(2).map((p) => p.length)).toEqual([10000, 10000, 10000, 10000, 3 * GROUP_BYTES - 40000]);
   });
 
-  test('stores first the groups a run touched first, in that order', async () => {
+  sTest('stores first the groups a run touched first, in that order', async ({ s }) => {
     // The run read the third group, then the first: given as their offsets in the groups, as the groups function of compactPageSource is called with them.
     const { files } = await stored(s, { partBytes: GROUP_BYTES, firstTouched: [2 * GROUP_BYTES, 0, 2 * GROUP_BYTES] });
     expect([files.get('part-0.bin')![0], files.get('part-1.bin')![0], files.get('part-2.bin')![0]]).toEqual([3, 1, 2]);
   });
 
-  test('rejects with a RangeError for a first-touched offset that begins no group', async () => {
+  sTest('rejects with a RangeError for a first-touched offset that begins no group', async ({ s }) => {
     await expect(writeSnapshotParts(s, () => {}, { firstTouched: [5] })).rejects.toThrow(RangeError);
   });
 
-  test('rejects with a RangeError for a partBytes of 0', async () => {
+  sTest('rejects with a RangeError for a partBytes of 0', async ({ s }) => {
     await expect(writeSnapshotParts(s, () => {}, { partBytes: 0 })).rejects.toThrow(RangeError);
   });
 });
 
 describe('readSnapshotParts', () => {
-  let s: CompactSnapshot;
-  beforeEach(() => { s = snapshot(); });
+  const sTest = test.extend('s', () => snapshot());
 
-  test('fetches only the head and the order, and gives the head of the snapshot', async () => {
+  sTest('fetches only the head and the order, and gives the head of the snapshot', async ({ s }) => {
     const { asked, fetchFile } = await stored(s, { partBytes: 10000 });
     const r = await readSnapshotParts(fetchFile);
     expect(asked).toEqual(['head.bin', 'order.bin']);
@@ -156,13 +156,13 @@ describe('readSnapshotParts', () => {
     expect(r.snapshot.head).toEqual(s.head);
   });
 
-  test('reads back the pages that compactPageSource gives', async () => {
+  sTest('reads back the pages that compactPageSource gives', async ({ s }) => {
     const { fetchFile } = await stored(s, { partBytes: 10000 });
     const r = await readSnapshotParts(fetchFile), source = compactPageSource(s);
     for (let page = 0; page < 64; page += 4) expect(await r.fetchPages(0, page, 4, signal), `pages from ${page}`).toEqual((source(0, page, 4) as Uint8Array).slice());
   });
 
-  test('fetches the parts in the order the groups were stored in', async () => {
+  sTest('fetches the parts in the order the groups were stored in', async ({ s }) => {
     const { asked, fetchFile } = await stored(s, { partBytes: GROUP_BYTES, firstTouched: [2 * GROUP_BYTES, 0, 2 * GROUP_BYTES] });
     const r = await readSnapshotParts(fetchFile);
     expect(values(await r.fetchPages(0, 36, 1, signal))).toEqual([3]);
@@ -171,7 +171,7 @@ describe('readSnapshotParts', () => {
     expect(asked.at(-1)).toBe('part-1.bin');
   });
 
-  test('makes one fetch for a part asked twice at once', async () => {
+  sTest('makes one fetch for a part asked twice at once', async ({ s }) => {
     const { asked, fetchFile } = await stored(s, { partBytes: GROUP_BYTES });
     const gate = deferred<void>();
     const r = await readSnapshotParts(async (name) => { if (name.startsWith('part-')) await gate.promise; return fetchFile(name); });
@@ -181,7 +181,7 @@ describe('readSnapshotParts', () => {
     expect(asked.filter((n) => n.startsWith('part-'))).toEqual(['part-0.bin']);
   });
 
-  test('keeps cachedParts parts, the least recently used given up first', async () => {
+  sTest('keeps cachedParts parts, the least recently used given up first', async ({ s }) => {
     const { asked, fetchFile } = await stored(s, { partBytes: GROUP_BYTES });
     const r = await readSnapshotParts(fetchFile, { cachedParts: 2 });
     const parts = () => asked.filter((n) => n.startsWith('part-'));
@@ -195,35 +195,36 @@ describe('readSnapshotParts', () => {
     expect(parts()).toEqual(['part-0.bin', 'part-1.bin', 'part-2.bin', 'part-1.bin']);
   });
 
-  test('rejects with a RangeError for cachedParts of 0', async () => {
+  sTest('rejects with a RangeError for cachedParts of 0', async ({ s }) => {
     const { fetchFile } = await stored(s);
     await expect(readSnapshotParts(fetchFile, { cachedParts: 0 })).rejects.toThrow(RangeError);
   });
 
   describe('a part that fails', () => {
-    let files: Map<string, Uint8Array>, asked: string[], fetchFile: (name: string) => Promise<Uint8Array>, good: Uint8Array;
-    beforeEach(async () => {
-      ({ files, asked, fetchFile } = await stored(s, { partBytes: GROUP_BYTES }));
-      good = files.get('part-1.bin')!;
+    const storedPartsTest = sTest.extend('storedParts', async ({ s }) => {
+      const { files, asked, fetchFile } = await stored(s, { partBytes: GROUP_BYTES });
+      const good = files.get('part-1.bin')!;
+      return { files, asked, fetchFile, good };
     });
 
-    test('fails the pages with its rejection', async () => {
+    storedPartsTest('fails the pages with its rejection', async ({ storedParts: { files, fetchFile } }) => {
       files.delete('part-1.bin');
       const r = await readSnapshotParts(fetchFile);
       await expect(r.fetchPages(0, 20, 1, signal)).rejects.toThrow(/part-1\.bin: 404/);
     });
 
-    test('with the wrong length fails the pages with ERR_ARMUSER_FORMAT', async () => {
+    storedPartsTest('with the wrong length fails the pages with ERR_ARMUSER_FORMAT', async ({ storedParts: { files, good, fetchFile } }) => {
       files.set('part-1.bin', good.subarray(1));
       const r = await readSnapshotParts(fetchFile);
       await expect(r.fetchPages(0, 20, 1, signal)).rejects.toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_FORMAT', message: expect.stringMatching(/part-1\.bin holds 16383 bytes/) }));
     });
 
-    test.each([
-      ['missing', () => files.delete('part-1.bin'), /404/],
-      ['of the wrong length', () => files.set('part-1.bin', good.subarray(1)), /part-1\.bin/],
-    ])('%s is not held: the next read fetches it again', async (_, damage, failure) => {
-      damage();
+    storedPartsTest.for([
+      ['missing', /404/],
+      ['of the wrong length', /part-1\.bin/],
+    ] as const)('%s is not held: the next read fetches it again', async ([damage, failure], { storedParts: { fetchFile, files, good, asked } }) => {
+      if (damage === 'missing') files.delete('part-1.bin');
+      else files.set('part-1.bin', good.subarray(1));
       const r = await readSnapshotParts(fetchFile);
       await expect(r.fetchPages(0, 20, 1, signal)).rejects.toThrow(failure);
       files.set('part-1.bin', good);
@@ -233,11 +234,11 @@ describe('readSnapshotParts', () => {
   });
 
   describe('an order file that is not of the head', () => {
-    test.each([
+    sTest.for([
       ['cut short', (order: Uint8Array) => order.subarray(0, order.length - 4)],
       ['with its first bytes zeroed', (order: Uint8Array) => Uint8Array.from(order).fill(0, 0, 8)],
       ['with an entry repeated', (order: Uint8Array) => { const o = order.slice(); o.set(o.subarray(24, 28), 28); return o; }],
-    ])('is refused by name when it is %s', async (_, damage) => {
+    ] as const)('is refused by name when it is %s', async ([_, damage], { s }) => {
       const { files, fetchFile } = await stored(s);
       files.set('order.bin', damage(files.get('order.bin')!));
       await expect(readSnapshotParts(fetchFile)).rejects.toThrow(expect.objectContaining({ name: 'ArmuserError', code: 'ERR_ARMUSER_FORMAT', message: expect.stringMatching(/order/) }));

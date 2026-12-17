@@ -10,8 +10,7 @@ extern "C" {
 #endif
 
 /* Compact snapshot and the page source.
-   Nothing of this section is active unless the embedder calls armu_linux_set_page_source: a run that never does keeps the guest memory of a
-   process in one block, reaches it on the paths it had, and pays nothing for what follows, in time or in memory.
+   Nothing of this section is active unless the embedder calls armu_linux_set_page_source: until then each process uses the guest memory described in linux.h, "Memory".
    A snapshot (linux.h, "Snapshot and restore") is the copy of all memory, so its restore is an instance as large as the run was at its largest, whatever the restored
    run goes on to touch. A compact snapshot leaves the guest pages out: the embedder stores them itself, named by block and page number, and its
    page source gives a page back when the restored run first touches it. The layer makes no file and no store of its own: whatever holds page

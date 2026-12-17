@@ -3,9 +3,10 @@
 export const ENTRY_NAMES = {
   '@armuser/linux': ['ArmuserError', 'FETCH_FIRST', 'HOSTCALL_REGION_LO', 'HostError', 'drive', 'fingerprint', 'restore', 'run', 'start'],
   '@armuser/linux/snapshot': ['COMPACT_FORMAT', 'SNAPSHOT_FORMAT', 'compactFetchPages', 'compactPageSource', 'dense', 'readSnapshotParts', 'sparse', 'writeSnapshotParts'],
-  '@armuser/linux/diagnostics': ['elfSymbols', 'foldedStacks', 'memoryReportText', 'smapsText', 'symbolizer'],
+  '@armuser/linux/diagnostics': ['elfSymbols', 'foldedStacks', 'memoryReportText', 'smapsText', 'symbolizeProfile', 'symbolizer'],
   '@armuser/linux/host-node': ['HostError', 'coreOptions', 'errnoOf', 'moduleOptions', 'nodeHost'],
-  '@armuser/linux/host-memory': ['HostError', 'MemoryFs', 'memoryHost'],
+  '@armuser/linux/host-memory': ['HostError', 'MemoryFs', 'memoryHost', 'spawn'],
+  '@armuser/linux/assets': ['readRoot'],
   '@armuser/linux/worker': ['answerAttach'],
   '@armuser/linux/ffi': ['GuestEnded', 'SNAPSHOT_FORMAT', 'restore', 'start'],
   '@armuser/linux/fingerprint': ['aotModuleFingerprint', 'jitModuleFingerprint', 'moduleFingerprint', 'threadsModuleFingerprint'],

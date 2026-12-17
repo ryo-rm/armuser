@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "armuser/elf.h"
+#include "armuser/profile.h"
 #include "armuser/linux.h"
 
 #ifdef __cplusplus
@@ -26,8 +27,9 @@ extern "C" {
    there it is the size, with one exception: a reservation, a private anonymous PROT_NONE mapping (not one of a memory file, which has the bytes of the
    file, and not one that is a lazy area), holds nothing and takes nothing from memory_bytes until mprotect
    opens it (mmap grants it whatever its size, and Rss is 0 as in a kernel); mprotect then takes the pages of the range that no mapping has taken, whole,
-   and fails with ENOMEM, changing nothing, where fewer bytes are free. Pages once taken stay held when a protection takes the access away again, and
-   MAP_NORESERVE changes nothing: a mapping of 1 MiB or more is a lazy area whose Rss is what was touched, a smaller one is taken whole. The stack counts whole from the start: eight times what a kernel shows for a stack that has just begun. The pages of a lazy area
+   and fails with ENOMEM, changing nothing, where fewer bytes are free. Pages once taken stay held when a protection takes the access away again.
+   By default an anonymous nonfixed mapping of 1 MiB or more is lazy, including with MAP_NORESERVE. With direct_mmap (linux.h) a mapping
+   placed in the direct region counts its pages immediately. The stack counts whole from the start: eight times what a kernel shows for a stack that has just begun. The pages of a lazy area
    count once they were touched, as in a kernel. With first_touch_frames set, every page of every mapping counts once it was touched.
    private_dirty_bytes is what rss_bytes holds that no file has: the same number for anonymous memory (a page that holds something was written, or read
    once in a lazy area), and ARMU_MEMORY_UNKNOWN (all bits set) for a mapping of a file and for a shared one, since the layer does not read a file again
@@ -131,6 +133,45 @@ typedef struct {
 } armu_first_touch_chain;
 int32_t armu_linux_first_touch_totals(const armu_linux *p, armu_first_touch_totals *out);
 int32_t armu_linux_first_touch_chain(const armu_linux *p, size_t index, armu_first_touch_chain *out, uint64_t *addresses, size_t cap);
+
+/* Profile. With armu_linux_config.profile_period set, the run samples every thread as profile.h describes: each time a thread has run that many
+   instructions, on the stepping thread and on workers alike, one sample at the program counter where its run returned, with the chain of
+   armu_cpu_call_chain (at most 128 addresses). A run that passed more than one period is one sample of as many periods. Without exact_budget the
+   sample is at the end of the block that crossed the count (profile.h, "The usual sampler"). When a thread exits, and when its process ends or
+   calls execve, what it ran since its last sample is one more sample, of what it ran: the instructions of a thread's samples add up to every
+   instruction it ran (armu_event.ran). The sample types, in this order: "instructions" ("count"; the period is of this type), "cpu"
+   ("nanoseconds": the host time of the thread's runs since its last sample, measured as for CLOCK_THREAD_CPUTIME_ID), "syscalls" ("count") and
+   "syscall" ("nanoseconds"). Every system call adds a sample at its svc with the label "syscall" (its name), 1 in "syscalls" (0 when a call that
+   waited runs again) and the host time the layer took to handle it in "syscall"; the time it waited between two attempts is not in it. Each sample
+   has the labels "tid" and, for a thread with a name (PR_SET_NAME), "thread".
+   Address spaces (profile.h). Each process is an address space of its own, and execve starts another: a sample is named by the mappings of the
+   program that ran it, whatever another process or an earlier program held at the same address. The mappings are the executable mappings of each
+   space, with the path the guest mapped and its file offset, and the GNU build id of the files execve mapped (the program, the first one under its
+   argv[0], and its interpreter) when they have one, as the process had them when the sample was taken: a library unloaded and another loaded at its
+   address name the samples of each. A process gives its mappings again before a sample when an executable mapping changed since it last gave them,
+   which costs a walk of its mappings; changes of the others (a large malloc) cost nothing. A guest that maps code at new addresses in a loop (dlopen
+   and dlclose, a compiler of its own) adds a mapping to the profile at each, until the quarter of profile_limit that mappings may take is full; the
+   mappings after that are dropped and counted, and the samples keep their room. A viewer finds the files under those paths below a directory of
+   $PPROF_BINARY_PATH (the guest's root). The file names no function: symbolizeProfile of @armuser/linux/diagnostics adds the names of the files'
+   symbol tables, which Session.profile and the command `armuser --profile` do by default.
+   Scheduling. The stretch or slice a thread is given ends where its count does, and the sample is taken on the stepping thread; the thread then
+   runs the rest of the stretch, counted from what the core ran, and the rest of a worker's slice goes out again at once, to the first free
+   worker, before any other thread can take one: a hand-over per period. An interpreted run checks a budget at the same instructions whether a
+   stretch was cut or not (armu_cpu_run, cpu.h), so where the core runs no compiled code (a core without jit or aot, or exact_budget), the turns,
+   and the order the threads of a run take them in, are those of a run without a profile, on the stepping thread and on workers alike, as far as
+   the host's timing leaves them the same without a profile. One exception, without exact_budget only: where a step's budget cuts a stretch that
+   the profile cut before, the stretch ends up to the slack of armu_cpu_run (cpu.h) from where it ends without a profile. Compiled code stops at
+   its own places (jit.h), and the cut runs begin where runs without a profile do not, which changes when pages are compiled: with compiled code
+   the turns may differ from those of a run without a profile.
+   Memory. The profile holds at most armu_linux_config.profile_limit bytes of tables (profile.h, "Memory"). armu_linux_profile_write writes it as
+   armu_profile_write does, between two steps and after the run ended, as often as the embedder likes, and armu_linux_profile_clear empties it
+   (armu_profile_clear), so that a long run is taken in windows: write, then clear. Each process gives its mappings again before its next sample,
+   so the samples of every window are named. Both return ARMU_OK; ARMU_ERR_ARG for NULL p or sink;
+   ARMU_ERR_STATE for a run without profile_period; ARMU_ERR_BUSY during a step or a profile write; the codes of armu_profile_write and
+   armu_profile_clear. Calls on the same run from the sink follow the rules in linux.h for calls from a function of the host table
+   (armu_linux_free is ignored, armu_linux_charged returns 0, and armu_linux_step, armu_linux_exec and armu_linux_set_direct_mmap return ARMU_ERR_BUSY). */
+int32_t armu_linux_profile_write(armu_linux *p, armu_profile_sink_fn sink, void *user, uint64_t *size);
+int32_t armu_linux_profile_clear(armu_linux *p);
 
 /* Core file. The state of a live process as an ELF core file that a debugger opens with the program (gdb, lldb): armu_elf_core_write of elf.h with
    the threads of the process, its mappings and the notes a kernel writes. pid is a live process; the initial process stays one after the run

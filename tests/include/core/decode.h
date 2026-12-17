@@ -1,4 +1,3 @@
-// The decoder of the core for a C++ caller that judges it directly: the differential test's corpus filter and reject gate are defined on it.
 // The product boundary is include/armuser/; nothing else may include this.
 #pragma once
 #include <stdint.h>

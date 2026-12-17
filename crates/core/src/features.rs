@@ -95,8 +95,7 @@ macro_rules! features {
 // id, bit in a set, Arm name, base, ID register fields, AT_HWCAP bits, AT_HWCAP2 bits (the values of the Linux arm64 uapi, asm/hwcap.h), the level that
 // makes it mandatory (Arm's feature descriptions, Features.json of tests/e2e/inputs.cmake; packages/core/test/levels.test.ts compares it with the file). A feature mandatory only together with another optional feature is Never for an implementation of that level alone: FEAT_DotProd is
 // mandatory from v8.4 with AdvSIMD (always here), FEAT_FHM from v8.4 only with FEAT_FP16, which v8.4 makes impossible without FEAT_FHM, so a v8 level has
-// neither unless the caller adds both; v9.0 makes FEAT_FP16 and FEAT_FHM mandatory. One feature per
-// line: tools/a64spec.ts reads the names from these lines, and tools/gen_a64_encodings.ts writes the id into the table of the words that need the feature.
+// neither unless the caller adds both; v9.0 makes FEAT_FP16 and FEAT_FHM mandatory.
 features! {
     FP      0  "FEAT_FP"      true  [(Pfr0, 16, 0)]                 1 << 0, 0, v8 0;
     AdvSIMD 1  "FEAT_AdvSIMD" true  [(Pfr0, 20, 0)]                 1 << 1, 0, v8 0;

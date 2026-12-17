@@ -1,18 +1,14 @@
 // Workers of a session of the plain module over a shared memory (armuser_linux_threads.wasm): Session.attachWorkers hands them the run, each runs guest threads
 // on a thread of its own (@armuser/linux/worker), and detachWorkers, or free, takes them back. The workers here are Node's worker_threads.
-import fs from 'node:fs';
-import os from 'node:os';
 import { MessageChannel, Worker } from 'node:worker_threads';
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
-import { ArmuserError, drive, fingerprint, restore, start, type Session } from '@armuser/linux';
+import { describe, expect, vi } from 'vitest';
+import { linuxTest as base } from './fixtures.ts';
+import { ArmuserError, drive, restore, start, type Session } from '@armuser/linux';
 import { hostFactory } from '../../../tests/support/hosts.ts';
-import { built } from '../../../tests/support/built.ts';
 import { sharedRun, type SharedExports } from '../dist/shared.js';
 import { ATTACH, CANARY, ENTERED, FAILED, LEFT, POSTED, PROTOCOL } from '../dist/workers.js';
-import { finish, loadShipped, sinks, text, tinyRun, type Loaded } from './snapshot_run.ts';
+import { finish, sinks, text, tinyRun } from './snapshot_run.ts';
 
-// The cores the threads of a test share: ARMUSER_THREADS_CORES, to try a smaller machine on a larger one, else the host's count (as tests/unit/linux/workers.cpp).
-const CORES = Number(process.env.ARMUSER_THREADS_CORES || os.availableParallelism());
 // A test that runs "threads compute", about a second of arithmetic on one core, may take several times that on a machine that other tests load.
 const COMPUTE_MS = 60000;
 
@@ -36,23 +32,34 @@ import(${JSON.stringify(import.meta.resolve('@armuser/linux/worker'))}).then(({ 
 const BLOCKING = `const { parentPort } = require('node:worker_threads');
 parentPort.on('message', (m) => { if (m && m.hold instanceof Int32Array) Atomics.wait(m.hold, 0, 0); });
 import(${JSON.stringify(import.meta.resolve('@armuser/linux/worker'))});`;
-const made: Worker[] = [];
-const workers = (n: number, script = WORKER): Worker[] => {
-  const w = Array.from({ length: n }, () => new Worker(script, { eval: true }));
-  made.push(...w);
-  return w;
-};
-
-let shared: Loaded;
-let threads: Buffer;
-beforeAll(async () => {
-  const bytes = fs.readFileSync(new URL(import.meta.resolve('@armuser/linux/armuser_linux_threads.wasm')));
-  shared = { module: await WebAssembly.compile(bytes), fingerprint: await fingerprint(bytes) };
-  threads = fs.readFileSync(built('threads'));
-});
-afterAll(async () => {
-  await Promise.all(made.map((w) => w.terminate()));
-});
+const test = base
+  .extend('workers', ({}, { onCleanup }) => {
+    const made: Worker[] = [];
+    onCleanup(async () => { await Promise.all(made.map(w => w.terminate())); });
+    return (n: number, script = WORKER): Worker[] => Array.from({ length: n }, () => {
+      const worker = new Worker(script, { eval: true });
+      made.push(worker);
+      return worker;
+    });
+  })
+  .extend('warmed', ({ workers, sharedLinux: shared }) => async (): Promise<Counted> => {
+    const w = counting(workers(1)[0]);
+    using warm = await start(tinyRun(shared));
+    await warm.attachWorkers([w]);
+    return w;
+  })
+  .extend('compute', ({ sharedLinux: shared, threads, workers }) => async function (n: number): Promise<{ out: string; seconds: number }> {
+    const { out, io } = sinks();
+    using session = await start({ module: shared.module, fingerprint: shared.fingerprint, elf: threads, argv: ['threads', 'compute'], host: hostFactory('memory')(io), processors: 4 });
+    await session.attachWorkers(workers(n));
+    expect(attached(session)).toBe(n);
+    const begun = performance.now();
+    expect(await drive(session)).toEqual({ kind: 'exit', code: 0 });
+    const seconds = (performance.now() - begun) / 1000;
+    await session.detachWorkers();
+    expect(attached(session)).toBe(0);
+    return { out: text(out).replace(/ cpu \d+/, ''), seconds };
+  });
 
 const attached = (session: Session): number => {
   const run = sharedRun(session)!;
@@ -64,14 +71,7 @@ const waitEntered = (state: Int32Array): void => {
   for (let i = 0; i < 2000 && Atomics.load(state, 0) === POSTED; i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
   expect(Atomics.load(state, 0)).toBe(ENTERED);
 };
-// A worker that has attached once to a session since freed, so that its thread has imported the script and takes its next message at once.
-const warmed = async (): Promise<Counted> => {
-  const w = counting(workers(1)[0]);
-  const warm = await start(tinyRun(shared));
-  await warm.attachWorkers([w]);
-  warm.free();
-  return w;
-};
+
 const next = (w: Worker): Promise<unknown> => new Promise((resolve) => w.once('message', resolve));
 // The CPU time a worker's thread has used, in microseconds.
 const cpu = async (w: Worker): Promise<number> => {
@@ -116,33 +116,18 @@ function canaries(session: Session): number[] {
   return at;
 }
 
-// "threads compute": four threads of arithmetic, told of four processors. The CPU time it prints goes by the host's clock, and is cut.
-async function compute(n: number): Promise<{ out: string; seconds: number }> {
-  const { out, io } = sinks();
-  const session = await start({ module: shared.module, fingerprint: shared.fingerprint, elf: threads, argv: ['threads', 'compute'], host: hostFactory('memory')(io), processors: 4 });
-  await session.attachWorkers(workers(n));
-  expect(attached(session)).toBe(n);
-  const begun = performance.now();
-  expect(await drive(session)).toEqual({ kind: 'exit', code: 0 });
-  const seconds = (performance.now() - begun) / 1000;
-  await session.detachWorkers();
-  expect(attached(session)).toBe(0);
-  session.free();
-  return { out: text(out).replace(/ cpu \d+/, ''), seconds };
-}
-
 describe('guest threads on workers', () => {
-  test('compute what they compute alone, and in less time with a core for each worker and the stepping thread', async () => {
+  test('compute what they compute alone, and in less time with a core for each worker and the stepping thread', async ({ compute, threadsCores, skip }) => {
     const alone = await compute(0), four = await compute(4);
     expect(alone.out).toBe('compute 30065456937504674 30063214671258683 30066306754395360 30066957148619156\n');
     expect(four.out).toBe(alone.out);
-    if (CORES >= 5) expect(four.seconds).toBeLessThan(alone.seconds);
-    else console.log(`5 threads on ${CORES} cores: the time is not checked (alone ${alone.seconds} s, on 4 workers ${four.seconds} s)`);
+    skip(threadsCores < 5, 'Timing needs five cores');
+    expect(four.seconds).toBeLessThan(alone.seconds);
   }, COMPUTE_MS);
 
-  test('attach, leave and attach again, to the same session and to another one', async () => {
+  test('attach, leave and attach again, to the same session and to another one', async ({ workers, sharedLinux: shared }) => {
     const ws = workers(2);
-    const first = await start(tinyRun(shared));
+    using first = await start(tinyRun(shared));
     await first.attachWorkers(ws);
     expect(attached(first)).toBe(2);
     await first.detachWorkers();
@@ -151,35 +136,33 @@ describe('guest threads on workers', () => {
     expect(attached(first)).toBe(2);
     await first.detachWorkers();
     expect(await finish(first)).toEqual({ kind: 'exit', code: 3 });
-    const second = await start(tinyRun(shared));
+    using second = await start(tinyRun(shared));
     await second.attachWorkers(ws);
     expect(attached(second)).toBe(2);
     await second.detachWorkers();
     expect(await finish(second)).toEqual({ kind: 'exit', code: 3 });
   });
 
-  test('a worker ignores messages that are not those of a session', async () => {
+  test('a worker ignores messages that are not those of a session', async ({ workers, sharedLinux: shared }) => {
     const [w] = workers(1);
     for (const message of [null, 1, 'attach', { type: 'other' }, { type: 'armuser-linux-attach' }]) w.postMessage(message);
-    const session = await start(tinyRun(shared));
+    using session = await start(tinyRun(shared));
     await session.attachWorkers([w]);
     expect(attached(session)).toBe(1);
     await session.detachWorkers();
-    session.free();
   });
 
-  test('detach with no worker attached does nothing', async () => {
-    const session = await start(tinyRun(shared));
+  test('detach with no worker attached does nothing', async ({ sharedLinux: shared }) => {
+    using session = await start(tinyRun(shared));
     await session.detachWorkers();
     await session.attachWorkers([]);
     expect(attached(session)).toBe(0);
-    session.free();
   });
 });
 
 describe('snapshots', () => {
-  test('are refused while workers are attached and taken once they have left', async () => {
-    const session = await start(tinyRun(shared));
+  test('are refused while workers are attached and taken once they have left', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     await session.attachWorkers(workers(2));
     for (const take of [() => session.snapshot(), () => session.compactSnapshot()]) expect(take).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_STATE' }));
     await expect(session.save(() => {})).rejects.toMatchObject({ code: 'ERR_ARMUSER_STATE' });
@@ -192,20 +175,19 @@ describe('snapshots', () => {
 });
 
 describe('free', () => {
-  test('with workers attached takes them back first, and they attach to another session', async () => {
+  test('with workers attached takes them back first, and they attach to another session', async ({ workers, sharedLinux: shared }) => {
     const ws = workers(2);
-    const session = await start(tinyRun(shared));
+    using session = await start(tinyRun(shared));
     await session.attachWorkers(ws);
     const run = sharedRun(session)!;
     session.free();
     expect(session.state).toBe('freed');
     expect(run.exports.armu_wasm_linux_workers_attached(run.handle)).toBe(0);
     await session.detachWorkers();
-    const next = await start(tinyRun(shared));
+    using next = await start(tinyRun(shared));
     await next.attachWorkers(ws);
     expect(attached(next)).toBe(2);
     expect(await drive(next)).toEqual({ kind: 'exit', code: 3 });
-    next.free();
   });
 });
 
@@ -225,7 +207,7 @@ function withoutTlsInit(): WebAssembly.Module {
 }
 
 describe('the worker script', () => {
-  test('a module without an export it calls fails the attach by name, and the worker answers the next one', async () => {
+  test('a module without an export it calls fails the attach by name, and the worker answers the next one', async ({ workers, sharedLinux: shared }) => {
     const [w] = workers(1);
     const state = new Int32Array(new SharedArrayBuffer(8));
     state[0] = POSTED;
@@ -236,17 +218,16 @@ describe('the worker script', () => {
     expect(await replied).toMatchObject({ kind: 'failed', message: expect.stringMatching(/__wasm_init_tls|not a function/) });
     port1.close();
     expect(Atomics.load(state, 0)).toBe(FAILED);
-    const session = await start(tinyRun(shared));
+    using session = await start(tinyRun(shared));
     await session.attachWorkers([w]);
     expect(attached(session)).toBe(1);
     await session.detachWorkers();
-    session.free();
   });
 });
 
 describe('the canary under each stack', () => {
-  test('damaged, fails the session by name when the workers leave', async () => {
-    const session = await start(tinyRun(shared));
+  test('damaged, fails the session by name when the workers leave', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     await session.attachWorkers(workers(2));
     const at = canaries(session);
     expect(at).toHaveLength(2);
@@ -258,9 +239,9 @@ describe('the canary under each stack', () => {
     expect(session.state).toBe('freed');
   });
 
-  test('damaged while the workers are attached, fails the session by name at the end of the next step', async () => {
+  test('damaged while the workers are attached, fails the session by name at the end of the next step', async ({ workers, sharedLinux: shared }) => {
     const ws = workers(1);
-    const session = await start(tinyRun(shared));
+    using session = await start(tinyRun(shared));
     await session.attachWorkers(ws);
     const [at] = canaries(session);
     new Uint8Array(sharedRun(session)!.memory.buffer)[at + 4] ^= 1;
@@ -268,11 +249,10 @@ describe('the canary under each stack', () => {
     expect(session.state).toBe('failed');
     // The worker is still inside the failed run: only terminating it ends it.
     await ws[0].terminate();
-    session.free();
   });
 
-  test('damaged, fails the session by name at free, which a second call ends', async () => {
-    const session = await start(tinyRun(shared));
+  test('damaged, fails the session by name at free, which a second call ends', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     await session.attachWorkers(workers(1));
     const [at] = canaries(session);
     new Uint8Array(sharedRun(session)!.memory.buffer)[at] ^= 1;
@@ -284,8 +264,8 @@ describe('the canary under each stack', () => {
 });
 
 describe('refusals', () => {
-  test('a worker that never answers is a timeout by name, and the session goes on', async () => {
-    const session = await start(tinyRun(shared));
+  test('a worker that never answers is a timeout by name, and the session goes on', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     const error = await session.attachWorkers(workers(1, SILENT), { timeoutMs: 200 }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ArmuserError);
     expect(code(error)).toBe('ERR_ARMUSER_TIMEOUT');
@@ -293,9 +273,9 @@ describe('refusals', () => {
     expect(await finish(session)).toEqual({ kind: 'exit', code: 3 });
   });
 
-  test('a worker that never answers is taken back alone: the workers attached before stay, and the next drive hands slices to them', async () => {
+  test('a worker that never answers is taken back alone: the workers attached before stay, and the next drive hands slices to them', async ({ workers, sharedLinux: shared, threads }) => {
     const four = workers(4), [fifth] = workers(1, SILENT), [good] = workers(1);
-    const session = await start({ module: shared.module, fingerprint: shared.fingerprint, elf: threads, argv: ['threads', 'compute'], host: hostFactory('memory')(sinks().io), processors: 4 });
+    using session = await start({ module: shared.module, fingerprint: shared.fingerprint, elf: threads, argv: ['threads', 'compute'], host: hostFactory('memory')(sinks().io), processors: 4 });
     await session.attachWorkers(four);
     await expect(session.attachWorkers([fifth], { timeoutMs: 200 })).rejects.toMatchObject({ code: 'ERR_ARMUSER_TIMEOUT' });
     expect(attached(session)).toBe(4);
@@ -309,11 +289,11 @@ describe('refusals', () => {
     for (const t of used.slice(0, 4)) expect(t).toBeGreaterThan(20000);
     expect(used[4]).toBeLessThan(20000);
     await session.detachWorkers();
-    session.free();
+
   }, COMPUTE_MS);
 
-  test('the block of a worker that never answers goes back at once, and its message, taken late, enters nothing', async () => {
-    const session = await start(tinyRun(shared));
+  test('the block of a worker that never answers goes back at once, and its message, taken late, enters nothing', async ({ onTestFinished, sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     const calls = watch(session);
     const [w] = workers(1, RECORDING);
     const first = next(w);
@@ -322,7 +302,7 @@ describe('refusals', () => {
     expect(calls.frees).toEqual(calls.callocs);
     const { port1, port2 } = new MessageChannel();
     const late = new Worker(LATE, { eval: true, workerData: { port: port2 }, transferList: [port2] });
-    made.push(late);
+    onTestFinished(() => late.terminate().then(() => {}));
     expect(await next(late)).toBe('ready');
     await expect(session.attachWorkers([port1], { timeoutMs: 100 })).rejects.toMatchObject({ code: 'ERR_ARMUSER_TIMEOUT' });
     // Given back before the late worker took its message.
@@ -336,8 +316,8 @@ describe('refusals', () => {
     expect(await finish(session)).toEqual({ kind: 'exit', code: 3 });
   });
 
-  test('a worker of another release refuses the message by name, and its block goes back', async () => {
-    const session = await start(tinyRun(shared));
+  test('a worker of another release refuses the message by name, and its block goes back', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     const calls = watch(session);
     const [w] = workers(1, REFUSING);
     const first = next(w);
@@ -348,8 +328,8 @@ describe('refusals', () => {
     expect(await finish(session)).toEqual({ kind: 'exit', code: 3 });
   });
 
-  test('a worker whose postMessage throws alone: its error, its block given back, and nothing left on the board', async () => {
-    const session = await start(tinyRun(shared));
+  test('a worker whose postMessage throws alone: its error, its block given back, and nothing left on the board', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     const calls = watch(session);
     const broken = { postMessage: () => { throw new Error('closed'); } };
     await expect(session.attachWorkers([broken])).rejects.toThrow('closed');
@@ -362,8 +342,8 @@ describe('refusals', () => {
     expect(await finish(session)).toEqual({ kind: 'exit', code: 3 });
   });
 
-  test('a worker whose postMessage throws after a good one of the call entered: both taken back, the workers attached before attached again', async () => {
-    const session = await start(tinyRun(shared));
+  test('a worker whose postMessage throws after a good one of the call entered: both taken back, the workers attached before attached again', async ({ sharedLinux: shared, workers, warmed }) => {
+    using session = await start(tinyRun(shared));
     const before = workers(2).map(counting);
     await session.attachWorkers(before);
     const good = await warmed();
@@ -386,8 +366,8 @@ describe('refusals', () => {
     expect(await finish(session)).toEqual({ kind: 'exit', code: 3 });
   });
 
-  test('a worker attached before whose event loop is busy past the deadline of the take-back is let go, and the board keeps only the attached workers', async () => {
-    const session = await start(tinyRun(shared));
+  test('a worker attached before whose event loop is busy past the deadline of the take-back is let go, and the board keeps only the attached workers', async ({ sharedLinux: shared, workers, warmed }) => {
+    using session = await start(tinyRun(shared));
     const [a] = workers(1), [b] = workers(1, BLOCKING);
     await session.attachWorkers([a, b]);
     // b takes this once it has left in the take-back, and the message posted to it again waits until the flag is set.
@@ -407,8 +387,8 @@ describe('refusals', () => {
     expect(await finish(session)).toEqual({ kind: 'exit', code: 3 });
   }, COMPUTE_MS);
 
-  test('a worker whose postMessage calls a free that times out and then throws: nothing of it is left on the board', async () => {
-    const session = await start(tinyRun(shared));
+  test('a worker whose postMessage calls a free that times out and then throws: nothing of it is left on the board', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     const calls = watch(session);
     let state: Int32Array | null = null;
     // Stands for a worker that entered and has not yet left when free waits for it.
@@ -438,8 +418,8 @@ describe('refusals', () => {
     expect(await finish(session)).toEqual({ kind: 'exit', code: 3 });
   });
 
-  test('free in the wait of a take-back: the take-back calls nothing of the freed run and posts nothing more', async () => {
-    const session = await start(tinyRun(shared));
+  test('free in the wait of a take-back: the take-back calls nothing of the freed run and posts nothing more', async ({ sharedLinux: shared, workers, warmed }) => {
+    using session = await start(tinyRun(shared));
     const before = workers(2).map(counting);
     await session.attachWorkers(before);
     const calls = watch(session);
@@ -458,15 +438,14 @@ describe('refusals', () => {
     expect(calls.after).toEqual([]);
     expect(before.map((w) => w.posts)).toEqual([1, 1]);
     // Every worker is back in its event loop.
-    const other = await start(tinyRun(shared));
+    using other = await start(tinyRun(shared));
     await other.attachWorkers([...before, good], { timeoutMs: 5000 });
     expect(attached(other)).toBe(3);
     await other.detachWorkers();
-    other.free();
   });
 
-  test('free in the wait of a detach: the detach calls nothing of the freed run and resolves', async () => {
-    const session = await start(tinyRun(shared));
+  test('free in the wait of a detach: the detach calls nothing of the freed run and resolves', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     const ws = workers(2);
     await session.attachWorkers(ws);
     const calls = watch(session);
@@ -475,57 +454,68 @@ describe('refusals', () => {
     calls.closed = true;
     await expect(detaching).resolves.toBeUndefined();
     expect(calls.after).toEqual([]);
-    const other = await start(tinyRun(shared));
+    using other = await start(tinyRun(shared));
     await other.attachWorkers(ws, { timeoutMs: 5000 });
     expect(attached(other)).toBe(2);
     await other.detachWorkers();
-    other.free();
   });
 
-  test('a module without a shared memory has no workers', async () => {
-    const session = await start(tinyRun(await loadShipped()));
+  test('a module without a shared memory has no workers', async ({ loaded, workers }) => {
+    using session = await start(tinyRun(loaded));
     await expect(session.attachWorkers(workers(1))).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
-    session.free();
   });
 
-  test('a thread that cannot block, as a browser main thread, cannot step a run with workers', async () => {
-    const session = await start(tinyRun(shared));
+  test('a thread that cannot block, as a browser main thread, cannot step a run with workers', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     const wait = vi.spyOn(Atomics, 'wait').mockImplementation(() => { throw new TypeError('Atomics.wait cannot be called in this context'); });
     try {
       await expect(session.attachWorkers(workers(1))).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL', message: expect.stringMatching(/in a worker/) });
     } finally {
       wait.mockRestore();
     }
-    session.free();
   });
 
-  test('a page that is not cross-origin isolated cannot post the memory', async () => {
-    const session = await start(tinyRun(shared));
+  test('a page that is not cross-origin isolated cannot post the memory', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     vi.stubGlobal('crossOriginIsolated', false);
     try {
       await expect(session.attachWorkers(workers(1))).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL', message: expect.stringMatching(/cross-origin isolated/) });
     } finally {
       vi.unstubAllGlobals();
     }
-    session.free();
   });
 
-  test('more workers than the run takes are refused before any is posted', async () => {
-    const session = await start(tinyRun(shared));
+  test('an isolated worker without SharedArrayBuffer cannot post the memory', async ({ sharedLinux: shared }) => {
+    using session = await start(tinyRun(shared));
+    const postMessage = vi.fn();
+    const constructor = Object.getOwnPropertyDescriptor(globalThis, 'SharedArrayBuffer')!;
+    vi.stubGlobal('crossOriginIsolated', true);
+    Reflect.deleteProperty(globalThis, 'SharedArrayBuffer');
+    try {
+      await expect(session.attachWorkers([{ postMessage }])).rejects.toMatchObject({
+        code: 'ERR_ARMUSER_UNIMPL', message: expect.stringMatching(/not cross-origin isolated/),
+      });
+      expect(postMessage).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(globalThis, 'SharedArrayBuffer', constructor);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test('more workers than the run takes are refused before any is posted', async ({ sharedLinux: shared }) => {
+    using session = await start(tinyRun(shared));
     const posted = vi.fn();
     await expect(session.attachWorkers(Array.from({ length: 65 }, () => ({ postMessage: posted })))).rejects.toMatchObject({ code: 'ERR_ARMUSER_BUSY' });
     expect(posted).not.toHaveBeenCalled();
-    session.free();
   });
 
-  test('something that is not a worker is a TypeError', async () => {
-    const session = await start(tinyRun(shared));
+  test('something that is not a worker is a TypeError', async ({ sharedLinux: shared }) => {
+    using session = await start(tinyRun(shared));
     await expect(session.attachWorkers([{} as Worker])).rejects.toThrow(TypeError);
-    session.free();
   });
 
-  test('a freed session takes no workers', async () => {
-    const session = await start(tinyRun(shared));
+  test('a freed session takes no workers', async ({ sharedLinux: shared, workers }) => {
+    using session = await start(tinyRun(shared));
     session.free();
     await expect(session.attachWorkers(workers(1))).rejects.toMatchObject({ code: 'ERR_ARMUSER_STATE' });
   });

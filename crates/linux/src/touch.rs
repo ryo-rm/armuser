@@ -56,27 +56,17 @@ impl TouchLog {
 }
 
 impl Proc {
-    // The program counter of the current thread and the return addresses of its frame records: x29 points at a pair (the caller's x29, the return address),
-    // as a function compiled with frame pointers keeps. Every read goes through the checked accessor, and the walk ends at a pointer that is zero, not
-    // aligned, outside guest memory, or not above the one before, so a guest that corrupts its stack shortens the chain and nothing more. A function
-    // without a frame record adds no frame: its caller is missing from the chain, and a guest built without frame pointers gives its innermost
-    // frame (the program counter) and little else.
     pub(crate) fn call_chain(&self, frames: usize) -> Vec<u64> {
-        let mut out = vec![self.core.pc()];
-        let mut fp = self.core.x(29);
-        while out.len() < frames && fp != 0 && fp.is_multiple_of(8) {
-            let Some(record) = self.mem.read_array::<16>(fp) else { break };
-            let (prev, lr) =
-                (u64::from_le_bytes(record[..8].try_into().unwrap_or([0; 8])), u64::from_le_bytes(record[8..].try_into().unwrap_or([0; 8])));
-            if lr == 0 {
-                break;
-            }
-            out.push(lr);
-            if prev <= fp {
-                break;
-            }
-            fp = prev;
-        }
+        self.call_chain_of(self.core, frames)
+    }
+    pub(crate) fn call_chain_of(&self, core: crate::guest::Core, frames: usize) -> Vec<u64> {
+        debug_assert!(
+            !self.each_thread().any(|t| t.core.same(&core) && matches!(t.worker, crate::thread::Worker::Running { .. })),
+            "the call chain of a cpu that a worker may run"
+        );
+        let mut out = vec![0u64; frames.max(1)];
+        let n = armuser_core::__private::chain::call_chain(core.pc(), core.x(29), &mut out, |fp| self.mem.read_array::<16>(fp));
+        out.truncate(n);
         out
     }
 

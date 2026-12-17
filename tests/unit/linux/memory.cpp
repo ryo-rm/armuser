@@ -74,6 +74,35 @@ TEST_CASE("test_mlock_family_checks_the_range_and_the_flags") {
   CHECK_EQ(g.x(26), (uint64_t)-12);
 }
 
+TEST_CASE("test_direct_mmap_places_only_eligible_mappings_that_fit") {
+  Proc g;
+  Guest c;
+  const uint64_t fixed = kLazyHi - 512 * kMiB;
+  c.sys(NR_mmap, {0, kMiB, 3, 0x22, ~0ull, 0}, 19)
+      .sys(NR_mmap, {0, 2 * kMemSize, 3, 0x22, ~0ull, 0}, 20)
+      .sys(NR_mmap, {fixed, kMiB, 3, 0x22, ~0ull, 0}, 21)
+      .sys(NR_mmap, {fixed, kMiB, 3, 0x100022, ~0ull, 0}, 22)
+      .sys(NR_mmap, {fixed, kMiB, 3, 0x100022, ~0ull, 0}, 23)
+      .finish();
+  SUBCASE("at creation") {
+    g.direct_mmap = 1;
+    g.start(c);
+  }
+  SUBCASE("on an existing run") {
+    g.start(c);
+    CHECK_EQ(armu_linux_set_direct_mmap(nullptr, 1), ARMU_ERR_ARG);
+    CHECK_EQ(armu_linux_set_direct_mmap(g.p, 2), ARMU_ERR_ARG);
+    REQUIRE_EQ(armu_linux_set_direct_mmap(g.p, 1), ARMU_OK);
+  }
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), kStackLo - kMiB);
+  CHECK_EQ(g.x(20), kLazyHi - 2 * kMemSize);
+  CHECK_EQ(g.x(21), g.x(20) - kMiB);
+  CHECK_EQ(g.x(22), fixed);
+  CHECK_EQ(g.x(23), -kEexist);
+}
+
 // A private anonymous mapping of 1 MiB or more is a lazy area: it may be larger than the memory of the process, and holds memory for the pages
 // that were touched only. mincore tells them apart.
 TEST_CASE("test_a_large_mapping_holds_no_memory_until_its_pages_are_touched") {

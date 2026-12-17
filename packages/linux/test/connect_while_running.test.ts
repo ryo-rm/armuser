@@ -1,13 +1,10 @@
 // A connection that the embedder makes (Session.connect) to a server of the guest while drive steps the run: the guest is the echo server of step_guests.ts, with a
 // process that computes for ever, or one that waits for standard input, beside it. Run on the module the package ships, on each of the two hosts.
-import { afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
+import { linuxTest as base } from './fixtures.ts';
 import { drive, start, type Connection, type Session } from '@armuser/linux';
-import { HOST_KINDS, hostFactory } from '../../../tests/support/hosts.ts';
+import { HOST_KINDS } from '../../../tests/support/hosts.ts';
 import { SERVER_AND_SPIN, SERVER_AND_STDIN } from './step_guests.ts';
-import { shippedModule } from './module.ts';
-
-let module: WebAssembly.Module;
-beforeAll(async () => { module = await shippedModule(); });
 
 // Connects once the guest listens: until then the connect is refused, as it is for a client of a server that has not started. Each try gives the event loop a turn, which drive needs to run the guest.
 async function dial(session: Session, port: number): Promise<Connection> {
@@ -21,15 +18,11 @@ async function dial(session: Session, port: number): Promise<Connection> {
   }
 }
 
-const sessions: Session[] = [];
-afterEach(() => { for (const s of sessions.splice(0)) s.free(); });
-
 describe.each(HOST_KINDS)('on the %s host', (kind) => {
-  const hosts = hostFactory(kind);
+  const test = base.extend('hosts', ({ hostsFor }) => hostsFor(kind));
 
-  test('a connection made while another process of the guest computes is served', async () => {
-    const session = await start({ module, elf: SERVER_AND_SPIN, argv: ['guest'], host: hosts() });
-    sessions.push(session);
+  test('a connection made while another process of the guest computes is served', async ({ module, hosts }) => {
+    using session = await start({ module, elf: SERVER_AND_SPIN, argv: ['guest'], host: hosts() });
     const controller = new AbortController();
     const ended = drive(session, { signal: controller.signal });
     const connection = await dial(session, 8080);
@@ -43,13 +36,12 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
 
   // A host function may write to a connection from outside while a step runs (Session.notify): the bytes move after the step, and drive must step again for them
   // and not wait for the host, which has nothing more to say.
-  test('bytes written to a connection from a host function during a step are not left unread by a drive that waits', async () => {
+  test('bytes written to a connection from a host function during a step are not left unread by a drive that waits', async ({ module, hosts }) => {
     let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
     let feed!: (text: string) => void;
     const stdin = new ReadableStream<Uint8Array>({ start(c) { feed = (text) => c.enqueue(new TextEncoder().encode(text)); } });
     const host = hosts({ stdin, stdout: (b) => { if (Buffer.from(b).toString('latin1').includes('go')) writer?.write(new TextEncoder().encode('hello\n')); } });
-    const session = await start({ module, elf: SERVER_AND_STDIN, argv: ['guest'], host });
-    sessions.push(session);
+    using session = await start({ module, elf: SERVER_AND_STDIN, argv: ['guest'], host });
     const driving = drive(session);
     const connection = await dial(session, 8080);
     writer = connection.writable.getWriter();

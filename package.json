@@ -16,12 +16,14 @@
     "@armuser/node-api": "workspace:^",
     "@node-rs/argon2-linux-arm64-musl": "2.2.2",
     "@types/node": "26.6.11",
+    "@vitest/browser-playwright": "5.1.2",
     "fallow": "3.53.0",
     "oxlint": "1.96.0",
+    "playwright": "1.66.0",
+    "pprof-format": "2.4.1",
     "publint": "0.3.25",
     "turbo": "2.11.13",
     "typescript": "7.0.2",
-    "vitest": "5.1.2",
-    "workerd": "1.20261203.1"
+    "vitest": "5.1.2"
   }
 }

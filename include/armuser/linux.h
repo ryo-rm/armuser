@@ -1,6 +1,6 @@
 /* armuser linux: runs an AArch64 Linux program, and the processes and threads it makes, in user mode.
 
-   One armu_linux is one run: the initial process and its descendants. Each process owns a core engine, its guest memory (one block), its stack,
+   One armu_linux is one run: the initial process and its descendants. Each process owns a core engine, its guest memory, its stack,
    the brk and mmap bookkeeping, its fd table and its signal handlers; each of its threads is one cpu of that engine. The threads of all processes take
    turns on the calling thread inside armu_linux_step (no host thread is made): one runs until it waits, until its slice of instructions ends, or until it
    exits. A thread that loses its turn to another thread of its process loses its exclusive monitor, as at a thread switch of a kernel: its next
@@ -134,19 +134,18 @@
    the default action, ends its process by it, as the kernel does (killed by that signal); for the initial process the message then names the fault too: the
    instruction word, pc, and the feature when the core knows it. An mrs of an ID register the kernel does not answer is SIGILL too. A system register the layer
    does not know stops the run by name.
-   Memory. memory_bytes (armu_linux_config) is the memory of a process, one block: the direct region of the core, [65536, 65536 + memory_bytes), is that block, and holds the
-   program, the heap, the stack and the mappings that are used whole, on the fast path of every access. memory_bytes is also the limit of what the
+   Memory. memory_bytes (armu_linux_config) sets the size of the logical block of a process. Its direct region, [65536, 65536 + memory_bytes), holds the
+   program, the heap, the stack and the mappings that are used whole, at their guest addresses. The plain WebAssembly module backs this region in pieces on first use. memory_bytes is also the limit of what the
    process holds, counted in 4 KiB pages, as the memory limit of a control group is: a mapping is granted whatever its size, as a kernel that
    overcommits grants it, and a page counts once it holds something. So no process makes the layer keep more than memory_bytes, and a snapshot never
    holds more than that for it. The memory budget of the run is a second limit of the same size, shared by the whole run: what the layer keeps outside guest
    memory for the guest (65536 bytes for each pipe, taken when it is made, the bytes of a socket, a queue, a file in memory, open host files, record locks, timers,
    queued signals, the System V objects and each direction of a connection from outside) may not sum to more than memory_bytes, and the call that
-   would pass it fails with the errno of the kernel limit it stands for (ENOMEM, ENOBUFS, ENFILE, ENOSPC, EAGAIN or ENOLCK, by call) where a kernel would fail much later. It is not the budget of armu_linux_step, which counts instructions. A lazy area is a mapping whose pages get memory at their first touch: an anonymous mapping of 1 MiB or
+   would pass it fails with the errno of the kernel limit it stands for (ENOMEM, ENOBUFS, ENFILE, ENOSPC, EAGAIN or ENOLCK, by call) where a kernel would fail much later. It is not the budget of armu_linux_step, which counts instructions. A lazy area is a mapping whose pages get memory at their first touch: by default an anonymous mapping of 1 MiB or
    more, and a mapping that the direct region has no room or no free pages for. Lazy areas lie above the direct region, from 2^47 down,
    and their pages are on the page map of the core, which is slower to reach. The memory of such a page is a free page of the block: of the gap
    below the program first, then the lowest, and when the heap or a mapping of the direct region needs that page the contents move to another one.
-   The stack is in the direct region and held whole from the start (one eighth of memory_bytes, at most 8 MiB), because no page of the direct region
-   faults: the layer cannot see a first touch there. (With first_touch_frames set it can: see diagnostics.h, "First touch".) Nothing writes a page before it is handed out: a page is read then and zeroed only if it
+   The stack is in the direct region and held whole from the start (one eighth of memory_bytes, at most 8 MiB), irrespective of when its backing is allocated. For page-by-page first touches see diagnostics.h, "First touch". Nothing writes a page before it is handed out: a page is read then and zeroed only if it
    holds something, so memory that was never used is memory the host does not have to hold, and a new mapping reads as zeros.
    The touch that needs a page when none is free kills the process with SIGKILL, as a kernel kills a process over its limit: its parent sees the
    signal, and for the initial process the run stops and the message says so. A system call that writes to such a page does the same. mmap fails
@@ -178,14 +177,15 @@
    private anonymous PROT_NONE mapping: see diagnostics.h, "Memory report"), a system call fails with EFAULT, for a buffer it would read as for one it would
    write, and no byte moves; a read or a write whose buffer begins in memory and runs out of it moves the bytes that fit (a buffer whose end is not below 2^48 is EFAULT first, as a kernel
    checks it); the count of a read or a write of a file is the whole of it, up to the end of the file and the end of the buffer's memory, whether the buffer is in the block or in a lazy area. An instruction of the
-   guest is not stopped there, where a kernel sends SIGSEGV: the direct region is one range of the core with one protection. What it reaches is a
+   guest is not stopped there, where a kernel sends SIGSEGV: the direct region permits instruction accesses throughout. What it reaches is a
    page of the block of its own process, and nothing else: a free page, which holds zeros or what this program left there, or a page that holds
    a page of one of the lazy areas of the process, the same bytes the process has at another address. execve makes every page zero that a
    mapping, a lazy area or the loader had since the last execve, so its cost follows the memory the program used and not memory_bytes. Not covered:
    bytes that a program stored by an instruction at an address it never had a mapping for stay readable by the next program of the same process,
-   by an instruction at such an address, until a mapping takes the page (a new mapping reads as zeros); no other process ever sees them (the
-   block of a process that ends is made zero: in the plain WebAssembly module by a pass that reads the whole block, so the end of a process costs
-   host time in proportion to memory_bytes there). No memory of another process and none of the layer is in the block. With first_touch_frames set the instruction faults (see
+   by an instruction at such an address, until a mapping takes the page (a new mapping reads as zeros). No other process ever sees them.
+   In the plain WebAssembly module, freeing a process clears every allocated piece while any run can snapshot it, including pieces touched only by
+   instructions at unbooked addresses. Clearing the last run's pieces is deferred until the next run is created, before it can use or snapshot them. No memory of another process and none
+   of the layer is in the block. With first_touch_frames set the instruction faults (see
    diagnostics.h, "First touch"). A file is read into a mapping when mmap is called (through the host's seek and read, the
    position of the file restored), so a change of the file later does not show in the mapping, and pages past the end of the file read as zeros
    instead of raising SIGBUS. A MAP_SHARED mapping of a file that cannot be written is a copy like a private one. These stop the run by name: a writable MAP_SHARED mapping of a file, mprotect adding
@@ -253,12 +253,19 @@ typedef struct {
                            and present the range 0 to processors - 1. 0 = 1, the default; above 64 is ARMU_ERR_ARG. It is not the number of host threads that run the
                            guest: see armu_linux_worker_run. */
   uint32_t reserved;    /* 0; anything else is ARMU_ERR_ARG */
+  uint64_t profile_period;  /* 0 = off, the default: the cost of nothing. Otherwise the run takes a profile (see diagnostics.h, "Profile"): each thread is sampled
+                           each time it has run this many instructions, and every system call once. At most INT64_MAX (ARMU_ERR_ARG above); ARMU_ERR_NOMEM
+                           when the allocator has no memory for the profile. Workers run with it. */
+  uint64_t profile_limit;   /* With profile_period: the most bytes of tables the profile holds (profile.h, "Memory"); 0 = 64 MiB, the default. Above
+                           SIZE_MAX or, with profiling enabled, 1 through 863 bytes is ARMU_ERR_ARG. The sample types require 864 bytes. */
+  uint64_t direct_mmap;   /* 0 = off (default), 1 = try the direct region for eligible mmap calls as described at
+                           armu_linux_set_direct_mmap. Any other value is ARMU_ERR_ARG. */
 } armu_linux_config;
 /* The layout is checked where the language can, as in cpu.h. */
 #if defined(__cplusplus) && __cplusplus >= 201103L
-static_assert(sizeof(armu_linux_config) == 56 && offsetof(armu_linux_config, reserved) == 52, "armu_linux_config is 56 bytes with no padding at its end");
+static_assert(sizeof(armu_linux_config) == 80 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72, "armu_linux_config is 80 bytes with no padding at its end");
 #elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(armu_linux_config) == 56 && offsetof(armu_linux_config, reserved) == 52, "armu_linux_config is 56 bytes with no padding at its end");
+_Static_assert(sizeof(armu_linux_config) == 80 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72, "armu_linux_config is 80 bytes with no padding at its end");
 #endif
 #ifdef __cplusplus
 /* C++ has no designated members before C++20, and the braces `{ sizeof(armu_linux_config) }` draw -Wmissing-field-initializers. */
@@ -365,6 +372,17 @@ int32_t armu_linux_exec(armu_linux *p, const void *elf, size_t n, const char *co
    returns as soon as the host functions it calls return: armu_host.sleep is the one that may take long, and a host that wants the call back
    answers it with ARMU_ERRNO_EAGAIN. budget = 0 is no limit: the call returns when the run ends, waits (ARMU_LINUX_WAIT) or needs contents (ARMU_LINUX_FETCH). */
 int32_t armu_linux_step(armu_linux *p, uint64_t budget, armu_linux_outcome *out);
+/* Selects placement for future mmap calls in every process of the run. 0 restores the default. With 1, a nonfixed, private
+   anonymous mmap with address 0, exactly PROT_READ | PROT_WRITE, no MAP_NORESERVE and a page-rounded length of at least 1 MiB
+   tries the direct region first. When the gap and free pages suffice, mmap returns a lower address and takes all its zeroed
+   pages immediately. This can reduce room for brk and increase residency and peak memory. After munmap a guest load or store
+   can still reach those addresses inside the block without faulting. Guest stores there leave decoded instructions cached:
+   after modifying code the guest uses IC IVAU or the embedder calls armu_code_invalidate (mem.h).
+   A request that cannot fit falls back to lazy placement. First-touch recording and page-source runs use the default policy.
+   The usual mmap argument checks and resource limits apply. Returns ARMU_OK on success, ARMU_ERR_ARG for NULL or enabled > 1,
+   or ARMU_ERR_BUSY while the run is executing. Existing mappings keep their placement. */
+int32_t armu_linux_set_direct_mmap(armu_linux *p, uint32_t enabled);
+
 /* What the last armu_linux_step was charged, as its budget counts (above), with ARMU_LINUX_CALL_COST for the host call that ended it
    (ARMU_LINUX_HOSTCALL). A step that returns before its budget (ARMU_LINUX_HOSTCALL, ARMU_LINUX_WAIT, ARMU_LINUX_FETCH) may have run the guest for
    most of it: an embedder that limits what a guest uses over many steps adds this. 0 before the first call, for NULL and while the run is in
@@ -723,10 +741,13 @@ int32_t armu_linux_aot_clear(armu_linux *p);
    ARMU_ERR_ARG for NULL, or for a run with no process; ARMU_ERR_BUSY from a function of the host table. */
 int32_t armu_linux_aot_header(const armu_linux *p, armu_aot_build *out);
 /* The counters of armu_jit_stats summed over the engines of the run: those of the live processes and those of every process that has gone. out is
-   read and written as armu_jit_stats reads and writes it (ARMU_ERR_SIZE). live_pages and code_bytes are those of the live engines. A restore keeps the counters of
-   the processes that had gone before it, as an engine keeps its own from its creation. */
+   read and written as armu_jit_stats reads and writes it (ARMU_ERR_SIZE). live_pages and code_bytes are those of the live engines.
+   last_failure and failure_serial describe the latest failure across all engines. A restore keeps the counters of
+   the processes that had gone before it, as an engine keeps its own from its creation. The module-wide worker_key_failures is reported once. */
 int32_t armu_linux_jit_stats(const armu_linux *p, armu_jit_counters *out);
-/* armu_jit_enable for the engine of every process, cfg read as there (ARMU_ERR_ARG for NULL, ARMU_ERR_SIZE); armu_jit_disable likewise. */
+/* armu_jit_enable for the engine of every process, including armu_jit_group_config. ARMU_JIT_CONFIG_INIT uses the default of 30000 page entries.
+   The same size and flag checks apply (ARMU_ERR_ARG for NULL, ARMU_ERR_SIZE).
+   armu_jit_disable likewise disables every engine. */
 int32_t armu_linux_jit_enable(armu_linux *p, const armu_jit_config *cfg);
 int32_t armu_linux_jit_disable(armu_linux *p);
 /* armu_jit_record for the engine of every process: on = 1 hands the program each page they compile (armu_jit_recorded), 0 stops; another value is ARMU_ERR_ARG. */

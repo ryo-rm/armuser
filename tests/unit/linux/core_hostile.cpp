@@ -766,8 +766,6 @@ void check_start(const Bytes &core, int32_t want, const std::string &what) {
 
 }  // namespace
 
-// Each field the decoders read, changed alone in a core the layer wrote: the answer of the start is the row's (core_fields.inc). The tests of the
-// decoders in Rust fail for a field they read without a row here.
 TEST_CASE("test_each_field_of_a_core_changed_alone_gives_the_answer_its_row_names") {
   const Bytes core = rich_core();
   const Bytes d = note_desc(core, "ARMUSER", kArmuserType);

@@ -90,10 +90,17 @@ pub struct JitStats {
     pub aot_loads: u64,
     pub aot_mismatches: u64,
     pub pages_no_slot: u64,
+    pub worker_refusals: u64,
+    pub load_failures: u64,
+    pub last_failure: u64,
+    pub failure_serial: u64,
+    /// Failed pthread key allocations for the worker cache across all engines in this module.
+    pub worker_key_failures: u64,
 }
 
 pub fn stats(e: &RawEngine) -> JitStats {
     let j = &e.jit;
+    let failure = j.last_failure.load(Relaxed);
     JitStats {
         pages_compiled: j.count(COMPILED),
         pages_refused: j.count(REFUSED),
@@ -110,6 +117,11 @@ pub fn stats(e: &RawEngine) -> JitStats {
         aot_loads: j.count(AOT_LOADS),
         aot_mismatches: j.count(AOT_MISMATCHES),
         pages_no_slot: j.count(NO_SLOT),
+        worker_refusals: j.count(WORKER_REFUSALS),
+        load_failures: j.count(LOAD_FAILURES),
+        last_failure: failure & 255,
+        failure_serial: failure >> 8,
+        worker_key_failures: crate::api::worker_key_failures(),
     }
 }
 
@@ -167,29 +179,32 @@ fn filter(e: &RawEngine, t: &mut Table) -> Result<(), i32> {
 // continues in (engine.rs, Pin::new). tell: the host is told of the slots (armu_jit_release) and they are free again; not after a restore, where the host of the
 // instance never had them and the map of the slots goes whole (after_restore).
 fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
+    Worker::each(|w| w.of(&e.jit.retry).store(0, Relaxed));
     #[cfg(armuser_shared_memory)]
-    g.each_page(|p| {
+    g.each_page(|p, charges| {
         #[cfg(armuser_jit_trace)]
         trace::put(trace::FORGET, &[p.addr() as u32]);
-        Worker::each(|w| forget(p, w, e, tell));
+        Worker::each(|w| forget(p, w, e, tell, charges));
         p.jit_looked().store(0, Relaxed);
         #[cfg(feature = "jit")]
         p.jit_serial().store(e.jit.page_serial(), Relaxed);
     });
     #[cfg(not(armuser_shared_memory))]
-    g.each_page(|p| {
+    g.each_page(|p, charges| {
+        p.clear_operands();
         let (slot, heat, want) = p.jit(Worker::ONE);
         let idx = slot.swap(0, Relaxed);
+        p.jit_looked().store(0, Relaxed);
         heat.store(0, Relaxed);
         for w in want.iter() {
             w.store(0, Relaxed);
         }
-        let bytes = p.jit_bytes(Worker::ONE).swap(0, Relaxed);
+        let bytes = p.forget_jit_charge(Worker::ONE);
         if bytes != 0 && idx != 0 && idx != u32::MAX {
             if tell {
                 release(e, idx, 1);
             }
-            e.jit.unhold(bytes as u64);
+            e.jit.unhold(charges.retire(bytes));
         }
     });
     #[cfg(armuser_jit_trace)]
@@ -204,20 +219,91 @@ fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
 
 // With shared memory: the page p forgets the compiled code of the worker w, as sweep does without.
 #[cfg(armuser_shared_memory)]
-fn forget(p: Page<'_>, w: Worker, e: &RawEngine, tell: bool) {
+fn forget(p: Page<'_>, w: Worker, e: &RawEngine, tell: bool, charges: &mut super::Charges) {
     let (slot, heat, want) = p.jit(w);
     let idx = slot.swap(0, Relaxed);
     heat.store(0, Relaxed);
     for w in want.iter() {
         w.store(0, Relaxed);
     }
-    let bytes = p.jit_bytes(w).swap(0, Relaxed);
+    let bytes = p.forget_jit_charge(w);
     if bytes != 0 && idx != 0 && idx != u32::MAX {
         if tell {
             release(e, idx, 1);
         }
-        e.jit.unhold(bytes as u64);
+        e.jit.unhold(charges.retire(bytes));
     }
+}
+
+#[cfg(not(armuser_shared_memory))]
+pub(super) fn bind(g: &mut MuGuard<'_>, e: &RawEngine) {
+    let (layout, t, _) = g.parts();
+    let (lo, size) = (layout.dlo, layout.dsize);
+    let Some(end) = lo.checked_add(size) else { return };
+    if !t.spans.is_empty() || !layout.dframes.fixed || size == 0 || (lo | size) & 65535 != 0 || end > u64::from(u32::MAX) {
+        return;
+    }
+    let Some(mut spans) = Block::<super::BoundSpan>::zeroed(((end >> 16) as usize).next_power_of_two()) else { return };
+    for k in (0..size >> 16).rev() {
+        if let Some(frame) = layout.dframes.frame(k << 4) {
+            extend(&mut spans, lo + (k << 16), frame.addr());
+        }
+    }
+    normalize(&mut spans, (lo >> 16) as usize, (size >> 16) as usize);
+    e.jit.spans.store(spans.as_ptr() as usize, Relaxed);
+    e.jit.span_mask.store(spans.len() - 1, Relaxed);
+    t.spans = spans;
+}
+
+#[cfg(not(armuser_shared_memory))]
+fn extend(spans: &mut [super::BoundSpan], lo: u64, host: usize) {
+    let k = (lo >> 16) as usize;
+    let bias = host.wrapping_sub(lo as usize);
+    let end = lo as u32 + 65536 - 63;
+    let limit = spans.get(k + 1).filter(|s| s.limit != 0 && s.bias == bias).map_or(end, |s| s.limit);
+    let first = k.checked_sub(1).and_then(|i| spans.get(i)).filter(|s| s.limit != 0 && s.bias == bias).map_or(lo as u32, |s| s.first);
+    let span = super::BoundSpan { first, limit, bias };
+    for at in [first as usize >> 16, k, (limit as usize - 1) >> 16] {
+        if let Some(entry) = spans.get_mut(at) {
+            *entry = span;
+        }
+    }
+}
+
+#[cfg(not(armuser_shared_memory))]
+fn normalize(spans: &mut [super::BoundSpan], start: usize, count: usize) {
+    for k in start..start.saturating_add(count) {
+        let Some(s) = spans.get(k).filter(|s| s.limit != 0) else { continue };
+        let Some(left) = spans.get(s.first as usize >> 16) else { continue };
+        let Some(&full) = spans.get((left.limit.saturating_sub(1) as usize) >> 16) else { continue };
+        if let Some(entry) = spans.get_mut(k) {
+            *entry = full;
+        }
+    }
+}
+#[cfg(not(armuser_shared_memory))]
+pub(crate) fn published(e: &RawEngine, lo: u64, size: u64) {
+    if e.jit.spans.load(Relaxed) == 0 {
+        return;
+    }
+    let mut g = e.lock();
+    let (layout, t, _) = g.parts();
+    let off = lo.wrapping_sub(layout.dlo);
+    if layout.dframes.fixed && off < layout.dsize && off & 65535 == 0 && size <= layout.dsize - off {
+        for delta in (0..size >> 16).rev() {
+            let offset = delta << 16;
+            if let Some(frame) = layout.dframes.frame((off + offset) >> 12) {
+                extend(&mut t.spans, lo + offset, frame.addr());
+            }
+        }
+        normalize(&mut t.spans, (lo >> 16) as usize, (size >> 16) as usize);
+    }
+}
+#[cfg(not(armuser_shared_memory))]
+fn unbind(g: &mut MuGuard<'_>, e: &RawEngine) {
+    e.jit.spans.store(0, Relaxed);
+    e.jit.span_mask.store(0, Relaxed);
+    g.jit_parts().0.spans = Block::empty();
 }
 
 // The instances of the installed modules go (after sweep, so that no page holds one of their slots).
@@ -252,11 +338,16 @@ fn on(e: &RawEngine, installed: bool) {
 /// `armu_jit_enable`.
 #[cfg(feature = "jit")]
 pub fn enable(e: &RawEngine, threshold: u32, max_code_bytes: u64) -> i32 {
-    #[cfg(armuser_jit_trace)]
-    trace::put(trace::CALL_BEGIN, &[trace::id(e), ENABLE]);
+    enable_groups(e, threshold, max_code_bytes, false)
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn enable_groups(e: &RawEngine, threshold: u32, max_code_bytes: u64, groups: bool) -> i32 {
     if !slots_ready() {
         return ARMU_ERR_STATE;
     }
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::CALL_BEGIN, &[trace::id(e), ENABLE]);
     let mut g = match quiet(e) {
         Ok(g) => g,
         Err(code) => return code,
@@ -265,6 +356,9 @@ pub fn enable(e: &RawEngine, threshold: u32, max_code_bytes: u64) -> i32 {
         return code;
     }
     sweep(&mut g, e, true);
+    #[cfg(not(armuser_shared_memory))]
+    bind(&mut g, e);
+    e.jit.groups.store(groups, Relaxed);
     e.jit.threshold.store(threshold, Relaxed);
     e.jit.max_code_bytes.store(max_code_bytes, Relaxed);
     e.jit.compile.store(true, Relaxed);
@@ -322,18 +416,18 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
     if index.windows(2).any(|w| matches!(w, [a, b] if (a.key0, a.key1, a.module) >= (b.key0, b.key1, b.module))) {
         return ARMU_ERR_ARG;
     }
-    // With shared memory each worker installs the modules for itself (jit.h, Workers): the entries installed already are kept, with the code
-    // compiled since, while cpus of the engine run.
     #[cfg(armuser_shared_memory)]
     {
         let mut g = e.lock();
-        let same = g.jit_parts().1.index[..] == index[..];
+        let inst = g.jit_parts().1;
+        let same = inst.index[..] == index[..];
+        let w = if same { Worker::known() } else { None };
+        let join = same && w.is_none_or(|w| inst.modules.iter().all(|m| *w.of(&m.slot) == 0));
         #[cfg(armuser_jit_trace)]
-        trace::put(trace::INSTALL_CMP, &[trace::id(e), same as u32]);
-        if same {
-            let w = Worker::known();
+        trace::put(trace::INSTALL_CMP, &[trace::id(e), same as u32, w.map_or(u32::MAX, |w| w.number()), join as u32]);
+        if join {
             if let Some(w) = w {
-                g.each_page(|p| look_again(p, w));
+                g.each_page(|p, _| look_again(p, w));
             }
             #[cfg(armuser_jit_trace)]
             trace::put(trace::INSTALL_SAME, &[trace::id(e), w.map_or(u32::MAX, |w| w.number())]);
@@ -354,6 +448,11 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
         return code;
     }
     sweep(&mut g, e, true);
+    #[cfg(not(armuser_shared_memory))]
+    {
+        unbind(&mut g, e);
+        bind(&mut g, e);
+    }
     let inst = g.jit_parts().1;
     drop_modules(e, inst, true);
     *inst = Installed { index, modules };
@@ -380,6 +479,8 @@ pub fn clear(e: &RawEngine) -> i32 {
         Err(code) => return code,
     };
     sweep(&mut g, e, true);
+    #[cfg(not(armuser_shared_memory))]
+    unbind(&mut g, e);
     let inst = g.jit_parts().1;
     drop_modules(e, inst, true);
     *inst = Installed::NONE;
@@ -405,6 +506,7 @@ pub fn after_restore(e: &RawEngine) -> i32 {
     }
     // The retired pages forget their code before they are freed, so that the host is not told of slots it never had.
     sweep(&mut g, e, false);
+    unbind(&mut g, e);
     drop_modules(e, g.jit_parts().1, false);
     g.collect();
     slots_forget();
@@ -447,8 +549,6 @@ pub fn after_restore(e: &RawEngine) -> i32 {
 
 /// `armu_jit_forget_slots`.
 pub fn forget_slots() {
-    #[cfg(armuser_jit_trace)]
-    trace::put(trace::FORGET_SLOTS, &[]);
     slots_forget();
     #[cfg(feature = "wasm-relaxed-simd")]
     super::relaxed::forget();
@@ -468,12 +568,12 @@ pub fn worker_end() {
 #[cfg(armuser_shared_memory)]
 fn forget_worker(e: &RawEngine, w: Worker) {
     let Some(mut g) = crate::engine::slots_still_held(w, e.lock()) else { return };
-    g.each_page(|p| {
+    g.each_page(|p, charges| {
         let idx = p.jit(w).0.swap(0, Relaxed);
-        let bytes = p.jit_bytes(w).swap(0, Relaxed);
+        let bytes = p.forget_jit_charge(w);
         if bytes != 0 && idx != 0 && idx != u32::MAX {
             release(e, idx, 1);
-            e.jit.unhold(bytes as u64);
+            e.jit.unhold(charges.retire(bytes));
         }
         p.jit_looked().fetch_and(!(1u64 << w.number()), Relaxed);
     });

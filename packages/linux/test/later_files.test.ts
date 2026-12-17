@@ -1,6 +1,7 @@
 // Contents that arrive later (linux.h, "Fetch"; host.h, "Fetch first"), on the memory host alone: a file declared by its size, whose contents `fill`
 // gives or `fetchFile` brings when a guest reads it. No module is needed: the tests call the host table as the layer does.
-import { beforeEach, describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
+import { linuxTest as test } from './fixtures.ts';
 import { FETCH_FIRST } from '@armuser/linux';
 import { MemoryFs, memoryHost, type MemoryHostOptions } from '@armuser/linux/host-memory';
 
@@ -35,34 +36,34 @@ function fixture(options: Omit<MemoryHostOptions, 'fs'> & { fetchFile: FetchFile
 }
 
 describe('a file that arrives later', () => {
-  let f: ReturnType<typeof fixture>, asked: string[], fd: number;
-  beforeEach(() => {
-    asked = [];
-    f = fixture({ fetchFile: async (path) => { asked.push(path); return bytesOf('hello'); } });
+  const openFileTest = test.extend('openFile', () => {
+    const asked: string[] = [];
+    const f = fixture({ fetchFile: async (path) => { asked.push(path); return bytesOf('hello'); } });
     f.later('/f', 5);
-    fd = f.open('/f', O_RDWR);
+    const fd = f.open('/f', O_RDWR);
+    return { f, asked, fd };
   });
 
-  test('stat reports the size it was declared with', () => {
+  openFileTest('stat reports the size it was declared with', ({ openFile: { f } }) => {
     expect(f.size('/f')).toBe(5n);
   });
 
-  test('a read answers FETCH_FIRST and writes nothing into the buffer', () => {
+  openFileTest('a read answers FETCH_FIRST and writes nothing into the buffer', ({ openFile: { f, fd } }) => {
     const buf = new Uint8Array(8).fill(7);
     expect(f.host.read(fd, buf)).toBe(FETCH_FIRST);
     expect([...buf]).toEqual(new Array(8).fill(7));
   });
 
-  test('a read that answered FETCH_FIRST leaves the position where it was', () => {
+  openFileTest('a read that answered FETCH_FIRST leaves the position where it was', ({ openFile: { f, fd } }) => {
     f.host.read(fd, new Uint8Array(8));
     expect(f.host.seek(fd, 0n, SEEK_CUR)).toBe(0n);
   });
 
-  test('a write answers FETCH_FIRST', () => {
+  openFileTest('a write answers FETCH_FIRST', ({ openFile: { f, fd } }) => {
     expect(f.host.write(fd, bytesOf('x'))).toBe(FETCH_FIRST);
   });
 
-  test('an empty read or write needs no contents and leaves the file waiting for them', () => {
+  openFileTest('an empty read or write needs no contents and leaves the file waiting for them', ({ openFile: { f, fd } }) => {
     const empty = new Uint8Array();
     expect(f.host.read(fd, empty)).toBe(0);
     expect(f.host.write(fd, empty)).toBe(0);
@@ -70,43 +71,46 @@ describe('a file that arrives later', () => {
     expect(f.probe('/f')).toBe(FETCH_FIRST);
   });
 
-  test('a truncation to another size answers FETCH_FIRST', () => {
+  openFileTest('a truncation to another size answers FETCH_FIRST', ({ openFile: { f, fd } }) => {
     expect(f.host.ftruncate(fd, 3n)).toBe(FETCH_FIRST);
   });
 
-  test('a truncation to the size it has needs no contents', () => {
+  openFileTest('a truncation to the size it has needs no contents', ({ openFile: { f, fd } }) => {
     expect(f.host.ftruncate(fd, 5n)).toBe(0);
   });
 
-  test('a truncation to 0 needs no contents, and the file is then what a guest writes', () => {
+  openFileTest('a truncation to 0 needs no contents, and the file is then what a guest writes', ({ openFile: { f, fd, asked } }) => {
     expect(f.host.ftruncate(fd, 0n)).toBe(0);
     expect(f.host.write(fd, bytesOf('new'))).toBe(3);
     expect(f.size('/f')).toBe(3n);
     expect(asked).toEqual([]);
   });
 
-  test('a read at its end needs no contents', () => {
+  openFileTest('a read at its end needs no contents', ({ openFile: { f, fd } }) => {
     f.host.seek(fd, 5n, SEEK_SET);
     expect(f.host.read(fd, new Uint8Array(1))).toBe(0);
   });
 
   describe('after the host supplied it', () => {
-    beforeEach(() => f.supply(fd, '/f'));
+    const suppliedFileTest = openFileTest.extend('suppliedFile', async ({ openFile: { f, fd, asked } }) => {
+      await f.supply(fd, '/f');
+      return { f, fd, asked };
+    });
 
-    test('the fetch was asked once, for its path', () => {
+    suppliedFileTest('the fetch was asked once, for its path', ({ suppliedFile: { asked } }) => {
       expect(asked).toEqual(['/f']);
     });
 
-    test('a read returns the contents, and then the end of the file', () => {
+    suppliedFileTest('a read returns the contents, and then the end of the file', ({ suppliedFile: { f, fd } }) => {
       const buf = new Uint8Array(8);
       expect([f.host.read(fd, buf), decoder.decode(buf.subarray(0, 5)), f.host.read(fd, buf)]).toEqual([5, 'hello', 0]);
     });
 
-    test('a write changes it', () => {
+    suppliedFileTest('a write changes it', ({ suppliedFile: { f, fd } }) => {
       expect(f.host.write(fd, bytesOf('xy'))).toBe(2);
     });
 
-    test('a truncation to another size succeeds', () => {
+    suppliedFileTest('a truncation to another size succeeds', ({ suppliedFile: { f, fd } }) => {
       expect(f.host.ftruncate(fd, 3n)).toBe(0);
     });
   });
@@ -141,58 +145,58 @@ describe('fetchFile', () => {
 });
 
 describe('MemoryFs.add', () => {
-  let fs: MemoryFs;
-  beforeEach(() => {
-    fs = new MemoryFs();
+  const fsTest = test.extend('fs', () => {
+    const fs = new MemoryFs();
     fs.add('/plain', 'file', { bytes: bytesOf('p') });
+    return fs;
   });
   const state = (message: RegExp) => expect.objectContaining({ code: 'ERR_ARMUSER_STATE', message: expect.stringMatching(message) });
 
-  test('later on a directory is a TypeError: only a regular file arrives later', () => {
+  fsTest('later on a directory is a TypeError: only a regular file arrives later', ({ fs }) => {
     expect(() => fs.add('/g', 'dir', { later: 1 })).toThrow(expect.objectContaining({ name: 'TypeError', message: expect.stringMatching(/regular file/) }));
   });
 
-  test('a negative size is a RangeError', () => {
+  fsTest('a negative size is a RangeError', ({ fs }) => {
     expect(() => fs.add('/h', 'file', { later: -1 })).toThrow(RangeError);
   });
 
-  test('the inode number 0 is a RangeError', () => {
+  fsTest('the inode number 0 is a RangeError', ({ fs }) => {
     expect(() => fs.add('/i', 'file', { ino: 0n })).toThrow(RangeError);
   });
 
-  test('a path that exists is ERR_ARMUSER_STATE', () => {
+  fsTest('a path that exists is ERR_ARMUSER_STATE', ({ fs }) => {
     expect(() => fs.add('/plain', 'file')).toThrow(state(/\/plain exists/));
   });
 
-  test.each([['a file', '/plain/x'], ['missing', '/none/x']])('a parent that is %s is ERR_ARMUSER_STATE', (_, path) => {
+  fsTest.for([['a file', '/plain/x'], ['missing', '/none/x']] as const)('a parent that is %s is ERR_ARMUSER_STATE', ([_, path], { fs }) => {
     expect(() => fs.add(path, 'file')).toThrow(state(/is not a directory/));
   });
 });
 
 describe('MemoryFs.fill', () => {
-  let fs: MemoryFs;
-  beforeEach(() => {
-    fs = new MemoryFs();
+  const fsTest = test.extend('fs', () => {
+    const fs = new MemoryFs();
     fs.add('/f', 'file', { later: 3 });
     fs.add('/plain', 'file', { bytes: bytesOf('p') });
+    return fs;
   });
   const notWaiting = expect.objectContaining({ code: 'ERR_ARMUSER_STATE', message: expect.stringMatching(/is not a file whose contents arrive later/) });
 
-  test('gives the contents before a guest asks: the read needs no fetch', () => {
+  fsTest('gives the contents before a guest asks: the read needs no fetch', ({ fs }) => {
     fs.fill('/f', bytesOf('abc'));
     const host = memoryHost({ fs });
     expect(host.read(host.open(bytesOf('/f'), O_RDONLY, 0), new Uint8Array(4))).toBe(3);
   });
 
-  test('another size than the declared one is a RangeError that names both', () => {
+  fsTest('another size than the declared one is a RangeError that names both', ({ fs }) => {
     expect(() => fs.fill('/f', new Uint8Array(4))).toThrow(expect.objectContaining({ name: 'RangeError', message: expect.stringMatching(/declared with 3 bytes and was given 4/) }));
   });
 
-  test.each([['a file that has its contents', '/plain'], ['a path that does not exist', '/none/x']])('%s is ERR_ARMUSER_STATE', (_, path) => {
+  fsTest.for([['a file that has its contents', '/plain'], ['a path that does not exist', '/none/x']] as const)('%s is ERR_ARMUSER_STATE', ([_, path], { fs }) => {
     expect(() => fs.fill(path, new Uint8Array(1))).toThrow(notWaiting);
   });
 
-  test('a second fill of the same file is ERR_ARMUSER_STATE', () => {
+  fsTest('a second fill of the same file is ERR_ARMUSER_STATE', ({ fs }) => {
     fs.fill('/f', bytesOf('abc'));
     expect(() => fs.fill('/f', bytesOf('abc'))).toThrow(notWaiting);
   });
@@ -205,25 +209,25 @@ describe.each<[string, () => ReturnType<FetchFile>]>([
   ['brings more bytes than declared', async () => new Uint8Array(5)],
   ['brings chunks of another size in all', async () => (async function* () { yield new Uint8Array(2); yield new Uint8Array(3); })()],
 ])('a fetch that %s', (_, failure) => {
-  let f: ReturnType<typeof fixture>, fd: number;
-  beforeEach(async () => {
+  const failedFileTest = test.extend('failedFile', async () => {
     const answers = [failure, async () => new Uint8Array(4).fill(7)];
-    f = fixture({ fetchFile: () => answers.shift()!() });
+    const f = fixture({ fetchFile: () => answers.shift()!() });
     f.later('/f', 4);
-    fd = f.open('/f', O_RDWR);
+    const fd = f.open('/f', O_RDWR);
     await f.supply(fd, '/f');
+    return { f, fd };
   });
 
-  test('answers the read of the guest EIO once, and FETCH_FIRST again after it', () => {
+  failedFileTest('answers the read of the guest EIO once, and FETCH_FIRST again after it', ({ failedFile: { f, fd } }) => {
     const buf = new Uint8Array(4);
     expect([f.host.read(fd, buf), f.host.read(fd, buf)]).toEqual([EIO, FETCH_FIRST]);
   });
 
-  test('answers a write EIO in the same way', () => {
+  failedFileTest('answers a write EIO in the same way', ({ failedFile: { f, fd } }) => {
     expect([f.host.write(fd, new Uint8Array(1)), f.host.write(fd, new Uint8Array(1))]).toEqual([EIO, FETCH_FIRST]);
   });
 
-  test('the next fetch fills the file', async () => {
+  failedFileTest('the next fetch fills the file', async ({ failedFile: { f, fd } }) => {
     const buf = new Uint8Array(4);
     f.host.read(fd, buf);
     await f.supply(fd, '/f');
@@ -232,23 +236,23 @@ describe.each<[string, () => ReturnType<FetchFile>]>([
 });
 
 describe('a request that is cancelled while the fetch is in flight', () => {
-  let f: ReturnType<typeof fixture>, fd: number, signals: AbortSignal[], answer: ReturnType<typeof deferred<Uint8Array>>;
-  beforeEach(() => {
-    signals = [];
-    answer = deferred<Uint8Array>();
-    f = fixture({ fetchFile: (_, signal) => { signals.push(signal); return answer.promise; } });
+  const pendingFileTest = test.extend('pendingFile', () => {
+    const signals: AbortSignal[] = [];
+    const answer = deferred<Uint8Array>();
+    const f = fixture({ fetchFile: (_, signal) => { signals.push(signal); return answer.promise; } });
     f.later('/f', 2);
-    fd = f.open('/f');
+    const fd = f.open('/f');
+    return { f, fd, signals, answer };
   });
 
-  test('lets go: the fetch is told, and the file stays one whose contents arrive later', async () => {
+  pendingFileTest('lets go: the fetch is told, and the file stays one whose contents arrive later', async ({ pendingFile: { f, fd, signals } }) => {
     const gone = new AbortController(), waiting = f.supply(fd, '/f', gone.signal);
     gone.abort();
     await waiting;
     expect([signals.map((s) => s.aborted), f.host.read(fd, new Uint8Array(2))]).toEqual([[true], FETCH_FIRST]);
   });
 
-  test('a request after it fetches again', async () => {
+  pendingFileTest('a request after it fetches again', async ({ pendingFile: { f, fd, answer, signals } }) => {
     const gone = new AbortController(), waiting = f.supply(fd, '/f', gone.signal);
     gone.abort();
     await waiting;
@@ -258,7 +262,7 @@ describe('a request that is cancelled while the fetch is in flight', () => {
     expect([signals.length, f.host.read(fd, new Uint8Array(2))]).toEqual([2, 2]);
   });
 
-  test('one of two waiters cancelling does not cancel the fetch the other waits for', async () => {
+  pendingFileTest('one of two waiters cancelling does not cancel the fetch the other waits for', async ({ pendingFile: { f, fd, answer, signals } }) => {
     const gone = new AbortController();
     const first = f.supply(fd, '/f', gone.signal), second = f.supply(fd, '/f');
     gone.abort();
@@ -269,7 +273,7 @@ describe('a request that is cancelled while the fetch is in flight', () => {
   });
 
   // The contents came by another way meanwhile: the fetch that is still running is dropped.
-  test('a fill while the fetch runs gives the file its contents, and what the fetch brings later is dropped', async () => {
+  pendingFileTest('a fill while the fetch runs gives the file its contents, and what the fetch brings later is dropped', async ({ pendingFile: { f, fd, answer } }) => {
     const waiting = f.supply(fd, '/f'), buf = new Uint8Array(2);
     f.fs.fill('/f', bytesOf('ok'));
     answer.resolve(bytesOf('zz'));
@@ -281,10 +285,10 @@ describe('a request that is cancelled while the fetch is in flight', () => {
 // Four files of 1 MiB under a bound of 2 MiB: /w is fetched by a write, then /a, /b, /a again and /c are read.
 describe('fetchedFilesBytes', () => {
   const MI = 1048576;
-  let f: ReturnType<typeof fixture>, fetches: number;
-  beforeEach(async () => {
-    fetches = 0;
-    f = fixture({ fetchedFilesBytes: 2 * MI, fetchFile: async () => { fetches++; return new Uint8Array(MI); } });
+
+  const cachedFileTest = test.extend('cachedFile', async () => {
+    let fetches = 0;
+    const f = fixture({ fetchedFilesBytes: 2 * MI, fetchFile: async () => { fetches++; return new Uint8Array(MI); } });
     for (const name of ['/a', '/b', '/c', '/w']) f.later(name, MI);
     const written = f.open('/w', O_WRONLY);
     await f.supply(written, '/w');
@@ -292,21 +296,22 @@ describe('fetchedFilesBytes', () => {
     for (const name of ['/a', '/b']) await f.supply(f.open(name), name);
     f.probe('/a');   // a is the most recently read now
     await f.supply(f.open('/c'), '/c');   // over the bound (w is not counted, it was changed): b goes
+    return { f, fetches };
   });
 
-  test('above the bound the least recently read file that no guest changed goes back to "later"', () => {
+  cachedFileTest('above the bound the least recently read file that no guest changed goes back to "later"', ({ cachedFile: { f } }) => {
     expect(f.probe('/b')).toBe(FETCH_FIRST);
   });
 
-  test.each(['/a', '/c'])('%s, read more recently, is held', (name) => {
+  cachedFileTest.for(['/a', '/c'])('%s, read more recently, is held', (name, { cachedFile: { f } }) => {
     expect(f.probe(name)).toBe(1);
   });
 
-  test('a file a guest wrote to holds its contents for good', () => {
+  cachedFileTest('a file a guest wrote to holds its contents for good', ({ cachedFile: { f } }) => {
     expect(f.probe('/w')).toBe(1);
   });
 
-  test('each file was fetched once', () => {
+  cachedFileTest('each file was fetched once', ({ cachedFile: { fetches } }) => {
     expect(fetches).toBe(4);
   });
 });
@@ -336,26 +341,26 @@ describe('the array of the embedder', () => {
   };
 
   describe.each(Object.keys(sources))('given by %s', (source) => {
-    let kept: Uint8Array, host: ReturnType<typeof fixture>['host'], fd: number;
-    beforeEach(async () => {
-      kept = given();
-      ({ host, fd } = await sources[source](kept));
+    const suppliedBufferTest = test.extend('suppliedBuffer', async () => {
+      const kept = given();
+      const { host, fd } = await sources[source](kept);
+      return { kept, host, fd };
     });
 
-    test('a write of the guest changes the file it reads', () => {
+    suppliedBufferTest('a write of the guest changes the file it reads', ({ suppliedBuffer: { host, fd } }) => {
       const out = new Uint8Array(11);
       host.write(fd, bytesOf('XXXXX'));
       host.seek(fd, 0n, SEEK_SET);
       expect([host.read(fd, out), decoder.decode(out)]).toEqual([11, 'XXXXX world']);
     });
 
-    test('a write of the guest leaves the array as it was', () => {
+    suppliedBufferTest('a write of the guest leaves the array as it was', ({ suppliedBuffer: { host, fd, kept } }) => {
       host.write(fd, bytesOf('XXXXX'));
       expect(decoder.decode(kept)).toBe('hello world');
     });
 
     // A truncation to a smaller size and a growth again zero the bytes between: that is a write into the array too.
-    test('a truncation and a growth zero the bytes of the file, not of the array', () => {
+    suppliedBufferTest('a truncation and a growth zero the bytes of the file, not of the array', ({ suppliedBuffer: { host, fd, kept } }) => {
       const out = new Uint8Array(6);
       host.ftruncate(fd, 2n);
       host.ftruncate(fd, 6n);

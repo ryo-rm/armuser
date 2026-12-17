@@ -27,6 +27,8 @@ function(armu_tlc module config expect)
   if(expect STREQUAL "pass")
     set(outcome "Model checking completed. No error has been found.")
     set(empty "(^|\n)0 states generated")
+  elseif(expect STREQUAL "Deadlock")
+    set(outcome "Error: Deadlock reached[.]")
   elseif(expect STREQUAL "Temporal")
     # TLC does not name the temporal property it found violated: the configuration checks that one alone (see the file glob).
     set(outcome "Error: Temporal properties were violated.")
@@ -42,8 +44,9 @@ function(armu_tlc module config expect)
   # other's half-written files and fail to parse. Each run has a directory of its own.
   set(tmp ${PROJECT_BINARY_DIR}/tlc-tmp/${name})
   file(MAKE_DIRECTORY ${tmp})
+  set(workdir ${CMAKE_CURRENT_SOURCE_DIR}/${dir})
   add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -XX:+UseParallelGC -Djava.io.tmpdir=${tmp} -cp ${ARMU_EXT}/tla2tools.jar tlc2.TLC -workers 2 -cleanup
-    -metadir ${PROJECT_BINARY_DIR}/tlc/${name} -config ${config}.cfg ${spec}.tla WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/${dir})
+    -metadir ${PROJECT_BINARY_DIR}/tlc/${name} -config ${config}.cfg ${spec}.tla WORKING_DIRECTORY ${workdir})
   set_tests_properties(${name} PROPERTIES LABELS "proofs;${label};tlc" FIXTURES_REQUIRED tla2tools TIMEOUT 3600 PROCESSORS ${ARMU_PROOF_PROCESSORS}
     PASS_REGULAR_EXPRESSION "${outcome}")
   if(empty)
@@ -54,8 +57,8 @@ endfunction()
 # Every proofs/DIR/NAME.cfg is a test, proofs_DIR_NAME: a new configuration is run without a line here. The first line of the file says what TLC must do with it:
 # `\* expect: pass`, or `\* expect: INVARIANT` for a configuration that must violate that invariant, which shows the property can fail with those constants
 # (CoreMapMut*.cfg and CoreJitMut*.cfg: the constants of another configuration and one mutation of the model; X_no_*.cfg: X without one reset or charge of the code;
-# X_stuck.cfg, X_waits.cfg and CoreJitReach*.cfg: the states that a property of X speaks of are reached; CoreJitDefect*.cfg: a known defect of the code, which its fix
-# turns into a mutation), or `\* expect: Temporal PROPERTY` for one whose PROPERTIES line names that temporal property alone; for NoViolation a second word is the tag
+# X_stuck.cfg, X_waits.cfg and CoreJitReach*.cfg: the states that a property of X speaks of are reached),
+# `\* expect: Deadlock` for a blocked loader, or `\* expect: Temporal PROPERTY` for one whose PROPERTIES line names that temporal property alone; for NoViolation a second word is the tag
 # its violating state holds in viol. The model is the .tla of the directory whose name begins the configuration's (the only one of sched/). A file with no such line,
 # with no model, or with a temporal expectation that does not name its one property, fails the configure.
 file(GLOB ARMU_TLC_CONFIGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*/*.cfg)
@@ -78,9 +81,8 @@ foreach(cfg IN LISTS ARMU_TLC_CONFIGS)
     endif()
     set(tag "")
   endif()
-  # A *Trace.tla is the check of recorded runs against the model it extends (tools/jit_trace.ts, tools/sched_trace.ts), which no configuration here runs.
   file(GLOB models ${dir}/*.tla)
-  list(FILTER models EXCLUDE REGEX "Trace\\.tla$")
+  list(FILTER models EXCLUDE REGEX "Trace[^/]*\\.tla$")
   list(LENGTH models model_count)
   set(model "")
   foreach(m IN LISTS models)
@@ -96,27 +98,38 @@ foreach(cfg IN LISTS ARMU_TLC_CONFIGS)
   armu_tlc(${dir_name}/${model} ${config} ${expect} ${tag})
 endforeach()
 
-# The check of recorded runs of guest threads on workers against sched/ArmuserSched.tla (trace validation, tools/sched_trace.ts): the worker tests over
-# the Linux layer built with the record of its scheduling (armuser_linux_unit_trace, cmake/tests.cmake), each case in a process of its own, of
-# arithmetic on four workers, the mutex of the count part, a fault in a thread, threads that all wait in a futex or in ppoll, and steps of one
-# instruction, whose charges the model follows. Each run must reach its end within --max steps of the model, but that of the count part, which is
-# cut at its first 20000. A missing, empty, unconvertible or wrongly cut trace fails.
-# Native only: workers run in native builds.
-if(TARGET armuser_linux_unit_trace)
-  set(ARMU_SCHED_TRACE_CASES
-    test_four_threads_of_arithmetic_on_four_workers_compute_what_they_compute_alone
-    test_calls_handled_beside_workers_run_while_other_slices_run@20000
-    test_a_fault_in_a_thread_on_a_worker_ends_the_program_by_sigsegv
-    test_threads_that_all_wait_with_workers_attached_stop_as_a_deadlock
-    test_threads_stuck_in_a_call_that_runs_again_on_workers_stop_as_a_deadlock_in_a_step_without_a_budget
-    test_steps_of_one_instruction_on_workers_are_each_charged_one_slice_or_one_call)
-  set(ARMU_SCHED_TRACE_ARGS "")
-  foreach(c IN LISTS ARMU_SCHED_TRACE_CASES)
-    list(APPEND ARMU_SCHED_TRACE_ARGS --case ${c})
+function(armu_sched_trace case test_case allow_prefix)
+  set(name proofs_sched_trace_${case})
+  set(dir ${PROJECT_BINARY_DIR}/sched-trace/${case})
+  file(MAKE_DIRECTORY ${dir}/tmp)
+  foreach(module ArmuserSched ArmuserSchedTraceData ArmuserSchedTraceBounds ArmuserSchedTrace)
+    configure_file(sched/${module}.tla ${dir}/${module}.tla COPYONLY)
   endforeach()
-  add_test(NAME proofs_sched_trace COMMAND node ${PROJECT_SOURCE_DIR}/tools/sched_trace.ts --java ${Java_JAVA_EXECUTABLE} --jar ${ARMU_EXT}/tla2tools.jar
-    --model ${CMAKE_CURRENT_SOURCE_DIR}/sched --out ${PROJECT_BINARY_DIR}/sched-trace --max 20000 --program $<TARGET_FILE:armuser_linux_unit_trace>
-    ${ARMU_SCHED_TRACE_ARGS})
-  set_tests_properties(proofs_sched_trace PROPERTIES LABELS "proofs;proofs-sched;sched-trace" FIXTURES_REQUIRED tla2tools TIMEOUT 1200
-    PROCESSORS ${ARMU_PROOF_PROCESSORS})
+  configure_file(sched/ArmuserSchedTrace.cfg.in ${dir}/ArmuserSchedTrace.cfg @ONLY)
+
+  add_test(NAME ${name}_clear COMMAND ${CMAKE_COMMAND} -E rm -f ${dir}/SchedulerLog.tla)
+  set_tests_properties(${name}_clear PROPERTIES FIXTURES_SETUP ${name}_fresh)
+  add_test(NAME ${name}_record COMMAND armuser_linux_unit_trace --no-colors --test-case=${test_case})
+  set_tests_properties(${name}_record PROPERTIES FIXTURES_REQUIRED "built;${name}_fresh" FIXTURES_SETUP ${name}_data
+    ENVIRONMENT "ARMUSER_SCHED_TRACE=${dir}/SchedulerLog.tla" FAIL_REGULAR_EXPRESSION "${ARMU_SINGLE_CASE}")
+  add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -Xmx4g -XX:+UseParallelGC -Djava.io.tmpdir=${dir}/tmp -cp ${ARMU_EXT}/tla2tools.jar
+    tlc2.TLC -workers 1 -difftrace -cleanup -metadir ${dir}/meta -config ArmuserSchedTrace.cfg ArmuserSchedTrace.tla WORKING_DIRECTORY ${dir})
+  set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED "tla2tools;${name}_data" PROCESSORS ${ARMU_PROOF_PROCESSORS}
+    PASS_REGULAR_EXPRESSION "Error: Invariant TraceNotDone is violated[.]")
+  set_tests_properties(${name}_clear ${name}_record ${name} PROPERTIES LABELS "proofs;proofs-sched;sched-trace" TIMEOUT 1200)
+  set_property(TEST ${name} APPEND PROPERTY LABELS tlc)
+endfunction()
+
+if(TARGET armuser_linux_unit_trace)
+  armu_sched_trace(arithmetic test_four_threads_of_arithmetic_on_four_workers_compute_what_they_compute_alone FALSE)
+  armu_sched_trace(mutex test_calls_handled_beside_workers_run_while_other_slices_run TRUE)
+  armu_sched_trace(fault test_a_fault_in_a_thread_on_a_worker_ends_the_program_by_sigsegv FALSE)
+  armu_sched_trace(futex test_threads_that_all_wait_with_workers_attached_stop_as_a_deadlock FALSE)
+  armu_sched_trace(ppoll test_threads_stuck_in_a_call_that_runs_again_on_workers_stop_as_a_deadlock_in_a_step_without_a_budget FALSE)
+  armu_sched_trace(budget test_steps_of_one_instruction_on_workers_are_each_charged_one_slice_or_one_call FALSE)
 endif()
+
+include(trace_controls.cmake)
+armu_trace_control(sched budget dispatch accept "1,2,3,4,5,6")
+armu_trace_control(sched budget unassigned_post reject "1,5,2,3,4,6")
+armu_trace_control(sched budget dropped_post reject "1,2,3,4,6")

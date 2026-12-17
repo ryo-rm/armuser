@@ -8,7 +8,6 @@
 #include "armuser/compat/unicorn.h"
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
-#include "run_tests.h"
 
 namespace {
 
@@ -612,5 +611,5 @@ TEST_CASE("test_cp_reg_cannot_be_read_in_a_memory_hook") {
 
 int main(int argc, char **argv) {
   doctest::Context context(argc, argv);
-  return run_tests(context);
+  return context.run();
 }

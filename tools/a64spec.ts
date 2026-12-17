@@ -1,11 +1,10 @@
 // a64spec.ts : the A64 instruction leaves of the Arm AARCHMRS open JSON (BSD-3-Clause, pinned in cmake/generated.cmake) as bit cubes, and the feature list of the core.
-// Imported by gen_a64_encodings.ts, coverage.ts and tests/difftest/gen.ts.
 // A cube is [mask, value] over the 32 bits of a word, both unsigned; a set of words is a list of cubes.
 import fs from 'node:fs';
-import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 export type Cube = [number, number];
-export type Leaf = { name: string; group: string; parent: string; inc: Cube[]; allc: Cube[]; feats: Set<string> };
+export type Leaf = { name: string; group: string; parent: string; inc: Cube[]; allc: Cube[]; feats: Set<string>; fields: Map<string, Range> };
 
 export function fail(message: string): never {
   process.stderr.write(message + '\n');
@@ -13,8 +12,8 @@ export function fail(message: string): never {
 }
 
 const bit = (b: number): number => 2 ** b;   // 1 << 31 is negative in JavaScript
-export const ALL: Cube[] = [[0, 0]];
-export const NONE: Cube[] = [];
+const ALL: Cube[] = [[0, 0]];
+const NONE: Cube[] = [];
 export function c_and(p: Cube[], q: Cube[]): Cube[] {
   const r: Cube[] = [];
   for (const [m1, v1] of p) {
@@ -56,7 +55,7 @@ function enc_cube(vals: any[]): Cube[] {
     check(bits.length === w && w === sb.length, JSON.stringify(e).slice(0, 300));
     for (let i = 0; i < bits.length; i++) {
       const ch = bits[i];
-      if (ch === 'x') continue;   // a should-be bit ((0)/(1) in the ARM ARM: UNPREDICTABLE or ignored when wrong) is fixed like a required bit: llvm-mc, the gate corpus and real code all use the stated value
+      if (ch === 'x') continue;   // a should-be bit ((0)/(1) in the ARM ARM: UNPREDICTABLE or ignored when wrong) is fixed like a required bit: the gate corpus and real code all use the stated value
       const b = s + w - 1 - i;
       m = (m | bit(b)) >>> 0;
       v = (v | (Number(ch) * bit(b))) >>> 0;
@@ -141,7 +140,14 @@ export function load(file: string, scope: Set<string> | null, skip: string[] = [
     feats = new Set([...feats, ...used]);
     const t = n._type;
     if (t === 'Instruction.Instruction') {
-      leaves.push({ name: n.name, group: at.length ? at[0] : '', parent: at.length ? at[at.length - 1] : '', inc, allc, feats });
+      const variable = new Map<string, Range>();
+      for (const e of ev) {
+        if (!e._type.endsWith('Field')) continue;
+        const [start, width] = rng(e);
+        const mask = (2 ** width - 1) << start;
+        if (inc.some(([m, v]) => (~m | (v ^ inc[0][1])) & mask)) variable.set(e.name, [start, width]);
+      }
+      leaves.push({ name: n.name, group: at.length ? at[0] : '', parent: at.length ? at[at.length - 1] : '', inc, allc, feats, fields: variable });
       return;
     }
     if (t === 'Instruction.InstructionAlias') return;
@@ -154,18 +160,14 @@ export function load(file: string, scope: Set<string> | null, skip: string[] = [
   return [d._meta, leaves];
 }
 
-export function in_cubes(w: number, cubes: Cube[]): boolean {
-  return cubes.some(([m, v]) => ((w & m) >>> 0) === v);
-}
-
 // The base of every AArch64 Linux user space: leaves conditioned on nothing else belong to no optional feature.
 export const BASE = ['FEAT_FP', 'FEAT_AdvSIMD'];
 
-// The feature names of the core's table (crates/core/src/features.rs), in table order: the one list that the decoder's scope, coverage.ts and the differential test use.
 export function core_features(repo: string): string[] {
-  const p = path.join(repo, 'crates/core/src/features.rs');
-  const names = [...fs.readFileSync(p, 'utf8').matchAll(/^\s*[A-Za-z0-9]+\s+\d+\s+"(FEAT_\w+)"/gm)].map((m) => m[1]);
-  if (!names.length || BASE.some((b) => !names.includes(b))) fail('RED: no feature table in ' + p);
+  const output = execFileSync('cargo', ['run', '--quiet', '--offline', '--locked', '--target-dir', 'build/features',
+    '-p', 'armuser-core', '--example', 'list_features'], { cwd: repo, encoding: 'utf8' });
+  const names = output.trim().split(/\s+/);
+  if (BASE.some((b) => !names.includes(b))) fail('Missing base feature in the core feature table');
   return names;
 }
 

@@ -4,7 +4,7 @@
 use crate::decode::Insn;
 use crate::int::extend_val;
 use crate::state::*;
-use crate::vmem::Mem;
+use crate::vmem::{Mem, Scalar};
 
 macro_rules! ld {
     ($t:ty, $m:expr, $a:expr) => {
@@ -57,6 +57,21 @@ pub fn ldlit(i: &Insn, st: &mut CpuState, m: &mut Mem) -> Flow {
         let x = ld!(u64, m, a);
         wz(st, i.rd, x);
     }
+    Flow::Next
+}
+
+#[inline(always)]
+pub fn load_offset<T: Scalar>(i: &Insn, st: &mut CpuState, m: &mut Mem) -> Flow {
+    let addr = rs(st, i.rn).wrapping_add(i.imm as u64);
+    let value = ld!(T, m, addr);
+    wz(st, i.rd, value.to_u64());
+    Flow::Next
+}
+
+#[inline(always)]
+pub fn store_offset<T: Scalar>(i: &Insn, st: &mut CpuState, m: &mut Mem) -> Flow {
+    let addr = rs(st, i.rn).wrapping_add(i.imm as u64);
+    st!(m, addr, T::from_u64(rz(st, i.rd)));
     Flow::Next
 }
 

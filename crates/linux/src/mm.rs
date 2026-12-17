@@ -4,7 +4,7 @@ use crate::host::{
     ARMU_ERRNO_EACCES, ARMU_ERRNO_EBADF, ARMU_ERRNO_EEXIST, ARMU_ERRNO_EFAULT, ARMU_ERRNO_EINVAL, ARMU_ERRNO_ENOMEM, ARMU_ERRNO_EOVERFLOW,
     ARMU_ERRNO_EPERM, ARMU_HOST_SEEK_CUR, ARMU_HOST_SEEK_SET,
 };
-use crate::report::Seg;
+use crate::report::{Seg, PROT_READ, PROT_WRITE};
 use crate::syscall::calls::identity_state;
 use crate::syscall::O_PATH;
 use crate::{page_up, Proc, GUEST_LO, PAGE};
@@ -125,16 +125,6 @@ impl Proc {
         self.brk as i64
     }
 
-    // prot is not enforced: every mapping is readable, writable and executable, as the direct region is, which has one protection. An address
-    // hint of a call without MAP_FIXED is ignored. An anonymous mapping of LAZY_MIN bytes or more is a lazy area, and so is a
-    // mapping that the direct region has no room or no free pages for; every other mapping is an area of the direct region, taken whole, except a
-    // reservation (PROT_NONE, private, anonymous), whose pages are taken when mprotect opens them.
-    // A file mapping is a copy: its bytes are read from the file when the call is made, so a later change of the file does not show in it, and the
-    // pages past the end of the file read as zeros where a kernel would raise SIGBUS. An anonymous shared mapping is the process's own memory. A
-    // shared mapping of a file that cannot be written is a copy like a private one. These stop the run by name, since their pages would have to follow
-    // another process or the file both ways: a writable shared mapping of a file, mprotect adding PROT_WRITE to one, a write to a file while a shared
-    // mapping of it lives, O_TRUNC of such a file, an mremap that moves a shared mapping of a file, and a fork of a process that holds a writable
-    // shared mapping or an attached System V segment.
     pub(crate) fn sys_mmap(&mut self, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
         self.map(addr, len, prot, flags, fd, offset, false)
     }
@@ -230,6 +220,14 @@ impl Proc {
             Some(Err(r)) if r == crate::fetch::AGAIN as i64 => return r,
             other => other,
         };
+        let prefer_direct = self.h.state().direct_mmap.get()
+            && addr == 0
+            && !shared
+            && prot == u64::from(PROT_READ | PROT_WRITE)
+            && flags & MAP_NORESERVE == 0
+            && !contents
+            && !self.mem.recording()
+            && !self.mem.framed();
         let at = if fixed && addr.checked_add(len).is_some_and(|end| self.mem.lazy_range(addr, end)) {
             if !addr.is_multiple_of(PAGE) {
                 return -(ARMU_ERRNO_EINVAL as i64);
@@ -239,7 +237,7 @@ impl Proc {
                 return -(ARMU_ERRNO_ENOMEM as i64);
             }
             addr
-        } else if !fixed && file.is_none() && len >= LAZY_MIN {
+        } else if !fixed && file.is_none() && len >= LAZY_MIN && !prefer_direct {
             match self.mem.lazy_place(len) {
                 Some(at) => at,
                 None => return -(ARMU_ERRNO_ENOMEM as i64),

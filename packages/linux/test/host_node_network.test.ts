@@ -1,6 +1,7 @@
 // The datagram routes of the Node host (the `udp` and `tcp` options): what it refuses when a route is made and what it delivers.
 import dgram from 'node:dgram';
-import { afterEach, describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
+import { linuxTest as test } from './fixtures.ts';
 import { nodeHost } from '@armuser/linux/host-node';
 
 const EINVAL = 22, EAGAIN = 11;
@@ -12,11 +13,14 @@ const destination = (octets: number[], port: number) => {
   name.set([port >> 8, port & 255], 16);
   return name;
 };
-const bind = (socket: dgram.Socket) => new Promise<number>((resolve) => socket.bind(0, '127.0.0.1', () => resolve(socket.address().port)));
+const bind = (socket: dgram.Socket) => new Promise<number>((resolve, reject) => {
+  socket.once('error', reject);
+  socket.bind(0, '127.0.0.1', () => resolve(socket.address().port));
+});
 
 describe('the Node host routes', () => {
   test('a datagram to port 0 is EINVAL', () => {
-    const h = nodeHost({ udp: [{ address: '192.0.2.1' }] });
+    using h = nodeHost({ udp: [{ address: '192.0.2.1' }] });
     const fd = h.openDatagram!(1);
     expect(h.sendto!(fd, destination([192, 0, 2, 1], 0), Buffer.from('x'))).toBe(-EINVAL);
     expect(h.close(fd)).toBe(0);
@@ -31,16 +35,14 @@ describe('the Node host routes', () => {
   });
 
   describe('a route to an IPv4-mapped address', () => {
-    let server: dgram.Socket, stranger: dgram.Socket, h: ReturnType<typeof nodeHost>;
-    afterEach(() => { h.dispose(); server.close(); stranger.close(); });
-
-    test('delivers only what comes back from where the guest sent to', async () => {
-      server = dgram.createSocket('udp4');
-      stranger = dgram.createSocket('udp4');
+    test('delivers only what comes back from where the guest sent to', async ({ onTestFinished }) => {
+      const server = dgram.createSocket('udp4');
+      const stranger = dgram.createSocket('udp4');
+      onTestFinished(() => { server.close(); stranger.close(); });
       const heard = new Promise<dgram.RemoteInfo>((resolve) => server.once('message', (_, from) => resolve(from)));
       const port = await bind(server);
       await bind(stranger);
-      h = nodeHost({ udp: [{ address: '127.0.0.1', to: { host: '::ffff:127.0.0.1' } }] });
+      using h = nodeHost({ udp: [{ address: '127.0.0.1', to: { host: '::ffff:127.0.0.1' } }] });
       const fd = h.openDatagram!(1);
       expect(h.sendto!(fd, destination([127, 0, 0, 1], port), Buffer.from('ping'))).toBe(4);
       const from = await heard;

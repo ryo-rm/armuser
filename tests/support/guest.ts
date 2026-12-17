@@ -19,6 +19,13 @@ export const movz = (reg: number, imm: number): number => (0xd2800000 | (imm << 
 export const SVC = 0xd4000001;
 export const movk = (reg: number, imm: number, hw: number): number => (0xf2800000 | (hw << 21) | (imm << 5) | reg) >>> 0;
 export const B_SELF = 0x14000000;   // b .
+const MOVN_X4_0 = 0x92800004;   // movn x4, #0: x4 = -1
+const MOV_X1_X0 = 0xaa0003e1;
+/** A guest that writes 1 MiB to standard output in each call, for ever: mmap(0, 1 MiB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) and then write(1, buf, 1 MiB) in a loop. */
+export const floodElf = (): Buffer<ArrayBuffer> => tinyElf([
+  movz(0, 0), movz(1, 0), movk(1, 16, 1), movz(2, 3), movz(3, 0x22), MOVN_X4_0, movz(5, 0), movz(8, 222), SVC, MOV_X1_X0,
+  movz(0, 1), movz(2, 0), movk(2, 16, 1), movz(8, 64), SVC, 0x14000000 | ((-5) & 0x3ffffff),
+]);
 
 // A module whose only export is armu_version, which returns the value: what a loader reads of a module of another release before it refuses it.
 export function versionModule(value: number): Uint8Array<ArrayBuffer> {

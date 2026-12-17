@@ -1,7 +1,3 @@
-// The HTTP server of an arm64 Linux root in a worker. scripts/assets.mjs wrote the root's files and their list into the assets; scripts/snapshot.mjs
-// booted the server on the memory host until it waited for a connection and wrote a compact snapshot of it there too. This worker restores the
-// snapshot once per isolate and passes each request to the guest's port.
-//
 // Limits, so that the example stays small:
 // - One request at a time: another that comes meanwhile waits for its turn, and requests are served in the order they arrived. Sixteen are held at most, the one served included:
 //   a request beyond them is answered 503, and one whose client has gone is dropped when its turn comes (or ends the one being served).
@@ -12,6 +8,7 @@
 import { drive, restore, type Session } from '@armuser/linux';
 import { readSnapshotParts } from '@armuser/linux/snapshot';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
+import { readRoot } from '@armuser/linux/assets';
 import module from '@armuser/linux/armuser_linux.wasm';
 import { moduleFingerprint } from '@armuser/linux/fingerprint';
 
@@ -30,26 +27,13 @@ async function asset(env: Env, name: string) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
-// The asset of a file of the root: the hex SHA-256 of its guest path, as scripts/assets.mjs names it.
-async function rootAsset(env: Env, file: string) {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(file)));
-  return asset(env, `root/${Array.from(digest, b => b.toString(16).padStart(2, '0')).join('')}`);
-}
-
 // The server as the snapshot left it. Its files are declared with their sizes and fetched from the assets when it reads them; its pages likewise.
 async function restored(env: Env) {
   const { port, snapshot }: { port: number; snapshot?: string } = JSON.parse(new TextDecoder().decode(await asset(env, 'guest.json')));
-  let fs: MemoryFs;
-  if (snapshot) {
-    fs = MemoryFs.restore(new TextDecoder().decode(await asset(env, `${snapshot}/fs.json`)));
-  } else {
-    // Older snapshots contain guest memory and refer to the original root.
-    const files: Parameters<MemoryFs['add']>[] = JSON.parse(new TextDecoder().decode(await asset(env, 'files.json')));
-    fs = new MemoryFs();
-    for (const f of files) fs.add(...f);
-  }
+  const root = await readRoot(env.ASSETS);
+  const fs = snapshot ? MemoryFs.restore(new TextDecoder().decode(await asset(env, `${snapshot}/fs.json`))) : root.fs;
   const directory = snapshot ?? 'snapshot';
-  const host = memoryHost({ fs, fetchFile: key => key.startsWith('/') ? rootAsset(env, key) : asset(env, `${directory}/${key}`) });
+  const host = memoryHost({ fs, fetchFile: (key, signal) => key.startsWith('/') ? root.fetchFile(key, signal) : asset(env, `${directory}/${key}`) });
   const stored = await readSnapshotParts((name) => asset(env, `${directory}/${name}`));
   return { session: await restore({ module, fingerprint: moduleFingerprint, host, ...stored }), port };
 }

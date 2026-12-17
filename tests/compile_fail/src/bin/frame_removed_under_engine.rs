@@ -1,4 +1,3 @@
-// expect: E0502
 // A frame leaves its table through an exclusive borrow, which an engine that maps the table rules out: no cpu runs on a frame that is taken away.
 #![forbid(unsafe_code)]
 use armuser_core::{Engine, FrameTable, Prot};

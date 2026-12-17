@@ -10,9 +10,13 @@ export interface Streams {
 }
 
 /** Runs `elf` on a host that `makeHost` makes, and returns its output followed by "exit N" or the stop that ended it. */
-export async function transcript(module: WebAssembly.Module, makeHost: (io: Streams) => Host & DriveHooks, elf: Uint8Array, argv: string[], memoryMiB = 64): Promise<string> {
+export async function transcript(module: WebAssembly.Module, makeHost: (io: Streams) => Host & DriveHooks & Partial<Disposable>, elf: Uint8Array, argv: string[], memoryMiB = 64): Promise<string> {
   const out: Buffer[] = [];
   const sink = (chunk: Uint8Array) => { out.push(Buffer.from(chunk)); };
-  const outcome = await run({ module, elf, argv, memoryBytes: memoryMiB * 2 ** 20, host: makeHost({ stdin: new Uint8Array(0), stdout: sink, stderr: sink }) });
+  const host = makeHost({ stdin: new Uint8Array(0), stdout: sink, stderr: sink });
+  using resources = new DisposableStack();
+  const dispose = host[Symbol.dispose];
+  if (dispose) resources.defer(() => dispose.call(host));
+  const outcome = await run({ module, elf, argv, memoryBytes: memoryMiB * 2 ** 20, host });
   return Buffer.concat(out).toString('latin1') + ending(outcome);
 }

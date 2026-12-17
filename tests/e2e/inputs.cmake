@@ -17,8 +17,8 @@ armu_fetch(e2e_fetched alpine-libbz2-1.0.8-r6.apk ${alpine}/main/aarch64/libbz2-
   28cb76bb6d11d2a55c3061b5fcb2ab84996412a248b2c9fe52bb710d0a2a84e7)  # bzip2-1.0.6
 armu_fetch(e2e_fetched alpine-zlib-1.4-r0.apk ${alpine}/main/aarch64/zlib-1.4-r0.apk
   d3e30d012a3445222b0b4a28f1d4d97ce67387f8b48561921111696da174f0de)  # Zlib
-armu_fetch(e2e_fetched alpine-python3-3.14.10-r2.apk ${alpine}/main/aarch64/python3-3.14.10-r2.apk
-  5b3b31cb75a51d0b4956d128f3d737be654740590c0262c4fbd6aae2dfb2afb4)  # PSF-2.0
+armu_fetch(e2e_fetched alpine-python3-3.14.11-r0.apk ${alpine}/main/aarch64/python3-3.14.11-r0.apk
+  430933ea0553f69f602f227f6784f80c3656277372b09db084c6a905dd403872)  # PSF-2.0
 armu_fetch(e2e_fetched alpine-libssl3-3.5.10-r0.apk ${alpine}/main/aarch64/libssl3-3.5.10-r0.apk
   48f49e5943321632c10d331fe6b27e4e5340df1573f5ee3a42fbe37b63311dc4)  # Apache-2.0
 armu_fetch(e2e_fetched alpine-libcrypto3-3.5.10-r0.apk ${alpine}/main/aarch64/libcrypto3-3.5.10-r0.apk

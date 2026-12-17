@@ -61,11 +61,14 @@ fn first8(b: &[u8; 16]) -> u64 {
 // len bytes of host memory at p. Valid from the call that gave the memory to the engine until the memory left every layout a cpu can still hold
 // (mem.h: unmap, a replacing map, armu_engine_free). It grants no access by itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct Span {
     p: *mut u8,
     len: u64,
 }
 impl Span {
+    #[cfg(feature = "jit")]
+    pub(crate) const POINTER_OFFSET: u32 = core::mem::offset_of!(Span, p) as u32;
     pub const NONE: Span = Span { p: core::ptr::null_mut(), len: 0 };
     // p is valid for reads and writes of len bytes for as long as a layout names the span, and len fits the host's address space.
     pub unsafe fn from_raw(p: *mut u8, len: u64) -> Span {
@@ -122,15 +125,16 @@ pub struct Frames {
     p: *const AtomicPtr<u8>,
     n: usize,
     clean: usize,
+    pub(crate) fixed: bool,
 }
 impl Frames {
-    pub const NONE: Frames = Frames { p: core::ptr::null(), n: 0, clean: 0 };
+    pub const NONE: Frames = Frames { p: core::ptr::null(), n: 0, clean: 0, fixed: false };
     // p is valid for reads of n pointers for as long as a layout names the table, and every pointer of it that is not null (without its
     // clean bit, when the table has one) is to PAGE bytes valid for reads and writes until the pointer is changed to another frame, which
     // happens only while no cpu of the engine runs.
     pub unsafe fn from_raw(p: *const *mut u8, n: usize) -> Frames {
         // An atomic pointer has the size and the alignment of a pointer.
-        Frames { p: p as *const AtomicPtr<u8>, n, clean: 0 }
+        Frames { p: p as *const AtomicPtr<u8>, n, clean: 0, fixed: false }
     }
     // The same table, whose pointers carry the clean bit.
     pub fn with_clean_bit(self) -> Frames {
@@ -150,7 +154,7 @@ impl Frames {
     }
     // Whether both are the same table.
     pub fn same_table(&self, other: &Frames) -> bool {
-        self.p == other.p && self.n == other.n && self.clean == other.clean
+        self.p == other.p && self.n == other.n && self.clean == other.clean && self.fixed == other.fixed
     }
     // The frame of page k of the region, if the table has the page and the page has a frame. One load: a caller that needs the answer
     // twice keeps it.
@@ -389,22 +393,26 @@ impl<'a> Atom<'a> {
     }
 }
 
+#[cfg(armuser_test_entries)]
+pub(crate) static SCALAR_HELPERS: AtomicU32 = AtomicU32::new(0);
+
 // ---- Mem ----
 
 // The direct region as a running cpu keeps it: size bytes of host memory for the guest addresses [lo, lo + size). No region: size and prot 0.
 #[derive(Clone, Copy)]
-struct View {
+pub(crate) struct View {
     lo: u64,
     size: u64,
     host: *mut u8,
     prot: u32,
 }
 impl View {
+    pub(crate) const NONE: Self = Self { lo: 0, size: 0, host: core::ptr::null_mut(), prot: 0 };
     // The view of the direct region of l. A direct region whose span is shorter than its size is no region: nothing takes the fast path.
     #[inline(always)]
-    fn of(l: &Layout) -> View {
+    pub(crate) fn of(l: &Layout) -> View {
         if l.dhost.len() < l.dsize {
-            return View { lo: 0, size: 0, host: core::ptr::null_mut(), prot: 0 };
+            return View::NONE;
         }
         View { lo: l.dlo, size: l.dsize, host: l.dhost.p, prot: l.dprot }
     }
@@ -425,17 +433,17 @@ impl View {
 // pointers of the table. No such region: size 0. The table is the caller's until the engine is freed (Frames), so the view of a layout
 // is good for as long as the cpu exists.
 #[derive(Clone, Copy)]
-struct FrameView {
+pub(crate) struct FrameView {
     lo: u64,
     size: u64,
     table: *const AtomicPtr<u8>,
     clean: usize, // Frames::clean
 }
 impl FrameView {
-    const NONE: FrameView = FrameView { lo: 0, size: 0, table: core::ptr::null(), clean: 0 };
+    pub(crate) const NONE: FrameView = FrameView { lo: 0, size: 0, table: core::ptr::null(), clean: 0 };
     // The view of the frame region of l. A table that does not have a pointer for every page of the region is no region.
     #[inline(always)]
-    fn of(l: &Layout) -> FrameView {
+    pub(crate) fn of(l: &Layout) -> FrameView {
         let f = l.dframes;
         if f.is_none() || (f.n as u64).checked_mul(PAGE) != Some(l.dsize) {
             return FrameView::NONE;
@@ -617,16 +625,13 @@ impl Remembered {
     }
 }
 
-// The memory side of a running cpu: its pin on the layouts, which also reaches the pages the cpu remembers from run to run,
-// the part of the cpu the accesses write (the fault, the monitor, the hook), and its views of the direct region and of the frame region
-// (an engine has one of the two, so one of the views is empty). The views are always those of a layout the pin keeps: only reload and
-// checkpoint write them. The remembered pages were added under the layout the pin holds, since
-// the cpu's last check point: only learn adds one.
 pub struct Mem<'r> {
     pin: Pin<'r>,
     pub cx: &'r mut Ctx,
     d: View,
     f: FrameView,
+    #[cfg(feature = "aot")]
+    view_gen: u64,
     // jit/: with shared memory, the worker the run is on (jit/mod.rs, Worker): asked of the host at the first entry into compiled code.
     #[cfg(all(feature = "aot", armuser_shared_memory))]
     worker: Option<Option<crate::jit::Worker>>,
@@ -635,15 +640,17 @@ pub struct Mem<'r> {
 impl<'r> Mem<'r> {
     // For a cpu whose run has begun: cx.hook is that of the run.
     pub fn new(mut pin: Pin<'r>, cx: &'r mut Ctx) -> Mem<'r> {
-        let d = View::of(pin.layout());
+        let d = pin.layout().direct_view;
         let gen = pin.layout().gen();
         pin.near().start(gen, cx.hook.is_some());
-        let f = FrameView::of(pin.layout());
+        let f = pin.layout().frame_view;
         Mem {
             pin,
             cx,
             d,
             f,
+            #[cfg(feature = "aot")]
+            view_gen: gen,
             #[cfg(all(feature = "aot", armuser_shared_memory))]
             worker: None,
         }
@@ -656,8 +663,12 @@ impl<'r> Mem<'r> {
     pub fn checkpoint(&mut self, cur: &mut Cursor<'_>) -> u32 {
         self.forget();
         let attn = self.pin.checkpoint(cur);
-        self.d = View::of(self.pin.layout());
-        self.f = FrameView::of(self.pin.layout());
+        #[cfg(feature = "aot")]
+        {
+            self.view_gen = self.pin.layout().gen();
+        }
+        self.d = self.pin.layout().direct_view;
+        self.f = self.pin.layout().frame_view;
         attn
     }
     // Out of line: a check point is rare, and the run loop stays as small as it is without the tables.
@@ -665,6 +676,15 @@ impl<'r> Mem<'r> {
     #[inline(never)]
     fn forget(&mut self) {
         self.pin.near().forget();
+    }
+    #[inline(always)]
+    fn cached(&mut self, a: u64, n: u32, need: u32) -> Option<*mut u8> {
+        let kept = self.pin.near();
+        if need == ARMU_PROT_W {
+            kept.wr.at(a, n)
+        } else {
+            kept.rd.at(a, n)
+        }
     }
     // The access of n <= 16 bytes at a missed the direct region and the remembered pages: look the page up in the layout published last
     // and remember it, when the access lies in one page of the page map that grants need (ARMU_PROT_R or ARMU_PROT_W). The host address of
@@ -688,8 +708,7 @@ impl<'r> Mem<'r> {
     // The host address of the n <= 16 bytes at a, an address outside the direct region, in a remembered page or one that can be remembered.
     #[inline(always)]
     fn near(&mut self, a: u64, n: u32, need: u32) -> Option<*mut u8> {
-        let kept = &*self.pin.near();
-        match if need == ARMU_PROT_W { kept.wr.at(a, n) } else { kept.rd.at(a, n) } {
+        match self.cached(a, n, need) {
             None => self.learn(a, n, need),
             p => p,
         }
@@ -723,23 +742,53 @@ impl<'r> Mem<'r> {
     #[inline(always)]
     pub fn reload(&mut self) -> (&Layout, &mut Ctx, &'r RawEngine) {
         let l = self.pin.latest();
-        self.d = View::of(l);
-        self.f = FrameView::of(l);
+        #[cfg(feature = "aot")]
+        {
+            self.view_gen = l.gen();
+        }
+        self.d = l.direct_view;
+        self.f = l.frame_view;
         (l, &mut *self.cx, self.pin.engine())
     }
     #[inline(always)]
     pub fn engine(&self) -> &'r RawEngine {
         self.pin.engine()
     }
+    #[cfg(feature = "aot")]
+    pub(crate) fn view_gen(&self) -> u64 {
+        self.view_gen
+    }
     // jit/: the view of the direct region as (lo, size, host address, prot), and the address of the attention word.
     #[cfg(feature = "aot")]
     pub fn direct_view(&self) -> (u64, u64, usize, u32) {
+        if self.f.size != 0 {
+            return (0, 0, 0, 0);
+        }
         (self.d.lo, self.d.size, self.d.host as usize, self.d.prot)
     }
     // jit/: the view of the frame region as (lo, size, address of the table, clean bit).
     #[cfg(feature = "aot")]
     pub fn frame_view(&self) -> (u64, u64, usize, usize) {
         (self.f.lo, self.f.size, self.f.table as usize, self.f.clean)
+    }
+    fn fixed_view(&self, addr: u64) -> Option<View> {
+        let f = self.layout().dframes;
+        if !f.fixed || (self.f.lo | self.f.size) & 65535 != 0 || !self.f.holds(addr) {
+            return None;
+        }
+        let lo = addr & !65535;
+        let host = f.frame((lo - self.f.lo) / PAGE)?.p;
+        Some(View { lo, size: 65536, host, prot: self.layout().dprot })
+    }
+    pub fn stack_view(&mut self, sp: u64) {
+        if let Some(stack) = self.fixed_view(sp) {
+            self.d = stack;
+        }
+    }
+    #[cfg(feature = "jit")]
+    pub fn fixed_piece(&self, addr: u64) -> Option<(u64, usize)> {
+        let view = self.fixed_view(addr)?;
+        Some((view.lo, view.host.addr().wrapping_sub(view.lo as usize)))
     }
     #[cfg(feature = "aot")]
     pub fn attn_addr(&self) -> usize {
@@ -751,7 +800,20 @@ impl<'r> Mem<'r> {
     pub fn near_addrs(&mut self) -> (usize, usize, usize, usize) {
         let nlive = &self.pin.engine().nlive as *const AtomicU32 as usize;
         let kept = self.pin.near();
-        (&kept.rd as *const Near as usize, &kept.wr as *const Near as usize, nlive, &kept.code as *const JitCode as usize)
+        ((&raw mut kept.rd) as usize, (&raw mut kept.wr) as usize, nlive, &kept.code as *const JitCode as usize)
+    }
+    #[cfg(feature = "aot")]
+    pub fn jit_extents(&mut self) -> (usize, u32) {
+        let ext = self.pin.layout().extents();
+        if cfg!(armuser_shared_memory) || self.cx.hook.is_some() || ext.is_empty() {
+            return (0, 0);
+        }
+        let view = (ext.as_ptr() as usize, ext.len() as u32);
+        let gen = self.pin.layout().gen();
+        let kept = self.pin.near();
+        kept.gen = gen;
+        kept.used = true;
+        view
     }
     // jit/: the page the cursor of the run loop is in now, a page of the page map with the number page, enters the table of
     // Remembered::code. pg is its address (engine.rs, Page::addr).
@@ -769,17 +831,8 @@ impl<'r> Mem<'r> {
     // jit/: the worker of the run, None on a worker without compiled code.
     #[cfg(all(feature = "aot", armuser_shared_memory))]
     pub fn jit_worker(&mut self) -> Option<crate::jit::Worker> {
-        *self.worker.get_or_insert_with(crate::jit::Worker::here)
-    }
-    // jit/: the address of the decoded page with the number page in that table, or 0.
-    #[cfg(feature = "aot")]
-    pub fn jit_code_at(&mut self, page: u64) -> usize {
-        let e = self.pin.near().code.0[page as usize & (JIT_CODE - 1)];
-        if e.page == page {
-            e.pg
-        } else {
-            0
-        }
+        let pin = &self.pin;
+        *self.worker.get_or_insert_with(|| crate::jit::Worker::here(pin.engine()))
     }
     // Whether a check point is due (Pin::attention).
     #[inline(always)]
@@ -797,13 +850,11 @@ impl<'r> Mem<'r> {
     // fails.
     // A store to a frame drops no decoded code, as one to the direct region drops none (mem.h).
     //
-    // The accesses outside both, across two frames or to a page without a frame: through a remembered page, or on the slow side. One
-    // function each and not inlined, so that an instruction of the run loop carries the tests of the two regions and a call: what is
-    // inlined into the run loop costs every instruction, also those without a memory access.
-    //
     // The integer of n = 1, 2, 4 or 8 bytes at a into v, zero-extended. False with cx.fault set when the access faults.
     #[inline(never)]
     fn far_ld(&mut self, a: u64, n: u32, v: &mut u64) -> bool {
+        #[cfg(armuser_test_entries)]
+        SCALAR_HELPERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if let Some(p) = self.near(a, n, ARMU_PROT_R) {
             *v = unsafe {
                 match n {
@@ -823,6 +874,8 @@ impl<'r> Mem<'r> {
     // The low n = 1, 2, 4 or 8 bytes of v to a.
     #[inline(never)]
     fn far_st(&mut self, a: u64, n: u32, v: u64) -> bool {
+        #[cfg(armuser_test_entries)]
+        SCALAR_HELPERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if let Some(p) = self.near(a, n, ARMU_PROT_W) {
             unsafe {
                 match n {
@@ -905,14 +958,17 @@ impl<'r> Mem<'r> {
     // Load one integer. None with cx.fault set when the access faults.
     #[inline(always)]
     pub fn ld<T: Scalar>(&mut self, a: u64) -> Option<T> {
-        if self.d.miss(a, T::N, ARMU_PROT_R) {
-            if let Some(p) = self.f.at(a, T::N, false) {
-                return Some(unsafe { (p as *const T).read_unaligned() });
-            }
+        let p = if !self.d.miss(a, T::N, ARMU_PROT_R) {
+            unsafe { self.d.at(a) }
+        } else if let Some(p) = self.f.at(a, T::N, false) {
+            p
+        } else if let Some(p) = self.cached(a, T::N, ARMU_PROT_R) {
+            p
+        } else {
             let mut v = 0u64;
             return if self.far_ld(a, T::N, &mut v) { Some(T::from_u64(v)) } else { None };
-        }
-        Some(unsafe { (self.d.at(a) as *const T).read_unaligned() })
+        };
+        Some(unsafe { (p as *const T).read_unaligned() })
     }
 
     // Store one integer. False with cx.fault set when the access faults; nothing is written then.
@@ -921,6 +977,11 @@ impl<'r> Mem<'r> {
         if self.d.miss(a, T::N, ARMU_PROT_W) {
             if let Some(p) = self.f.at(a, T::N, true) {
                 unsafe { (p as *mut T).write_unaligned(val) };
+                return true;
+            }
+            if let Some(p) = self.cached(a, T::N, ARMU_PROT_W) {
+                unsafe { (p as *mut T).write_unaligned(val) };
+                self.stored(a, T::N);
                 return true;
             }
             return self.far_st(a, T::N, val.to_u64());
@@ -1230,6 +1291,7 @@ mod proofs {
     #[kani::stub(crate::memory::mem_slow_rd, miss_rd)]
     #[kani::stub(crate::memory::mem_slow_wr, miss_wr)]
     #[kani::stub(crate::memory::mem_miss, miss_atom)]
+    #[kani::stub(Mem::cached, Mem::empty_page_map)]
     #[kani::stub(Mem::near, Mem::empty_page_map)]
     fn fast_access_stays_in_the_region() {
         let eng = RawEngine::model();
@@ -1320,6 +1382,7 @@ mod proofs {
     #[kani::stub(crate::memory::mem_slow_rd, miss_rd)]
     #[kani::stub(crate::memory::mem_slow_wr, miss_wr)]
     #[kani::stub(crate::memory::mem_miss, miss_atom)]
+    #[kani::stub(Mem::cached, Mem::empty_page_map)]
     #[kani::stub(Mem::near, Mem::empty_page_map)]
     fn frame_access_stays_in_the_frame_of_its_page() {
         let eng = RawEngine::model();

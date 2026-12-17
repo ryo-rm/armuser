@@ -7,9 +7,9 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include "thread_wait.h"
 #include "core_fixture.h"
 #include "event_ran.h"
-#include "run_tests.h"
 
 static void add_one_page(Fx *f, uint64_t addr) {  // add x0, x0, #1 over one 4 KiB page
   for (uint64_t a = addr; a < addr + 4096; a += 4) put(f, a, 0x91000400);
@@ -320,11 +320,16 @@ TEST_CASE("test_run_refuses_state_bits_and_words_it_does_not_define") {
   CHECK_EQ(armu_cpu_run(f.c, 1, ARMU_RUN_EXACT, &f.ev), ARMU_OK);
   CHECK_EQ(f.st->pstate, 0xf1000000);
   f.st->pc = kBase;
-  f.st->pad[2] = 1;
-  CHECK_EQ(armu_cpu_run(f.c, 1, ARMU_RUN_EXACT, &f.ev), ARMU_ERR_ARG);
-  f.st->pad[2] = 0; f.st->reserved[25] = 1ull << 63;
-  CHECK_EQ(armu_cpu_run(f.c, 1, ARMU_RUN_EXACT, &f.ev), ARMU_ERR_ARG);
-  f.st->reserved[25] = 0;
+  for (auto &word : f.st->pad) {
+    word = UINT32_MAX;
+    CHECK_EQ(armu_cpu_run(f.c, 1, ARMU_RUN_EXACT, &f.ev), ARMU_ERR_ARG);
+    word = 0;
+  }
+  for (auto &word : f.st->reserved) {
+    word = 1ull << 63;
+    CHECK_EQ(armu_cpu_run(f.c, 1, ARMU_RUN_EXACT, &f.ev), ARMU_ERR_ARG);
+    word = 0;
+  }
   CHECK_EQ(armu_cpu_run(f.c, 1, ARMU_RUN_EXACT, &f.ev), ARMU_OK);
   fx_free(&f);
   // DIT is state of an engine with FEAT_DIT only, as FZ16 is of one with FEAT_FP16
@@ -333,6 +338,55 @@ TEST_CASE("test_run_refuses_state_bits_and_words_it_does_not_define") {
   g.st->pstate = 0x01000000;
   CHECK_EQ(armu_cpu_run(g.c, 1, ARMU_RUN_EXACT, &g.ev), ARMU_ERR_ARG);
   fx_free(&g);
+}
+
+TEST_CASE("test_restored_state_through_a_retained_pointer_between_hostcalls") {
+  Fx f; fx_new(&f);
+  const uint32_t words[] = {
+    0xd61f0280,                                      // br x20
+    0x910003e0, 0xd53b4201, 0xd53b4402, 0xd53b4423,  // mov x0, sp; mrs x1, nzcv; mrs x2, fpcr; mrs x3, fpsr
+    0xd53bd044, 0xd53bd065, 0x9e6600e6, 0x4e183ce7,  // mrs x4, tpidr_el0; mrs x5, tpidrro_el0; fmov x6, d7; mov x7, v7.d[1]
+    0xd61f02a0,                                      // br x21
+  };
+  REQUIRE_EQ(armu_mem_write(f.e, kBase, words, sizeof words), ARMU_OK);
+  for (unsigned i = 0; i < 2; ++i) {
+    armu_cpu_state saved;
+    memset(&saved, i ? 0x5a : 0xa5, sizeof saved);
+    saved.sp = 0x76543210 + 16 * i;
+    saved.tpidr_el0 = 0xabcdef0000000000ull + i;
+    saved.tpidrro_el0 = ~saved.tpidr_el0;
+    const uint64_t lanes[] = {saved.sp + 1, ~saved.sp};
+    memcpy(saved.v[7], lanes, sizeof lanes);
+    saved.pstate &= 0xf1000000;
+    saved.fpcr &= 0x07c80000;
+    saved.fpsr &= 0x0800009f;
+    memset(saved.pad, 0, sizeof saved.pad);
+    memset(saved.reserved, 0, sizeof saved.reserved);
+    saved.pc = kBase + 4 * i;
+    saved.x[20 + i] = kHost + 4 * i;
+    saved.x[30] = kBase + 4 * (1 - i);
+    memcpy(f.st, &saved, sizeof saved);
+    armu_cpu_clear_exclusive(f.c);
+    memset(&f.ev, 0xff, sizeof f.ev);
+    REQUIRE_EQ(armu_cpu_run(f.c, 10, 0, &f.ev), ARMU_OK);
+    if (i != 0) {
+      saved.x[0] = saved.sp;
+      saved.x[1] = saved.pstate & 0xf0000000;
+      saved.x[2] = saved.fpcr;
+      saved.x[3] = saved.fpsr;
+      saved.x[4] = saved.tpidr_el0;
+      saved.x[5] = saved.tpidrro_el0;
+      memcpy(&saved.x[6], saved.v[7], 16);
+    }
+    saved.pc = saved.x[30];
+    CHECK_EQ(memcmp(f.st, &saved, sizeof saved), 0);
+    armu_event expected{};
+    expected.kind = ARMU_EV_HOSTCALL;
+    expected.addr = kHost + 4 * i;
+    expected.ran = i ? 9 : 1;
+    CHECK_EQ(memcmp(&f.ev, &expected, sizeof expected), 0);
+  }
+  fx_free(&f);
 }
 
 // DIT is a register the guest reads and writes, so the host does too.
@@ -991,12 +1045,15 @@ TEST_CASE("test_monitor_survives_yield_and_hostcall") {
   fx_free(&h);
 }
 
-TEST_CASE("test_stop_request_from_another_thread_interrupts_a_run") {
+TEST_CASE("test_stop_request_from_another_thread_interrupts_a_run" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new(&f);
   put(&f, kBase, 0x14000000);  // b .
-  std::thread t([&f] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); armu_cpu_request_stop(f.c); });
-  CHECK_EQ(armu_cpu_run(f.c, 1ULL << 31, 0, &f.ev), ARMU_OK);
+  int32_t run_rc;
+  std::thread t([&] { run_rc = armu_cpu_run(f.c, 1ULL << 31, 0, &f.ev); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  armu_cpu_request_stop(f.c);
   t.join();
+  CHECK_EQ(run_rc, ARMU_OK);
   CHECK_EQ(f.ev.kind, ARMU_EV_YIELD);
   CHECK_EQ(f.ev.code, ARMU_YIELD_STOP_REQUEST);
   CHECK_EQ(armu_cpu_run(f.c, 100, 0, &f.ev), ARMU_OK);  // the request was consumed by the Yield
@@ -1059,6 +1116,21 @@ TEST_CASE("test_dc_cvau_and_ic_ivau_fault_on_unmapped_address") {
 static const uint64_t kPg = 0x10000000;  // page-path addresses, outside the direct region
 static const uint32_t kRW = ARMU_PROT_R | ARMU_PROT_W;
 static const uint32_t kRWX = ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X;
+
+TEST_CASE("test_adrp_carry_and_borrow_across_bit_46") {
+  Fx f; fx_new(&f);
+  const uint64_t boundary = 1ULL << 46;
+  REQUIRE_EQ(armu_mem_map(f.e, boundary - 4096, 8192, kRWX, NULL), ARMU_OK);
+  const uint32_t code[] = {0xb0000000,  // adrp x0, +1 page
+                           0xf0ffffe1};  // adrp x1, -1 page
+  f.st->pc = boundary - 4;
+  REQUIRE_EQ(armu_mem_write(f.e, f.st->pc, code, sizeof code), ARMU_OK);
+  REQUIRE_EQ(armu_cpu_run(f.c, 2, ARMU_RUN_EXACT, &f.ev), ARMU_OK);
+  CHECK_EQ(f.st->x[0], boundary);
+  CHECK_EQ(f.st->x[1], boundary - 4096);
+  CHECK_EQ(f.st->pc, boundary + 4);
+  fx_free(&f);
+}
 
 static uint64_t rd64(Fx *f, uint64_t addr) { uint64_t v = ~0ULL; REQUIRE_EQ(armu_mem_read(f->e, addr, &v, 8), ARMU_OK); return v; }
 
@@ -1395,6 +1467,37 @@ TEST_CASE("test_guest_write_invalidates_code_in_a_mapped_page") {
   fx_free(&f);
 }
 
+extern "C" uint32_t armu_test_scalar_helpers();
+
+TEST_CASE("test_mapped_scalar_helper_entries_per_million_instructions") {
+  Fx f; fx_new(&f);
+  REQUIRE_EQ(armu_mem_map(f.e, kPg, 4096, kRW, NULL), ARMU_OK);
+  const uint32_t code[] = {
+    0xf9000025,  // str x5, [x1]
+    0xf9400022,  // ldr x2, [x1]
+    0xf1000400,  // subs x0, x0, #1
+    0x54ffffa1,  // b.ne to the str
+    0xd4000001,  // svc #0
+  };
+  REQUIRE_EQ(armu_mem_write(f.e, kBase, code, sizeof code), ARMU_OK);
+  f.st->x[1] = kPg;
+  f.st->x[5] = 42;
+  f.st->x[0] = 1;
+  const uint32_t cold = armu_test_scalar_helpers();
+  REQUIRE_EQ(armu_cpu_run(f.c, 0, 0, &f.ev), ARMU_OK);
+  REQUIRE_EQ(f.ev.kind, ARMU_EV_SYSCALL);
+  REQUIRE_EQ(armu_test_scalar_helpers() - cold, 2u);
+  f.st->pc = kBase;
+  f.st->x[0] = 250001;
+  f.st->x[5] = 43;
+  const uint32_t warm = armu_test_scalar_helpers();
+  REQUIRE_EQ(armu_cpu_run(f.c, 1000000, 0, &f.ev), ARMU_OK);
+  CHECK_EQ(f.ev.ran, 1000000u);
+  CHECK_EQ(f.st->x[2], 43u);
+  CHECK_EQ(armu_test_scalar_helpers() - warm, 0u);
+  fx_free(&f);
+}
+
 // A running cpu remembers the pages of the page map it has reached (mem.h, "Check point"). The accesses that follow in the same run do what
 // the first did: a tagged address reaches the same page, an access across the end of the page reaches the next one, and a store into a page
 // that is only readable faults and writes nothing.
@@ -1457,7 +1560,7 @@ TEST_CASE("test_guest_write_to_a_page_it_wrote_before_invalidates_code_decoded_s
   fx_free(&f);
 }
 
-TEST_CASE("test_unmap_waits_until_the_running_cpu_cannot_touch_the_memory") {
+TEST_CASE("test_unmap_waits_until_the_running_cpu_cannot_touch_the_memory" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new(&f);
   void *host = aligned_alloc(4096, 4096);
   memset(host, 0, 4096);
@@ -1467,12 +1570,11 @@ TEST_CASE("test_unmap_waits_until_the_running_cpu_cannot_touch_the_memory") {
   put(&f, kBase + 8, 0x17fffffe);   // b kBase
   f.st->x[1] = kPg;
   int32_t unmap_rc = -99;
-  std::thread t([&f, host, &unmap_rc] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    unmap_rc = armu_mem_unmap(f.e, kPg, 4096);
-    memset(host, 0xff, 4096);       // the caller may reuse the memory as soon as unmap returns
-  });
-  const int32_t run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev);
+  int32_t run_rc;
+  std::thread t([&] { run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  unmap_rc = armu_mem_unmap(f.e, kPg, 4096);
+  memset(host, 0xff, 4096);
   t.join();
   CHECK_EQ(unmap_rc, ARMU_OK);
   CHECK_EQ(run_rc, ARMU_OK);
@@ -1483,7 +1585,7 @@ TEST_CASE("test_unmap_waits_until_the_running_cpu_cannot_touch_the_memory") {
   free(host);
 }
 
-TEST_CASE("test_protect_that_removes_write_waits_for_the_running_cpu") {
+TEST_CASE("test_protect_that_removes_write_waits_for_the_running_cpu" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new(&f);
   void *host = aligned_alloc(4096, 4096);
   memset(host, 0, 4096);
@@ -1492,12 +1594,11 @@ TEST_CASE("test_protect_that_removes_write_waits_for_the_running_cpu") {
   put(&f, kBase + 4, 0x17ffffff);   // b kBase
   f.st->x[1] = kPg; f.st->x[5] = ~0ULL;
   int32_t protect_rc = -99;
-  std::thread t([&f, host, &protect_rc] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    protect_rc = armu_mem_protect(f.e, kPg, 4096, ARMU_PROT_R);
-    memset(host, 0, 4096);          // no store may land after the call returned
-  });
-  const int32_t run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev);
+  int32_t run_rc;
+  std::thread t([&] { run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  protect_rc = armu_mem_protect(f.e, kPg, 4096, ARMU_PROT_R);
+  memset(host, 0, 4096);
   t.join();
   CHECK_EQ(protect_rc, ARMU_OK);
   CHECK_EQ(run_rc, ARMU_OK);
@@ -1527,16 +1628,15 @@ static constexpr int kRemapRounds = 20000;
 static constexpr int kRemapBatch = 100;
 static_assert(kRemapRounds % kRemapBatch == 0 && 2 * kRemapRounds <= 0xffff);  // both mapping IDs fit in MOVZ's immediate
 
-static void fetch_remapped_pages(armu_cpu *cpu, std::atomic<bool> &first_mapped, int &wrong) {
+static void fetch_remapped_pages(armu_cpu *cpu, Progress &step, int &wrong) {
   armu_cpu_state *state = armu_cpu_state_ptr(cpu);
   armu_event ev;
   for (int round = 0; round < kRemapRounds; round += kRemapBatch) {
     const uint64_t first = 2 * round + 1;
-    first_mapped.wait(false);
+    step.wait(2 * (round / kRemapBatch) + 1);
     state->pc = kCodePg; state->x[0] = 0;
     if (armu_cpu_run(cpu, 0, 0, &ev) != ARMU_OK || ev.kind != ARMU_EV_SYSCALL || state->x[0] != first) ++wrong;
-    first_mapped.store(false);
-    first_mapped.notify_one();
+    step.advance();
     // One fetch attempt per map or unmap in this batch. The writer can reach the next first mapping, where it waits.
     const uint64_t last = round + kRemapBatch == kRemapRounds ? 2 * kRemapRounds : first + 2 * kRemapBatch;
     for (int fetch = 0; fetch < 4 * kRemapBatch; ++fetch) {
@@ -1549,7 +1649,7 @@ static void fetch_remapped_pages(armu_cpu *cpu, std::atomic<bool> &first_mapped,
 }
 
 // Give each mapping its own return value. Only change the host pages after the preceding unmap has returned.
-static int stale_runs_after_remap(Fx *f, uint32_t *one, uint32_t *two, std::atomic<bool> &first_mapped) {
+static int stale_runs_after_remap(Fx *f, uint32_t *one, uint32_t *two, Progress &step) {
   int stale = 0;
   for (int i = 0; i < kRemapRounds; i++) {
     const uint32_t first = 2 * i + 1;
@@ -1557,9 +1657,8 @@ static int stale_runs_after_remap(Fx *f, uint32_t *one, uint32_t *two, std::atom
     two[0] = movz_x0(first + 1);
     REQUIRE_EQ(armu_mem_map(f->e, kCodePg, 4096, ARMU_PROT_R | ARMU_PROT_X, one), ARMU_OK);
     if (i % kRemapBatch == 0) {
-      first_mapped.store(true);
-      first_mapped.notify_one();
-      first_mapped.wait(true);
+      step.advance();
+      step.wait(2 * (i / kRemapBatch + 1));
     }
     REQUIRE_EQ(armu_mem_unmap(f->e, kCodePg, 4096), ARMU_OK);
     REQUIRE_EQ(armu_mem_map(f->e, kCodePg, 4096, ARMU_PROT_R | ARMU_PROT_X, two), ARMU_OK);
@@ -1570,16 +1669,16 @@ static int stale_runs_after_remap(Fx *f, uint32_t *one, uint32_t *two, std::atom
   return stale;
 }
 
-TEST_CASE("test_a_page_mapped_again_runs_its_own_code_while_another_cpu_fetches_it") {
+TEST_CASE("test_a_page_mapped_again_runs_its_own_code_while_another_cpu_fetches_it" * doctest::skip(kNoHostThreads)) {
   uint32_t *one = code_page(1), *two = code_page(2);
   // Every round decodes the page at least once: 20000 decoded pages are far more than the fixed memory of the WebAssembly build holds.
   Fx f; fx_new(&f);
   armu_cpu *other;
   REQUIRE_EQ(armu_cpu_new(f.e, &other), ARMU_OK);
-  std::atomic<bool> first_mapped{false};
+  Progress step;
   int wrong_fetches = 0;
-  std::thread t([&] { fetch_remapped_pages(other, first_mapped, wrong_fetches); });
-  const int stale = stale_runs_after_remap(&f, one, two, first_mapped);
+  std::thread t([&] { fetch_remapped_pages(other, step, wrong_fetches); });
+  const int stale = stale_runs_after_remap(&f, one, two, step);
   t.join();
   armu_cpu_free(other);
   fx_free(&f);
@@ -1588,32 +1687,29 @@ TEST_CASE("test_a_page_mapped_again_runs_its_own_code_while_another_cpu_fetches_
   free(one); free(two);
 }
 
-// Each round begins when the writer sets go and ends when the other cpu clears it.
-static void decode_on_go(armu_cpu *c, std::atomic<bool> *go, int rounds) {
+static void decode_on_go(armu_cpu *c, Progress *step, int rounds) {
   armu_event ev;
   for (int i = 1; i <= rounds; i++) {
-    go->wait(false);
+    step->wait(2 * i - 1);
     armu_cpu_state_ptr(c)->pc = kCodePg;
     armu_cpu_run(c, 0, 0, &ev);
-    go->store(false);
-    go->notify_one();
+    step->advance();
   }
 }
 
 // Each round: the page holds "movz x0, #1" and no decoded page exists; the other cpu decodes it while this cpu stores "movz x0, #2"
 // into it; a later run of the page must execute the stored instruction. The delay sweeps the store across the decode.
-static int stale_runs_after_guest_write(Fx *f, armu_cpu *other, std::atomic<bool> *go, int rounds) {
+static int stale_runs_after_guest_write(Fx *f, armu_cpu *other, Progress *step, int rounds) {
   int stale = 0;
   armu_cpu_state *ost = armu_cpu_state_ptr(other);
   armu_event ev;
   for (int i = 1; i <= rounds; i++) {
     put(f, kCodePg, 0xd2800020);        // movz x0, #1 (armu_mem_write forgets the decoded page)
     f->st->pc = kBase;
-    go->store(true);
-    go->notify_one();
+    step->advance();
     for (volatile int d = 0; d < (i % 128) * 16;) { d = d + 1; }
     armu_cpu_run(f->c, 0, 0, &f->ev);     // str w1, [x2] ; svc #0
-    go->wait(true);
+    step->wait(2 * i);
     ost->pc = kCodePg; ost->x[0] = 0;
     armu_cpu_run(other, 0, 0, &ev);       // a new run, after the store returned
     stale += ost->x[0] != 2;
@@ -1621,7 +1717,7 @@ static int stale_runs_after_guest_write(Fx *f, armu_cpu *other, std::atomic<bool
   return stale;
 }
 
-TEST_CASE("test_a_guest_write_to_a_page_another_cpu_is_decoding_invalidates_it") {
+TEST_CASE("test_a_guest_write_to_a_page_another_cpu_is_decoding_invalidates_it" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new(&f);
   armu_cpu *other;
   REQUIRE_EQ(armu_cpu_new(f.e, &other), ARMU_OK);
@@ -1632,9 +1728,9 @@ TEST_CASE("test_a_guest_write_to_a_page_another_cpu_is_decoding_invalidates_it")
   f.st->x[1] = 0xd2800040;              // movz x0, #2
   f.st->x[2] = kCodePg;
   const int rounds = 3000;              // each round decodes the page at least twice
-  std::atomic<bool> go{false};
-  std::thread t(decode_on_go, other, &go, rounds);
-  const int stale = stale_runs_after_guest_write(&f, other, &go, rounds);
+  Progress step;
+  std::thread t(decode_on_go, other, &step, rounds);
+  const int stale = stale_runs_after_guest_write(&f, other, &step, rounds);
   t.join();
   armu_cpu_free(other);
   fx_free(&f);
@@ -1761,7 +1857,7 @@ TEST_CASE("test_a_direct_region_grown_1024_times_keeps_the_memory_bounded") {
 
 // The same while a cpu runs in the region, from one page to the next and back, so that it looks its decoded pages up in the slot table
 // all the time: a replaced table is freed when that cpu has passed a check point, and the growing call does not wait for it.
-TEST_CASE("test_a_direct_region_grown_under_a_running_cpu_keeps_the_memory_bounded") {
+TEST_CASE("test_a_direct_region_grown_under_a_running_cpu_keeps_the_memory_bounded" * doctest::skip(kNoHostThreads)) {
   const uint64_t pages = 512;
   armu_config cfg = ARMU_CONFIG_INIT; cfg.code_chunk_insns = g_code_chunk;
   armu_engine *e; armu_cpu *c; armu_event ev;
@@ -2030,7 +2126,7 @@ static void run_chain(armu_cpu *c, uint64_t pc, int *wrong) {
   armu_cpu_run(c, 0, 0, &ev);
   *wrong += ev.kind != ARMU_EV_SYSCALL || st->x[0] != 256;
 }
-TEST_CASE("test_two_threads_decode_one_page_at_the_same_time") {
+TEST_CASE("test_two_threads_decode_one_page_at_the_same_time" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new(&f);
   armu_cpu *d;
   REQUIRE_EQ(armu_cpu_new(f.e, &d), ARMU_OK);
@@ -3312,7 +3408,7 @@ TEST_CASE("test_region_set_exec_ranges_join_split_and_have_no_small_limit") {
   fx_free(&f);
 }
 
-TEST_CASE("test_region_set_exec_off_waits_until_no_cpu_runs_in_the_range") {
+TEST_CASE("test_region_set_exec_off_waits_until_no_cpu_runs_in_the_range" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new_data(&f);
   REQUIRE_EQ(armu_mem_region_set_exec(f.e, kBase, kP, 1), ARMU_OK);
   put(&f, kBase, 0x91000400);       // add x0, x0, #1
@@ -3322,14 +3418,13 @@ TEST_CASE("test_region_set_exec_off_waits_until_no_cpu_runs_in_the_range") {
   const std::atomic<uint64_t> *count = (const std::atomic<uint64_t> *) ((char *) f.mem + 8 * kP);
   int32_t rc = -99;
   uint64_t at_return = 0, later = 1;
-  std::thread t([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    rc = armu_mem_region_set_exec(f.e, kBase, kP, 0);
-    at_return = count->load();      // no instruction of the range runs once the call has returned
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    later = count->load();
-  });
-  const int32_t run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev);
+  int32_t run_rc;
+  std::thread t([&] { run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  rc = armu_mem_region_set_exec(f.e, kBase, kP, 0);
+  at_return = count->load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  later = count->load();
   t.join();
   CHECK_EQ(rc, ARMU_OK);
   CHECK_EQ(run_rc, ARMU_OK);
@@ -3342,7 +3437,7 @@ TEST_CASE("test_region_set_exec_off_waits_until_no_cpu_runs_in_the_range") {
   fx_free(&f);
 }
 
-TEST_CASE("test_region_set_exec_on_reaches_a_running_cpu") {
+TEST_CASE("test_region_set_exec_on_reaches_a_running_cpu" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new_data(&f);
   REQUIRE_EQ(armu_mem_region_set_exec(f.e, kBase, kP, 1), ARMU_OK);
   put(&f, kBase, 0xf9400022);            // ldr x2, [x1]
@@ -4256,7 +4351,7 @@ TEST_CASE("test_map_frames_checks_its_arguments_and_is_the_one_region_of_its_eng
 }
 
 // A page gets its frame while a cpu runs on another thread: the cpu finds the frame, with its bytes, at its next access to the page.
-TEST_CASE("test_a_frame_given_while_a_cpu_runs_is_found_at_the_next_access") {
+TEST_CASE("test_a_frame_given_while_a_cpu_runs_is_found_at_the_next_access" * doctest::skip(kNoHostThreads)) {
   Fr f; fr_new(&f);
   fr_give(&f, 0); fr_give(&f, 1);
   fr_put(&f, kBase, 0xf9400020);      // loop: ldr x0, [x1]      the flag, in page 1
@@ -4265,16 +4360,17 @@ TEST_CASE("test_a_frame_given_while_a_cpu_runs_is_found_at_the_next_access") {
   fr_put(&f, kBase + 12, 0xf9000062); // str x2, [x3]
   fr_put(&f, kBase + 16, kSvc0);
   f.st->x[1] = fr_page(1); f.st->x[3] = fr_page(5) + 0x100;
-  std::thread giver([&f] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    uint64_t *frame = (uint64_t *) aligned_alloc(4096, 4096);
-    memset(frame, 0, 4096);
-    frame[0x100 / 8] = 0x5005;
-    __atomic_store_n(&f.table[5], (void *) frame, __ATOMIC_RELEASE);
-    __atomic_store_n((uint64_t *) f.table[1], (uint64_t) 1, __ATOMIC_RELEASE);  // the flag, through the embedder's own pointer
-  });
-  fr_expect_syscall(&f, 0);
-  giver.join();
+  int32_t run_rc;
+  std::thread t([&] { run_rc = armu_cpu_run(f.c, 0, 0, &f.ev); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  uint64_t *frame = (uint64_t *) aligned_alloc(4096, 4096);
+  memset(frame, 0, 4096);
+  frame[0x100 / 8] = 0x5005;
+  __atomic_store_n(&f.table[5], (void *) frame, __ATOMIC_RELEASE);
+  __atomic_store_n((uint64_t *) f.table[1], (uint64_t) 1, __ATOMIC_RELEASE);
+  t.join();
+  CHECK_EQ(run_rc, ARMU_OK);
+  CHECK_EQ(f.ev.kind, ARMU_EV_SYSCALL);
   CHECK_EQ(f.st->x[2], 0x5005);
   fr_free(&f);
 }
@@ -4907,7 +5003,7 @@ TEST_CASE("test_clear_exclusive_and_event_text_do_nothing_on_a_cpu_that_runs") {
 // test_1000_separate_maps_keep_the_memory_bounded while a cpu runs a loop of taken branches, which is a cpu that passes a check point
 // only when it is told to. A map does not wait for it; it sends it through a check point, and the maps after that free the layouts the
 // cpu has left. Kept for as long as the cpu runs, the layouts of 1000 maps are 24 MB.
-TEST_CASE("test_1000_separate_maps_under_a_running_cpu_keep_the_memory_bounded") {
+TEST_CASE("test_1000_separate_maps_under_a_running_cpu_keep_the_memory_bounded" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new(&f);
   const uint64_t n = 1000, more = 200;
   uint64_t *mem = (uint64_t *) aligned_alloc(4096, (n + more) * 4096);
@@ -4919,7 +5015,7 @@ TEST_CASE("test_1000_separate_maps_under_a_running_cpu_keep_the_memory_bounded")
   armu_event ev;
   armu_cpu *c = f.c;
   std::thread t([c, &ev] { armu_cpu_run(c, 0, 0, &ev); });
-  while (mem64(&f, kBase + 0x800) == 0) std::this_thread::yield();   // the cpu runs
+  wait_while([&] { return mem64(&f, kBase + 0x800) == 0; });
   size_t warm = 0;
   for (uint64_t k = 0; k < n; k++) {
     REQUIRE_EQ(armu_mem_map(f.e, kPg + k * 8192, 4096, ARMU_PROT_R, mem + k * 512), ARMU_OK);
@@ -4943,11 +5039,98 @@ TEST_CASE("test_1000_separate_maps_under_a_running_cpu_keep_the_memory_bounded")
   free(mem);
 }
 
+static void frame_record(Fx *f, uint64_t fp, uint64_t prev, uint64_t lr) { put64(f, fp, prev); put64(f, fp + 8, lr); }
+
+TEST_CASE("test_call_chain_follows_frame_records_to_a_zero_frame_pointer") {
+  Fx f; fx_new(&f);
+  frame_record(&f, kBase + 0x1000, kBase + 0x1100, kBase + 0x204);
+  frame_record(&f, kBase + 0x1100, kBase + 0x1200, kBase + 0x304);
+  frame_record(&f, kBase + 0x1200, 0, kBase + 0x404);
+  f.st->pc = kBase + 0x100;
+  f.st->x[29] = kBase + 0x1000;
+  uint64_t chain[8] = {0};
+  size_t n = 99;
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 8, &n), ARMU_OK);
+  REQUIRE_EQ(n, 4);
+  CHECK_EQ(chain[0], kBase + 0x100);
+  CHECK_EQ(chain[1], kBase + 0x204);
+  CHECK_EQ(chain[2], kBase + 0x304);
+  CHECK_EQ(chain[3], kBase + 0x404);
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 2, &n), ARMU_OK);
+  CHECK_EQ(n, 2);
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, NULL, 0, &n), ARMU_OK);
+  CHECK_EQ(n, 0);
+  CHECK_EQ(armu_cpu_call_chain(f.c, NULL, 1, &n), ARMU_ERR_ARG);
+  CHECK_EQ(armu_cpu_call_chain(f.c, chain, 8, NULL), ARMU_ERR_ARG);
+  CHECK_EQ(armu_cpu_call_chain(NULL, chain, 8, &n), ARMU_ERR_ARG);
+  fx_free(&f);
+}
+
+TEST_CASE("test_call_chain_ends_at_hostile_frame_records") {
+  Fx f; fx_new(&f);
+  f.st->pc = kBase + 0x100;
+  uint64_t chain[16];
+  size_t n = 0;
+  f.st->x[29] = kBase + 0x1004;
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 16, &n), ARMU_OK);
+  CHECK_EQ(n, 1);
+  f.st->x[29] = kBase + kSize;
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 16, &n), ARMU_OK);
+  CHECK_EQ(n, 1);
+  f.st->x[29] = kBase + kSize - 8;
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 16, &n), ARMU_OK);
+  CHECK_EQ(n, 1);
+  frame_record(&f, kBase + 0x1000, kBase + 0x1100, 0);
+  f.st->x[29] = kBase + 0x1000;
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 16, &n), ARMU_OK);
+  CHECK_EQ(n, 1);
+  frame_record(&f, kBase + 0x1000, kBase + 0x1000, kBase + 0x204);
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 16, &n), ARMU_OK);
+  CHECK_EQ(n, 2);
+  frame_record(&f, kBase + 0x1000, kBase + 0x1100, kBase + 0x204);
+  frame_record(&f, kBase + 0x1100, kBase + 0x1000, kBase + 0x304);
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 16, &n), ARMU_OK);
+  CHECK_EQ(n, 3);
+  CHECK_EQ(chain[2], kBase + 0x304);
+  frame_record(&f, kBase + 0x1100, UINT64_MAX - 7, kBase + 0x304);
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 16, &n), ARMU_OK);
+  CHECK_EQ(n, 3);
+  for (uint64_t i = 0; i < 64; i++) frame_record(&f, kBase + 0x2000 + 16 * i, kBase + 0x2000 + 16 * (i + 1), kBase + 0x400 + 4 * i);
+  f.st->x[29] = kBase + 0x2000;
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 16, &n), ARMU_OK);
+  CHECK_EQ(n, 16);
+  CHECK_EQ(chain[15], kBase + 0x400 + 4 * 14);
+  fx_free(&f);
+}
+
+TEST_CASE("test_call_chain_of_a_running_cpu_is_busy" * doctest::skip(kNoHostThreads)) {
+  Fx f; fx_new(&f);
+  const uint32_t code[3] = {0x91000400,   // add x0, x0, #1
+                            0xf9000020,   // str x0, [x1]
+                            0x17fffffe};  // b . - 8
+  REQUIRE_EQ(armu_mem_write(f.e, kBase, code, sizeof code), ARMU_OK);
+  f.st->x[1] = kBase + 0x800;
+  armu_event ev;
+  armu_cpu *c = f.c;
+  std::thread t([c, &ev] { armu_cpu_run(c, 0, 0, &ev); });
+  wait_while([&] { return mem64(&f, kBase + 0x800) == 0; });
+  uint64_t chain[4];
+  size_t n = 7;
+  CHECK_EQ(armu_cpu_call_chain(f.c, chain, 4, &n), ARMU_ERR_BUSY);
+  CHECK_EQ(n, 0);
+  armu_cpu_request_stop(f.c);
+  t.join();
+  REQUIRE_EQ(armu_cpu_call_chain(f.c, chain, 4, &n), ARMU_OK);
+  CHECK_EQ(n, 1);
+  CHECK_LT(chain[0], kBase + 12);
+  fx_free(&f);
+}
+
 // usage: armuser_unit [DOCTEST OPTIONS] [CODE_CHUNK]. CTest runs every test once for each form of decoded pages (cpu.h, armu_config.code_chunk_insns):
 // without the argument on whole pages, which is the default, and with 32 on the smallest chunks. What a test expects is the same on both but
 // for the bytes of decoded code it counts.
 int main(int argc, char **argv) {
   doctest::Context context(argc, argv);
   if (argc > 1 && argv[argc - 1][0] != '-') g_code_chunk = (uint32_t) strtoul(argv[argc - 1], NULL, 10);
-  return run_tests(context);
+  return context.run();
 }

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // The core alone: the instruction-level API of include/armuser/cpu.h and mem.h over armuser_core.wasm, for an embedder that does not want the Linux layer.
 // It uses no Node API and no DOM API. The headers are the authority for what each call does.
 // The module imports only calloc and free (the engine allocates its page map and code cache with them), which this file provides over the module's own
@@ -56,12 +57,13 @@ export interface Core {
    * chunk of decoded code, 32, 64, 128, 256 or 512, or 1024 for whole pages, which is also the default (0); a RangeError for any other number. (`@armuser/linux` takes the same
    * option name with 0 meaning 32, the least memory: its layer runs many small processes.)
    * The other options need a module built with compiled code (include/armuser/jit.h); another module throws an ArmuserError with code ERR_ARMUSER_UNIMPL for them.
-   * `jit` compiles the pages the engine runs often (armu_jit_enable, a module with the feature jit): `threshold` entries of a page before it is compiled
-   * (0, the default, at the first), `maxCodeBytes` the emitted bytes of the live compiled pages past which no page is compiled (0, the default, no limit).
+   * `jit` compiles the pages the engine runs often (armu_jit_enable, a module with the feature jit): `threshold` counts entries into a page at block boundaries before compilation
+   * (30000 by default, 0 to compile on the first entry), `maxCodeBytes` the emitted bytes of the live compiled pages past which no page is compiled (0, the default, no limit).
+   * `groupPages` shares a module among nearby compiled pages on a worker. It defaults to false.
    * `aot` installs code compiled ahead of time (armu_aot_install, a module with the feature jit or aot): the bundle modules `packAot` made, compiled by
    * the program, as `Engine.aotInstall` takes them. `aotRecord` gets each page the engine compiles (armu_jit_record, armu_jit_recorded), what `packAot` takes.
    * It is called inside `Cpu.run`, which has no way to throw for it and keep the run's event: an exception it throws leaves the run going on, the page runs
-   * its code, and the exception is thrown again from a microtask (`queueMicrotask`), after the run, where it is uncaught.
+   * its code, and the loader reports the exception to the console.
    */
   newEngine(options?: EngineOptions): Engine;
 }
@@ -70,18 +72,28 @@ export interface Core {
 export type EngineOptions = {
   features?: bigint | string[];
   codeChunkInsns?: number;
-  jit?: { threshold?: number; maxCodeBytes?: number };
+  jit?: { threshold?: number; maxCodeBytes?: number; groupPages?: boolean };
   aot?: WebAssembly.Module[];
+  /** Runs inside Cpu.run. Defer layout changes that would wait for this run or another mapper until the run returns. */
   aotRecord?: (page: AotPage) => void;
 };
 
 export { aotEntries, packAot, readAot, type AotHeader, type AotIndex, type AotPage } from './aot.js';
 export { ArmuserError, type ArmuserErrorCode } from './error.js';
-/** The counters of an engine's compiled code (armu_jit_stats, include/armuser/jit.h). `livePages` and `codeBytes` hold now; the rest count from the engine's creation. */
+/** The counters of an engine's compiled code (armu_jit_stats, include/armuser/jit.h). `livePages` and `codeBytes` hold now; workerKeyFailures counts across the module. Other counters start at engine creation. */
 export type JitStats = {
   pagesCompiled: number; pagesRefused: number; pagesOverBudget: number; pagesReleased: number; livePages: number; codeBytes: number;
   entries: number; insns: number; links: number; misses: number; aotLookups: number; aotMatches: number; aotLoads: number; aotMismatches: number;
   pagesNoSlot: number;
+  /** With shared memory, requests for a worker number that the host refused when a CPU tried to enter compiled code, leaving it to run interpreted. */
+  workerRefusals: number;
+  /** Host refusals and compiler buffer failures. lastFailure is zero or the kind from jit.h
+   * (1 other, 2 compile, 3 instance, 4 install, 5 table growth, 6 memory, 7 worker, 8 comparison). */
+  loadFailures: number;
+  lastFailure: number;
+  failureSerial: number;
+  /** Failed pthread key allocations for the worker cache across all engines in the module. */
+  workerKeyFailures: number;
 };
 
 /** One architecture feature of the core. */
@@ -95,23 +107,32 @@ export interface Feature {
 }
 
 /** One guest address space (armu_engine). */
-export interface Engine {
+export interface Engine extends Disposable {
   /** The set of the features of this engine (armu_engine_features): what its ID registers report and its instructions are. */
   readonly features: bigint;
   /** AT_HWCAP and AT_HWCAP2 of Linux arm64 for the features of this engine, HWCAP_CPUID included (armu_engine_hwcaps); a later word of the report is a member more. */
   hwcaps(): { hwcap: bigint; hwcap2: bigint };
-  /** armu_mem_map_direct, with host memory the engine borrows from the module's memory until `free`. */
+  /** armu_mem_map_direct, with host memory the engine borrows from the module's memory until `free`.
+   * Throws ERR_ARMUSER_BUSY from this engine's recording callback if the change would wait.
+   */
   mapDirect(lo: Int, size: Int, protection: { read?: boolean; write?: boolean; execute?: boolean }): void;
   /**
    * armu_mem_region_set_exec: in a direct region mapped without `execute`, the pages of [addr, addr + size) become executable (`exec` true) or not
    * executable again; a fetch anywhere else in the region is a fault of kind `fetch` with `protection`.
+   * Throws ERR_ARMUSER_BUSY from this engine's recording callback if the change would wait.
    */
   regionSetExec(addr: Int, size: Int, exec: boolean): void;
-  /** armu_mem_map with zeroed pages that the engine owns. */
+  /** armu_mem_map with zeroed pages that the engine owns.
+   * Throws ERR_ARMUSER_BUSY from this engine's recording callback if the change would wait.
+   */
   map(addr: Int, size: Int, protection: { read?: boolean; write?: boolean; execute?: boolean }): void;
-  /** armu_mem_unmap. */
+  /** armu_mem_unmap.
+   * Throws ERR_ARMUSER_BUSY from this engine's recording callback if the change would wait.
+   */
   unmap(addr: Int, size: Int): void;
-  /** armu_mem_protect. */
+  /** armu_mem_protect.
+   * Throws ERR_ARMUSER_BUSY from this engine's recording callback if the change would wait.
+   */
   protect(addr: Int, size: Int, protection: { read?: boolean; write?: boolean; execute?: boolean }): void;
   /** armu_mem_read: a copy. Throws an ArmuserError with code ERR_ARMUSER_UNMAPPED and transfers nothing if a byte is unmapped. */
   read(addr: Int, n: number): Uint8Array;
@@ -121,9 +142,13 @@ export interface Engine {
   codeInvalidate(addr: Int, size: Int): void;
   /** The bytes the engine holds for decoded code now (armu_code_cache_bytes). */
   readonly codeCacheBytes: number;
-  /** armu_engine_set_breakpoints: replaces the set; the empty list clears it. */
+  /** armu_engine_set_breakpoints: replaces the set; the empty list clears it.
+   * Throws ERR_ARMUSER_BUSY from this engine's recording callback if the change would wait.
+   */
   setBreakpoints(addrs: Int[]): void;
-  /** armu_engine_set_hostcall_region. */
+  /** armu_engine_set_hostcall_region.
+   * Throws ERR_ARMUSER_BUSY from this engine's recording callback if the change would wait.
+   */
   setHostcallRegion(lo: Int, size: Int): void;
   /** armu_cpu_new. */
   newCpu(): Cpu;
@@ -132,7 +157,7 @@ export interface Engine {
    * Forgets the compiled code of every page. An ArmuserError with code ERR_ARMUSER_BUSY while a cpu of the engine runs, ERR_ARMUSER_UNIMPL from a module
    * without the compiler.
    */
-  jitEnable(options?: { threshold?: number; maxCodeBytes?: number }): void;
+  jitEnable(options?: { threshold?: number; maxCodeBytes?: number; groupPages?: boolean }): void;
   /** armu_jit_disable: the engine compiles no more pages (installed code still runs) and forgets the compiled ones. ERR_ARMUSER_BUSY as `jitEnable`. */
   jitDisable(): void;
   /**
@@ -157,10 +182,12 @@ export interface Engine {
   jitStats(): JitStats;
   /** Frees the cpus that are left, the engine and the memory of its direct region. */
   free(): void;
+  /** Calls `free()` at scope exit. */
+  [Symbol.dispose](): void;
 }
 
 /** One guest thread (armu_cpu). */
-export interface Cpu {
+export interface Cpu extends Disposable {
   /** The state, read and written in place between runs. */
   readonly state: CpuState;
   /**
@@ -182,6 +209,8 @@ export interface Cpu {
   eventText(): string;
   /** armu_cpu_free. The `state` of a freed cpu is dead: every read and write of it throws an ArmuserError with code ERR_ARMUSER_STATE, since its block may be another cpu's by then. */
   free(): void;
+  /** Calls `free()` at scope exit. */
+  [Symbol.dispose](): void;
 }
 
 /** armu_cpu_state: 1024 bytes with the layout of cpu.h. A write takes effect at the next `run`. After the cpu is freed (or its engine) every access throws. */
@@ -261,6 +290,7 @@ interface Exports {
   armu_aot_clear?(e: Handle): number;
   armu_jit_after_restore?(e: Handle): number;
   armu_jit_slots?(first: number, count: number): number;
+  armu_private_jit_bound?(count: number): Pointer;
 }
 interface Allocator { calloc(a: Pointer, b: Pointer): Pointer; free(ptr: Pointer): void; attach(m: WebAssembly.Memory): void }
 
@@ -350,7 +380,11 @@ function allocator(): Allocator {
     if (p + size === top) top = p;
     else add(p, size);
   };
-  return { calloc, free: release, attach: (m: WebAssembly.Memory) => { memory = m; } };
+  return { calloc: (a, b) => {
+    try { return calloc(a, b); } catch { return typeof a === 'bigint' ? 0n : 0; }
+  }, free: (ptr) => {
+    try { release(ptr); } catch {}
+  }, attach: (m: WebAssembly.Memory) => { memory = m; } };
 }
 
 /**
@@ -363,8 +397,10 @@ function allocator(): Allocator {
  * Loads the core. The module imports only calloc and free, which the loader provides over the module's own memory: calloc(n, size) returns n * size zeroed bytes aligned to 8, or 0 when memory is short or the product overflows; free(0) does nothing.
  * A module built with compiled code (include/armuser/jit.h) also imports the host functions of jit.h, which the loader provides over the module's function table. The loader
  * reserves the slots of compiled code at the end of that table, `jitSlots` of them (default 16384, at most 16777216), and gives them to the core (armu_jit_slots); 0
- * reserves none, and no engine compiles or installs code (ERR_ARMUSER_STATE). When every slot is taken, a page stays interpreted (`JitStats.pagesNoSlot`). A module with the
+ * reserves none, and no engine compiles or installs code (ERR_ARMUSER_STATE). Slot exhaustion increments `JitStats.pagesNoSlot`. A worker keeps any previous compiled entries. A module with the
  * compiler is refused with an ArmuserError with code ERR_ARMUSER_NO_COMPILE where the runtime does not let the loader compile WebAssembly.
+ * If table growth fails the loader retries on demand. A failed load leaves the page interpreted and increments loadFailures (lastFailure gives the stage).
+ * Custom imports must never throw or suspend. Clear partial writes and return a nonzero refusal as specified in jit.h.
  * Before any other call, a module that does not export `armu_version`, or is of another major version than the loader's or older than it, is refused with an ArmuserError with code ERR_ARMUSER_MODULE.
  * A module that cannot be fetched or read is refused with the same code.
  * Not expressible here: armu_mem_set_hook and ARMU_RUN_MEM_HOOK (the callback is a C function linked into the module), the host pointer of armu_mem_map and
@@ -414,6 +450,7 @@ export async function loadCore(options: { module: ModuleSource; jitSlots?: numbe
 
 // The smallest module, which a runtime that does not let a program compile WebAssembly refuses.
 const EMPTY_MODULE = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+const DEFAULT_JIT_THRESHOLD = 30_000;
 // The slots of compiled code the loader reserves by default, and the most armu_jit_slots takes.
 const JIT_SLOTS = 16384, JIT_SLOTS_MAX = 1 << 24;
 const hex = (v: bigint): string => BigInt.asUintN(64, v).toString(16).padStart(16, '0');
@@ -428,17 +465,15 @@ function sameWords(a: Uint8Array, b: Uint8Array): boolean {
   }
   return a.every((v, i) => v === b[i]);
 }
-// Whether the element segments of an installed module, instantiated with env.tbase = first, write inside [first, first + n) alone: tried first on a
-// table of the module's own of first + n entries, where a write past the end traps and one below first stays.
-function fitsSlots(m: WebAssembly.Module, env: WebAssembly.ModuleImports, first: number, n: number, wide: boolean): boolean {
+function fitsSlots(m: WebAssembly.Module, env: WebAssembly.ModuleImports, first: number, n: number, wide: boolean, sentinel: WebAssembly.ExportValue): boolean {
   const index = (k: number): number => (wide ? BigInt(k) : k) as number;
-  const own = new WebAssembly.Table({ element: 'anyfunc', initial: index(first + n), ...(wide ? { address: 'i64' } : {}) } as WebAssembly.TableDescriptor);
+  const own = new WebAssembly.Table({ element: 'anyfunc', initial: index(first + n), ...(wide ? { address: 'i64' } : {}) } as WebAssembly.TableDescriptor, sentinel);
   try {
     new WebAssembly.Instance(m, { env: { ...env, tab: own, tbase: index(first) } });
   } catch {
     return false;
   }
-  for (let k = 0; k < first; k++) if (own.get(index(k)) !== null) return false;
+  for (let k = 0; k < first; k++) if (own.get(index(k)) !== sentinel) return false;
   return true;
 }
 // The installed modules of an engine and, by module and function, the words the code was recorded for (readAot), kept here, outside the module's memory.
@@ -450,53 +485,91 @@ type Installed = { modules: WebAssembly.Module[]; words: Uint8Array[][] };
 function jitImports(core: () => CoreImpl): WebAssembly.ModuleImports {
   const table = (c: CoreImpl): WebAssembly.Table => c.x.__indirect_function_table as WebAssembly.Table;
   const index = (c: CoreImpl, k: number): number => (c.wide ? BigInt(k) : k) as number;
+  const clear = WebAssembly.Table.prototype.set;
+  const contains = (c: CoreImpl, first: number, n: number): boolean => {
+    if (first === 0 || n === 0 || first + n > Number(table(c).length)) return false;
+    const { bounds } = c;
+    if (!bounds) return true;
+    const v = c.dv(), base = v.getUint32(bounds.first, true);
+    return first >= base && first + n <= base + v.getUint32(bounds.count, true);
+  };
   return {
     armu_jit_load: (e: Pointer, slot: number, count: number, code: Pointer, size: Pointer, module: number): number => {
       const c = core(), t = table(c), first = slot >>> 0, n = count >>> 0;
+      let reserved = false, failure = 5;
       try {
+        if (c.pendingGrowth) {
+          const range = c.slots!;
+          if (Number(t.length) !== range.first) return 5;
+          t.grow(index(c, range.count));
+          c.pendingGrowth = false;
+        }
+        failure = 4;
         // The slots are in the range the loader reserved, empty: an entry of the module's own is not overwritten.
-        if (first + n > Number(t.length)) return -1;
+        if (!contains(c, first, n) || (address(code) !== 0 && n > 64)) return -1;
         for (let k = first; k < first + n; k++) if (t.get(index(c, k)) !== null) return -1;
+        reserved = true;
         const imports: WebAssembly.ModuleImports = { mem: c.memory, step: c.x.armu_jit_step as WebAssembly.ImportValue, tab: t };
         if (address(code) !== 0) {
-          const inst = new WebAssembly.Instance(new WebAssembly.Module(c.bytes(code, address(size)).slice()), { env: imports });
-          t.set(index(c, first), inst.exports.f);
+          failure = 6;
+          const bytes = c.bytes(code, address(size)).slice();
+          failure = 2;
+          const compiled = new WebAssembly.Module(bytes);
+          failure = 3;
+          const inst = new WebAssembly.Instance(compiled, { env: imports });
+          failure = 4;
+          for (let filled = 0; filled < n; filled++) {
+            const name = n === 1 ? 'f' : 'f' + filled.toString(16).padStart(2, '0');
+            if (typeof inst.exports[name] !== 'function') throw new TypeError('missing page export');
+            t.set(index(c, first + filled), inst.exports[name]);
+          }
         } else {
+          failure = 3;
           const m = c.engines.get(address(e))?.aot?.modules[module >>> 0];
-          if (m === undefined || !fitsSlots(m, imports, first, n, c.wide)) return -1;
+          if (m === undefined || !fitsSlots(m, imports, first, n, c.wide, c.x.armu_jit_slots!)) return 3;
           // An i64 global takes a BigInt on memory64, which the declared import type does not list.
           new WebAssembly.Instance(m, { env: { ...imports, tbase: (c.wide ? BigInt(first) : first) as number } });
         }
-        // The module is trusted no further than this can check: a slot it was to fill and left empty refuses the load, and the page stays interpreted.
         for (let k = first; k < first + n; k++) {
-          if (t.get(index(c, k)) !== null) continue;
-          for (let j = first; j < first + n; j++) t.set(index(c, j), null);
-          return -1;
+          if (t.get(index(c, k)) === null) throw new TypeError('empty page slot');
+        }
+        if (c.legacyEntries) {
+          for (let k = first; k < first + n; k++) c.legacyEntries.set(k, t.get(index(c, k)));
         }
         return 0;
       } catch {
-        return -1;
+        if (reserved) for (let k = first; k < first + n; k++) clear.call(t, index(c, k), null);
+        return failure;
       }
     },
     armu_jit_release: (_e: Pointer, slot: number, count: number): void => {
-      const c = core(), t = table(c);
-      for (let k = slot >>> 0; k < (slot >>> 0) + (count >>> 0) && k < Number(t.length); k++) t.set(index(c, k), null);
+      try {
+        const c = core(), t = table(c), first = slot >>> 0, n = count >>> 0;
+        if (!contains(c, first, n)) return;
+        const owned = c.legacyEntries;
+        if (owned) {
+          for (let k = first; k < first + n; k++) if (owned.get(k) !== t.get(index(c, k))) return;
+        }
+        for (let k = first; k < first + n; k++) {
+          clear.call(t, index(c, k), null);
+          owned?.delete(k);
+        }
+      } catch {}
     },
     armu_aot_compare: (e: Pointer, module: number, fn: number, words: Pointer): number => {
-      const c = core(), recorded = c.engines.get(address(e))?.aot?.words[module >>> 0]?.[fn >>> 0];
-      return recorded !== undefined && sameWords(c.bytes(words, PAGE_BYTES), recorded) ? 0 : -1;
+      try {
+        const c = core(), recorded = c.engines.get(address(e))?.aot?.words[module >>> 0]?.[fn >>> 0];
+        return recorded !== undefined && sameWords(c.bytes(words, PAGE_BYTES), recorded) ? 0 : -1;
+      } catch { return 8; }
     },
     armu_jit_recorded: (e: Pointer, key0: bigint, key1: bigint, base: bigint, code: Pointer, size: Pointer, words: Pointer): void => {
       const c = core(), x = c.engines.get(address(e));
       if (x?.record === undefined || x.header === undefined) return;
-      const page = { key: hex(key0) + hex(key1), base: BigInt.asUintN(64, base), code: c.bytes(code, address(size)).slice(), words: c.bytes(words, PAGE_BYTES).slice(), header: x.header };
-      // An exception must not unwind the frames of the run, which would keep the cpu running for good: it is thrown again after the run.
       try {
+        const page = { key: hex(key0) + hex(key1), base: BigInt.asUintN(64, base), code: c.bytes(code, address(size)).slice(), words: c.bytes(words, PAGE_BYTES).slice(), header: x.header };
         x.record(page);
       } catch (error) {
-        queueMicrotask(() => {
-          throw error;
-        });
+        try { console.error('armuser: aotRecord failed', error); } catch {}
       }
     },
   };
@@ -515,6 +588,8 @@ class CoreImpl implements Core {
   engines: Map<number, { aot?: Installed; record?: (page: AotPage) => void; header?: AotHeader }>;
   // The range of slots of compiled code the loader reserved in the table (armu_jit_slots), or null.
   slots: { first: number; count: number } | null;
+  bounds: { first: number; count: number } | null;
+  legacyEntries: Map<number, object> | null = null;
   needJit(): void {
     if (!this.has.jit) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module has no compiler (jit.h, the feature jit)');
   }
@@ -522,15 +597,17 @@ class CoreImpl implements Core {
     if (!this.has.aot) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module runs no code compiled ahead of time (jit.h, the feature aot)');
   }
   // count empty entries at the end of the function table, which the core gets for its slots (armu_jit_slots).
+  pendingGrowth = false;
   reserve(count: number): void {
     const t = this.x.__indirect_function_table as WebAssembly.Table, first = Number(t.length);
     try { t.grow((this.wide ? BigInt(count) : count) as number); }
-    catch (error) { throw new ArmuserError('ERR_ARMUSER_NOMEM', `the function table cannot grow by ${count} slots of compiled code`, { cause: error }); }
+    catch { this.pendingGrowth = true; }
     this.slots = { first, count };
     this.giveSlots();
   }
   giveSlots(): void {
     if (this.slots !== null) this.check((this.x.armu_jit_slots as (first: number, count: number) => number)(this.slots.first, this.slots.count));
+    this.legacyEntries?.clear();
   }
   // The modules the host instantiates pages of for the engine at ptr: what armu_aot_install installed, or nothing.
   setInstalled(ptr: Handle, aot: Installed | undefined): void {
@@ -541,6 +618,9 @@ class CoreImpl implements Core {
     this.x = x;
     this.has = has;
     this.engines = new Map();
+    const bound = x.armu_private_jit_bound;
+    this.bounds = bound ? { first: address(bound(0)), count: address(bound(1)) } : null;
+    if (has.aot && !bound) this.legacyEntries = new Map();
     this.slots = null;
     this.alloc = alloc;
     this.memory = x.memory;
@@ -638,7 +718,7 @@ class CoreImpl implements Core {
     if (!Number.isInteger(codeChunkInsns) || codeChunkInsns < 0 || codeChunkInsns > 0xffffffff) throw new RangeError('codeChunkInsns must be an unsigned 32-bit integer');
     if (jit !== undefined || aotRecord !== undefined) this.needJit();
     if (aot !== undefined) this.needAot();
-    const { threshold = 0, maxCodeBytes = 0 } = jit ?? {};
+    const { threshold = DEFAULT_JIT_THRESHOLD, maxCodeBytes = 0, groupPages = false } = jit ?? {};
     if (!Number.isInteger(threshold) || threshold < 0 || threshold > 0xffffffff) throw new RangeError('jit.threshold must be an unsigned 32-bit integer');
     if (!Number.isSafeInteger(maxCodeBytes) || maxCodeBytes < 0) throw new RangeError('jit.maxCodeBytes must be a non-negative integer');
     let set = features as bigint;
@@ -668,7 +748,7 @@ class CoreImpl implements Core {
       const engine = new EngineImpl(this, this.readPointer(out));
       try {
         if (aotRecord !== undefined) this.engines.set(address(engine.ptr as Pointer), { record: aotRecord, header: engine.aotHeader() });
-        if (jit !== undefined) engine.jitEnable({ threshold, maxCodeBytes });
+        if (jit !== undefined) engine.jitEnable({ threshold, maxCodeBytes, groupPages });
         if (aot !== undefined) engine.aotInstall(aot);
         if (aotRecord !== undefined) this.check((this.x.armu_jit_record as (e: Handle, on: number) => number)(engine.ptr, 1));
       } catch (error) {
@@ -788,16 +868,18 @@ class EngineImpl implements Engine {
     }
   }
   // armu_jit_enable with an armu_jit_config: size, threshold, max_code_bytes.
-  jitEnable({ threshold = 0, maxCodeBytes = 0 }: { threshold?: number; maxCodeBytes?: number } = {}): void {
+  jitEnable({ threshold = DEFAULT_JIT_THRESHOLD, maxCodeBytes = 0, groupPages = false }: { threshold?: number; maxCodeBytes?: number; groupPages?: boolean } = {}): void {
     const { core } = this;
     core.needJit();
     if (!Number.isInteger(threshold) || threshold < 0 || threshold > 0xffffffff) throw new RangeError('threshold must be an unsigned 32-bit integer');
     if (!Number.isSafeInteger(maxCodeBytes) || maxCodeBytes < 0) throw new RangeError('maxCodeBytes must be a non-negative integer');
-    const cfg = core.malloc(16);
+    const size = groupPages ? 24 : 16;
+    const cfg = core.malloc(size);
     if (!cfg) throw core.nomem();
     try {
       const v = core.dv();
-      v.setUint32(cfg, 16, true);
+      v.setUint32(cfg, size, true);
+      if (groupPages) v.setBigUint64(cfg + 16, 1n, true);
       v.setUint32(cfg + 4, threshold, true);
       v.setBigUint64(cfg + 8, BigInt(maxCodeBytes), true);
       core.check((core.x.armu_jit_enable as (e: Handle, cfg: Pointer) => number)(this.ptr, core.big(cfg)));
@@ -855,24 +937,25 @@ class EngineImpl implements Engine {
       core.release(p);
     }
   }
-  // armu_jit_stats into an armu_jit_stats of 176 bytes: size, a reserved word, then the counters in the order of JitStats.
   jitStats(): JitStats {
     const { core } = this;
     if (!core.has.aot) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module has no compiled code (jit.h)');
-    const out = core.malloc(176);
+    const out = core.malloc(184);
     if (!out) throw core.nomem();
     try {
-      core.dv().setUint32(out, 176, true);
+      core.dv().setUint32(out, 184, true);
       core.check((core.x.armu_jit_stats as (e: Handle, out: Pointer) => number)(this.ptr, core.big(out)));
       const v = core.dv(), n = (k: number): number => Number(v.getBigUint64(out + 8 + 8 * k, true));
       return {
         pagesCompiled: n(0), pagesRefused: n(1), pagesOverBudget: n(2), pagesReleased: n(3), livePages: n(4), codeBytes: n(5),
         entries: n(6), insns: n(7), links: n(8), misses: n(9), aotLookups: n(10), aotMatches: n(11), aotLoads: n(12), aotMismatches: n(13), pagesNoSlot: n(14),
+        workerRefusals: n(15), loadFailures: n(16), lastFailure: n(17), failureSerial: n(18), workerKeyFailures: n(21),
       };
     } finally {
       core.release(out);
     }
   }
+  [Symbol.dispose](): void { this.free(); }
   // Frees the cpus that are left, then the engine, then the host memory of the direct region.
   free(): void {
     if (this.ptr === null) return;
@@ -956,6 +1039,7 @@ class CpuImpl implements Cpu {
       }
     }
   }
+  [Symbol.dispose](): void { this.free(); }
   free(): void {
     if (this.#engine === null) return;
     this.core.x.armu_cpu_free(this.ptr);

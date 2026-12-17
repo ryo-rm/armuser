@@ -356,11 +356,15 @@ pub(crate) struct HostState {
     pub(crate) netlink: std::cell::RefCell<crate::syscall::calls::netlink_state::Global>,
     // The first touches recorded, when the run asks for them (touch.rs).
     pub(crate) touch: std::cell::RefCell<crate::touch::TouchLog>,
+    pub(crate) profile_period: Cell<u64>,
+    pub(crate) profile: std::cell::RefCell<Option<armuser_elf::Profile>>,
+    pub(crate) spaces: Cell<u64>,
     // The page source of the run and its counts, when the run has one (source.rs).
     pub(crate) source: crate::source::State,
     pub(crate) hostcall_region_size: Cell<u64>, // armu_linux_config.hostcall_region_size: every engine is made with the region (hostcall.rs)
-    pub(crate) processors: Cell<u32>,           // armu_linux_config.processors, 1 for 0: the processors the guest is told of
-    pub(crate) jit: crate::jit::Session,        // the settings of compiled code and the counters of the engines gone (jit.rs)
+    pub(crate) direct_mmap: Cell<bool>,
+    pub(crate) processors: Cell<u32>,
+    pub(crate) jit: crate::jit::Session,
 }
 
 // The one owner of the HostState of a run. It is a raw pointer and not a Box, because the state is shared for as long as it lives: every Host of the

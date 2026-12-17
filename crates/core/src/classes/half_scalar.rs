@@ -19,13 +19,13 @@ pub const TOP: u32 = super::top(&[0x1e, 0x1f]);
 // THREE: a = 0 FMADD, 1 FMSUB, 2 FNMADD, 3 FNMSUB.
 // COMPARE: a = bit 0 compare with zero, bit 1 FCMPE. CCOMPARE: a = the condition, c = the flags when it fails, imm = FCCMPE. SELECT: a = the condition.
 // IMMEDIATE: imm = the bits of the constant.
-const ONE: u8 = 0;
-const TWO: u8 = 1;
+pub(crate) const ONE: u8 = 0;
+pub(crate) const TWO: u8 = 1;
 const THREE: u8 = 2;
 const COMPARE: u8 = 3;
 const CCOMPARE: u8 = 4;
-const SELECT: u8 = 5;
-const IMMEDIATE: u8 = 6;
+pub(crate) const SELECT: u8 = 5;
+pub(crate) const IMMEDIATE: u8 = 6;
 const FROM_SINGLE: u8 = 16;
 const FROM_DOUBLE: u8 = 17;
 

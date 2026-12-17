@@ -23,16 +23,19 @@
    and empties it when the core says it is free (armu_jit_release); a slot is named again after that. Compiled code holds no slot number of its
    own: it finds the code of another page through the page.
    Workers. With shared memory every worker has a function table of its own, and compiled code runs in the worker that compiled or installed it. Each
-   worker reserves the range of slots in its table, and the core asks each that runs a cpu for a number (armu_jit_worker); the first
-   ARMUSER_JIT_WORKERS workers (a CMake option of the build, 8 by default) get compiled code, and any other runs interpreted until a number is
-   free: a worker that ends gives its own back (armu_jit_worker_end), and armu_jit_forget_slots gives them all back. A slot is one worker's: the core
+   worker reserves the range of slots in its table, and the core asks each that runs a cpu for a number (armu_jit_worker). In a program linked with
+   pthreads a thread caches its number while the pair holds its token. A shared core built for Wasm Workers without pthreads
+   (cfg armuser_wasm_workers) asks armu_jit_worker at every eligible run. The first ARMUSER_JIT_WORKERS workers (a CMake option of the build,
+   8 by default) get compiled code, and any other runs interpreted until a number is free. armu_jit_worker_end gives one number back and
+   armu_jit_forget_slots gives them all back. With pthread keys available, a thread refused while every number is taken asks again only after
+   a give-back or forget. armu_jit_counters.worker_refusals counts host refusals. A slot is one worker's: the core
    names it to that worker alone, and when another thread frees it, the slot is free for the other workers at once and for the worker that has it once
    that worker releases it (armu_jit_release), at its next entry into compiled code, in a run of a cpu of any engine. The modules a module made ahead
    of time is instantiated from are each worker's too: the program installs them in every worker whose cpus should run them, with the same entries
-   (armu_aot_install), which a worker after the first installs while cpus run, without forgetting compiled code, and a worker that ran a cpu of the
-   engine before it installed them looks its pages up again. Modules emitted for such a core import a shared memory, and code made ahead of time for
-   one has another armu_aot_build.layout than code for a core without; the layout holds ARMUSER_JIT_WORKERS too, so a bundle made with another
-   ARMUSER_JIT_WORKERS is refused with ARMU_ERR_FORMAT.
+   (armu_aot_install). A worker joining the same index before loading any of its modules may install while cpus run and look its pages up again.
+   Once the calling worker has loaded a module, reinstalling even the same index takes the ordinary replacement path (Forgetting, below).
+   Modules emitted for such a core import a shared memory, and code made ahead of time for one has another armu_aot_build.layout than code for a
+   core without. The layout holds ARMUSER_JIT_WORKERS too, so a bundle made with another ARMUSER_JIT_WORKERS is refused with ARMU_ERR_FORMAT.
    Forgetting. armu_jit_enable, armu_jit_disable, armu_aot_install, armu_aot_clear and armu_jit_after_restore return ARMU_ERR_BUSY while a cpu of the
    engine runs (a host function below is called from a run, so a call from there is refused). Each that forgets holds every cpu of the engine for the
    length of the call, as armu_cpu_clear_exclusive holds one: an armu_cpu_run of a cpu of the engine that another thread starts meanwhile returns
@@ -44,7 +47,7 @@
    writer's: armu_jit_after_restore, called for every engine before any of its cpus runs, makes the engine find or compile its code again and
    forgets that range, and the program then gives the range of the restored instance (armu_jit_slots).
    Relaxed SIMD. A core built with the feature wasm-relaxed-simd (crates/core/Cargo.toml), which no released library has, computes the single-precision
-   vector FMLA and FMLS (by vector and by element, 2S and 4S) in compiled code with WebAssembly's f32x4.relaxed_madd and f32x4.relaxed_nmadd. WebAssembly
+   FMLA and FMLS (2S and 4S by vector, S, 2S and 4S by element) in compiled code with WebAssembly's f32x4.relaxed_madd and f32x4.relaxed_nmadd. WebAssembly
    lets an engine round those once or twice, depending on the engine and the CPU, and promises only that one run of a program gets the same results
    throughout; the architecture rounds once. So the module instance first runs a check: both instructions in the running engine, on operands where the
    two roundings differ. Compiled code uses them only after the check found one rounding, and otherwise has the forms of a core built with wasm-float alone;
@@ -72,8 +75,8 @@ extern "C" {
 /* armu_jit_slots: the slots [first, first + count) of the function table are the core's, for every engine of the module instance. The program
    reserves them before it gives them, empty (null) and out of the way of its own entries: an Emscripten program grows the table by count, so that
    a later addFunction takes an index past them. Call it once for the instance, before the first armu_jit_enable or armu_aot_install, which refuse
-   with ARMU_ERR_STATE until then; again only after armu_jit_after_restore (Forgetting, above). The core names slots of the range alone; when none is
-   free, a page stays interpreted (armu_jit_counters.pages_no_slot). Workers that share the module's memory share the range, so the program of each
+   with ARMU_ERR_STATE until then; again only after armu_jit_after_restore (Forgetting, above). The core names slots of the range alone; when the range lacks room,
+   the worker keeps any previous compiled entries and interprets the others (armu_jit_counters.pages_no_slot). Workers that share the module's memory share the range, so the program of each
    reserves the same one in its own table. ARMU_ERR_ARG for count 0 or above 16777216, first 0, or a range that holds the index 4294967295 (first + count above 4294967295, or equal to it: that index means no slot);
    ARMU_ERR_BUSY when the instance has its range; ARMU_ERR_NOMEM when the allocator refuses the map of the range (count / 8 bytes). */
 int32_t armu_jit_slots(uint32_t first, uint32_t count);
@@ -84,30 +87,44 @@ void armu_jit_forget_slots(void);
 
 /* The settings of compiled code for an engine: a structure the caller fills, which begins with its size and grows only at its end, read as armu_config is
    (cpu.h; ARMU_ERR_SIZE). threshold: the entries of the run loop into a decoded page, at block boundaries, before the page is compiled; 0 compiles it at
-   the first. The entries of all the engine's cpus add up, except with shared memory (Workers, above), where each cpu counts its own, with room for
-   1024 pages. A cpu's count of a page starts from a count the page shares among all cpus: the entries of the cpus that found the page's room taken,
-   and, once a worker compiled the page, the misses of that worker's code in it (armu_jit_counters.misses) and 65536 for each time it compiled the
-   page again; so a cpu on another worker may compile such a page at its first entry. A page whose room is taken is counted in the shared count
-   until that count passes the count of the page that has the room. max_code_bytes: the emitted bytes of the engine's live compiled pages (armu_jit_counters.code_bytes) past which no further page is compiled; a
-   page refused so stays interpreted until it is decoded again. 0 is no limit. No page is evicted for the limit. */
+   the first. ARMU_JIT_CONFIG_INIT and a size that omits threshold use 30000 entries. A low threshold compiles cold pages and can be slower
+   than the interpreter. The entries of all the engine's cpus add up, except with shared memory (Workers, above), where each cpu counts its own, with room for
+   1024 pages.
+   max_code_bytes limits the emitted bytes of the engine's live compiled pages (armu_jit_counters.code_bytes), with 0 for unlimited.
+   After a refused first compilation, that worker interprets the page until the page is decoded again or its slot is reset (Forgetting, above). No page is evicted for the limit. */
 typedef struct {
   uint32_t size;            /* sizeof(armu_jit_config) as the caller compiled it: the first member in every version */
-  uint32_t threshold;       /* entries before a page is compiled; 0 = at the first */
+  uint32_t threshold;       /* entries before compilation (default 30000), 0 compiles on the first entry */
   uint64_t max_code_bytes;  /* the limit of the emitted bytes of live compiled pages; 0 = none */
 } armu_jit_config;
-#ifdef __cplusplus
-#define ARMU_JIT_CONFIG_INIT { sizeof(armu_jit_config), 0, 0 }
-#else
-#define ARMU_JIT_CONFIG_INIT { .size = sizeof(armu_jit_config) }
-#endif
+#define ARMU_JIT_CONFIG_INIT { sizeof(armu_jit_config), 30000, 0 }
 ARMU_STATIC_ASSERT(sizeof(armu_jit_config) == 16, "armu_jit_config layout");
 
-/* armu_jit_enable: from now on the engine compiles its decoded pages with the settings of cfg; a later call replaces them. armu_jit_disable: it compiles
+/* Pass &base to armu_jit_enable with base.size = sizeof(armu_jit_group_config). flags = ARMU_JIT_GROUP_PAGES
+   opts this engine into grouped armu_jit_load calls on every worker. Zero keeps single-page loads.
+   Other flag bits are refused with ARMU_ERR_SIZE. Recording always emits single-page modules.
+   At 2, 4, 8, 16, 32 or 64 hot pages in a worker's aligned 64-page range (including refusals), the compiler tries to group the newly hot page
+   with its compiled neighbors if at least half the candidates are outside groups. The threshold must exceed every threshold previously tried
+   with a surviving candidate on that worker.
+   Group emission is limited to 256 KiB, and other promotions, failed group attempts and entry-miss recompilations compile one page.
+   pages_compiled counts each page emitted and installed, including those compiled again for grouping. */
+#define ARMU_JIT_GROUP_PAGES 1ull
+typedef struct {
+  armu_jit_config base;
+  uint64_t flags;
+} armu_jit_group_config;
+ARMU_STATIC_ASSERT(sizeof(armu_jit_group_config) == 24, "armu_jit_group_config layout");
+
+/* armu_jit_enable: from now on the engine compiles its decoded pages with the settings of cfg. At run time it emits the blocks reachable
+   from requested entries, including the triggering word, through fallthrough, in-page direct branches and call continuations. Dispatch to a word without an
+   entry resumes in the interpreter and requests that word for the next compilation. A later call replaces the settings. armu_jit_disable: it compiles
    no more pages (installed modules still run). Both forget the compiled code of every page (Forgetting, above). ARMU_ERR_ARG for a NULL engine or cfg,
    ARMU_ERR_STATE before armu_jit_slots, ARMU_ERR_NOMEM when the allocator refuses what the engine keeps for compiled code (256 KiB, once). */
 int32_t armu_jit_enable(armu_engine *e, const armu_jit_config *cfg);
 int32_t armu_jit_disable(armu_engine *e);
-/* on = 1: the program gets each page the engine compiles from now on, with its key (armu_jit_recorded); 0: no more. Any other value is ARMU_ERR_ARG. */
+/* on = 1: the program gets each recordable page the engine compiles from now on, with its key (armu_jit_recorded). Recording includes
+   requested entries, word zero, every in-page direct branch target, and the word after each unconditional branch, call, return, SVC, BRK,
+   IC IVAU or DC CVAU. These entries remain available when another run installs the module. 0 ends recording. Each compilation uses the setting at its start. Any other value is ARMU_ERR_ARG. */
 int32_t armu_jit_record(armu_engine *e, uint32_t on);
 
 /* What the key of a page's code holds besides the page's words and whether the engine has a frame region (which a run maps and unmaps, so the key
@@ -160,13 +177,13 @@ int32_t armu_jit_after_restore(armu_engine *e);
 
 /* The counters of an engine's compiled code. A structure the library fills: set size to sizeof(armu_jit_counters) as the caller compiled it; the library
    writes the members that size holds and zeroes the rest of it, and a later version adds members in reserved and at the end. A size below 8, above
-   65536 or not a multiple of 8 is ARMU_ERR_SIZE. Each counts from the creation of the engine but live_pages and code_bytes, which hold now. With
-   shared memory code_bytes also counts the bytes of a page a worker is loading (armu_jit_load), so that max_code_bytes holds for workers that
-   compile at once. */
+   65536 or not a multiple of 8 is ARMU_ERR_SIZE. Counts start at engine creation except for module-wide worker_key_failures and the current live_pages and code_bytes. With
+   shared memory code_bytes includes modules being loaded. During replacement it can exceed max_code_bytes by the bytes credited for
+   old modules awaiting retirement. */
 typedef struct {
   uint32_t size;               /* set by the caller */
   uint32_t reserved0;
-  uint64_t pages_compiled;     /* pages compiled, a page compiled again with more entries counted again */
+  uint64_t pages_compiled;     /* pages successfully compiled and loaded, including each group member and each replacement */
   uint64_t pages_refused;      /* pages the compiler could not compile or the program refused (armu_jit_load), installed modules included */
   uint64_t pages_over_budget;  /* pages not compiled for max_code_bytes */
   uint64_t pages_released;     /* compiled pages whose slot went (armu_jit_release, or forgotten after a restore) */
@@ -175,37 +192,80 @@ typedef struct {
   uint64_t entries;            /* entries of the run loop into compiled code */
   uint64_t insns;              /* instructions completed in compiled code */
   uint64_t links;              /* transfers from one page's compiled code to another's without the run loop */
-  uint64_t misses;             /* entries at a word the code has no entry for, which the interpreter then runs */
+  uint64_t misses;             /* arrivals at a word without a compiled entry, including linked arrivals and repeated misses before a rebuild */
   uint64_t aot_lookups;        /* decoded pages looked up among the installed modules */
   uint64_t aot_matches;        /* those whose key was installed and whose words were the recorded ones */
   uint64_t aot_loads;          /* instances of installed modules the program made */
   uint64_t aot_mismatches;     /* decoded pages whose key was installed and whose words were not the recorded ones, which run without that code */
-  uint64_t pages_no_slot;      /* pages that stayed interpreted because no slot of the range (armu_jit_slots) was free, installed modules included */
-  uint64_t reserved[6];
+  uint64_t pages_no_slot;      /* runtime page compilations and extensions refused for lack of slots. A slot refusal for an installed module counts
+                                  immediately with compilation off. With compilation on, only a fallback that also lacks a slot counts. */
+  uint64_t worker_refusals;    /* with shared memory, the times a thread came to enter compiled code in a run of a cpu of the engine, asked the
+                                  host for a worker number (armu_jit_worker) and was refused, so that it runs interpreted (Workers, above) */
+  uint64_t load_failures;      /* failed host loads, compiler buffer allocations, comparisons and worker setup errors, excluding ordinary
+                                  slot, worker and byte limits. A failed group attempt counts even if the single page succeeds. */
+  uint64_t last_failure;       /* most recent ARMU_JIT_FAIL_* below, zero until the first failure */
+  uint64_t failure_serial;     /* order of that failure among engines sharing this memory, zero until the first failure */
+  uint64_t reserved[2];
+  uint64_t worker_key_failures; /* Failed attempts to allocate pthread keys for the worker number cache across all engines in this module.
+                                   Until a retry succeeds, runs ask the host for the number. Zero on builds without this cache. */
 } armu_jit_counters;
-ARMU_STATIC_ASSERT(sizeof(armu_jit_counters) == 176, "armu_jit_counters layout");
-int32_t armu_jit_stats(const armu_engine *e, armu_jit_counters *out);   /* ARMU_ERR_ARG for NULL; any thread, the numbers of some moment of the call */
+ARMU_STATIC_ASSERT(sizeof(armu_jit_counters) == 184, "armu_jit_counters layout");
+/* ARMU_ERR_ARG for NULL. Any thread: each number is its count at some moment of the call, except that with shared memory entries, insns and links,
+   which each worker counts apart, are sums that lie between their counts at the start and at the end of the call while cpus run. */
+int32_t armu_jit_stats(const armu_engine *e, armu_jit_counters *out);
 
 /* What compiled code calls for an instruction it leaves to the interpreter. The program imports it into every instance it makes for armu_jit_load
-   as env.step, and never calls it. */
+   as env.step, and never calls it. Bind the WebAssembly export directly. The core enters a compiled function through env.tab and compiled pages link through
+   the same table. Their signature is (state pointer, context pointer, i32 word index) -> i32. */
 uint32_t armu_jit_step(void *state, void *ctx, uint32_t word, uint64_t pc);
 
-/* The host functions. A core with the feature calls these, and the program defines them: the core declares them and has no definition (the
+/* Failure codes for last_failure. Other nonzero returns from armu_jit_load refuse the load without reporting a failure. */
+#define ARMU_JIT_FAIL_OTHER 1 /* Unclassified host failure. */
+#define ARMU_JIT_FAIL_COMPILE 2 /* Could not compile the WebAssembly module. */
+#define ARMU_JIT_FAIL_INSTANCE 3 /* Could not validate or instantiate the module. */
+#define ARMU_JIT_FAIL_INSTALL 4 /* Could not install the exported functions in the table. */
+#define ARMU_JIT_FAIL_TABLE_GROW 5 /* Could not grow the function table. */
+#define ARMU_JIT_FAIL_MEMORY 6 /* Could not allocate a buffer for compiled code. */
+#define ARMU_JIT_FAIL_WORKER 7 /* Worker setup failed for a reason other than table growth. */
+#define ARMU_JIT_FAIL_COMPARE 8 /* Host failed to compare recorded words (armu_aot_compare). */
+
+/* All host functions must return synchronously, never throw, trap or unwind, even during cleanup or reporting.
+   Catch failures inside the callback. The core cannot recover a running cpu or a lock after an exception crosses WebAssembly.
+   A core with the feature calls these, and the program defines them: the core declares them and has no definition (the
    standalone module imports them from env). e is the engine they act for. Every module the core hands over or the program installs imports
    env.mem (the module's memory), env.tab (its function table) and env.step (armu_jit_step); an installed module also imports env.tbase, the first
    of its slots, where its element segment puts its functions.
-   armu_jit_load: fill the count slots from slot. With code, a module of size bytes that the core made for one page, readable during the call: the
-   program compiles and instantiates it and puts its export "f" into the slot (count is 1). With code NULL: the program instantiates its installed
-   module number `module` with env.tbase = slot (count is the functions of the module), and refuses a module whose element segments write
-   outside the count slots, before it writes them. ARMU_OK when the slots are filled; any other value refuses,
-   and the page runs without that code. It is called from a run of a cpu of e, with no lock held. */
+   armu_jit_load, armu_aot_compare and armu_jit_recorded run inside armu_cpu_run. On that engine a layout change that would
+   wait for a checkpoint or another layout change returns ARMU_ERR_BUSY. Defer it until the run returns. A callback must
+   also avoid waiting for a thread that is waiting for this run.
+   The core produces run-time modules, and the program chooses the bundles it installs. Instantiate a module with the live table only
+   if you trust it as you trust the core.
+   armu_jit_load: fill count slots from slot within the calling worker's reservation. With non-NULL code, count must be 1 through 64
+   and code holds a module of size bytes, readable during this call.
+   For count = 1 the program compiles and instantiates the module and puts its export "f" into slot. With ARMU_JIT_GROUP_PAGES and count > 1, the module exports one function per
+   slot, named f00, f01, ... (two lowercase hexadecimal digits, up to f3f). Instantiate it once. Fill the slots in that order,
+   leaving all empty on failure. A nested run of another cpu of e on this worker defers compilation during the load. Each published slot is released
+   independently. code_bytes charges the whole module until its last live slot retires. With code NULL, the program instantiates its installed
+   module number `module` with env.tbase = slot (count is the number of functions).
+   The caller must supply a start-free module so the loaders can check its element segments on a trial table before they use the live table.
+   A write past the count slots traps, and a write below slot replaces a sentinel.
+   Return ARMU_OK only after installing all functions with their original signatures. On any other return clear every entry written
+   and retain no pointer. The core gives back slots and byte reservations and
+   applies the refusal rules above (including group fallback and extension backoff). Only ARMU_JIT_FAIL_* counts as a load failure. After consecutive failures on one worker
+   of an engine, the core refuses the next 1, 3, 7, ... up to 63 load requests locally. Success, a plain refusal or a sweep resets this delay.
+   A locally skipped installed page runs interpreted and is looked up again on its next entry.
+   The core calls armu_jit_load with no lock held. */
 int32_t armu_jit_load(armu_engine *e, uint32_t slot, uint32_t count, const uint8_t *code, size_t size, uint32_t module);
-/* armu_jit_release: no cpu of e can enter the count slots from slot any more: the program empties them and drops their instance. The core calls it
-   when the decoded page of the code is freed or compiled code is forgotten, and for every slot of e at armu_engine_free; it may hold the engine's
-   lock, so the function must call nothing of the core. A count of 1 is a page's code, a larger one an installed module's instance. */
+/* armu_jit_release: empty count slots starting at slot in the calling worker's table. Another worker may already have reused the number in its own table.
+   A single page or a published group member releases one slot. An immediate release names the loading engine in e and releases an installed
+   instance or an unpublished group as one range. armu_engine_free retires every remaining slot of e. It releases local slots immediately.
+   With shared memory, slots retired on another worker stay pending for their owning worker number. Each deferred callback has count 1
+   and names in e the engine whose run drains it, which may differ from the loading engine (even after the latter was freed). armu_jit_forget_slots and armu_jit_after_restore discard pending releases without callbacks.
+   Drop the instance when its last slot goes. The core may hold a lock, so this callback must call nothing of the core. */
 void armu_jit_release(armu_engine *e, uint32_t slot, uint32_t count);
 /* armu_aot_compare: ARMU_OK when the 1024 words of a decoded page, at words, are those the program recorded for the function `function` of its
-   installed module `module` (armu_jit_recorded); any other value says they are not, and the page runs without that code. The core asks once for
+   installed module `module` (armu_jit_recorded). Return ARMU_JIT_FAIL_COMPARE on host failure.
+   A mismatch or any other value says they are not, and the page runs without that code. The core asks at lookup (again after local backoff) for
    each decoded page whose key it finds among the entries, before it enters the code or has the module instantiated. It is called from a run of a
    cpu of e, with no lock held. With shared memory, ARMU_ERR_STATE says that the calling worker has not installed the modules: the page is not
    counted in aot_mismatches, and the worker looks it up again once it installs them. */
@@ -216,7 +276,9 @@ int32_t armu_aot_compare(armu_engine *e, uint32_t module, uint32_t function, con
    compare-exchange of its first word from 0 to a token of its own, not 0 and unlikely to be any other worker's (64 random bits in all), and writes
    the rest of the token to the second. It returns that number while the two words hold its token; armu_jit_forget_slots zeroes them all, and
    armu_jit_worker_end those of the caller, and the worker then empties the slots of the range in its table and claims again. take 0: a worker without
-   a number claims none. 4294967295 for no number: take 0, no number free, or a range the worker cannot reserve, and it runs no compiled code. It is
+   a number claims none. Leave both words free on error. Return UINT32_MAX - 1 for table growth failure or UINT32_MAX - 2 for
+   another worker setup error.
+   UINT32_MAX for no number: take 0, no number free, or a retry deferred, and it runs no compiled code. It is
    called from a run, or where armu_jit_release may be, and must call nothing of the core. */
 uint32_t armu_jit_worker(uint32_t first, uint32_t count, uint32_t *numbers, uint32_t workers, uint32_t take);
 /* armu_jit_worker_end, in a core built with shared memory alone: the calling worker gives its number back, so that a worker that starts later can
@@ -242,7 +304,8 @@ void armu_jit_recorded(armu_engine *e, uint64_t key0, uint64_t key1, uint64_t ba
 
 #if defined(__EMSCRIPTEN__)
 /* An Emscripten program that links the core of an install tree built with ARMUSER_JIT or ARMUSER_AOT takes the host functions above from the JavaScript
-   library of that tree, lib/armuser_jit.js, over the program's own memory and function table; the README, "The core alone", gives the link line.
+   library of that tree, lib/armuser_jit.js, over the program's own memory and function table; examples/core-c/README.md, "The core as a library", gives the link line.
+   Link this library with the core archive from the same release.
    The library reserves the slots of compiled code before main: it grows the table by Module.armuserJitSlots entries (default 16384) and gives
    them to the core (armu_jit_slots). A program that reserves a range itself sets Module.armuserJitSlots to 0 and calls armu_jit_slots with its own range. A program
    that restores a snapshot of its memory calls armu_jit_after_restore for every engine and then armu_jit_slots_again(), which has the core forget the range of the
@@ -260,7 +323,7 @@ void armu_jit_recorded(armu_engine *e, uint64_t key0, uint64_t key1, uint64_t ba
    until armu_aot_install_modules installs others for it or clears it (with an empty Module.armuserAot): call that before armu_engine_free, as the
    address may be an engine's again. With shared memory, another worker drops what it kept for a freed engine when it meets a new engine at that
    address (armu_jit_engine_serial). A program of this library installs only through armu_aot_install_modules, not armu_aot_install. The library's armu_jit_load refuses
-   a slot past the end of the table or not empty, so that compiled code never takes the place of the program's own entries. */
+   a range outside the reservation or a range containing an occupied slot. */
 int32_t armu_aot_install_modules(armu_engine *e);
 int32_t armu_aot_entries(armu_engine *e, armu_aot_entry *out, uint32_t cap);
 int32_t armu_jit_slots_again(void);

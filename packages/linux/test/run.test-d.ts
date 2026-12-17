@@ -129,7 +129,7 @@ describe('a host call', () => {
 describe('compiled code', () => {
   test('is options of a start and of a restore, and a session reads its counters', () => {
     expectTypeOf<StartOptions>().toMatchTypeOf<CompiledCodeOptions>();
-    expectTypeOf<CompiledCodeOptions['jit']>().toEqualTypeOf<{ threshold?: number; maxCodeBytes?: number } | undefined>();
+    expectTypeOf<CompiledCodeOptions['jit']>().toEqualTypeOf<{ threshold?: number; maxCodeBytes?: number; groupPages?: boolean } | undefined>();
     expectTypeOf<CompiledCodeOptions['aot']>().toEqualTypeOf<WebAssembly.Module[] | undefined>();
     expectTypeOf<NonNullable<CompiledCodeOptions['aotRecord']>>().parameters.toEqualTypeOf<[AotPage]>();
     expectTypeOf<NonNullable<CompiledCodeOptions['compile']>>().returns.toEqualTypeOf<WebAssembly.Module>();
@@ -139,4 +139,8 @@ describe('compiled code', () => {
     expectTypeOf(session.jitStats()).toEqualTypeOf<JitStats>();
     expectTypeOf<JitStats>().toHaveProperty('pagesCompiled').toBeNumber();
   });
+});
+
+test('supports synchronous disposal', () => {
+  expectTypeOf<Session>().toExtend<Disposable>();
 });

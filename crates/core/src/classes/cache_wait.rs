@@ -16,7 +16,7 @@ pub const TOP: u32 = super::top(&[0x15]);
 
 // Insn: b = the kind below, rd = Xt.
 const DC: u8 = 0;
-const WAIT: u8 = 1;
+pub(crate) const WAIT: u8 = 1;
 
 pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
     let mut i = Insn { op: Op::CACHE_WAIT, rd: (w & 31) as u8, ..EMPTY };

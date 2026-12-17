@@ -1,4 +1,3 @@
-// expect: E0505
 // The pin and the cursor borrow the Running they were made from: the running flag cannot fall, and with it the last hold on a retired
 // page, while a page of the cursor is held.
 #![forbid(unsafe_code)]

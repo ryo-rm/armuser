@@ -5,10 +5,9 @@
 // FPCR and FPSR are compared after every case (harness.h differs). x18 (platform), x26/x27 (harness) and x30 are never used by tested code; the interpreter must leave x26/x27 as given.
 // The oracle is whatever CPU runs this program. A corpus line names the optional architecture features its words belong to; a line whose features the host
 // does not report (oracle_host.h) is not run on either side, and its form is reported as not comparable on this host (never as passed).
-// modes:  difftest --filter < words.hex          prints the words decode() accepts
-//         difftest corpus.tsv results.tsv fail.txt [trials_single trials_seq seed]
 // corpus line: kind \t form \t source \t text \t hex words (space separated) \t hex inputs for x0,x1,x2 (space separated, may be empty) [\t features (space separated, may be empty)]
-// build: see build.sh (the stub is a fixed anonymous mapping made executable with mprotect).
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -125,7 +124,7 @@ armu_stub_end:
 extern "C" char armu_stub_begin[] asm("armu_stub_begin"), armu_stub_slot[] asm("armu_stub_slot"), armu_stub_end[] asm("armu_stub_end");
 extern "C" char armu_stub_write_dit[] asm("armu_stub_write_dit"), armu_stub_read_dit[] asm("armu_stub_read_dit");
 
-static uint64_t rng = 0x9e3779b97f4a7c15ULL;  // master stream: corpus sweep and per-trial seeds
+static uint64_t rng = 0x9e3779b97f4a7c15ULL;
 static inline uint64_t rnd() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
 static uint8_t *g_scr, *g_snap, *g_nat;
 // A page of the harness that no trial may change, at a fixed address below the scratch window and outside what is compared. It stands for all the memory of
@@ -147,8 +146,11 @@ static int host_run_guarded(void (*body)()) {
   g_armed = 0;
   return rc == 0 ? 0 : rc - 10;
 }
-static void on_sig(int sig) {
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static std::atomic<uint64_t> g_fault_pc;
+static void on_sig(int sig, siginfo_t *, void *context) {
   if (!g_armed) { signal(sig, SIG_DFL); return; }   // the instruction faults again and the default action ends the process
+  if (sig == SIGILL) g_fault_pc.store(host_fault_pc(context), std::memory_order_relaxed);
   g_armed = 0; siglongjmp(g_jb, 10 + sig);
 }
 
@@ -205,7 +207,7 @@ static std::vector<std::string> split(const std::string &s, char c) {
   while (true) { size_t j = s.find(c, i); if (j == std::string::npos) { v.push_back(s.substr(i)); break; } v.push_back(s.substr(i, j - i)); i = j + 1; }
   return v;
 }
-struct Agg { std::string kind, features, missing; int timeouts = 0, cases = 0, trials = 0, pass = 0, fail = 0, skipped = 0, reject = 0; std::string firstfail, rejectwhy; int shown = 0; };
+struct Agg { std::string kind, features, missing; int sigill = 0, timeouts = 0, cases = 0, trials = 0, pass = 0, fail = 0, skipped = 0, reject = 0; std::string firstfail, rejectwhy; int shown = 0; };
 
 // The first feature of a space-separated list that the host does not report, or the empty string.
 static std::string missing_feature(const std::string &features) {
@@ -224,19 +226,61 @@ static std::vector<uint64_t> hexlist(const std::string &s) {
   return v;
 }
 
+static constexpr uint32_t kFpsrNzcv = 0xf0000000u;
+
+static bool host_stores_fpsr_nzcv() {
+  uint64_t saved, readback;
+  asm volatile("mrs %0, fpsr\n"
+               "msr fpsr, %2\n"
+               "mrs %1, fpsr\n"
+               "msr fpsr, %0"
+               : "=&r"(saved), "=r"(readback) : "r"((uint64_t) kFpsrNzcv));
+  return (readback & kFpsrNzcv) == kFpsrNzcv;
+}
+
+static int report_features(const char *corpus, const char *output, bool stores_fpsr_nzcv) {
+  FILE *cf = fopen(corpus, "r");
+  if (!cf) { perror(corpus); return 2; }
+  std::set<std::string> names;
+  char line[1 << 16];
+  while (fgets(line, sizeof line, cf)) {
+    std::string row(line);
+    while (!row.empty() && (row.back() == '\n' || row.back() == '\r')) row.pop_back();
+    auto fields = split(row, '\t');
+    if (fields.size() <= 6) continue;
+    for (const auto &name : split(fields[6], ' ')) if (!name.empty()) names.insert(name);
+  }
+  const bool read_error = ferror(cf);
+  if (fclose(cf) || read_error) { perror(corpus); return 2; }
+  FILE *out = fopen(output, "w");
+  if (!out) { perror(output); return 2; }
+  for (const auto &name : names) fprintf(out, "%s\t%d\n", name.c_str(), host_has_feature(name));
+  fprintf(out, "FPSR_NZCV_WRITABLE\t%d\n", stores_fpsr_nzcv);
+  const bool write_error = ferror(out);
+  if (fclose(out) || write_error) { perror(output); return 2; }
+  return 0;
+}
+
+static uint8_t *map_window(const char *name, uint64_t address, size_t size) {
+  void *want = (void *) address;
+  void *got = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (got == MAP_FAILED) fprintf(stderr, "mmap %s at %p failed: %s\n", name, want, strerror(errno));
+  else if (got != want) fprintf(stderr, "mmap %s at %p unavailable: kernel returned %p\n", name, want, got);
+  else return (uint8_t *) got;
+  exit(2);
+}
+
 int main(int argc, char **argv) {
-  if (argc >= 2 && !strcmp(argv[1], "--filter")) {  // stdin: one hex word per line; stdout: the words decode() accepts
-    char line[64]; Insn in;
-    while (fgets(line, sizeof line, stdin)) { uint32_t w = (uint32_t) strtoul(line, nullptr, 16); if (!decode(&in, w, kJit)) printf("%08x\n", w); }
-    return 0;
-  }
-  if (argc >= 4 && !strcmp(argv[1], "--sweep")) {  // --sweep N seed: random 32-bit words that decode() accepts, one per line
-    uint64_t n = strtoull(argv[2], nullptr, 0); rng ^= strtoull(argv[3], nullptr, 0) * 0x2545F4914F6CDD1DULL; for (int i = 0; i < 8; i++) rnd();
-    Insn in;
-    for (uint64_t i = 0; i < n; i++) { uint32_t w = (uint32_t) rnd(); if (!decode(&in, w, kJit)) printf("%08x\n", w); }
-    return 0;
-  }
-  if (argc < 4) { fprintf(stderr, "usage: difftest corpus.tsv results.tsv fail.txt [trials_single trials_seq seed [vectors.bin cases_per_form [vectors_per_case]]]\n"); return 2; }
+  if (argc < 4) { fprintf(stderr, "usage: difftest --host-features corpus.tsv host.tsv\n       difftest corpus.tsv results.tsv fail.txt [trials_single trials_seq seed [vectors.bin cases_per_form [vectors_per_case]]]\n"); return 2; }
+  static uint8_t altstack[65536];
+  stack_t ss = {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack;
+  if (sigaltstack(&ss, nullptr)) { perror("sigaltstack"); return 2; }
+  struct sigaction sa = {}; sa.sa_sigaction = on_sig; sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; sigemptyset(&sa.sa_mask);
+  for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) sigaction(s, &sa, nullptr);
+  g_guard = 1;
+
+  const bool stores_fpsr_nzcv = host_stores_fpsr_nzcv();
+  if (std::string(argv[1]) == "--host-features") return report_features(argv[2], argv[3], stores_fpsr_nzcv);
   int tsingle = argc > 4 ? atoi(argv[4]) : 32, tseq = argc > 5 ? atoi(argv[5]) : 200;
   const bool has_dit = host_has_feature("FEAT_DIT");
   const int trial_flags = host_has_feature("FEAT_FP16") ? 0 : kNoFz16;
@@ -246,21 +290,12 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 8; i++) rnd();
 
   {
-    g_scr = (uint8_t *) mmap((void *) kScr, kReg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);   // fixed address (hint, not MAP_FIXED: never clobber a mapping)
-    if (g_scr != (uint8_t *) kScr) { perror("mmap scratch at kScr"); return 2; }
-    void *canary = mmap((void *) kCanary, kCanarySize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (canary != (void *) kCanary) { perror("mmap canary below kScr"); return 2; }
+    g_scr = map_window("scratch", kScr, kReg);
+    void *canary = map_window("canary", kCanary, kCanarySize);
     memset(canary, 0xa5, kCanarySize);
     g_snap = (uint8_t *) malloc(kReg); g_nat = (uint8_t *) malloc(kReg);
     fill_outer(g_snap);
   }
-  static uint8_t altstack[65536];
-  stack_t ss = {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack;
-  if (sigaltstack(&ss, nullptr)) { perror("sigaltstack"); return 2; }
-  struct sigaction sa = {}; sa.sa_handler = on_sig; sa.sa_flags = SA_ONSTACK | SA_NODEFER; sigemptyset(&sa.sa_mask);
-  for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}) sigaction(s, &sa, nullptr);
-  g_guard = 1;
-
   asm volatile("mrs %0, tpidr_el0" : "=r"(g_tp));
   const size_t stub_len = armu_stub_end - armu_stub_begin, slot_off = armu_stub_slot - armu_stub_begin;
   std::vector<uint8_t> stub(armu_stub_begin, armu_stub_end);
@@ -272,8 +307,7 @@ int main(int argc, char **argv) {
     memcpy(read_dit, armu_stub_slot, 4);
     memcpy(read_dit + 4, armu_stub_slot, 4);
   }
-  uint8_t *jit = (uint8_t *) mmap((void *) kJit, kJitSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (jit != (uint8_t *) kJit) { perror("mmap stub at kJit"); return 2; }
+  uint8_t *jit = map_window("stub", kJit, kJitSize);
   alignas(16) static uint8_t buf[2048];
   Ctx *ctx = (Ctx *) buf, *res = (Ctx *) (buf + 1024);
 
@@ -301,26 +335,29 @@ int main(int argc, char **argv) {
   while (fgets(line, sizeof line, cf)) {
     std::string L(line); while (!L.empty() && (L.back() == '\n' || L.back() == '\r')) L.pop_back();
     auto c = split(L, '\t');
-    if (c.size() < 6) continue;
+    if (c.size() == 5) c.emplace_back();
+    if (c.size() < 6) { fprintf(stderr, "Malformed corpus row\n"); return 2; }
     const std::string &kind = c[0], &form = c[1], &text = c[3];
     std::vector<uint64_t> wv = hexlist(c[4]), inputs = hexlist(c[5]);
     if (!agg.count(form)) order.push_back(form);
     Agg &A = agg[form]; A.kind = kind; A.cases++;
-    if (c.size() > 6) A.features = c[6];
+    A.features = c.size() > 6 ? c[6] : "";
     // A feature the host does not report has no native oracle on this host.
-    A.missing = missing_feature(A.features);
+    auto missing = missing_feature(A.features);
     // Older corpora leave the feature column empty for the generic MRS/MSR encodings of DIT.
     if (!has_dit) for (uint32_t w : wv) {
-      if ((w & 0xfffff0ff) == 0xd503405f || (w & 0xffdfffe0) == 0xd51b42a0) { A.missing = "FEAT_DIT"; break; }
+      if ((w & 0xfffff0ff) == 0xd503405f || (w & 0xffdfffe0) == 0xd51b42a0) { missing = "FEAT_DIT"; break; }
     }
-    if (!A.missing.empty()) continue;
-    // decoder gate: a rejected word is REJECT, not a failure
-    bool rej = false; Insn probe;
+    if (A.cases == 1 || missing.empty()) A.missing = missing;
+    if (!missing.empty()) continue;
+    const uint64_t pc0 = kJit + slot_off;
+    size_t refused = wv.size();
+    Insn probe;
     for (size_t i = 0; i < wv.size(); i++) {
-      const char *why = decode(&probe, (uint32_t) wv[i], kJit + slot_off + 4 * i);
-      if (why) { rej = true; if (A.rejectwhy.empty()) A.rejectwhy = why; break; }
+      const char *why = decode(&probe, (uint32_t) wv[i], pc0 + 4 * i);
+      if (why) { refused = i; if (A.rejectwhy.empty()) A.rejectwhy = why; break; }
     }
-    if (rej) { A.reject++; continue; }
+    const bool unallocated = form == "unallocated";
     const size_t n = wv.size();
     if (slot_off + 4 * n + (stub_len - slot_off) > 65536) continue;
     mprotect(jit, 65536, PROT_READ | PROT_WRITE);
@@ -330,10 +367,10 @@ int main(int argc, char **argv) {
     memcpy(jit + slot_off + 4 * n, stub.data() + slot_off + 4, stub_len - slot_off - 4);
     __builtin___clear_cache((char *) jit, (char *) jit + 65536);
     if (mprotect(jit, 65536, PROT_READ | PROT_EXEC)) { perror("mprotect rx"); return 2; }
-    const uint64_t pc0 = kJit + slot_off;
+    const bool rej = refused < n;
     const uint64_t body_end = pc0 + 4 * n;
     Interp I, S;   // I: the core on the oracle's memory; S: the sandbox replica
-    if (!interp_open(I, kIdLo)) { fprintf(stderr, "interp_open failed\n"); return 2; }
+    if (!interp_open(I, kIdLo, kIdHi)) { fprintf(stderr, "interp_open failed\n"); return 2; }
     memcpy(host_jit(), jit, kJitSize); if (!interp_open(S, 0)) { fprintf(stderr, "interp_open failed\n"); return 2; }
     // sequences whose first store-exclusive is expected to succeed: gen.ts excl: lines (ok, twice, loop) and the remill ldxr/stlxr tests. exc_rs = the status register of that store-exclusive (the first STXR/STLXR/STXP/STLXP: bits 29:21 = 00100000x)
     const bool excl_ok = (form.compare(0, 5, "excl:") == 0 && form.size() >= 6 && form.compare(form.size() - 6, 6, " clrex") != 0) || (form.compare(0, 7, "remill:") == 0 && form.find("LDSTEXCL") != std::string::npos);
@@ -357,10 +394,30 @@ int main(int argc, char **argv) {
       g_armed = 1;
       int rc = sigsetjmp(g_jb, 1);
       if (rc == 0) { ((void (*)(Ctx *)) jit)(ctx); g_armed = 0; }
-      else { A.skipped++; continue; }   // the CPU itself faults on this state: no oracle
+      if (rej) {
+        if (rc != 10 + SIGILL || g_fault_pc.load(std::memory_order_relaxed) != pc0 + 4 * refused) {
+          A.reject++; break;
+        }
+        A.trials++; A.pass++; A.sigill++;
+        continue;
+      }
+      if (rc && rc != 10 + SIGILL && !unallocated) {
+        A.skipped++; continue;
+      }
+      if (rc || unallocated) {
+        A.trials++; A.fail++;
+        if (A.firstfail.empty()) {
+          A.firstfail = "oracle " + (rc ? "signal " + std::to_string(rc - 10) : std::string("executed")) +
+                        ", decoder accepted";
+          fprintf(ff, "FAIL %s words=%s seed=%llu trial=%d %s\n", form.c_str(), c[4].c_str(), (unsigned long long) tseed, t, A.firstfail.c_str());
+        }
+        break;
+      }
       // a store-exclusive may fail spuriously on the oracle (measured here: 1-3 of 200 trials of the success sequences); the interpreter's strong behaviour is a valid implementation, so a trial whose oracle
       // status register is 1 in a sequence that is expected to succeed is "no oracle" (counted with the native-fault skips). The clrex sequences expect 1 and stay compared; a retry loop ends only with 0.
       if (excl_ok && exc_rs >= 0 && exc_rs < 31 && res->x[exc_rs] == 1) { A.skipped++; continue; }
+      // FPSR.NZCV is RES0 on the AArch64-only core. Use that value for both comparisons and the recorded vector.
+      if (stores_fpsr_nzcv) res->fpsr &= ~kFpsrNzcv;
       memcpy(g_nat, g_scr, kReg);
       memcpy(g_scr, g_snap, kReg);   // the interpreter runs on the oracle's scratch memory itself
       armu_cpu_state *st = interp_state(I, in, g_tp);
@@ -429,11 +486,11 @@ int main(int argc, char **argv) {
   FILE *rf = fopen(argv[2], "w");
   if (!rf) { perror(argv[2]); return 2; }
   // features: the optional features of the form's words; host_lacks: the one of them the host does not report, when the form was not run for that reason
-  fprintf(rf, "form\tkind\tcases\ttrials\tpass\tfail\tskipped_native_fault\treject\tfirst_fail_or_reject_reason\tfeatures\thost_lacks\n");
+  fprintf(rf, "form\tkind\tcases\ttrials\tpass\tfail\tskipped_native_fault\treject\tfirst_fail_or_reject_reason\tfeatures\thost_lacks\tmatched_sigill\n");
   for (auto &f : order) {
     Agg &A = agg[f];
-    fprintf(rf, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n", f.c_str(), A.kind.c_str(), A.cases, A.trials, A.pass, A.fail, A.skipped, A.reject, A.fail ? A.firstfail.c_str() : A.rejectwhy.c_str(),
-            A.features.c_str(), A.missing.c_str());
+    fprintf(rf, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%d\n", f.c_str(), A.kind.c_str(), A.cases, A.trials, A.pass, A.fail, A.skipped, A.reject, A.fail ? A.firstfail.c_str() : A.reject ? A.rejectwhy.c_str() : "",
+            A.features.c_str(), A.missing.c_str(), A.sigill);
   }
   close_out(rf, argv[2]);
   return written ? 0 : 2;

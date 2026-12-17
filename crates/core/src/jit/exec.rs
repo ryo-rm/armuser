@@ -39,7 +39,7 @@ pub(super) fn exec_one(ins: &Insn, st: &mut CpuState, m: &mut Mem, pc: u64, next
         Op::EXCL => mem_ops::excl(ins, st, m),
         Op::EXCLP => mem_ops::exclp(ins, st, m),
         Op::LDLIT => mem_ops::ldlit(ins, st, m),
-        Op::LDST => mem_ops::ldst(ins, st, m),
+        Op::LDST | ldst_offset_ops!() => mem_ops::ldst(ins, st, m),
         Op::LDSTP => mem_ops::ldstp(ins, st, m),
         Op::FMOVR => fp::fmovr(ins, st),
         Op::FMOVI => fp::fmovi(ins, st),

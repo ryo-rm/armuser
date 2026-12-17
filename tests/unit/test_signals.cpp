@@ -6,6 +6,7 @@
 #include <chrono>
 #include <thread>
 #include "core_fixture.h"
+#include "thread_wait.h"
 
 namespace {
 
@@ -217,12 +218,11 @@ struct Seen {
 const auto kLimit = std::chrono::seconds(20);
 
 // The embedder's thread of the interrupted cpu.
-void run_target(armu_engine *e, Thread *t, Seen *seen, armu_cpu_state *final_state) {
+void run_target(armu_engine *e, Thread *t, Seen *seen, armu_cpu_state *final_state, const std::atomic<bool> &expired) {
   armu_cpu_state *s = armu_cpu_state_ptr(t->c);
-  const auto start = std::chrono::steady_clock::now();
   armu_event ev;
   for (;;) {
-    if (std::chrono::steady_clock::now() - start > kLimit) { seen->late = true; return; }
+    if (expired.load()) { seen->late = true; return; }
     if (armu_cpu_run(t->c, 1u << 24, 0, &ev) != ARMU_OK) { seen->other++; return; }
     if (ev.kind == ARMU_EV_SYSCALL && s->x[8] == kNrRtSigreturn) {
       // The handler wrote all ones everywhere: check that it did, so that the state that follows comes from the frame alone.
@@ -248,12 +248,11 @@ void run_target(armu_engine *e, Thread *t, Seen *seen, armu_cpu_state *final_sta
 }
 
 // The embedder's thread of the sender: tgkill marks the signal pending on the target and asks it to stop.
-void run_sender(armu_cpu *c, Thread *target, Seen *seen) {
+void run_sender(armu_cpu *c, Thread *target, Seen *seen, const std::atomic<bool> &expired) {
   armu_cpu_state *s = armu_cpu_state_ptr(c);
-  const auto start = std::chrono::steady_clock::now();
   armu_event ev;
   for (;;) {
-    if (std::chrono::steady_clock::now() - start > kLimit) { seen->late = true; return; }
+    if (expired.load()) { seen->late = true; return; }
     if (armu_cpu_run(c, 1u << 20, 0, &ev) != ARMU_OK) { seen->other++; return; }
     if (ev.kind == ARMU_EV_YIELD) continue;
     if (ev.kind != ARMU_EV_SYSCALL) { seen->other++; return; }
@@ -268,7 +267,7 @@ void run_sender(armu_cpu *c, Thread *target, Seen *seen) {
 
 }  // namespace
 
-TEST_CASE("test_a_signal_sent_from_another_thread_runs_its_handler_and_the_interrupted_loop_ends_as_without_it") {
+TEST_CASE("test_a_signal_sent_from_another_thread_runs_its_handler_and_the_interrupted_loop_ends_as_without_it" * doctest::skip(kNoHostThreads)) {
   const uint64_t iterations = 1u << 22, sends = 40;
   // The same loop without signals, its done word already set.
   Fx ref; fx_new(&ref);
@@ -296,8 +295,18 @@ TEST_CASE("test_a_signal_sent_from_another_thread_runs_its_handler_and_the_inter
   target.c = f.c;
   Seen at_target, at_sender;
   armu_cpu_state final_state;
-  std::thread t1(run_target, f.e, &target, &at_target, &final_state);
-  std::thread t2(run_sender, sender, &target, &at_sender);
+  Progress done;
+  std::atomic<bool> expired{false};
+  std::thread t1([&] {
+    run_target(f.e, &target, &at_target, &final_state, expired);
+    done.advance();
+  });
+  std::thread t2([&] {
+    run_sender(sender, &target, &at_sender, expired);
+    done.advance();
+  });
+  done.wait_until(2, std::chrono::steady_clock::now() + kLimit);
+  expired.store(true);
   t1.join();
   t2.join();
   REQUIRE_FALSE(at_target.late);

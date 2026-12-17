@@ -7,7 +7,7 @@
 //
 // It writes SUITE/NAME/TARGET.node for each upstream add-on that was built, libuv_threads.so for the thread functions that some call, and addon.node for entry.test.ts.
 // unbuilt.json lists the upstream targets that did not build, each with its reason.
-import { execFileSync } from 'node:child_process';
+import { childRunner } from '../../../../tests/support/child.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { CXX_PACKAGES, NODE_SOURCE, NODE_SOURCE_DIR, pinned } from '../../../../tests/support/pinned.ts';
 import { unpackPackages } from '../sysroot.ts';
 
+const runChild = childRunner();
 const SUITES = ['js-native-api', 'node-api'];
 interface Target { target_name: string; sources: string[]; defines?: string[]; conditions?: unknown }
 
@@ -35,7 +36,7 @@ const errorOf = (e: unknown): string => {
 interface Directory { dir: string; llvmBin: string; sysroot: string; headers: string; includes: string[]; out: string }
 
 // Builds every target of the test directory `dir` into `out`. Returns the name of each target with the error that stopped it, if one did.
-function buildDirectory({ dir, llvmBin, sysroot, headers, includes, out }: Directory): { name: string; error?: string }[] {
+async function buildDirectory({ dir, llvmBin, sysroot, headers, includes, out }: Directory): Promise<{ name: string; error?: string }[]> {
   fs.mkdirSync(out, { recursive: true });
   const results = [];
   const cxxInclude = path.join(sysroot, 'usr/include/c++', fs.readdirSync(path.join(sysroot, 'usr/include/c++'))[0]);   // the one version directory of libstdc++-dev
@@ -50,12 +51,12 @@ function buildDirectory({ dir, llvmBin, sysroot, headers, includes, out }: Direc
           '-I', headers, ...includes.flatMap((i) => ['-I', i]), '-I', dir,
           '-DNODE_GYP_MODULE_NAME=' + target.target_name, '-DBUILDING_NODE_EXTENSION', '-D_LARGEFILE_SOURCE', '-D_FILE_OFFSET_BITS=64',
           ...(target.defines ?? []).map((d) => `-D${d}`), '-c', path.join(dir, source), '-o', object];
-        execFileSync(path.join(llvmBin, 'clang'), args, { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
+        await runChild(path.join(llvmBin, 'clang'), args);
         objects.push(object);
       }
       const needsCxx = target.sources.some((s) => !s.endsWith('.c') && /\.(cc|cpp)$/.test(s));
-      execFileSync(path.join(llvmBin, 'lld'), ['-flavor', 'gnu', '-shared', '--build-id=none', '-soname', `${target.target_name}.node`, '-o', path.join(out, `${target.target_name}.node`), ...objects,
-        ...(needsCxx ? [path.join(sysroot, 'usr/lib/libstdc++.so.6'), path.join(sysroot, 'usr/lib/libgcc_s.so.1')] : [])], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
+      await runChild(path.join(llvmBin, 'lld'), ['-flavor', 'gnu', '-shared', '--build-id=none', '-soname', `${target.target_name}.node`, '-o', path.join(out, `${target.target_name}.node`), ...objects,
+        ...(needsCxx ? [path.join(sysroot, 'usr/lib/libstdc++.so.6'), path.join(sysroot, 'usr/lib/libgcc_s.so.1')] : [])]);
       results.push({ name: target.target_name });
     } catch (e) {
       results.push({ name: target.target_name, error: errorOf(e) });
@@ -65,7 +66,7 @@ function buildDirectory({ dir, llvmBin, sysroot, headers, includes, out }: Direc
 }
 
 // The names llvm-nm lists for a file (-j: names only).
-const symbols = (llvmBin: string, ...args: string[]): string[] => execFileSync(path.join(llvmBin, 'llvm-nm'), ['-j', ...args], { encoding: 'utf8' }).split('\n').filter(Boolean);
+const symbols = async (llvmBin: string, ...args: string[]): Promise<string[]> => (await runChild(path.join(llvmBin, 'llvm-nm'), ['-j', ...args])).stdout.split('\n').filter(Boolean);
 
 const [out, llvmBin] = process.argv.slice(2);
 if (!out || !llvmBin) throw new Error('usage: node build_node_tests.ts OUT LLVM_BIN');
@@ -73,29 +74,29 @@ const work = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-node-tests-'));
 try {
   const src = path.join(work, 'src'), sysroot = path.join(work, 'sysroot'), headers = path.join(src, 'src');
   fs.mkdirSync(src);
-  execFileSync('tar', ['-xzf', pinned(NODE_SOURCE), '-C', src, '--strip-components=1', ...[...SUITES.map((s) => `test/${s}`), 'deps/uv/include', 'src/js_native_api.h', 'src/js_native_api_types.h', 'src/node_api.h', 'src/node_api_types.h'].map((d) => `${NODE_SOURCE_DIR}/${d}`)], { stdio: 'ignore' });
-  unpackPackages(sysroot, CXX_PACKAGES);
+  await runChild('tar', ['-xzf', pinned(NODE_SOURCE), '-C', src, '--strip-components=1', ...[...SUITES.map((s) => `test/${s}`), 'deps/uv/include', 'src/js_native_api.h', 'src/js_native_api_types.h', 'src/node_api.h', 'src/node_api_types.h'].map((d) => `${NODE_SOURCE_DIR}/${d}`)]);
+  await unpackPackages(sysroot, CXX_PACKAGES, runChild);
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
   const addonObject = path.join(work, 'addon.o');
-  execFileSync(path.join(llvmBin, 'clang'), ['--target=aarch64-linux-musl', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror', `--sysroot=${sysroot}`,
+  await runChild(path.join(llvmBin, 'clang'), ['--target=aarch64-linux-musl', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror', `--sysroot=${sysroot}`,
     '-I', headers, '-c', fileURLToPath(new URL('addon.c', import.meta.url)), '-o', addonObject]);
-  execFileSync(path.join(llvmBin, 'lld'), ['-flavor', 'gnu', '-shared', '--build-id=none', '-soname', 'addon.node', '-o', path.join(out, 'addon.node'), addonObject]);
+  await runChild(path.join(llvmBin, 'lld'), ['-flavor', 'gnu', '-shared', '--build-id=none', '-soname', 'addon.node', '-o', path.join(out, 'addon.node'), addonObject]);
   const shim = path.join(work, 'uv_threads');
-  execFileSync(path.join(llvmBin, 'clang'), ['--target=aarch64-linux-musl', '-fPIC', '-O1', '-Wall', '-Wextra', '-Werror', `--sysroot=${sysroot}`,
+  await runChild(path.join(llvmBin, 'clang'), ['--target=aarch64-linux-musl', '-fPIC', '-O1', '-Wall', '-Wextra', '-Werror', `--sysroot=${sysroot}`,
     '-c', fileURLToPath(new URL('uv_threads.c', import.meta.url)), '-o', `${shim}.o`]);
-  execFileSync(path.join(llvmBin, 'lld'), ['-flavor', 'gnu', '-shared', '--build-id=none', '-soname', 'libuv_threads.so', '-o', path.join(out, 'libuv_threads.so'), `${shim}.o`]);
-  const provided = new Set(symbols(llvmBin, '--defined-only', '--extern-only', path.join(out, 'libuv_threads.so')));
+  await runChild(path.join(llvmBin, 'lld'), ['-flavor', 'gnu', '-shared', '--build-id=none', '-soname', 'libuv_threads.so', '-o', path.join(out, 'libuv_threads.so'), `${shim}.o`]);
+  const provided = new Set(await symbols(llvmBin, '--defined-only', '--extern-only', path.join(out, 'libuv_threads.so')));
   const unbuilt: Record<string, string> = {};
   for (const suite of SUITES) {
     for (const name of fs.readdirSync(path.join(src, 'test', suite)).sort()) {
       const dir = path.join(src, 'test', suite, name);
       if (!fs.existsSync(path.join(dir, 'binding.gyp'))) continue;
       const into = path.join(out, suite, name), built = path.join(work, 'objects', suite, name);
-      for (const t of buildDirectory({ dir, llvmBin, sysroot, headers, includes: [path.join(src, 'deps/uv/include')], out: built })) {
+      for (const t of await buildDirectory({ dir, llvmBin, sysroot, headers, includes: [path.join(src, 'deps/uv/include')], out: built })) {
         const file = path.join(built, `${t.name}.node`);
         // An add-on that needs a libuv function the thread library does not have is not built: it would not load.
-        const wanted = t.error ? [] : symbols(llvmBin, '-u', file).filter((s) => s.startsWith('uv_') && !provided.has(s));
+        const wanted = t.error ? [] : (await symbols(llvmBin, '-u', file)).filter((s) => s.startsWith('uv_') && !provided.has(s));
         const error = t.error ?? (wanted.length ? `needs ${wanted.join(', ')} of libuv` : undefined);
         if (error) { unbuilt[`${suite}/${name}/${t.name}`] = error; continue; }
         fs.mkdirSync(into, { recursive: true });

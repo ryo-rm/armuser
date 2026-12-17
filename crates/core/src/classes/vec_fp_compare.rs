@@ -15,15 +15,15 @@ pub const ENDS_BLOCK: bool = false;
 pub const TOP: u32 = super::top(&[0x0e, 0x1e]);
 
 // Insn: a = the kind below, b = 1 for double elements, c = 1 for a 128-bit vector, imm = 1 for a scalar, imm2 = 1 for the form against zero.
-const EQ: u8 = 0;
-const GE: u8 = 1;
-const GT: u8 = 2;
+pub(crate) const EQ: u8 = 0;
+pub(crate) const GE: u8 = 1;
+pub(crate) const GT: u8 = 2;
 const ACGE: u8 = 3;
 const ACGT: u8 = 4;
-const LE: u8 = 5;
-const LT: u8 = 6;
-const BSL: u8 = 7;
-const BIF: u8 = 8;
+pub(crate) const LE: u8 = 5;
+pub(crate) const LT: u8 = 6;
+pub(crate) const BSL: u8 = 7;
+pub(crate) const BIF: u8 = 8;
 
 pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
     let (q, u, size) = ((w >> 30) & 1, (w >> 29) & 1, (w >> 22) & 3);

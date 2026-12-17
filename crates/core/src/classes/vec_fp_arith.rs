@@ -13,21 +13,21 @@ pub const ENDS_BLOCK: bool = false;
 pub const TOP: u32 = super::top(&[0x0e, 0x0f, 0x1e, 0x1f]);
 
 // Insn: a = the operation below, b = 1 for double precision, c = 1 for a 128-bit vector, imm = the element of an element form, imm2 = the form.
-const FABD: u8 = 0;
-const FADDP: u8 = 1;
-const FDIV: u8 = 2;
+pub(crate) const FABD: u8 = 0;
+pub(crate) const FADDP: u8 = 1;
+pub(crate) const FDIV: u8 = 2;
 pub(crate) const FMLA: u8 = 3;
 pub(crate) const FMLS: u8 = 4;
 const FMULX: u8 = 5;
-const FRECPS: u8 = 6;
-const FRSQRTS: u8 = 7;
-const FNMUL: u8 = 8;
+pub(crate) const FRECPS: u8 = 6;
+pub(crate) const FRSQRTS: u8 = 7;
+pub(crate) const FNMUL: u8 = 8;
 
 pub(crate) const VECTOR: i64 = 0; // Vd = op(Vn, Vm)
-const SCALAR: i64 = 1; // one lane, the rest of Vd cleared
+pub(crate) const SCALAR: i64 = 1; // one lane, the rest of Vd cleared
 pub(crate) const ELEM: i64 = 2; // Vd = op(Vn, Vm[imm])
-const SCALAR_ELEM: i64 = 3;
-const PAIR: i64 = 4; // scalar FADDP: Vn[0] + Vn[1]
+pub(crate) const SCALAR_ELEM: i64 = 3;
+pub(crate) const PAIR: i64 = 4; // scalar FADDP: Vn[0] + Vn[1]
 
 fn name(op: u8) -> &'static str {
     match op {

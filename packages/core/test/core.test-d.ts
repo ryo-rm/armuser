@@ -20,7 +20,7 @@ describe('compiled code', () => {
       | {
           features?: bigint | string[];
           codeChunkInsns?: number;
-          jit?: { threshold?: number; maxCodeBytes?: number };
+          jit?: { threshold?: number; maxCodeBytes?: number; groupPages?: boolean };
           aot?: WebAssembly.Module[];
           aotRecord?: (page: AotPage) => void;
         }
@@ -71,4 +71,9 @@ describe('the addresses and registers', () => {
 test('the code of an ArmuserError is a string that takes each code of the package', () => {
   expectTypeOf<ArmuserError['code']>().toBeString();
   expectTypeOf<ArmuserErrorCode>().toExtend<ArmuserError['code']>();
+});
+
+test('supports synchronous disposal', () => {
+  expectTypeOf<Engine>().toExtend<Disposable>();
+  expectTypeOf<Cpu>().toExtend<Disposable>();
 });

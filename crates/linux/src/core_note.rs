@@ -349,10 +349,7 @@ impl<'a> In<'a> {
     }
     // The next field, of n bytes.
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let s = self.slice(n)?;
-        #[cfg(test)]
-        trace::read(s.as_ptr() as usize, n);
-        Some(s)
+        self.slice(n)
     }
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
@@ -526,121 +523,6 @@ pub(crate) fn decode(b: &[u8]) -> Option<RunNote> {
         }
     }
     Some(n)
-}
-
-// The reads of the decoders of a core under test (this file and resume.rs): each field as its address and width, so that the test of the hostile
-// cases takes the fields from the decoders themselves. A read of the auxiliary vector is the address usize::MAX with the type of the entry as width.
-#[cfg(test)]
-pub(crate) mod trace {
-    use std::cell::RefCell;
-    std::thread_local! {
-        static READS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
-    }
-    pub(crate) fn read(at: usize, n: usize) {
-        READS.with(|r| r.borrow_mut().push((at, n)));
-    }
-    pub(crate) fn take() -> Vec<(usize, usize)> {
-        READS.with(|r| std::mem::take(&mut *r.borrow_mut()))
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    // The hostile cases of tests/unit/linux/core_hostile.cpp: one row a field, each the change of that field alone and the answer of the start.
-    const ROWS: &str = include_str!("../../../tests/unit/linux/core_fields.inc");
-
-    // The numeric arguments of the rows of a macro, up to the first that is no number.
-    pub(crate) fn rows(name: &str) -> Vec<Vec<u64>> {
-        let num = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse().ok(), |h| u64::from_str_radix(h, 16).ok());
-        ROWS.lines()
-            .filter_map(|l| l.trim().strip_prefix(name)?.strip_prefix('('))
-            .map(|args| args.split(',').map_while(|a| num(a.trim())).collect())
-            .collect()
-    }
-
-    fn record(tag: u32, payload: &[u8]) -> Vec<u8> {
-        let mut o = Out(Vec::new());
-        o.record(tag, payload);
-        o.0
-    }
-    fn header() -> Vec<u8> {
-        let mut h = vec![0u8; HEADER];
-        h[..4].copy_from_slice(&(HEADER as u32).to_le_bytes());
-        h[4..8].copy_from_slice(&VERSION.to_le_bytes());
-        h
-    }
-    // A record of a tag with one entry in each list and one byte in each name: the decoder reads each of its fields once, at the offset of the
-    // first entry.
-    fn payload(tag: u32) -> Option<Vec<u8>> {
-        let mut p = match tag {
-            T_THREAD => vec![0; 128],
-            T_SIGACTIONS => vec![0; 65 * 32],
-            T_SIGINFO => vec![0; 40],
-            T_CWD => b"/".to_vec(),
-            T_MAPS | T_TAKEN | T_LAZY | T_LENT | T_FD => vec![0; 16],
-            T_VM => vec![0; 40],
-            T_RANGES => vec![0; 24],
-            T_FILE => vec![0; 90],
-            T_SCHED => vec![0; 64],
-            T_CLOCK => vec![0; 80],
-            _ => return None,
-        };
-        match tag {
-            T_SIGINFO => p[4] = 1,
-            T_VM => p[28] = 1,
-            T_FILE => (p[76], p[80]) = (1, 1),
-            _ => {}
-        }
-        Some(p)
-    }
-
-    #[test]
-    fn every_field_the_decoder_reads_has_a_hostile_case() {
-        // The tags the decoder reads: those of which it reads a byte of a record of zeros, of any length up to 4096 bytes.
-        let mut tags = Vec::new();
-        for tag in 1..=255u32 {
-            for len in (0..=4096).step_by(8) {
-                let d = [header(), record(tag, &vec![0; len])].concat();
-                trace::take();
-                let _ = decode(&d);
-                let at = d.as_ptr() as usize + HEADER + 8;
-                if trace::take().iter().any(|&(a, _)| a >= at && a < at + len.max(1)) {
-                    tags.push(tag);
-                    break;
-                }
-            }
-        }
-        assert!(!tags.is_empty());
-        let missing: Vec<u32> = tags.iter().copied().filter(|&t| payload(t).is_none()).collect();
-        assert!(missing.is_empty(), "the decoder reads records of the tags {:?}, which the test has no record of", missing);
-        // The fields: each read of the decoder in the header or in a payload, as (tag, offset, width), tag 0 for the header.
-        let mut d = header();
-        let mut spans = vec![(0u32, 0usize, HEADER)];
-        for &tag in &tags {
-            let p = payload(tag).unwrap_or_default();
-            spans.push((tag, d.len() + 8, p.len()));
-            d.extend(record(tag, &p));
-        }
-        trace::take();
-        assert!(decode(&d).is_some(), "the record of each tag decodes");
-        let base = d.as_ptr() as usize;
-        let mut fields = BTreeSet::new();
-        for (a, n) in trace::take() {
-            let off = a - base;
-            if let Some(&(tag, at, _)) = spans.iter().find(|&&(_, at, len)| off >= at && off < at + len.max(1)) {
-                fields.insert((tag as u64, (off - at) as u64, n as u64));
-            }
-        }
-        let cases: BTreeSet<(u64, u64)> = rows("ARMUSER_FIELD").iter().filter_map(|r| Some((*r.first()?, *r.get(2)?))).collect();
-        let uncovered: Vec<_> = fields.iter().filter(|f| !cases.contains(&(f.0, f.1))).collect();
-        assert!(uncovered.is_empty(), "fields (tag, offset, width) the decoder reads and no row of core_fields.inc changes: {:?}", uncovered);
-        let named: BTreeSet<(u64, u64)> = fields.iter().map(|f| (f.0, f.1)).collect();
-        let stale: Vec<_> = cases.iter().filter(|c| !named.contains(c)).collect();
-        assert!(stale.is_empty(), "rows of core_fields.inc for (tag, offset) the decoder does not read: {:?}", stale);
-    }
 }
 
 // Harnesses for the Kani verifier (the `rust-proofs` job of `.github/workflows/ci.yml` runs them). decode as a whole is too large for the

@@ -2,7 +2,10 @@
 (* The concurrency contract of the core for the address space, the decoded code and the stop request (include/armuser/cpu.h, mem.h):
    several cpus of one engine run in their own host threads while other threads change the page map, invalidate code and request stops.
 
-   Properties (invariants, checked by TLC over every interleaving of the steps below within the bounds of a .cfg):
+   Configurations select from the following invariants. PageIn models individual
+   frame pointers. CorePiece separately checks publication of a fixed piece.
+   Host edits and growth serialize on op. Invalidation may overlap either.
+   A failed attempt to take op has no step.
    NoViolation   the set viol stays empty. A step adds
      decode_freed, read_freed, write_freed, peek_freed   a cpu touches host memory of a mapping after the change that removed it has swept
                      (armu_mem_unmap, a replacing armu_mem_map: "the caller may free the host memory when the call returns");
@@ -38,7 +41,7 @@
    A2 The embedder keeps the contract: one thread per cpu at a time; the watch callback only reads memory and requests stops, and returns;
       host memory given to armu_mem_map stays valid until the removing call returns; no cpu is created or freed while others run; exit
       addresses and the hostcall region are not changed during the runs.
-   A3 Every change covers one page, and a decoded page is one unit: a multi-page range is the same code path under the same lock holds.
+   A3 Each change covers one page. Multi-page ranges and intermediate states within one locked drop are outside the model.
    A4 A run is a run without ARMU_RUN_EXACT. An exact run has a check point before every instruction, which the guest of this model can reproduce
       with a taken branch after every instruction; the budget is an event like any other.
    A5 Guest programs are arbitrary: any instruction at any time, at most Straight instructions between two check points (1024 in the code:
@@ -97,8 +100,14 @@
    pages get frames, evict = frames are taken away, hold = armu_cpu_clear_exclusive, armu_sysreg_read, armu_sysreg_write or armu_event_text
    on a cpu, which hold its running flag for the call).
 
-   Mut names orderings the code avoids; with Mut = {} the model is the code. Each mutation makes TLC
-   find a violation (the Mut* configurations), which is why the code has the ordering:
+   Mut changes the model or the embedder assumptions. The eviction and
+   pointer-before-bytes cases deliberately violate the embedder contract.
+   drop_stop loses the saved attention word on return from collection.
+   skip_op starts an edit while another host holds op. skip_scan collects
+   without checking running cpus. retire_in_place leaves a retired page in
+   the table where a second caller could find and retire it again.
+   ignore_running misses a pinned run in quiesce. free_current excludes
+   the newest layout from the backing block lifetime scan.
    split_drop        edit forgets the decoded pages in a critical section of its own, before it publishes the layout;
    late_nlive        fetch_slow raises nlive after it has read the bytes it decodes;
    early_invalidate  mem_miss forgets the decoded pages before the caller's atomic store, not after it;
@@ -173,7 +182,7 @@ PageIds == 1..(NP + 1)               \* the decoded pages the allocator has; 0 =
 NoDec == [page |-> None, blk |-> 0, ver |-> 0, id |-> 0]
 Max(a, b) == IF a > b THEN a ELSE b
 M(name) == name \in Mut
-ASSUME Mut \subseteq {"early_invalidate", "evict_no_invalidate", "evict_running", "exec_test_unlocked", "keep_near", "kept_any_layout", "kept_code_any_layout", "kept_code_unchecked", "late_nlive", "late_pass", "near_unwatched", "nlive_before_raise", "no_end_collect", "no_raise", "racy_watch", "skip_self", "split_drop", "split_exec_drop", "stale_attn", "sweep_all_behind", "sweep_unscanned", "word_before_bytes"}
+ASSUME Mut \subseteq {"retire_in_place", "skip_scan", "drop_stop", "skip_op", "ignore_running", "free_current", "early_invalidate", "evict_no_invalidate", "evict_running", "exec_test_unlocked", "keep_near", "kept_any_layout", "kept_code_any_layout", "kept_code_unchecked", "late_nlive", "late_pass", "near_unwatched", "nlive_before_raise", "no_end_collect", "no_raise", "racy_watch", "skip_self", "split_drop", "split_exec_drop", "stale_attn", "sweep_all_behind", "sweep_unscanned", "word_before_bytes"}
 
 VARIABLES
   mu, op, plock,        \* RawEngine::mu, RawEngine::op, mem_ops::PAIR_LOCK: the holder or None
@@ -238,7 +247,7 @@ NewId == IF ~Reclaim THEN 0 ELSE CHOOSE i \in PageIds : pst[i] = "free" /\ \A j 
 Live(i) == IF i = 0 THEN pst ELSE [pst EXCEPT ![i] = "live"]
 \* drop_code_pages, or clearing a slot, with Pages::retire of the page that was there: it gets the next epoch as its stamp, which no cpu has passed.
 \* RawEngine::nlive, which writers read without the lock, follows only after raise_attn (the last Raise step).
-Drop(p) == /\ tbl' = [tbl EXCEPT ![p] = NoDec]
+Drop(p) == /\ tbl' = IF M("retire_in_place") THEN tbl ELSE [tbl EXCEPT ![p] = NoDec]
            /\ nlive' = IF M("nlive_before_raise") THEN Count(tbl') ELSE nlive
            /\ IF tbl[p] = NoDec \/ ~Reclaim THEN UNCHANGED <<pst, owe, mk>>
                 ELSE /\ pst' = [pst EXCEPT ![tbl[p].id] = "ret"]
@@ -429,7 +438,7 @@ REnd(c) ==
 \* slot table take no step; for each other cpu, one step: running.load. A retired page whose stamp a running cpu has not passed stays (bl),
 \* and so does such a slot table (tk); after the last cpu the others are freed, mu is released and the caller goes on. A load of running that finds the cpu stopped states something
 \* that stays true: a later run finds only the pages the table holds.
-ScanSet(t) == IF M("skip_self") THEN Cpus \ {t} ELSE Cpus
+ScanSet(t) == IF M("skip_scan") THEN {} ELSE IF M("skip_self") THEN Cpus \ {t} ELSE Cpus
 After(k) == IF k \in {"loop", "fetch", "exit_stop"} THEN "loop" ELSE k
 \* The end of collect: every retired page outside bl and every retired slot table outside tk is freed, and the pages that stay are
 \* renumbered (A7). ow = owe and tow = tabs.owe, after the caller's own pass.
@@ -448,6 +457,7 @@ Free(t, bl, ow, tk, tow) ==
                 IF x # t THEN [th[x] EXCEPT !.cur = re(@), !.kc = re(@)]
                 ELSE IF th[t].k = "idle" THEN [Rest(t) EXCEPT !.kc = re(@)]
                 ELSE [th[t] EXCEPT !.pc = th[t].k, !.ri = {}, !.bl = {}, !.tk = {}, !.cur = re(@), !.kc = re(@),
+                                   !.ca = IF M("drop_stop") /\ th[t].k = "ca3" THEN {} ELSE @,
                                    !.k = IF @ = "ca3" THEN th[t].k2 ELSE After(@), !.k2 = "loop"]]
      /\ tabs' = [tabs EXCEPT !.ret = tk, !.owe = [i \in 0..MaxOps |-> IF i \in tk THEN tow[i] ELSE {}], !.freed = @ \cup (tabs.ret \ tk)]
      /\ mu' = None
@@ -744,13 +754,14 @@ XEnd(c) ==
 \* region_set_exec (memory.rs), the work of armu_mem_region_set_exec, has the same steps on a page of the direct region (exec_layout builds the layout):
 \* xon puts the page into an executable range and does not wait; xoff takes it out, clears its slot (Pages::clear) and waits.
 EditStart(h, mode, p, prot) ==
-  /\ At(h, "idle") /\ op = None /\ bud.ops < MaxOps
+  /\ At(h, "idle") /\ (op = None \/ M("skip_op")) /\ bud.ops < MaxOps
   /\ LET old == CurL[p]
          ent == CASE mode = "map" -> [blk |-> NP + gen + 1, prot |-> Perms] [] mode = "unmap" -> [blk |-> 0, prot |-> {}]
                   [] mode = "xon" -> [blk |-> old.blk, prot |-> old.prot \cup {"x"}] [] mode = "xoff" -> [blk |-> old.blk, prot |-> old.prot \ {"x"}]
                   [] OTHER -> [blk |-> old.blk, prot |-> prot]
          wait == IF mode \in {"prot", "xon", "xoff"} THEN old.prot \ ent.prot # {} ELSE old.blk # 0
          dropc == (mode \in {"map", "unmap"} /\ old.blk # 0) \/ mode = "xoff"
+                  \/ (mode = "prot" /\ "x" \in (old.prot \ ent.prot))
          split == dropc /\ (IF mode = "xoff" THEN M("split_exec_drop") ELSE M("split_drop"))
      IN /\ mode = "map" => prot = Perms
         /\ mode = "unmap" => prot = {} /\ old.blk # 0        \* nothing mapped: ARMU_OK without a change
@@ -794,7 +805,7 @@ E3(h) ==
 QScan(h, c) ==
   /\ th[h].pc \in {"e5", "g5"} /\ (mu = h \/ mu = None)
   /\ LET s == IF mu = h THEN th[h].ri ELSE Cpus
-         stale == running[c] /\ seen[c] < th[h].hop.gen
+         stale == ~M("ignore_running") /\ running[c] /\ seen[c] < th[h].hop.gen
          low == IF stale /\ seen[c] < th[h].hop.low THEN seen[c] ELSE th[h].hop.low
      IN /\ c \in s
         /\ IF stale /\ At(h, "e5")
@@ -815,7 +826,7 @@ E6(h) ==
   /\ At(h, "e6") /\ mu = None
   /\ LET low == IF M("sweep_all_behind") /\ th[h].hop.low < gen THEN th[h].hop.low + 1 ELSE th[h].hop.low
      IN /\ freedL' = freedL \cup 0..(low - 1)
-        /\ dead' = dead \cup {b \in 1..(NP + gen) : \A g \in low..gen, p \in Pages : lay[g][p].blk # b}
+        /\ dead' = dead \cup {b \in 1..(NP + gen) : \A g \in low..(IF M("free_current") THEN gen-1 ELSE gen), p \in Pages : lay[g][p].blk # b}
   /\ th' = [th EXCEPT ![h].pc = "e7"]
   /\ UNCHANGED <<mu, op, plock, gen, lay, ver, tbl, nlive, attn, running, seen, ewFn, ewUser, bud, doneVer, mustVer, revoked, pend, late, viol, pst, owe, mk, tabs, frm>>
 \* edit, or region_set_exec, returns and releases op. A protect that removed permissions has returned, or a removal from the executable ranges: nobody may use them any more.
@@ -937,7 +948,7 @@ SwUsr(h) ==
   /\ UNCHANGED <<op, plock, gen, lay, freedL, dead, ver, tbl, nlive, attn, running, seen, ewFn, bud, doneVer, mustVer, revoked, pend, late, viol, pst, owe, mk, tabs, frm>>
 
 ----------------------------------------------------------------------------
-ProtChoices == {Perms, {"r", "x"}, {"r", "w"}}
+ProtChoices == {Perms, {"x"}, {"r", "x"}, {"r", "w"}}
 
 \* The steps of a cpu inside armu_cpu_run, and of a thread inside an engine call.
 CpuStep(c) ==
@@ -977,6 +988,13 @@ FairSpec == Spec /\ (\A c \in Cpus : SF_vars(CpuStep(c))) /\ (\A h \in Hosts : S
 
 ----------------------------------------------------------------------------
 NoViolation == viol = {}
+NoDecodeFreed == "decode_freed" \notin viol
+NoWriteFreed == "write_freed" \notin viol
+NoPeekFreed == "peek_freed" \notin viol
+NoExecOldMapping == "exec_old_mapping" \notin viol
+NoReadRevoked == "read_revoked" \notin viol
+NoWriteRevoked == "write_revoked" \notin viol
+NoReadUnfilled == "read_unfilled" \notin viol
 \* run_loop keeps the layout of its last check point (cl) from the first load to the end of the run; ch is a layout loaded inside an instruction.
 Ended(c) == th[c].pc \in {"r_end", "rw"} \/ (th[c].pc = "col" /\ th[c].k = "idle")   \* the drop of Running
 UsesLayout(c) == th[c].pc \notin {"idle", "s_cas", "s_wmu", "s_wfail", "s_wfn", "s_wusr", "s_lay"} /\ ~Ended(c)
@@ -984,6 +1002,11 @@ LayoutLive == \A c \in Cpus : (UsesLayout(c) => th[c].cl \notin freedL) /\ th[c]
 \* Layout::slots is open to whoever holds a layout: the slot table of a layout a cpu holds is not freed.
 SlotsLive == \A c \in Cpus : /\ (UsesLayout(c) /\ th[c].cl # -1 => tabs.of[th[c].cl] \notin tabs.freed)
                              /\ (th[c].ch # -1 => tabs.of[th[c].ch] \notin tabs.freed)
+PublishedLive == \A p \in Pages : tbl[p] # NoDec => tbl[p].id \in {i \in PageIds : pst[i] = "live"}
+NoOverlap == ~(\E h, j \in Hosts : h # j /\ At(h,"e3") /\ At(j,"hi1") /\
+               th[h].hop.page = th[j].tp /\ tbl[th[j].tp] # NoDec)
+\* A host building a layout must still own op when it goes to publish.
+EditOwned == \A h \in Hosts : At(h,"e3") => op = h
 TableSound == \A p \in MapPages : tbl[p] # NoDec => tbl[p].blk = CurL[p].blk
 SlotSound == \A p \in DirectPages : tbl[p] # NoDec => "x" \in CurL[p].prot
 \* The cursor of run_loop is the only way a cpu reads a decoded page, and fill writes only into a page it found in the table or in a slot

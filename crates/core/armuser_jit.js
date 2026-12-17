@@ -8,6 +8,9 @@
 // A pointer or size is 'p' in a signature, which Emscripten hands over as a Number in a memory64 module too; a table index and a pointer passed to the
 // core are BigInt there.
 addToLibrary({
+  $armuJitClear: 'WebAssembly.Table.prototype.set',
+  $armuJitRetry: '0',
+  $armuJitDelay: '0',
   // After the constructors, before main: the table grows by Module['armuserJitSlots'] empty entries (16384 when it is not set), which the core
   // gets (armu_jit_slots). An index the program takes later with addFunction is past them. 0 reserves none: the program gives its own range.
   $armuJitReserve__deps: ['$addOnPostCtor', '$wasmTable', 'armu_jit_slots', '$armuJitIndex'],
@@ -45,34 +48,62 @@ addToLibrary({
   // table holds in its range is code that went, and it claims again. 4294967295 when it has no number and take is
   // 0, when it cannot have the range or no number is free, and then the worker runs no compiled code.
   $armuJitWorker: 'null',
-  armu_jit_worker__deps: ['$wasmTable', '$armuJitIndex', '$armuJitWorker'],
-  armu_jit_worker__sig: 'iiipii',
+  $armuJitWord: MEMORY64 ? (p) => Number(p) / 4 : (p) => p >>> 2,
+  armu_jit_worker__deps: ['$wasmMemory', '$armuJitClear', '$armuJitRetry', '$armuJitDelay', '$wasmTable', '$armuJitIndex', '$armuJitWorker', '$armuJitWord'],
+  // Keep the address in its Wasm representation for the common check against the saved view. A 'p' here
+  // would make Emscripten run bigintToI53Checked even when the worker already has its number.
+  armu_jit_worker__sig: MEMORY64 ? 'iiijii' : 'iiiiii',
   armu_jit_worker: (first, count, numbers, workers, take) => {
-    const t = wasmTable, from = first >>> 0, n = count >>> 0, at = Number(numbers) >>> 2, mine = armuJitWorker;
-    if (mine !== null) {
-      // The words of the number, through the view taken with it: a shared memory keeps its buffer when it grows, so the view stays good, and a
-      // run, which asks this at its first entry into compiled code, does not refresh the views of the heap (growMemViews) twice for it.
-      const w = mine.at === at && mine.words.length === 2 ? mine.words : HEAPU32.subarray(at + 2 * mine.n, at + 2 * mine.n + 2);
-      if (Atomics.load(w, 0) === mine.lo && Atomics.load(w, 1) === mine.hi) return mine.n;
-      for (let k = mine.first; k < mine.first + mine.count && k < Number(t.length); k++) t.set(armuJitIndex(k), null);
-      armuJitWorker = null;
-    }
-    if (!take) return 4294967295;
-    const have = Number(t.length);
     try {
-      if (have === from) t.grow(armuJitIndex(n));
-      else if (have < from + n) return 4294967295;
-    } catch {
+      const t = wasmTable, mine = armuJitWorker;
+      if (mine !== null) {
+        // The words of the number, through the view taken with it: a shared memory keeps its buffer when it grows, so the view stays good, and a
+        // call does not refresh the views of the heap (growMemViews) for it.
+        let w = mine.words;
+        if (mine.at !== numbers || w.length !== 2) {
+          const start = armuJitWord(numbers) + 2 * mine.n;
+          w = HEAPU32.subarray(start, start + 2);
+        }
+        if (Atomics.load(w, 0) === mine.lo && Atomics.load(w, 1) === mine.hi) return mine.n;
+        for (let k = mine.first; k < mine.first + mine.count && k < Number(t.length); k++) armuJitClear.call(t, armuJitIndex(k), null);
+        armuJitWorker = null;
+      }
+      if (!take) return 4294967295;
+      if (armuJitRetry > 0) {
+        armuJitRetry--;
+        return 4294967295;
+      }
+      const from = first >>> 0, n = count >>> 0, at = armuJitWord(numbers), have = Number(t.length);
+      try {
+        if (have === from) t.grow(armuJitIndex(n));
+        else if (have < from + n) throw new RangeError();
+      } catch {
+        armuJitRetry = armuJitDelay = Math.min(64, 1 + 2 * armuJitDelay);
+        return 4294967294;
+      }
+      let lo = 0, hi = 0;
+      for (let k = 0; k < workers; k++) {
+        if (Atomics.load(HEAPU32, at + 2 * k) !== 0) continue;
+        if (lo === 0) {
+          const token = crypto.getRandomValues(new Uint32Array(2));
+          lo = (token[0] | 1) >>> 0;
+          hi = token[1];
+        }
+        const words = new Uint32Array(wasmMemory.buffer, (at + 2 * k) * 4, 2);
+        const claim = { n: k, lo, hi, first: from, count: n, at: numbers, words };
+        if (Atomics.compareExchange(words, 0, 0, lo) !== 0) continue;
+        try {
+          Atomics.store(words, 1, hi);
+        } catch {
+          Atomics.exchange(words, 0, 0);
+          throw new Error();
+        }
+        armuJitDelay = 0;
+        armuJitWorker = claim;
+        return k;
+      }
       return 4294967295;
-    }
-    const token = crypto.getRandomValues(new Uint32Array(2)), lo = (token[0] | 1) >>> 0, hi = token[1];
-    for (let k = 0; k < workers; k++) {
-      if (Atomics.compareExchange(HEAPU32, at + 2 * k, 0, lo) !== 0) continue;
-      Atomics.store(HEAPU32, at + 2 * k + 1, hi);
-      armuJitWorker = { n: k, lo, hi, first: from, count: n, at, words: HEAPU32.subarray(at + 2 * k, at + 2 * k + 2) };
-      return k;
-    }
-    return 4294967295;
+    } catch { if (take) armuJitRetry = armuJitDelay = Math.min(64, 1 + 2 * armuJitDelay); return 4294967293; }
   },
   // By the engine's address: the modules armu_aot_install_modules installed for it and, by module and function, the words their pages were recorded for;
   // with shared memory also the engine's serial (armu_jit_engine_serial).
@@ -201,28 +232,54 @@ addToLibrary({
     }
   },
 
-  // Fill the slots: compile and instantiate the module of a page, or instantiate an installed module with its slots from env.tbase. The module is
-  // trusted no further than this can check: a slot it was to fill and left empty refuses the load, and the page stays interpreted.
-  armu_jit_load__deps: ['$wasmTable', '$wasmMemory', 'armu_jit_step', '$armuJitOf', '$armuJitIndex', '$armuJitReserve'],
+  $armuJitBounds: 'null',
+  $armuJitReservation__deps: SHARED_MEMORY ? ['$armuJitWorker'] : ['$armuJitBounds', 'armu_private_jit_bound'],
+  $armuJitReservation: SHARED_MEMORY
+    ? () => {
+      const r = armuJitWorker;
+      return r && Atomics.load(r.words, 0) === r.lo && Atomics.load(r.words, 1) === r.hi ? r : null;
+    }
+    : () => {
+      armuJitBounds ??= [0, 1].map(i => Number(_armu_private_jit_bound(i)) / 4);
+      return { first: HEAPU32[armuJitBounds[0]], count: HEAPU32[armuJitBounds[1]] };
+    },
+  $armuJitContains__deps: ['$wasmTable', '$armuJitReservation'],
+  $armuJitContains: (first, n) => {
+    const r = armuJitReservation();
+    return r && n > 0 && first >= r.first && first + n <= r.first + r.count && first + n <= Number(wasmTable.length);
+  },
+  armu_jit_load__deps: ['$armuJitClear', '$wasmTable', '$wasmMemory', 'armu_jit_step', '$armuJitOf', '$armuJitIndex', '$armuJitReserve', '$armuJitContains'],
   armu_jit_load__sig: 'ipiippi',
   armu_jit_load: (e, slot, count, code, size, module) => {
     const t = wasmTable, first = slot >>> 0, n = count >>> 0;
+    let reserved = false, failure = 4;
     try {
       // The slots are in the range the table reserved for them, empty: the program's own entries are not ours to overwrite.
-      if (first + n > Number(t.length)) return -1;
+      if (!armuJitContains(first, n) || (code && n > 64)) return -1;
       for (let k = first; k < first + n; k++) if (t.get(armuJitIndex(k)) !== null) return -1;
+      reserved = true;
       const env = { 'mem': wasmMemory, 'step': wasmExports['armu_jit_step'], 'tab': t };
       if (code) {
-        const inst = new WebAssembly.Instance(new WebAssembly.Module(HEAPU8.slice(code, code + size)), { 'env': env });
-        t.set(armuJitIndex(first), inst.exports['f']);
+        failure = 6;
+        const bytes = new Uint8Array(wasmMemory.buffer, code, size).slice();
+        failure = 2;
+        const compiled = new WebAssembly.Module(bytes);
+        failure = 3;
+        const functions = new WebAssembly.Instance(compiled, { 'env': env }).exports;
+        failure = 4;
+        for (let filled = 0; filled < n; filled++) {
+          const name = n === 1 ? 'f' : 'f' + filled.toString(16).padStart(2, '0');
+          if (typeof functions[name] !== 'function') throw new TypeError('missing page export');
+          t.set(armuJitIndex(first + filled), functions[name]);
+        }
       } else {
         const m = armuJitOf(e)?.modules[module >>> 0];
         if (m === undefined) return -1;
-        // Its element segments write inside [first, first + n) alone: tried first on a table of its own of first + n entries, where a write past
-        // the end traps and one below first stays.
-        const own = new WebAssembly.Table({ 'element': 'anyfunc', 'initial': armuJitIndex(first + n), ...(Number(t.length) === t.length ? {} : { 'address': 'i64' }) });
+        failure = 3;
+        const sentinel = wasmExports['armu_jit_slots'];
+        const own = new WebAssembly.Table({ 'element': 'anyfunc', 'initial': armuJitIndex(first + n), ...(Number(t.length) === t.length ? {} : { 'address': 'i64' }) }, sentinel);
         new WebAssembly.Instance(m, { 'env': { ...env, 'tab': own, 'tbase': armuJitIndex(first) } });
-        for (let k = 0; k < first; k++) if (own.get(armuJitIndex(k)) !== null) return -1;
+        for (let k = 0; k < first; k++) if (own.get(armuJitIndex(k)) !== sentinel) return -1;
         new WebAssembly.Instance(m, { 'env': { ...env, 'tbase': armuJitIndex(first) } });
       }
       for (let k = first; k < first + n; k++) {
@@ -232,38 +289,43 @@ addToLibrary({
       }
       return 0;
     } catch {
-      return -1;
+      if (reserved) for (let k = first; k < first + n; k++) armuJitClear.call(t, armuJitIndex(k), null);
+      return failure;
     }
   },
-  armu_jit_release__deps: ['$wasmTable', '$armuJitIndex'],
+  armu_jit_release__deps: ['$armuJitClear', '$wasmTable', '$armuJitIndex', '$armuJitContains'],
   armu_jit_release__sig: 'vpii',
   armu_jit_release: (e, slot, count) => {
-    for (let k = slot >>> 0; k < (slot >>> 0) + (count >>> 0) && k < Number(wasmTable.length); k++) wasmTable.set(armuJitIndex(k), null);
+    try {
+      const first = slot >>> 0, n = count >>> 0;
+      if (!armuJitContains(first, n)) return;
+      for (let k = first; k < first + n; k++) armuJitClear.call(wasmTable, armuJitIndex(k), null);
+    } catch { }
   },
   armu_aot_compare__deps: ['$armuJitOf'],
   armu_aot_compare__sig: 'ipiip',
   armu_aot_compare: (e, module, fn, words) => {
-    // With shared memory, a worker that has not installed the modules of e (ARMU_ERR_STATE).
-    const installed = armuJitOf(e);
-    if (installed === undefined) return -4105;
-    const recorded = installed.words[module >>> 0]?.[fn >>> 0];
-    if (recorded === undefined) return -1;
-    const got = HEAPU8.subarray(words, words + 4096);
-    for (let i = 0; i < 4096; i++) if (got[i] !== recorded[i]) return -1;
-    return 0;
+    try {
+      const installed = armuJitOf(e);
+      if (installed === undefined) return -4105;
+      const recorded = installed.words[module >>> 0]?.[fn >>> 0];
+      if (recorded === undefined) return -1;
+      const got = HEAPU8.subarray(words, words + 4096);
+      for (let i = 0; i < 4096; i++) if (got[i] !== recorded[i]) return -1;
+      return 0;
+    } catch { return 8; }
   },
   armu_jit_recorded__deps: ['$armuJitHeader'],
   armu_jit_recorded__sig: 'vpjjjppp',
   armu_jit_recorded: (e, key0, key1, base, code, size, words) => {
-    const record = Module['armuserAotRecord'];
-    if (typeof record !== 'function') return;
-    const hex = (x) => BigInt.asUintN(64, x).toString(16).padStart(16, '0');
-    // An exception must not unwind the frames of the run, which would keep the cpu running for good: it is reported, and the run goes on.
     try {
+      const record = Module['armuserAotRecord'];
+      if (typeof record !== 'function') return;
+      const hex = (x) => BigInt.asUintN(64, x).toString(16).padStart(16, '0');
       record({ 'key': hex(key0) + hex(key1), 'base': BigInt.asUintN(64, base), 'code': HEAPU8.slice(code, code + size), 'words': HEAPU8.slice(words, words + 4096),
         'header': armuJitHeader(e) });
     } catch (error) {
-      err(`armuser: Module.armuserAotRecord threw: ${error}`);
+      try { err(`armuser: Module.armuserAotRecord threw: ${error}`); } catch { }
     }
   },
 });

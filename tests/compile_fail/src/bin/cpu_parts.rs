@@ -1,4 +1,3 @@
-// expect: E0624
 // The public type of a cpu hands out no way into a run: its parts are for the core alone.
 #![forbid(unsafe_code)]
 use armuser_core::Engine;

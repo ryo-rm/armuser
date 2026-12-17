@@ -145,7 +145,8 @@ interface Datagram { from: Uint8Array; bytes: Uint8Array }
 // datagrams); the others read undefined.
 interface Handle extends Partial<Input> {
   bytes?: Uint8Array;
-  sink?: (chunk: Uint8Array) => void;
+  sink?: (chunk: Uint8Array) => number;
+  pollSink?: (events: number) => number;
   pos?: number;
   node?: FsNode;
   flags?: number;
@@ -431,6 +432,9 @@ export class MemoryFs {
 const LOCAL_PENDING_MAX = 1 << 20;
 const DATAGRAMS_AWAITED = 64;
 
+type Output = ((chunk: Uint8Array) => void) | WritableStream<Uint8Array>;
+export type PipedHostOptions = Omit<MemoryHostOptions, 'stdout' | 'stderr'> & { stdout?: Output; stderr?: Output };
+
 /**
  * The in-memory host: no Node API, no file system, no timer; time is virtual, so a run is reproducible. The table is the `Host` type
  * of `@armuser/linux` (https://github.com/ryo-rm/armuser/blob/main/include/armuser/host.h for C).
@@ -439,7 +443,7 @@ const DATAGRAMS_AWAITED = 64;
  */
 export function memoryHost(options: MemoryHostOptions & { fetchFile: NonNullable<MemoryHostOptions['fetchFile']> }): Host & Required<DriveHooks>;
 export function memoryHost(options?: MemoryHostOptions): Host & Required<Pick<DriveHooks, 'wait'>>;
-export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), stdout = () => {}, stderr = () => {}, realtimeNs = 1735689600000000000n, random, sleep = true, udp, unixSockets = {}, fetchFile, fetchedFilesBytes }: MemoryHostOptions = {}): Host & Required<Pick<DriveHooks, 'wait'>> & Pick<DriveHooks, 'supplyFile'> {
+export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), stdout = () => {}, stderr = () => {}, realtimeNs = 1735689600000000000n, random, sleep = true, udp, unixSockets = {}, fetchFile, fetchedFilesBytes }: PipedHostOptions = {}): Host & Required<Pick<DriveHooks, 'wait'>> & Pick<DriveHooks, 'supplyFile'> {
   if (fetchFile !== undefined && typeof fetchFile !== 'function') throw new TypeError('fetchFile is a function (path, signal) => Promise<Uint8Array | AsyncIterable<Uint8Array>>');
   if (fetchedFilesBytes !== undefined && !(Number.isFinite(fetchedFilesBytes) && fetchedFilesBytes >= 0)) throw new RangeError('fetchedFilesBytes is a number of bytes, 0 or more');
   if (!(stdin instanceof Uint8Array) && typeof stdin?.getReader !== 'function') throw new TypeError('stdin is a Uint8Array or a ReadableStream');
@@ -594,7 +598,35 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
     return n;
   };
   const standardInput = stdin instanceof Uint8Array ? { bytes: stdin, pos: 0 } : inputOf(stdin, ERRNO.EIO, false);
-  const handles = new Map<number, Handle>([[0, standardInput], [1, { sink: stdout }], [2, { sink: stderr }]]);
+  const sinkOf = (out: Output): Handle => {
+    if (typeof out === 'function') return { sink: (chunk) => { out(chunk); return chunk.length; } };
+    const writer = out.getWriter();
+    let failed = false, watching = false;
+    const failSink = (): void => { failed = true; changed(); };
+    writer.closed.catch(failSink);
+    const ready = (): number => {
+      const room = writer.desiredSize;
+      if (failed || room === null) return 8 | 16;
+      if (room > 0) return 4;
+      if (!watching) {
+        watching = true;
+        writer.ready.then(() => { watching = false; changed(); }, failSink);
+      }
+      return 0;
+    };
+    return {
+      pollSink: (events) => ready() & (events | 8 | 16),
+      sink: (chunk) => {
+        const state = ready();
+        if (state & 8) return -ERRNO.EPIPE;
+        if (chunk.length === 0) return 0;
+        if (!state) return -ERRNO.EAGAIN;
+        writer.write(chunk.slice()).catch(failSink);
+        return chunk.length;
+      },
+    };
+  };
+  const handles = new Map<number, Handle>([[0, standardInput], [1, sinkOf(stdout)], [2, sinkOf(stderr)]]);
   let nextFd = 3;
   const names = (guestPath: Uint8Array): string[] => decoder.decode(guestPath.slice()).split('/');
   const guarded = (operation: () => number): number => {
@@ -734,7 +766,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
       if (!h || h.bytes || h.reader || h.node?.kind === 'dir' || h.vdir || h.arrived) fail('EBADF');
       if (h.local) return localWrite(h.local, bytes);
       if (h.device) return dev.write(h as dev.DeviceHandle, bytes) ?? fail('EBADF');
-      if (h.sink) { h.sink(bytes); return bytes.length; }
+      if (h.sink) return h.sink(bytes);
       if ((h.flags! & O_ACCMODE) === O_RDONLY) fail('EBADF');
       if (bytes.length === 0) return 0;
       const n = h.node!;
@@ -1031,7 +1063,6 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
       pass(ns);
       return 0;
     },
-    // A stream of the embedder (standard input, a connection) is readable when it holds bytes or has ended, with a hangup at its end; every other stream takes what is asked.
     poll: (fd, events) => {
       const h = handles.get(fd);
       if (!h) return -ERRNO.EBADF;
@@ -1040,6 +1071,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
         const l = h.local, failed = l.error ? 8 | 16 : 0;
         return (l.inbox.length || l.ended || l.error ? events & 1 : 0) | (l.error || l.writeShut || l.pending >= LOCAL_PENDING_MAX ? 0 : events & 4) | failed | (l.ended && !l.inbox.length ? 0x2000 : 0);
       }
+      if (h.pollSink) return h.pollSink(events);
       if (!h.reader) return events;
       if (!h.inbox!.length) asking(h as Input);
       return (events & ~1) | (h.inbox!.length || h.ended ? events & 1 : 0) | (h.ended && !h.inbox!.length ? 16 : 0) | (h.error ? 8 : 0);
@@ -1148,6 +1180,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
       return new Promise((resolve) => {
         const done = () => {
           waiters.delete(done);
+          signal?.removeEventListener('abort', done);
           seen = changes;
           resolve();
         };
@@ -1182,3 +1215,5 @@ function findParent(dir: FsNode, target: FsNode): FsNode | null {
 
 // A path that cannot be walked (a component missing or no directory, a loop of links) is the state of the file system to the caller of add and fill.
 const walkOr = (fs: MemoryFs, path: string, follow: boolean, text: () => string): Walked => { try { return fs.walk(path.split('/'), follow); } catch (e) { if (e instanceof Failure) throw new ArmuserError('ERR_ARMUSER_STATE', text()); throw e; } };
+
+export const pipedHost: (options: PipedHostOptions) => Host & Required<Pick<DriveHooks, 'wait'>> & Pick<DriveHooks, 'supplyFile'> = memoryHost as never;

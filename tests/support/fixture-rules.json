@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "name": "test-fixtures",
+  "rules": [
+    {
+      "id": "run-child",
+      "kind": "banned-import",
+      "specifiers": ["node:child_process", "child_process"],
+      "files": ["packages/*/test/**/*", "examples/*/test/**/*"],
+      "message": "Use the runChild fixture.",
+      "severity": "error"
+    },
+    {
+      "id": "temp-dir",
+      "kind": "banned-call",
+      "callees": ["fs.mkdtemp", "fs.mkdtempSync", "fs.mkdtempDisposableSync", "fs/promises.mkdtemp", "fs/promises.mkdtempSync"],
+      "files": ["packages/*/test/**/*", "examples/*/test/**/*"],
+      "exclude": ["packages/node-api/test/guests/build_node_tests.ts", "packages/node-api/test/node_suite_setup.ts", "packages/node-api/test/packed_setup.ts", "packages/core/test/jit/workerd_setup.ts", "packages/linux/test/jit/workerd_setup.ts"],
+      "message": "Use the tempDir fixture.",
+      "severity": "error"
+    }
+  ]
+}

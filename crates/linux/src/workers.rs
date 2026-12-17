@@ -13,8 +13,16 @@ use crate::guest::Core;
 use crate::host::ARMU_HOST_CLOCK_MONOTONIC;
 use crate::thread::{Wait, Worker};
 use crate::{ArmuLinux, ARMU_LINUX_CALL_COST, ARMU_STOP_INTERNAL, FIRST_STRETCH, SLICE};
-use armuser_core::ffi::{ARMU_EV_FAULT, ARMU_EV_NO_FRAME, ARMU_EV_SYSCALL, ARMU_EV_YIELD, ARMU_OK};
+use armuser_core::ffi::{ARMU_EV_FAULT, ARMU_EV_NO_FRAME, ARMU_EV_SYSCALL, ARMU_EV_YIELD, ARMU_OK, ARMU_YIELD_BUDGET};
 use std::time::Duration;
+
+fn since(from: i64, now: i64) -> u64 {
+    if from >= 0 && now >= from {
+        u64::try_from(now - from).unwrap_or(0)
+    } else {
+        0
+    }
+}
 
 // The longest the stepping thread blocks for a worker before it looks at the run again: a deadline, a timer or the host may have ended a wait.
 const LOOK_AGAIN: Duration = Duration::from_millis(1);
@@ -59,8 +67,9 @@ impl ArmuLinux {
     // waits for one to post, and the thread keeps its turn (Dispatch of proofs/sched; FixSliceBudget, FixHandOut).
     pub(crate) fn dispatch(&mut self, budget: u64, used: &mut u64) {
         let (Some(p), Some(board)) = (self.procs.get(self.cur), self.board()) else { return };
-        // The core says what a run executed (armu_event.ran): a slice is a whole SLICE, reserved here and charged what it ran when it ends (collect).
-        let given = if budget != 0 { SLICE.min(budget.saturating_sub(*used)) } else { SLICE };
+        let slice = if p.th.slice_rest != 0 { p.th.slice_rest } else { SLICE };
+        let whole = if budget != 0 { slice.min(budget.saturating_sub(*used)) } else { slice };
+        let given = if self.profile { whole.min(p.profile_left()) } else { whole };
         if given == 0 {
             return;
         }
@@ -72,41 +81,76 @@ impl ArmuLinux {
             return;
         }
         #[cfg(armuser_sched_trace)]
-        self.trace(crate::trace::DISPATCH, &[tid as u32, given as u32]);
-        *used = used.saturating_add(given);
+        self.trace(crate::trace::DISPATCH, &[tid as u32, whole as u32]);
+        *used = used.saturating_add(whole);
         self.lent += 1;
         if let Some(p) = self.procs.get_mut(self.cur) {
-            p.th.worker = Worker::Running { began, given };
+            p.th.worker = Worker::Running { began, piece: began, given, left: whole };
+            p.th.slice_rest = 0;
         }
         self.waiting = 0;
         self.next();
     }
 
-    // Takes what the workers posted: each end goes to its thread, which handles it at its next turn, and the slot is free. The host's clock is read
-    // here, on the stepping thread, for the time the slices took (the posts of WorkerPost of proofs/sched, taken at the top of an iteration).
-    pub(crate) fn collect(&mut self) {
+    pub(crate) fn collect(&mut self) -> bool {
+        self.collect_ends(true)
+    }
+
+    fn collect_ends(&mut self, pieces: bool) -> bool {
         if self.lent == 0 {
-            return;
+            return false;
         }
         let mut now = None;
+        let mut again = false;
         while let Some((tid, ended)) = self.board().and_then(|b| b.take()) {
             self.lent -= 1;
             let now = *now.get_or_insert_with(|| self.procs.first().map_or(-1, |p| p.h.clock(ARMU_HOST_CLOCK_MONOTONIC)));
-            // What the slice gives back: what it was given and did not run, or less than nothing for what it ran past it (the core's slack,
-            // armu_cpu_run), which the step is charged too. A thread that ended meanwhile (its process ended) has nothing left to hand the end
-            // to, and its slice stays charged whole.
-            let mut back = 0i64;
-            if let Some(t) = self.procs.iter_mut().flat_map(|p| p.each_thread_mut()).find(|t| t.tid == tid) {
-                if let Worker::Running { began, given } = t.worker {
-                    back = i64::try_from(given).unwrap_or(i64::MAX).saturating_sub(i64::try_from(ended.ran).unwrap_or(i64::MAX));
-                    let ns = if began >= 0 && now >= began { u64::try_from(now - began).unwrap_or(0) } else { 0 };
-                    t.worker = Worker::Posted { ended, ns };
-                }
+            let back = self.posted(tid, ended, now);
+            if pieces && self.next_piece(tid, ended, now) {
+                again = true;
+                continue;
             }
             self.refund = self.refund.saturating_add(back);
             #[cfg(armuser_sched_trace)]
             self.trace(crate::trace::POST, &[tid as u32, crate::trace::end_code(ended.result, &ended.event()), back as u32]);
         }
+        again
+    }
+
+    fn posted(&mut self, tid: i64, ended: Ended, now: i64) -> i64 {
+        let profile = self.profile;
+        let Some(p) = self.procs.iter_mut().find(|p| p.each_thread().any(|t| t.tid == tid)) else { return 0 };
+        let Some(t) = p.each_thread_mut().find(|t| t.tid == tid) else { return 0 };
+        let Worker::Running { began, piece, given, left } = t.worker else { return 0 };
+        t.worker = Worker::Posted { ended, began, ns: since(began, now), given, left };
+        if profile && ended.result == ARMU_OK {
+            p.profile_ran_of(tid, ended.ran, since(piece, now));
+        }
+        i64::try_from(left).unwrap_or(i64::MAX).saturating_sub(i64::try_from(ended.ran).unwrap_or(i64::MAX))
+    }
+
+    fn next_piece(&mut self, tid: i64, ended: Ended, now: i64) -> bool {
+        if !self.profile || ended.result != ARMU_OK || ended.kind != ARMU_EV_YIELD || ended.code != ARMU_YIELD_BUDGET {
+            return false;
+        }
+        let Some(at) = self.procs.iter().position(|p| p.each_thread().any(|t| t.tid == tid)) else { return false };
+        let Some(p) = self.procs.get(at) else { return false };
+        let Some(t) = p.each_thread().find(|t| t.tid == tid) else { return false };
+        let Worker::Posted { began, left, .. } = t.worker else { return false };
+        if ended.ran >= left {
+            return false;
+        }
+        let rest = left - ended.ran;
+        let given = rest.min(p.profile_left_of(t));
+        let cpu = t.core.lend();
+        if given == 0 || !self.board().is_some_and(|b| b.assign(cpu, given, tid)) {
+            return false;
+        }
+        self.lent += 1;
+        if let Some(t) = self.procs.get_mut(at).and_then(|p| p.each_thread_mut().find(|t| t.tid == tid)) {
+            t.worker = Worker::Running { began, piece: now, given, left: rest };
+        }
+        true
     }
 
     // Takes what the slices that ended did not run off what the step was charged, and adds what they ran past what they were given (collect).
@@ -131,21 +175,20 @@ impl ArmuLinux {
         if let Some(b) = self.board() {
             b.stop_all();
         }
-        self.collect();
+        self.collect_ends(false);
         #[cfg(armuser_sched_trace)]
         self.trace(crate::trace::QUIESCE_END, &[]);
     }
 
-    // Lets every slice handed out run out and takes what the workers posted, without asking any to stop: the step that gave them holds what
-    // they were given until they end (Ends of proofs/sched; FixDrain).
     pub(crate) fn drain(&mut self) {
-        if self.lent == 0 {
-            return;
+        while self.lent != 0 {
+            if let Some(b) = self.board() {
+                b.drain();
+            }
+            if !self.collect() {
+                break;
+            }
         }
-        if let Some(b) = self.board() {
-            b.drain();
-        }
-        self.collect();
     }
 
     // Whether a thread of the run is with a worker or has an end from one to handle (LentOut of proofs/sched; FixLentOut).
@@ -163,11 +206,11 @@ impl ArmuLinux {
                 self.pass_running();
                 true
             }
-            Worker::Posted { ended, ns } => {
+            Worker::Posted { ended, ns, given, left, .. } => {
                 if let Some(p) = self.procs.get_mut(self.cur) {
                     p.th.worker = Worker::None;
                 }
-                self.ended(ended, ns, used);
+                self.ended(ended, ns, if left > given { left } else { 0 }, used);
                 true
             }
         }
@@ -195,10 +238,7 @@ impl ArmuLinux {
         self.next();
     }
 
-    // What ended the slice a worker ran, handled as the end of a stretch of the stepping thread (ArmuLinux::turn): a system call, a fault, the end
-    // of the slice. The slice itself was charged when it was handed out and given back what it did not run when it was taken (Ended of
-    // proofs/sched).
-    fn ended(&mut self, ended: Ended, ns: u64, used: &mut u64) {
+    fn ended(&mut self, ended: Ended, ns: u64, left: u64, used: &mut u64) {
         let Some(p) = self.procs.get_mut(self.cur) else { return };
         let core = p.core;
         let ev = ended.event();
@@ -209,6 +249,7 @@ impl ArmuLinux {
             self.trace(crate::trace::ENDED, &[w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], u32::from(beside)]);
         }
         let Some(p) = self.procs.get_mut(self.cur) else { return };
+        p.th.slice_rest = 0;
         p.cpu_ns = p.cpu_ns.saturating_add(ns);
         p.h.state().ran_ns.set(p.h.state().ran_ns.get().saturating_add(ns));
         p.th.cpu_ns = p.th.cpu_ns.saturating_add(ns);
@@ -228,9 +269,15 @@ impl ArmuLinux {
                 (self.stretch, self.turn_ran, self.stretch_left) = (FIRST_STRETCH, 0, 0);
                 self.syscall();
             }
-            // The slice ran out or was stopped: the turn goes to the next thread, and the monitor goes as it does at the end of a slice.
             ARMU_EV_YIELD => {
                 self.waiting = 0;
+                let rest = left.saturating_sub(ended.ran);
+                if rest != 0 && ev.code == ARMU_YIELD_BUDGET {
+                    if let Some(p) = self.procs.get_mut(self.cur) {
+                        p.th.slice_rest = rest;
+                    }
+                    return;
+                }
                 if self.procs.get(self.cur).is_some_and(|p| p.threads() > 1) {
                     core.clear_exclusive();
                 }

@@ -4,30 +4,20 @@
 // with the installer alone running the recorded pages, packed (packAot) and installed. With JIT_FLOAT the modules are those built
 // with the feature wasm-float (with JIT_RELAXED, wasm-relaxed-simd), and the interpreter is that of the module built without it: the integer kernels are the oracle of the
 // floating-point forms that compiled code computes with WebAssembly's floating-point instructions (jit/fp.rs).
-import fs from 'node:fs';
-import { expect } from 'vitest';
-import { loadCore, packAot, type AotPage, type Core, type Engine, type EngineOptions, type JitStats } from '@armuser/core';
-import { JIT_FLOAT, JIT_RELAXED, jitBuilt, jitKind } from '../../../../tests/support/jit.ts';
-import { floatInstructions, total } from '../../../../tests/support/wasm_ops.ts';
+import { loadCore, type AotPage, type Core, type Engine, type EngineOptions, type JitStats } from '@armuser/core';
+import { install } from '../../../../tests/support/aot.ts';
 export { aotSection } from '../../../../tests/support/aot.ts';
 export { firstDiff, runLoop, words, type LoopRun } from './loop.ts';
 
-/** ARMUSER_JIT_SOAK=n runs n times the random cases of a default run. */
-export const SOAK: number = Number(process.env.ARMUSER_JIT_SOAK ?? '1');
-export const jitModule: WebAssembly.Module = new WebAssembly.Module(fs.readFileSync(jitBuilt(jitKind('armuser_core_jit.wasm'))));
-export const aotModule: WebAssembly.Module = new WebAssembly.Module(fs.readFileSync(jitBuilt(jitKind('armuser_core_aot.wasm'))));
-/** The file of the module whose interpreter is the oracle of the interp way: always the one built without wasm-float. */
-export const oracleFile: string = jitBuilt('armuser_core_jit.wasm');
-const oracleModule: WebAssembly.Module = JIT_FLOAT ? new WebAssembly.Module(fs.readFileSync(oracleFile)) : jitModule;
-
 /** The counters the tests read (armu_jit_stats), summed over the engines a program freed. */
 export type Stats = { compiled: number; refused: number; aotMatched: number; aotLoaded: number; aotMismatched: number };
-const freed = new WeakMap<Core, JitStats[]>();
+type MeasuredCore = Core & { counters: JitStats[] };
 
 /** A view of core whose engines all get opts, and whose `stats` are the counters of the engines the program freed (read as each is freed). */
-function withEngines(core: Core, opts: EngineOptions): Core {
+function withEngines(core: Core, opts: EngineOptions): MeasuredCore {
   const counters: JitStats[] = [];
-  const view = Object.create(core, {
+  return Object.create(core, {
+    counters: { value: counters },
     newEngine: {
       value: (o: EngineOptions = {}): Engine => {
         const e = core.newEngine({ ...o, ...opts });
@@ -39,13 +29,11 @@ function withEngines(core: Core, opts: EngineOptions): Core {
         return e;
       },
     },
-  }) as Core;
-  freed.set(view, counters);
-  return view;
+  }) as MeasuredCore;
 }
 /** The sum of the counters of the engines freed since the last call. */
-export function stats(view: Core): Stats {
-  const all = (freed.get(view) as JitStats[]).splice(0);
+export function stats(view: MeasuredCore): Stats {
+  const all = view.counters.splice(0);
   const sum = (k: keyof JitStats): number => all.reduce((n, s) => n + s[k], 0);
   return { compiled: sum('pagesCompiled'), refused: sum('pagesRefused'), aotMatched: sum('aotMatches'), aotLoaded: sum('aotLoads'), aotMismatched: sum('aotMismatches') };
 }
@@ -62,34 +50,31 @@ function settings(threshold: number | null, record?: AotPage[]): EngineOptions {
   };
 }
 
-/** A core of the module with the compiler (the oracle's for the interpreter; another build when `module` is given) whose engines have the settings. */
-export async function core(threshold: number | null, record?: AotPage[], module: WebAssembly.Module = threshold === null ? oracleModule : jitModule): Promise<Core> {
+export async function core(module: WebAssembly.Module, threshold: number | null, record?: AotPage[]): Promise<MeasuredCore> {
   return withEngines(await loadCore({ module }), settings(threshold, record));
 }
 
-/** The installable form of recorded pages: packed `per` pages to a module, and compiled. */
-export function install(recorded: AotPage[], per = 4): WebAssembly.Module[] {
-  return packAot(recorded, { maxPages: per }).map((m) => new WebAssembly.Module(m as Uint8Array<ArrayBuffer>));
-}
+export { install };
 
-/** A core of the module with the installer alone (another build of it when `module` is given) whose engines install aot. */
-export async function installed(aot: WebAssembly.Module[], module: WebAssembly.Module = aotModule): Promise<Core> {
+export async function installed(aot: WebAssembly.Module[], module: WebAssembly.Module): Promise<MeasuredCore> {
   return withEngines(await loadCore({ module }), { aot });
 }
 
 export class Ways {
+  private readonly aotModule: WebAssembly.Module;
   readonly recorded: AotPage[];
-  private readonly cores: Record<'interp' | 'jit0' | 'jit64' | 'record', Core>;
-  private constructor(cores: Record<'interp' | 'jit0' | 'jit64' | 'record', Core>, recorded: AotPage[]) {
+  private readonly cores: Record<'interp' | 'jit0' | 'jit64' | 'record', MeasuredCore>;
+  private constructor(cores: Record<'interp' | 'jit0' | 'jit64' | 'record', MeasuredCore>, recorded: AotPage[], aotModule: WebAssembly.Module) {
+    this.aotModule = aotModule;
     this.cores = cores;
     this.recorded = recorded;
   }
-  static async create(): Promise<Ways> {
+  static async create(jitModule: WebAssembly.Module, oracleModule: WebAssembly.Module, aotModule: WebAssembly.Module): Promise<Ways> {
     const recorded: AotPage[] = [];
     const one = await loadCore({ module: jitModule });
-    const way = (threshold: number | null, record?: AotPage[]): Core => withEngines(one, settings(threshold, record));
-    const oracle = JIT_FLOAT ? withEngines(await loadCore({ module: oracleModule }), settings(null)) : way(null);
-    return new Ways({ interp: oracle, jit0: way(0), jit64: way(64), record: way(0, recorded) }, recorded);
+    const way = (threshold: number | null, record?: AotPage[]): MeasuredCore => withEngines(one, settings(threshold, record));
+    const oracle = oracleModule !== jitModule ? withEngines(await loadCore({ module: oracleModule }), settings(null)) : way(null);
+    return new Ways({ interp: oracle, jit0: way(0), jit64: way(64), record: way(0, recorded) }, recorded, aotModule);
   }
   /** program on every way; the aot way installs what the record way recorded in this call (or `aot` when given). */
   async run<T>(program: (core: Core) => T, aot?: WebAssembly.Module[]): Promise<Record<Way, Result<T>>> {
@@ -99,32 +84,16 @@ export class Ways {
       stats(this.cores[way]);
       out[way] = { result: program(this.cores[way]), stats: stats(this.cores[way]) };
     }
-    const a = await installed(aot ?? install(this.recorded));
+    const a = await installed(aot ?? install(this.recorded), this.aotModule);
     out.aot = { result: program(a), stats: stats(a) };
     return out;
   }
 }
 
-/**
- * The floating-point instructions of the pages the record way compiled in the last run: none in a build without wasm-float; with it, when
- * `emitted`, some on a page, so that the comparison ran on WebAssembly's floating-point instructions.
- */
-export function expectFloatPages(recorded: AotPage[], emitted: boolean): void {
-  const counts = recorded.map((p) => total(floatInstructions(p.code)));
-  expect(counts.length, 'pages were recorded').toBeGreaterThan(0);
-  if (!JIT_FLOAT) expect(counts.filter((n) => n > 0).length, 'pages with a floating-point instruction, without wasm-float').toBe(0);
-  else if (emitted) expect(Math.max(...counts), 'floating-point instructions on a page, with wasm-float').toBeGreaterThan(0);
-}
-
-/** The relaxed SIMD instructions of compiled code in a module: f32x4.relaxed_madd and f32x4.relaxed_nmadd (crates/core/src/jit/fp.rs). */
-export function relaxedOps(code: Uint8Array): number {
-  const found = floatInstructions(code);
-  return (found.get('fd:0x105') ?? 0) + (found.get('fd:0x106') ?? 0);
-}
-
-/** The relaxed SIMD instructions of the pages the record way compiled in the last run: some on the modules of JIT_RELAXED when `emitted`, none otherwise. */
-export function expectRelaxedPages(recorded: AotPage[], emitted: boolean): void {
-  const n = recorded.reduce((k, p) => k + relaxedOps(p.code), 0);
-  if (JIT_RELAXED && emitted) expect(n, 'relaxed SIMD instructions on the pages').toBeGreaterThan(0);
-  else expect(n, 'relaxed SIMD instructions on the pages').toBe(0);
+export function countSteps(core: Core): () => number {
+  const raw = core as unknown as { x: WebAssembly.Exports & { armu_jit_step: (...a: never[]) => number } };
+  const x = raw.x;
+  let count = 0;
+  raw.x = { ...x, armu_jit_step: (...a) => { count++; return x.armu_jit_step(...a); } };
+  return () => count;
 }

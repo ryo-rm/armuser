@@ -57,6 +57,8 @@ struct Fake {
   // "Not now" (host.h): standard input that is open answers ARMU_ERRNO_EAGAIN while it is empty, a full standard output or error answers it to a write,
   // and a host that does not sleep answers it to sleep.
   bool in_open = false, out_full = false, err_full = false, sleep_again = false;
+  int64_t out_room = INT64_MAX;
+  bool out_broken = false;
   int32_t fetch_first = 0;   // the next reads of a file opened by its path answer ARMU_HOST_FETCH_FIRST (host.h), this many times, and have done nothing
   uint32_t fetch_asked = 0;  // the times they did
   // Files whose contents are not at hand: a read or a write of a descriptor opened on such a path answers ARMU_HOST_FETCH_FIRST until the
@@ -153,8 +155,9 @@ const armu_host kTable = {
   },
   [](void *u, int32_t fd, const void *buf, size_t n) -> int32_t {
     Fake &f = fk(u);
-    if (fd == 1 && f.out_full) return -ARMU_ERRNO_EAGAIN;
-    if (fd == 1) { f.out.append((const char *) buf, n); return (int32_t) n; }
+    if (fd == 1 && f.out_broken) return -ARMU_ERRNO_EPIPE;
+    if (fd == 1 && (f.out_full || f.out_room <= 0)) return -ARMU_ERRNO_EAGAIN;
+    if (fd == 1) { f.out.append((const char *) buf, n); if (f.out_room != INT64_MAX) f.out_room -= (int64_t) n; return (int32_t) n; }
     if (fd == 2) {
       if (f.reenter) {
         armu_linux_outcome o = {};
@@ -446,6 +449,7 @@ struct Proc {
   int32_t result = 0, status = -1;   // the kind and the code of the outcome of the last step
   armu_linux_outcome out = {};
   uint32_t first_touch_frames = 0;   // armu_linux_config.first_touch_frames of the run that start makes
+  uint64_t direct_mmap = 0;
   uint32_t uid = 0;                  // armu_linux_config.uid
   uint32_t exact_budget = 0;         // armu_linux_config.exact_budget
   uint64_t hostcall_region_size = 0; // armu_linux_config.hostcall_region_size
@@ -458,6 +462,7 @@ struct Proc {
     cfg.uid = uid;
     cfg.first_touch_frames = first_touch_frames;
     cfg.exact_budget = exact_budget;
+    cfg.direct_mmap = direct_mmap;
     cfg.hostcall_region_size = hostcall_region_size;
     REQUIRE_EQ(armu_linux_new(&cfg, &p), ARMU_OK);
     const char *argv[] = {"guest", nullptr};

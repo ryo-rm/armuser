@@ -40,7 +40,7 @@
    Errors. The int32_t functions return ARMU_OK or a negative ARMU_ERR_* code, never a guest event: the code is a misuse of the caller or a failure of the
    host (ARMU_ERR_NOMEM). armu_strerror names the code.
    A NULL handle is a misuse code where the function returns one; armu_cpu_state_ptr returns NULL for it, armu_event_text 0 and the empty text, and the void functions do nothing.
-   Versions. From 1.0.0 on, a release of the same major version may add to this header, mem.h, elf.h, so.h, linux.h, host.h, paging.h and diagnostics.h,
+   Versions. From 1.0.0 on, a release of the same major version may add to this header, mem.h, elf.h, so.h, profile.h, linux.h, host.h, paging.h and diagnostics.h,
    and removes or changes nothing: no function, structure member, constant or value of them is removed or changes its meaning (compat/unicorn.h follows
    its own Versions). A set of values the library returns (the kinds of an event, of a yield and of a fault, the ARMU_ERR_*
    codes) is open: a later release adds members, and a caller gives one it does not know to its default branch. A kind of event comes only to a caller
@@ -224,7 +224,7 @@ enum {
   ARMU_ERR_ARG = -4097,      /* bad argument */
   ARMU_ERR_SIZE = -4098,     /* the size of a structure the caller fills is below its first member, above 65536 or ends inside a member, or the tail past the library's own members is not 0 */
   ARMU_ERR_NOMEM = -4099,
-  ARMU_ERR_BUSY = -4100,     /* the cpu is already running, or a cpu runs where none may */
+  ARMU_ERR_BUSY = -4100,     /* the cpu is busy, a cpu runs where none may, or a loader callback would wait */
   ARMU_ERR_UNIMPL = -4101,   /* the library does not do what was asked: armu_engine_new for a set that names a feature this version does not report, and where elf.h and linux.h say so */
   ARMU_ERR_UNMAPPED = -4102, /* guest address range not inside mapped memory */
   ARMU_ERR_NO_FRAME = -4103, /* a page of the guest address range is in the frame region and has no frame */
@@ -237,10 +237,13 @@ uint32_t armu_version(void);                                    /* major << 16 |
 const char *armu_strerror(int32_t err);                         /* a static text, never NULL, valid for the life of the program; "unknown error" for a code this version does not know */
 int32_t armu_engine_new(const armu_config *cfg, armu_engine **out);   /* *out is NULL after a failure: no handle is made, and the code is the whole message */
 void armu_engine_free(armu_engine *e);                            /* free every cpu of the engine first; a cpu left behind may only be freed, by armu_cpu_free */
+/* From armu_jit_load, armu_aot_compare or armu_jit_recorded on the same engine
+   returns ARMU_ERR_BUSY if another layout change holds the lock. */
 int32_t armu_engine_set_breakpoints(armu_engine *e, const uint64_t *addrs, size_t n);   /* pc == addrs[i] -> ARMU_EV_BREAKPOINT before the fetch, also for the first pc of a run; replaces the set with a copy of addrs, n = 0 clears it; applies to runs that start later; a run with breakpoints is exact */
 /* pc inside [lo, lo + size) -> ARMU_EV_HOSTCALL, addr = that pc, pc := x30, however pc got there: a branch, a run that starts there, code that runs on into it. One region
    per engine; size = 0 is none. It must not overlap the direct region and must end below 2^64 (ARMU_ERR_ARG). It may cover pages of the page map: their words inside
-   it are not instructions while it is there, and the decoded code of those pages is dropped by the call. Other cpus see a change at their next check point (mem.h). */
+   it are not instructions while it is there, and the decoded code of those pages is dropped by the call. Other cpus see a change at their next check point (mem.h).
+   From armu_jit_load, armu_aot_compare or armu_jit_recorded on this engine, returns ARMU_ERR_BUSY if another layout change holds the lock. */
 int32_t armu_engine_set_hostcall_region(armu_engine *e, uint64_t lo, uint64_t size);
 int32_t armu_cpu_new(armu_engine *e, armu_cpu **out);            /* *out is NULL after a failure */
 void armu_cpu_free(armu_cpu *c);                                 /* not while the cpu runs, and not from its hook callback */
@@ -277,6 +280,15 @@ int32_t armu_sysreg_write(armu_cpu *c, uint32_t enc, uint64_t val);
    n - 1 bytes and a NUL (nothing when n is 0 or buf is NULL) and returns the full length. Not while the cpu runs: then 0 and the empty text. The text is for people and
    may change in any release: a caller tests the kind and the code of the event. */
 size_t armu_event_text(const armu_cpu *c, char *buf, size_t n);
+/* The call chain of a cpu that does not run, as a profiler samples it: out[0] = pc, then the return addresses of the AArch64 frame records, innermost
+   first, at most cap addresses in all; *n = the number written (0 when cap is 0). x29 points at a record of two doublewords, the caller's x29 and the
+   return address, as a function compiled with frame pointers keeps. Each record is read as armu_mem_read reads (any protection, within mapped
+   memory), and the walk ends at an x29 that is 0, not a multiple of 8 or not readable, at a return address of 0, and after a record whose caller's x29
+   is not above its own: a guest that corrupts its stack gets a shorter chain and nothing else. A function without a frame record (a leaf, or code built
+   without frame pointers) adds no frame, so its caller is missing. pc and the registers are exact whenever armu_cpu_run has returned, with compiled
+   code too (jit.h). Returns ARMU_OK; ARMU_ERR_ARG for a NULL c or n, or a NULL out with cap not 0; ARMU_ERR_BUSY while the cpu runs (it holds the
+   cpu as armu_cpu_clear_exclusive does). */
+int32_t armu_cpu_call_chain(armu_cpu *c, uint64_t *out, size_t cap, size_t *n);
 
 ARMU_STATIC_ASSERT(offsetof(armu_cpu_state, sp) == 248 && offsetof(armu_cpu_state, pc) == 256, "gpr");
 ARMU_STATIC_ASSERT(offsetof(armu_cpu_state, tpidr_el0) == 264 && offsetof(armu_cpu_state, pstate) == 280, "sys");

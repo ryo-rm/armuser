@@ -9,7 +9,7 @@
 // whose place it lacks, and takes the place once that count passes the count of the page that holds it. So two pages that share a place
 // both go on to be compiled, and a place held by a page that is gone is taken by the next page that is entered more often.
 
-use core::sync::atomic::AtomicU32;
+use crate::engine::sync::AtomicU32;
 use core::sync::atomic::Ordering::Relaxed;
 
 // 1024 places of 8 bytes: 8 KiB in each cpu, the count of 1024 pages decoded in a row.
@@ -26,22 +26,25 @@ pub struct Heat([Place; PLACES]);
 impl Heat {
     pub const EMPTY: Heat = Heat([Place { serial: 0, n: 0 }; PLACES]);
 
-    // An entry of the cpu into the page with the serial s, whose heat word is heat: the entries counted for the page, this one included.
     #[inline(always)]
-    pub(super) fn enter(&mut self, s: u32, heat: &AtomicU32) -> u32 {
-        let Some(p) = self.0.get_mut(s as usize % PLACES) else { return 0 };
+    pub(super) fn warming(&mut self, s: u32, heat: &AtomicU32, threshold: u32) -> bool {
+        let Some(p) = self.0.get_mut(s as usize % PLACES) else { return true };
         if p.serial == s {
-            p.n = p.n.saturating_add(1);
-            return p.n;
+            if p.n >= threshold {
+                return false;
+            }
+            p.n += 1;
+            return true;
         }
-        let h = heat.load(Relaxed);
-        let n = (h & !super::LOOKED).wrapping_add(1);
-        if p.serial == 0 || n > p.n {
-            *p = Place { serial: s, n };
-        } else {
-            heat.store(h.wrapping_add(1), Relaxed);
+        let n = heat.load(Relaxed);
+        if n >= threshold {
+            return false;
         }
-        n
+        if p.serial == 0 || n + 1 > p.n {
+            *p = Place { serial: s, n: n + 1 };
+            return true;
+        }
+        heat.try_update(Relaxed, Relaxed, |v| (v < threshold).then(|| v + 1)).is_ok()
     }
 
     // The page with the serial s is counted no more: it got compiled code or was refused. Its place is free.

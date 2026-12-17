@@ -1,4 +1,3 @@
-// expect: E0505
 // A stop handle borrows its cpu: the cpu cannot be freed while another thread may still ask it to stop.
 #![forbid(unsafe_code)]
 use armuser_core::Engine;

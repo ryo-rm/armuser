@@ -11,4 +11,10 @@ for n in a_int b_mem c_fib d_floor; do
   "$llvm/clang" --target=aarch64-linux-gnu -O1 -ffreestanding -fno-stack-protector -fno-pic -Wall -Wextra -Werror "$@" -c "$here/$n.c" -o "$out/$n.o"
   "$llvm/lld" -flavor gnu -static --build-id=none --image-base=0x10000 -Ttext=0x10000 -e _start --oformat=binary -o "$out/$n.bin" "$out/$n.o"
 done
+for variant in veneers direct local; do
+  n=calls_$variant
+  flag=$(echo "$variant" | tr "[:lower:]" "[:upper:]")
+  "$llvm/clang" --target=aarch64-linux-gnu -D"$flag" -c "$here/calls.S" -o "$out/$n.o"
+  "$llvm/llvm-objcopy" -O binary -j .text "$out/$n.o" "$out/$n.bin"
+done
 ls -l "$out"/*.bin
