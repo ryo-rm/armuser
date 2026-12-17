@@ -61,16 +61,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache the downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/ext
-          key: tlc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('proofs/CMakeLists.txt') }}
-
-      # The Java and CMake of mise.toml, which the TLC runs use.
       - uses: ./.github/actions/toolchain
         with:
           tools: java cmake
+          tlc: 'true'
 
       - name: Models
         shell: bash

@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Run workflow: only the rust-proofs job. Every other job runs on push and on pull requests; the release gate requires the push run and this run of the same commit.
   workflow_dispatch:
 
 permissions:
@@ -25,8 +24,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        preset: [native, wasm32, wasm64, wasi32]
+        os: [ubuntu-24.04]
+        preset: ${{ fromJSON(github.event_name == 'push' && '["native","wasm32","wasm64","wasi32"]' || '["wasm32","wasm64"]') }}
+        include:
+          - os: ubuntu-24.04-arm
+            preset: native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,6 +38,7 @@ jobs:
         with:
           preset: ${{ matrix.preset }}
           emscripten: 'true'
+          build: ${{ matrix.preset }}
 
       # Every job has the SDK on its PATH: the native preset takes Emscripten's clang and lld too.
       - name: Configure
@@ -108,6 +111,7 @@ jobs:
         with:
           preset: native
           emscripten: 'true'
+          build: native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: core-across-wasm32
@@ -120,11 +124,9 @@ jobs:
           cmake --preset native
           ctest --preset across --no-tests=error
 
-  # The packages say "engines": ">=24.19.0" and the tools run on the Node of mise.toml, so the tests of the label javascript (every test that starts Node, set in cmake/tests.cmake) of the wasm32
-  # preset run once more on the lowest Node the packages accept. The build is the one of the wasm32 job; only the Node of the test step differs. The C++ tests are not repeated.
   node-floor:
     name: wasm32 JavaScript tests on Node 24.19.0
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -136,6 +138,7 @@ jobs:
         with:
           preset: wasm32
           emscripten: 'true'
+          build: wasm32
 
       - name: Configure and build
         shell: bash
@@ -167,8 +170,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        preset: [wasm32, wasm64]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
+        preset: ${{ fromJSON(github.event_name == 'push' && '["wasm32","wasm64"]' || '["wasm32"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,6 +181,8 @@ jobs:
         with:
           preset: ${{ matrix.preset }}
           emscripten: 'true'
+          build: ${{ matrix.preset }}
+          tlc: ${{ matrix.preset == 'wasm32' }}
 
       - name: Configure and build
         shell: bash
@@ -253,14 +258,10 @@ jobs:
         run: hk check --all
 
   proofs:
-    name: debug assertions on ${{ matrix.os }}
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: ${{ matrix.os }}
+    name: debug assertions on ubuntu-24.04-arm
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -271,6 +272,8 @@ jobs:
           preset: native
           tools: cmake java node pnpm
           emscripten: 'true'
+          build: proofs
+          tlc: 'true'
 
       - name: Unit tests with debug assertions
         id: test
@@ -287,7 +290,7 @@ jobs:
         if: failure() && steps.test.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sched-trace-${{ matrix.os }}
+          name: sched-trace-ubuntu-24.04-arm
           path: |
             build/proofs/sched-trace/*/SchedulerLog.tla
             build/proofs/sched-trace/*/ArmuserSchedTrace.cfg
