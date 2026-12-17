@@ -29,6 +29,8 @@
 
 mod core_file;
 mod core_read;
+mod profile;
+mod profile_api;
 mod so;
 mod so_api;
 
@@ -39,6 +41,9 @@ pub use core_read::{
     zero_state, CFile, CoreFile, CoreNoteAt, CoreReader, CoreSegment, CoreThreadState, CORE_NAME_MAX, CORE_NOTES_MAX, CORE_SEGMENTS_MAX,
 };
 mod so_link;
+
+pub use profile::{Profile, Sample, PROFILE_BUILD_ID_MAX, PROFILE_FRAMES_MAX, PROFILE_STRING_MAX, PROFILE_TYPES_MAX};
+pub use profile_api::ArmuProfileSample;
 
 use armuser_core::ffi::{RawEngine, ARMU_ERR_ARG, ARMU_ERR_FORMAT, ARMU_ERR_UNIMPL, ARMU_ERR_UNMAPPED, ARMU_OK};
 
@@ -97,6 +102,7 @@ impl EngineMem {
     }
     /// `armu_mem_map`: zeroed memory of the engine at [addr, addr + size) with the protections `prot`; `Err` is its `ARMU_ERR_*` code.
     #[allow(unsafe_code)]
+    /// A loader callback on this engine gets `ARMU_ERR_BUSY` if the map would wait.
     pub fn map(&self, addr: u64, size: u64, prot: u32) -> Result<(), i32> {
         match unsafe { armuser_core::ffi::armu_mem_map(self.eng, addr, size, prot, core::ptr::null_mut()) } {
             ARMU_OK => Ok(()),
@@ -118,6 +124,8 @@ impl EngineMem {
 pub(crate) const PAGE: u64 = 4096;
 pub(crate) const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
+const NT_GNU_BUILD_ID: u32 = 3;
 pub(crate) const PT_TLS: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 1;
@@ -129,10 +137,7 @@ pub(crate) const PHDR_SIZE: usize = 56;
 
 // The n bytes at `at` of b: every field of a header or a note is read through here.
 pub(crate) fn bytes(b: &[u8], at: usize, n: usize) -> Option<&[u8]> {
-    let s = b.get(at..at.checked_add(n)?)?;
-    #[cfg(test)]
-    core_read::trace::read(at, n);
-    Some(s)
+    b.get(at..at.checked_add(n)?)
 }
 pub(crate) fn le16(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes(b, at, 2)?.try_into().ok()?))
@@ -189,6 +194,35 @@ pub fn interpreter(file: &[u8]) -> Result<Option<&[u8]>, ()> {
         };
     }
     Ok(None)
+}
+
+/// The GNU build id of a file: the descriptor of its `NT_GNU_BUILD_ID` note in a `PT_NOTE` segment, 1 to `PROFILE_BUILD_ID_MAX` bytes. `None` for a
+/// file without one, or whose headers or notes are not usable.
+pub fn build_id(file: &[u8]) -> Option<&[u8]> {
+    let phoff = usize::try_from(le64(file, 32)?).ok()?;
+    for i in 0..le16(file, 56)? {
+        let ph = phdr(file, phoff.checked_add(usize::from(i).checked_mul(PHDR_SIZE)?)?)?;
+        if ph.kind != PT_NOTE {
+            continue;
+        }
+        let mut at = usize::try_from(ph.offset).ok()?;
+        let end = at.checked_add(usize::try_from(ph.filesz).ok()?)?;
+        // Each note: its name's size, its descriptor's size, its type, then the name and the descriptor, each padded to 4 bytes.
+        while at.checked_add(12)? <= end {
+            let (namesz, descsz) = (usize::try_from(le32(file, at)?).ok()?, usize::try_from(le32(file, at + 4)?).ok()?);
+            let name = at + 12;
+            let desc = name.checked_add(namesz.checked_add(3)? & !3)?;
+            let next = desc.checked_add(descsz.checked_add(3)? & !3)?;
+            if next > end {
+                break;
+            }
+            if le32(file, at + 8)? == NT_GNU_BUILD_ID && bytes(file, name, namesz)? == b"GNU\0" && (1..=PROFILE_BUILD_ID_MAX).contains(&descsz) {
+                return bytes(file, desc, descsz);
+            }
+            at = next;
+        }
+    }
+    None
 }
 
 /// A `PT_LOAD` segment as the file states it, before any base is added.

@@ -10,7 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* The one non-goal of README.md among the upstream tests: test_arm64_mmu needs EL1 and translation tables. */
+/* The one upstream test left out, as examples/unicorn-c/README.md says: test_arm64_mmu needs EL1 and translation tables. */
 static const char *const out_of_scope[] = {"test_arm64_mmu"};
 enum { N_OUT_OF_SCOPE = sizeof(out_of_scope) / sizeof(out_of_scope[0]) };
 

@@ -1,12 +1,3 @@
-// gen.ts WORKDIR : builds WORKDIR/corpus.tsv for difftest from (1) a random sweep filtered by the core's decoder, (2) the .text of the AArch64 ELF corpus files,
-// (3) remill tests/AArch64 (instruction words and whole test bodies with their TEST_INPUTS), (4) samples of every spec leaf of an optional feature of the core's
-// feature list, and of the base leaves the other sources do not reach (the Arm AARCHMRS JSON; their encodings are too sparse for the sweep). Forms = llvm-mc operand signatures.
-// The last column of a corpus line names the optional features its words belong to; difftest compares the line only on a host CPU that has them.
-// usage: node tests/difftest/gen.ts WORKDIR DIFFTEST_BIN [sweep_n] [seed] [ONLY]
-//   ONLY (may be empty): selectors separated by spaces or commas. The corpus then holds only the forms of the selected spec leaves: a selector is a feature name
-//   (FEAT_LSE), or a regular expression that matches a whole leaf name (LDADD_64_memop) or a whole leaf mnemonic (ldadd.*, frint.*), ignoring case.
-//   The generator is the same; the selection drops the other words before they are disassembled, and the sequences that hold no selected word.
-// The corpus is a function of its inputs, the seed and the selectors: the draws are those of Draws (tools/a64spec.ts).
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -17,15 +8,15 @@ import type { Leaf } from '../../tools/a64spec.ts';
 const { fail, Draws } = a64spec;
 const ROOT = path.join(import.meta.dirname, '..', '..');
 const argv = process.argv.slice(2);
-if (argv.length < 2) fail('usage: node tests/difftest/gen.ts WORKDIR DIFFTEST_BIN [sweep_n] [seed] [ONLY]');
+if (argv.length < 1) fail('usage: node tests/difftest/gen.ts WORKDIR [sweep_n] [seed] [ONLY]');
 const toInt = (s: string): number => {
   if (!/^\s*[+-]?\d+\s*$/.test(s)) fail(`gen: not an integer: ${s}`);
   return Number(s);
 };
-const [W, BIN] = argv;
-const SWEEP = argv.length > 2 ? toInt(argv[2]) : 8000000;
-const SEED = argv.length > 3 ? toInt(argv[3]) : 1;
-const ONLY = argv.length > 4 ? argv[4].split(/[\s,]+/).filter(Boolean) : [];
+const [W] = argv;
+const SWEEP = argv.length > 1 ? toInt(argv[1]) : 8000000;
+const SEED = argv.length > 2 ? toInt(argv[2]) : 1;
+const ONLY = argv.length > 3 ? argv[3].split(/[\s,]+/).filter(Boolean) : [];
 // An input location from the environment; unset or missing is an error (a corpus built from fewer inputs would shrink the gate silently).
 function need(name: string): string {
   const v = process.env[name];
@@ -34,7 +25,10 @@ function need(name: string): string {
   return v;
 }
 const REMILL = need('ARMUSER_REMILL_TESTS');    // the tests/AArch64 directory of a remill checkout
-const MC = need('ARMUSER_LLVM_MC');             // llvm-mc of LLVM 24.0.0git, named by its hash in tests/difftest/run.sh; form signatures are its text
+const CC = need('ARMUSER_CC');
+const compiler = spawnSync(CC, ['--version'], { encoding: 'utf8' });
+if (compiler.status !== 0 || !compiler.stdout.trim()) fail('gen: cannot identify the C compiler');
+const target = process.env.ARMUSER_CC_ID?.includes('Clang') ? ['--target=aarch64-linux-gnu'] : [];
 const CORPUS = need('ARMUSER_ELF_CORPUS');      // a directory of AArch64 ELF files
 const sha256 = (b: Buffer): string => createHash('sha256').update(b).digest('hex');
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);   // code point order
@@ -55,12 +49,6 @@ fs.mkdirSync(W, { recursive: true });
 const err = (s: string): void => { process.stderr.write(s); };
 const hex8 = (w: number): string => w.toString(16).padStart(8, '0');
 const u = (x: number): number => x >>> 0;
-
-function sh(cmd: string, args: string[], input?: string): string {
-  const r = spawnSync(cmd, args, { input, encoding: 'utf8', maxBuffer: 2 ** 31 - 1 });
-  if (r.error) fail(`gen: ${cmd} did not run: ${r.error.message}`);
-  return r.stdout;
-}
 
 function elf_sections(file: string): Map<string, [number, Buffer]> {
   const d = fs.readFileSync(file);
@@ -86,39 +74,9 @@ function words_of(b: Buffer): number[] {
   return out;
 }
 
-// ---------- disassembly (llvm-mc, +all) ----------
-const ENC = /^\t(\S+)(?:\t(.*?))?\s*\/\/ encoding: \[0x(..),0x(..),0x(..),0x(..)\]/;
-const mcBytes = (w: number): string => `0x${(w & 255).toString(16).padStart(2, '0')} 0x${((w >>> 8) & 255).toString(16).padStart(2, '0')} 0x${((w >>> 16) & 255).toString(16).padStart(2, '0')} 0x${(w >>> 24).toString(16).padStart(2, '0')}\n`;
-function dis(words: Iterable<number>): Map<number, string> {
-  const res = new Map<number, string>();
-  const out = sh(MC, ['--disassemble', '--triple=aarch64', '--mattr=+all', '--show-encoding'], [...words].map(mcBytes).join(''));
-  for (const line of out.split('\n')) {
-    const m = ENC.exec(line);
-    if (m) res.set(parseInt(m[6] + m[5] + m[4] + m[3], 16), (m[1] + ' ' + (m[2] ?? '')).trim());
-  }
-  return res;
-}
-
-const COND = '(eq|ne|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|cs|cc)';
-const COND_END = new RegExp(', ' + COND + '$');
-function partition(s: string, sep: string): [string, string] {
-  const i = s.indexOf(sep);
-  return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + sep.length)];
-}
-function sig(text: string): string {
-  let [mn, ops] = partition(text, ' ');
-  ops = ops.replace(/\b([xw])(?:\d+)\b/g, '$1');
-  ops = ops.replace(/\b([bhsdqv])\d+\b/g, '$1');
-  ops = ops.replace(/#(?:0x0|0)(?![0-9a-fx.])/g, '#0');
-  ops = ops.replace(/#(?!0\b)[^,\]\s}]+/g, '#i');
-  ops = ops.replace(/\[\d+\]/g, '[i]');
-  ops = ops.replace(COND_END, ', cc');
-  return (mn + ' ' + ops).trim();
-}
-
 const RESERVED = /\b[xw](18|26|27|30)\b|\blr\b/;
 // EXCLUDED: what is not compared with the oracle, and why. Two treatments:
-//  dropped and listed: single forms matching NONDET below, and dropped by excluded_seq (sequences reading TPIDR_EL0 / TPIDRRO_EL0); both are listed in skipped_nondet.tsv;
+//  dropped and listed: single forms matching nondeterministic below, and dropped by excluded_seq (sequences reading TPIDR_EL0 / TPIDRRO_EL0); both are listed in skipped_nondet.tsv;
 //  compared with a changed input: unaligned exclusive and ordered accesses (aligned address), msr FPCR single forms (only the bits the core implements).
 // FPSR is compared in every bit after every case (cumulative flags, QC, mrs FPSR, msr FPSR), from a start value of 0 or with sticky bits already set (trial.h).
 //  - mrs of TPIDR_EL0, TPIDRRO_EL0, CNTVCT_EL0, CNTPCT_EL0, also inside remill test bodies: the oracle's value is not a function of the inputs. macOS keeps the CPU number in TPIDR_EL0
@@ -142,48 +100,86 @@ const RESERVED = /\b[xw](18|26|27|30)\b|\blr\b/;
 //    for ldxr above: they are atomic accesses, which fault on any unaligned address without FEAT_LSE2 and only across a 16-byte granule with it.
 //  - msr FPCR single forms: the input register keeps only the bits the core implements (trial.h trial_fixup, which says what the oracle does with the others).
 //    The remill sequences that write FPCR (inputs 0x400000 .. 0x4000000: RMode, FZ, DN) are compared as they are.
-const NONDET = /\b(TPIDR_EL0|TPIDRRO_EL0|CNTVCT_EL0|CNTPCT_EL0|CTR_EL0|DCZID_EL0|MIDR_EL1|MPIDR_EL1|REVIDR_EL1|ID_[A-Z0-9_]+_EL1|MVFR[0-9]_EL1|S3_0_C0_C[0-7]_[0-7])\b|^(stxr|stlxr)[bh]?\s|^(stxp|stlxp)\s|^wfi$|^wfit\s|^(paci|auti|xpac)\w*$/;
-const CF = /^(bl|blr|br|ret|svc|hvc|smc|brk|hlt|eret)\b/;
-const regnums = (s: string): number[] => [...s.matchAll(/\b[xwbhsdq](\d+)\b/g)].map((m) => Number(m[1]));
-function unpredictable(text: string): boolean {
-  const [mn, ops] = partition(text, ' ');
-  const b = /\[(x\d+|sp)(?:[,\]])/.exec(ops);
-  if (b && (/\]!/.test(ops) || /\],/.test(ops)) && b[1].startsWith('x')) {
-    const base = Number(b[1].slice(1));
-    const pre = ops.slice(0, ops.indexOf('['));
-    if (regnums(pre).includes(base) && !/^(st|prf)/.test(mn)) return true;
-    if (regnums(pre).includes(base) && mn.startsWith('st')) return true;   // store with writeback and rt == rn is CONSTRAINED UNPREDICTABLE too
-  }
-  if (/^(ldp|ldnp|ldpsw|ldxp|ldaxp)/.test(mn)) {
-    const r = [...(ops.includes('[') ? ops.slice(0, ops.indexOf('[')) : ops).matchAll(/\b[xwsdq](\d+)\b|\b[xw]zr\b/g)].map((m) => m[1] || '31');   // xzr/wzr = register 31
-    if (r.length >= 2 && r[0] === r[1]) return true;
-  }
-  return false;
-}
-
 // ---------- the spec leaves: the feature of a word, the selection of a class-limited run ----------
 type BucketCube = [number, number, Leaf];
 const FEATURES = a64spec.core_features(ROOT);
 const LEAVES = a64spec.load(SPEC, new Set(FEATURES))[1].filter((L) => L.inc.length);
-// [mask, value, leaf] of the leaves' cubes, by bits 28:25 of the word.
-function by_bucket(leaves: Leaf[]): BucketCube[][] {
-  const t: BucketCube[][] = Array.from({ length: 16 }, () => []);
-  for (const L of leaves) for (const [m, v] of L.inc) for (let b = 0; b < 16; b++) if (!(((b * 2 ** 25) ^ v) & m & u(15 * 2 ** 25))) t[b].push([m, v, L]);
-  return t;
-}
-const FEATURE_LEAVES = LEAVES.filter((L) => a64spec.optional_features(L, FEATURES).length);
-const feature_cubes = by_bucket(FEATURE_LEAVES);
 // System instructions whose generic encoding lacks the feature of the selected register or operation (EXTRA in crates/core/src/features.rs).
 const UNMARKED: [number, number, string][] = [
   [0xffffffe0, 0xd50b7c20, 'FEAT_DPB'], [0xffffffe0, 0xd50b7d20, 'FEAT_DPB2'],
   [0xfffff0ff, 0xd503405f, 'FEAT_DIT'], [0xffdfffe0, 0xd51b42a0, 'FEAT_DIT'],
 ];
 const matches = (w: number, m: number, v: number): boolean => u(w & m) === v;
-// The optional features of the list that the words belong to, sorted.
+const popcount = (m: number): number => { let n = 0; for (; m; m = u(m & (m - 1))) n++; return n; };
+const buckets: BucketCube[][] = Array.from({ length: 4096 }, () => []);
+const cubes: BucketCube[] = [];
+for (const l of LEAVES) for (const [m, v] of l.inc) cubes.push([m, v, l]);
+cubes.sort(([m,, a], [n,, b]) => popcount(n) - popcount(m) || cmp(a.name, b.name));
+for (const c of cubes) {
+  const [m, v] = c;
+  for (let i = 0; i < buckets.length; i++) if (!((i ^ (v >>> 20)) & (m >>> 20))) buckets[i].push(c);
+}
+function classify(w: number): Leaf | undefined {
+  for (const [m, v, l] of buckets[w >>> 20]) if (matches(w, m, v)) return l;
+  return undefined;
+}
+function field(l: Leaf, w: number, k: string): number {
+  const range = l.fields.get(k);
+  return range ? (w >>> range[0]) & (2 ** range[1] - 1) : -1;
+}
+const modes = new Map<Leaf, string[]>();
+for (const l of LEAVES) {
+  const keys = ['Q', 'size', 'sz', 'b5', 'sh', 'shift', 'option', 'S', 'hw', 'rot', 'cmode', 'immh'];
+  // SIMD copies use imm5 for lane size and index. Conditional compares use it as data.
+  if (l.group === 'simd_dp') keys.push('imm5');
+  if (l.name === 'B_only_condbranch') keys.push('cond');
+  if (l.group === 'control') keys.push('CRm', 'CRn', 'o0', 'op1', 'op2');
+  modes.set(l, keys.filter((k) => l.fields.has(k)));
+}
+function form(l: Leaf, w: number): string {
+  let name = l.name;
+  for (const k of modes.get(l)!) {
+    let x = field(l, w, k);
+    // Element width is encoded by the highest set bit for immediate
+    // shifts and the lowest set bit for lane operands.
+    if (k === 'immh') x = 31 - Math.clz32(x);
+    if (k === 'imm5') x = 31 - Math.clz32(x & -x);
+    name += ' ' + k + '=' + x;
+  }
+  for (const k of ['Rn', 'Rd', 'Rt', 'Rs', 'Ra', 'Rm', 'Rt2']) {
+    if (l.group !== 'simd_dp' && field(l, w, k) === 31) name += ' ' + k + '=31';
+  }
+  return name;
+}
+const reserved = (x: number): boolean => x === 18 || x === 26 || x === 27 || x === 30;
+function unsafeOperands(l: Leaf, w: number): boolean {
+  for (const k of ['Rn', 'Rd', 'Rt', 'Rs', 'Ra', 'Rm', 'Rt2']) {
+    // V=1 in load/store encodings selects SIMD transfer registers.
+    if (l.group === 'ldst' && (w & (1 << 26)) && (k === 'Rt' || k === 'Rt2')) continue;
+    if (reserved(field(l, w, k))) return true;
+  }
+  const rn = field(l, w, 'Rn'), rt = field(l, w, 'Rt'), rt2 = field(l, w, 'Rt2');
+  if (l.name.endsWith('_regoff') && rn !== 31 && rn === field(l, w, 'Rm')) return true;
+  if (l.name.startsWith('CASP') && (reserved(rt + 1) || reserved(field(l, w, 'Rs') + 1))) return true;
+  if (l.name.startsWith('LD') && rt2 >= 0 && rt === rt2) return true;
+  return /(?:pre|post)$/.test(l.name) && rn !== 31 && (rn === rt || rn === rt2);
+}
+function nondeterministic(l: Leaf, w: number): boolean {
+  if (/^(STL?X[RP]|WFI)/.test(l.name)) return true;
+  if (/^(MRS|MSR)_/.test(l.name)) return !matches(w, 0xfffff0ff, 0xd503405f) &&
+    ![0xd51b4200, 0xd51b42a0, 0xd51b4400, 0xd51b4420].includes(u(w & 0xffdfffe0));
+  if (l.name.startsWith('SYS')) return (w & 31) === 31 ||
+    ![0xd50b7c20, 0xd50b7d20, 0xd50b7b20, 0xd50b7520, 0xd50b7a20, 0xd50b7e20].includes(u(w & 0xffffffe0));
+  return l.name.startsWith('HINT_') && [7, 8, 10, 12, 14, 24, 25, 26, 27, 28, 29, 30, 31].includes((w >>> 5) & 127);
+}
+
 function features_of(words: number[]): string[] {
   const out = new Set<string>();
-  for (const w of words) for (const [m, v, f] of UNMARKED) if (matches(w, m, v)) out.add(f);
-  for (const w of words) for (const [m, v, L] of feature_cubes[(w >>> 25) & 15]) if (matches(w, m, v)) for (const f of a64spec.optional_features(L, FEATURES)) out.add(f);
+  for (const w of words) {
+    for (const [m, v, f] of UNMARKED) if (matches(w, m, v)) out.add(f);
+    const l = classify(w);
+    if (l) for (const f of a64spec.optional_features(l, FEATURES)) out.add(f);
+  }
   return [...out].sort(cmp);
 }
 const selectorRe = new Map(ONLY.map((t) => [t, new RegExp(`^(?:${t})$`, 'i')]));
@@ -192,8 +188,7 @@ const SELECTED = LEAVES.filter((L) => ONLY.some((t) => selects(t, L)));
 for (const t of ONLY) {
   if (!LEAVES.some((L) => selects(t, L)) && !UNMARKED.some(([, , f]) => f === t)) fail(`RED: the selector ${t} matches no leaf in scope`);
 }
-const selected_cubes = by_bucket(SELECTED);
-const selected = (w: number): boolean => !ONLY.length || selected_cubes[(w >>> 25) & 15].some(([m, v]) => matches(w, m, v)) || UNMARKED.some(([m, v, f]) => matches(w, m, v) && ONLY.includes(f));
+const selected = (w: number): boolean => !ONLY.length || SELECTED.includes(classify(w)!) || UNMARKED.some(([m, v, f]) => matches(w, m, v) && ONLY.includes(f));
 if (ONLY.length) err(`only: ${SELECTED.length} of ${LEAVES.length} leaves in scope selected by ${ONLY.join(' ')}\n`);
 
 // ---------- sources of candidate words ----------
@@ -243,23 +238,34 @@ err(`remill: ${rfiles.length} .S files, ${rtests.length} tests parsed\n`);
 const tdir = W + '/remill';
 fs.mkdirSync(tdir, { recursive: true });
 const seqs: [string, string, bigint[], number[]][] = [];       // [isel, name, inputs, words]
-const asm_fail = new Map<string, number>(), skipped_text = new Map<string, number>();
+const skipped_text = new Map<string, number>();
 const count = (m: Map<string, number>, k: string, n = 1): void => { m.set(k, (m.get(k) ?? 0) + n); };
-const assemble = (s: string, o: string) => spawnSync(MC, ['-triple=aarch64', '-mattr=+all', '-filetype=obj', s, '-o', o], { encoding: 'utf8' });
+const assemble = (s: string, o: string) => spawnSync(CC, [...target, '-march=armv8.2-a+crypto+fp16', '-c', s, '-o', o], { encoding: 'utf8' });
+// Encode raw scalar FMOV imm8 operands directly so the assembler does
+// not interpret them as numeric floating-point values.
+function portableBody(body: string): string {
+  return body.replace(/^(\s*)fmov\s+([sd])(\d+),\s*-?#(0x[\da-f]+)\s*$/gm,
+    (_, indent: string, size: string, reg: string, imm: string) => {
+      if (Number(imm) > 255 || Number(reg) > 31) fail('invalid Remill FMOV: ' + body);
+      const base = size === 'd' ? 0x1e601000 : 0x1e201000;
+      return indent + '.inst 0x' + hex8(base | (Number(imm) << 13) | Number(reg));
+    });
+}
 for (const [, isel, name, , ins, body] of rtests) {
   if (RESERVED.test(body) || /\bvec_data\b|\badrp\b|=/.test(body)) { count(skipped_text, 'reserved-reg/symbol:' + isel); continue; }
   if (/^\s*(bl|blr|br|ret|svc|brk|hlt|ldr\s+\w+\s*,\s*=)/m.test(body)) { count(skipped_text, 'control-flow-out:' + isel); continue; }
   const s = tdir + '/t.s';
-  fs.writeFileSync(s, '.text\n' + body + '\n');
+  fs.writeFileSync(s, '.text\n' + portableBody(body) + '\n');
   const o = tdir + '/t.o';
   const r = assemble(s, o);
-  if (r.status !== 0) { count(asm_fail, isel); continue; }
+  if (r.error) fail(`gen: cannot run C compiler: ${r.error.message}`);
+  if (r.status !== 0) fail(`gen: Remill assembly failed for ${isel} (${name}): ${r.stderr}`);
   const ws = words_of(elf_sections(o).get('.text')![1]);
   seqs.push([isel, name, ins, ws]);
   for (const w of ws) tag(w, 'remill');
 }
 const total = (m: Map<string, number>): number => [...m.values()].reduce((a, b) => a + b, 0);
-err(`remill: ${seqs.length} runnable test bodies, ${total(asm_fail)} asm failures, ${total(skipped_text)} skipped (text)\n`);
+err(`remill: ${seqs.length} runnable test bodies, ${total(skipped_text)} skipped (text)\n`);
 
 // hand words for forms that the decoder accepts and no source above happens to contain
 for (const base of [0x53001c00, 0x53003c00, 0x13001c00, 0x13003c00, 0x93401c00, 0x93403c00, 0x93407c00, 0xdac00800, 0x5ac00800, 0x9bc07c00, 0x9b407c00, 0x9b20fc00, 0x9ba0fc00, 0x1ac02800]) {
@@ -312,9 +318,6 @@ for (const w of [0xd503405f, 0xd503415f]) tag(w, 'hand');
 for (let rt = 0; rt < 32; rt++) { tag(0xd53b42a0 | rt, 'hand'); tag(0xd51b42a0 | rt, 'hand'); }
 // mrs Xt, FPSR and msr FPSR, Xt with every register
 for (let rt = 0; rt < 32; rt++) { tag(0xd53b4420 | rt, 'hand'); tag(0xd51b4420 | rt, 'hand'); }
-// AdvSIMD classes swept over every value of their opcode-like fields (decode() filters out the unallocated ones, so each leaf the decoder accepts is reached at every size and Q, and the shifts and
-// immediates at their zero values, which a random draw seldom picks): two-register miscellaneous, across lanes, three same, three different, scalar forms of the first and third, shift by immediate
-// (immh:immb = esize is a shift of 0 for the left shifts), modified immediate (imm8 = 0 and a random one).
 function simd_sweep(base: number, ...fields: [number, number][]): void {
   const r_ = rng('hand', u(base));
   const combo = fields.map(() => 0);
@@ -360,7 +363,6 @@ for (const base of [0x08dffc00, 0x089ffc00, 0x085f7c00, 0x085ffc00]) {   // ldar
     for (let i = 0; i < 4; i++) tag(base | (sz << 30) | r_.bits(10), 'hand');
   }
 }
-// every leaf of an optional feature: 32 words from its cubes, the free bits all zero, all one, alternating, then random (registers 0 and 31, both ends of every field)
 function spec_samples(L: Leaf, n = 32): number[] {
   const r_ = rng('spec', L.name), cubes = L.inc.slice(0, 64), out: number[] = [];
   const fixed = [0x00000000, 0xffffffff, 0x55555555, 0xaaaaaaaa];
@@ -373,105 +375,49 @@ function spec_samples(L: Leaf, n = 32): number[] {
   }
   return out;
 }
-for (const L of FEATURE_LEAVES) for (const w of spec_samples(L)) tag(w, 'spec');
-// ---------- register-field variants of lib/remill words (reaches rare forms that 8M random words miss, e.g. uxtb) ----------
+for (const L of LEAVES) for (const w of spec_samples(L)) tag(w, 'spec');
 function add_variants(w: number): void {
   const v = u((w & ~0x3ff) | rng('mut', w).bits(10));
-  if (!src.has(v)) tag(v, 'mut');
+  tag(v, 'mut');
   if (u(w & 0xfff80000) === 0xd5080000) return;   // dc/ic with Xt = xzr: the address 0 faults natively in every trial (no oracle data)
   for (const x of [u((w & ~0x1f) | 31), u((w & ~0x3e0) | (31 << 5))]) {   // Rt/Rd = zr and Rn = sp/zr: forms of their own, not left to the random draw above
-    if (!src.has(x)) tag(x, 'mut');
+    tag(x, 'mut');
   }
 }
-const firsthand = ['lib', 'remill', 'hand', 'spec'];
+const firsthand = ['lib', 'hand', 'spec'];
 for (const w of [...src.keys()].filter((w) => firsthand.some((t) => src.get(w)!.has(t)))) add_variants(w);
-// ---------- random sweep (decoder-filtered) ----------
 const hexWords = (s: string): number[] => s.split(/\s+/).filter(Boolean).map((x) => parseInt(x, 16));
-const sw = hexWords(sh(BIN, ['--sweep', String(SWEEP), String(SEED)]));
-for (const w of sw) tag(w, 'sweep');
-// corpus words through the same filter
-const cand = [...src.keys()].filter((w) => !src.get(w)!.has('sweep'));
-const filter = (ws: Iterable<number>): Set<number> => new Set(hexWords(sh(BIN, ['--filter'], [...ws].map((w) => hex8(w) + '\n').join(''))));
-const acc = filter(cand);
-err(`sweep ${SWEEP} -> ${sw.length} accepted words (${new Set(sw).size} distinct); lib+remill words ${cand.length} -> ${acc.size} accepted\n`);
-// A leaf of the base whose encoding is sparse may get no word from any source above (8M random words give a leaf with 22 fixed bits two words on average, and none
-// to one such leaf in seven). A leaf that no accepted word reaches gets the samples that the leaves of the optional features get, so that its forms exist.
-const reached = new Set([...sw, ...acc]);
-const popcount = (m: number): number => { let n = 0; for (; m; m = u(m & (m - 1))) n++; return n; };
-const sparse = (ONLY.length ? SELECTED : LEAVES).filter((L) => !a64spec.optional_features(L, FEATURES).length && Math.min(...L.inc.map(([m]) => popcount(m))) >= 20);
-const keys = new Map<number, Set<number>>();
-for (const m of new Set(sparse.flatMap((L) => L.inc.map(([mm]) => mm)))) {
-  const s = new Set<number>();
-  for (const w of reached) s.add(u(w & m));
-  keys.set(m, s);
+const sweep = rng('sweep');
+for (let i = 0; i < SWEEP; i++) {
+  const w = sweep.bits(32);
+  if (classify(w)) tag(w, 'sweep');
 }
-const late = new Set<number>();
-for (const L of sparse) {
-  if (!L.inc.some(([m, v]) => keys.get(m)!.has(v))) for (const w of spec_samples(L)) if (!src.has(w)) late.add(w);
-}
-const before = new Set(src.keys());
-const lateSorted = [...late].sort((a, b) => a - b);
-for (const w of lateSorted) tag(w, 'spec');
-for (const w of lateSorted) add_variants(w);
-// These rare operand combinations were reached by seed 1 before the generator changed its random draws (corpus SHA-256
-// a6584f6ee0c3bb1e39ea958456cf1974c7d68f0e62f70f7e59969fe05053c49e). Keep one encoding per form, with its assembly beside it.
-// Add them after sampling the sparse leaves, so a fixed word cannot displace the samples of its leaf.
 const baselineWords = fs.readFileSync(path.join(import.meta.dirname, 'baseline_words.tsv'), 'utf8').trimEnd().split('\n');
 for (const line of baselineWords) tag(parseInt(line.split('\t')[0], 16), 'baseline');
-const late_acc = filter([...src.keys()].filter((w) => !before.has(w)).sort((a, b) => a - b));
-for (const w of late_acc) acc.add(w);
-err(`sparse base leaves: ${sparse.length}, words added for sparse leaves and baseline forms: ${late_acc.size} accepted\n`);
-const accepted = new Set([...new Set([...sw, ...acc])].filter((w) => selected(w) && !(u(w & 0xfff80000) === 0xd5080000 && (w & 31) === 31)));   // dc and ic with Xt = xzr: the address 0 faults natively in every trial (no oracle data)
-const sortedNum = (s: Iterable<number>): number[] => [...s].sort((a, b) => a - b);
-const txt = dis(sortedNum(accepted));
-err(`accepted by decode(): ${accepted.size} distinct, llvm-mc valid: ${txt.size}\n`);
-fs.writeFileSync(W + '/accepted_invalid.txt', sortedNum(accepted).filter((w) => !txt.has(w)).map((w) => hex8(w) + '\n').join(''));
-
+const all = a64spec.load(SPEC, null)[1].flatMap((l) => l.allc);
+const holes = rng('unallocated');
+if (!ONLY.length) for (let i = 0; i < 256; i++) {
+  const w = u((holes.bits(32) & 0xe1ffffff) | 0x02000000);
+  if (classify(w) || all.some(([m, v]) => matches(w, m, v))) fail('allocated reserved sample');
+  tag(w, 'unallocated');
+}
 const byform = new Map<string, number[]>();
-const push = (m: Map<string, number[]>, k: string, w: number): void => {
-  if (!m.has(k)) m.set(k, []);
-  m.get(k)!.push(w);
-};
-// forms with fewer than K words: add register-field variants of their words (same signature, accepted by decode(), llvm-mc valid), so a form is not stuck with one rn==rm word
-const comparable = (t: string): boolean => !CF.test(t) && !RESERVED.test(t) && !unpredictable(t) && !NONDET.test(t);
-const few = new Map<string, number[]>();
-for (const w of sortedNum(accepted)) {
-  const t = txt.get(w);
-  if (t !== undefined && comparable(t)) push(few, sig(t), w);
-}
-const extraSet = new Set<number>();
-for (const ws0 of few.values()) {
-  if (ws0.length < K) {
-    for (const w of ws0) {
-      const r_ = rng('var', w);
-      for (let i = 0; i < 60; i++) {
-        const a = r_.bits(5), b = r_.bits(5);
-        extraSet.add(u((w & ~0x1f0000 & ~0x3e0) | (a << 16) | (b << 5)));
-      }
-    }
-  }
-}
-const extra = [...extraSet].filter((w) => !accepted.has(w) && selected(w));
-const ex_acc = hexWords(sh(BIN, ['--filter'], sortedNum(extra).map((w) => hex8(w) + '\n').join('')));
-const ex_txt = dis(sortedNum(new Set(ex_acc)));
-let nadd = 0;
-for (const [w, t] of ex_txt) {
-  if (!comparable(t)) continue;
-  const f = sig(t);
-  if (few.has(f) && few.get(f)!.length < K * 4) {
-    few.get(f)!.push(w); txt.set(w, t); accepted.add(w); tag(w, 'formvar'); nadd++;
-  }
-}
-err(`form variants added for sparse forms: ${nadd}\n`);
 const cf_forms = new Map<string, number>(), nondet_forms = new Map<string, number>();
-for (const w of sortedNum(accepted)) {
-  const t = txt.get(w);
-  if (t === undefined) continue;
-  if (CF.test(t)) { count(cf_forms, sig(t)); continue; }
-  if (RESERVED.test(t) || unpredictable(t)) continue;
-  if (NONDET.test(t)) { count(nondet_forms, sig(t)); continue; }
-  push(byform, sig(t), w);
+const remillForms = new Set<string>(), other = new Set<string>();
+for (const w of [...src.keys()].sort((a, b) => a - b)) {
+  if (!selected(w)) continue;
+  const l = classify(w);
+  if (!l && !src.get(w)!.has('unallocated')) continue;
+  if (l && /(_exception|_branch_reg|^BL_|^DRPS_|^ERET_)/.test(l.name)) { count(cf_forms, l.name); continue; }
+  if (l && nondeterministic(l, w)) { count(nondet_forms, l.name); continue; }
+  if (l && unsafeOperands(l, w)) continue;
+  const f = l ? form(l, w) : 'unallocated';
+  if (!byform.has(f)) byform.set(f, []);
+  byform.get(f)!.push(w);
+  if (src.get(w)!.has('remill')) remillForms.add(f);
+  if (!src.get(w)!.has('remill') || src.get(w)!.size > 1) other.add(f);
 }
+err(`remill-only instruction forms: ${[...remillForms].filter((f) => !other.has(f)).join(', ') || 'none'}\n`);
 
 // branch / literal-load words get a short body so both outcomes stay inside it; x28 records whether the branch was taken.
 function branchseq(w: number): number[] | null {
@@ -497,88 +443,62 @@ for (const f of formNames) {
   r_.shuffle(pref); r_.shuffle(rest);
   let pick = [...pref.slice(0, K / 2), ...rest].slice(0, K);
   if (pick.length < K) pick = [...pick, ...pref.slice(K / 2)].slice(0, K);
-  // SP is aligned on every trial. An unscaled acquire load or release store may fault on every picked offset if none is a multiple of the access width.
-  // Keep those offsets and include one naturally aligned access of the same form. A nonzero offset keeps its immediate in the operand signature.
-  if (/^(?:ldapur|stlur)\w* .*, \[sp, #i\]$/.test(f)) {
+  if (f === 'unallocated') pick = ws;
+  if (f.includes('_ldapstl_unscaled Rn=31')) {
     const width = 1 << (pick[0] >>> 30);
     if (pick.every((w) => ((w >>> 12) & (width - 1)) !== 0)) {
       const w = u((pick[0] & ~(0x1ff << 12)) | (width << 12));
-      const t = dis(filter([w])).get(w);
-      if (t === undefined || sig(t) !== f || !selected(w)) fail(`gen: no aligned encoding for ${f}`);
-      txt.set(w, t!); tag(w, 'aligned'); pick.push(w);
+      if (form(classify(w)!, w) !== f) fail(`gen: no aligned encoding for ${f}`);
+      tag(w, 'aligned'); pick.push(w);
     }
   }
-  pick.push(...ws.filter((w) => src.get(w)!.has('fix') && !pick.includes(w)));   // every width of a fixed-point conversion
-  let target = f.includes('[') ? PER_FORM * 3 : PER_FORM;
-  if (/^(?:f(?!mov)|[su]cvtf|[su]q|suqadd|usqadd)/.test(f)) target *= 4;     // floating-point arithmetic and saturating instructions: the boundaries of the FPSR flags (trial.h gen_fp_edge, gen_int_edge_regs) are a small part of the trials
-  if (/\[x, (w|x, sxtx)/.test(f)) target *= 8;     // a 32-bit index (uxtw/sxtw) or a sign-extended 64-bit index (sxtx) makes most random states fault natively   # memory forms: only 20-50% of the trials survive the native-fault filter
+  pick.push(...ws.filter((w) => (src.get(w)!.has('fix') || src.get(w)!.has('baseline')) && !pick.includes(w)));
+  const leaf = classify(pick[0]);
+  let target = leaf?.group === 'ldst' || f.startsWith('SYS_') ? PER_FORM * 3 : PER_FORM;
+  if (/^(?:F(?!MOV)|[SU]CVTF|[SU]Q|SUQADD|USQADD)/.test(f)) target *= 4;
+
   const reps = Math.max(1, Math.ceil(target / (pick.length * 20)));
   for (const w of pick) {
     const seq = branchseq(w), kind = seq === null ? 'single' : 'seq';
-    for (let i = 0; i < (kind === 'single' ? reps : 1); i++) lines.push(`${kind}\t${f}\t${tags(w)}\t${txt.get(w)}\t${(seq ?? [w]).map(hex8).join(' ')}\t`);
+    for (let i = 0; i < (kind === 'single' ? reps : 1); i++) lines.push(`${kind}\t${f}\t${tags(w)}\t${leaf?.name ?? f}\t${(seq ?? [w]).map(hex8).join(' ')}\t`);
   }
   forms_list.push([f, ws.length, pick.length]);
 }
-// fixed NaN vectors (trial.h kNanT): one line per FP form that reads an FP/vector register. Operand registers are rewritten to rd=0, rn=1, rm=2, ra=3 (the NaN patterns go into v1..v3);
-// the rewritten word must disassemble to the same form with exactly those registers, else another word of the form is tried.
-const VREG = /^(?:[bhsdq](\d+)|v(\d+)\.\w+(?:\[\d+\])?|v(\d+)\.\w+)$/;
-function vregs(t: string): [number, number][] {
-  const ops = partition(t, ' ')[1].split(',').map((o) => o.trim());
-  const out: [number, number][] = [];
-  ops.forEach((o, i) => {
-    const m = VREG.exec(o);
-    if (m) out.push([i, Number(m.slice(1).find((g) => g !== undefined))]);
-  });
-  return out;
-}
-const is_fp_mn = (t: string): boolean => {
-  const mn = t.split(' ')[0];
-  return mn.startsWith('f') || mn === 'scvtf' || mn === 'ucvtf';
-};
-// [new word, sources, whether it has a destination] or null
-function nan_word(w: number, t: string): [number, number, boolean] | null {
-  if (!is_fp_mn(t)) return null;
-  const vr = vregs(t), mn = t.split(' ')[0];
-  const nodest = ['fcmp', 'fcmpe', 'fccmp', 'fccmpe'].includes(mn);
-  const has_dest = vr.length > 0 && vr[0][0] === 0 && !nodest;
-  const nsrc = vr.length - (has_dest ? 1 : 0);
-  if (nsrc < 1 || nsrc > 3) return null;
-  let nw = has_dest ? u(w & ~0x1f) : w;
-  nw = u((nw & ~(0x1f << 5)) | (1 << 5));
-  if (nsrc >= 2) nw = u((nw & ~(0x1f << 16)) | (2 << 16));
-  if (nsrc >= 3) nw = u((nw & ~(0x1f << 10)) | (3 << 10));
-  return [nw, nsrc, has_dest];
-}
-const sameList = (a: number[], b: number[]): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
+const is_fp_mn = (t: string): boolean => /^(F|[SU]CVTF)/.test(t);
 const nan_lines: string[] = [], nan_ineligible: string[] = [];
 for (const f of formNames) {
-  if (!is_fp_mn(txt.get(byform.get(f)![0])!)) continue;
-  let got: [number, number, string] | null = null;
-  for (const w of byform.get(f)!) {
-    const r = nan_word(w, txt.get(w)!);
-    if (r === null) break;
-    const [nw, nsrc, hd] = r;
-    const t2 = dis([nw]).get(nw);
-    if (t2 === undefined || sig(t2) !== f) continue;
-    const regs = vregs(t2).map(([, n]) => n);
-    if (!sameList(regs, [...(hd ? [0] : []), ...[1, 2, 3].slice(0, nsrc)]) && !sameList(regs, [1, 2].slice(0, nsrc))) continue;
-    got = [nw, nsrc, t2];
-    break;
+  if (!is_fp_mn(f)) continue;
+  const words = byform.get(f)!, l = classify(words[0])!;
+  if (/^(?:[SU]CVTF_.*_float2|FMOV_[SHDV].*_float2int)/.test(l.name) || !l.fields.has('Rn')) {
+    nan_ineligible.push(f); continue;
   }
-  if (got) nan_lines.push(`nan\t${f} [nan]\tnan\t${got[2]}\t${hex8(got[0])}\t${got[1].toString(16)}`);
-  else nan_ineligible.push(f);
+  const seen = new Set<number>();
+  for (const w of [words[0], ...words.filter((x) => src.get(x)!.has('baseline'))]) {
+    let nw = w, nsrc = 0;
+    for (const k of ['Rd', 'Rn', 'Rm', 'Ra']) {
+      const range = l.fields.get(k);
+      if (!range || (k === 'Rd' && /_float2(int|fix)$/.test(l.name))) continue;
+      const [s, width] = range;
+      const reg = k === 'Rd' ? 0 : ++nsrc;
+      nw = u((nw & ~((2 ** width - 1) << s)) | (reg << s));
+    }
+    if (seen.has(nw) || classify(nw) !== l || form(l, nw) !== f) continue;
+    seen.add(nw);
+    nan_lines.push(`nan\t${f} [nan]\tnan\t${l.name}\t${hex8(nw)}\t${nsrc}`);
+  }
+  if (!seen.size) nan_ineligible.push(f);
 }
 lines.push(...nan_lines);
 // FPCR lines (kind fpcr, forms "... [fpcr]", trial.h kFpcr): the picked words of every floating-point form again, run under each FPCR value of the list instead of 0.
 // FMOV, FABS and the like are among them: they must ignore the register.
-const reads_fpcr = (t: string): boolean => is_fp_mn(t) || t.split(' ')[0].startsWith('bf');
+const reads_fpcr = (t: string): boolean => is_fp_mn(t) || t.split(' ')[0].startsWith('BF');
 const fpcr_lines = [...new Set(lines)].filter((l) => l.startsWith('single\t') && reads_fpcr(l.split('\t')[3])).map((l) => {
   const f = l.split('\t');
   return `fpcr\t${f[1]} [fpcr]\tfpcr\t${f[3]}\t${hex8(parseInt(f[4], 16))}\t`;
 });
 lines.push(...fpcr_lines);
 err(`fpcr lines: ${fpcr_lines.length} (${new Set(fpcr_lines.map((l) => l.split('\t')[1])).size} forms)\n`);
-err(`nan lines: ${nan_lines.length} forms (FP forms without a NaN source operand or not rewritable: ${nan_ineligible.length})\n`);
+err(`nan lines: ${nan_lines.length} (FP forms without a NaN source operand or not rewritable: ${nan_ineligible.length})\n`);
 fs.writeFileSync(W + '/nan_ineligible.tsv', nan_ineligible.join('\n') + '\n');
 // ldxr/stxr sequences (kind seq, forms "excl:..."): the pointer comes from sp (inside the window, 16-aligned), so the exclusive access is aligned and mapped.
 // Success path, all acquire/release combinations and sizes; a second store-exclusive after a successful one must fail (monitor cleared); clrex between must fail; a CAS retry loop (cbnz back) that only terminates when stxr can succeed.
@@ -653,11 +573,10 @@ if (ONLY.length) kept = kept.filter((l) => line_words(l).some(selected));   // s
 lines = kept.map((l) => l + '\t' + features_of(line_words(l)).join(' '));
 if (!lines.length) fail('RED: the corpus is empty');
 fs.writeFileSync(W + '/corpus.tsv', lines.join('\n') + '\n');
-// what the corpus is a function of, for run.sh: a corpus borrowed from another host is accepted only with the seed and selectors of its own run, and unchanged
-fs.writeFileSync(W + '/corpus.inputs', `seed\t${SEED}\nselectors\t${ONLY.join(' ')}\ncorpus_sha256\t${sha256(fs.readFileSync(W + '/corpus.tsv'))}\nspec_sha256\t${sha256(fs.readFileSync(SPEC))}\n`);
-fs.writeFileSync(W + '/forms.tsv', 'signature\twords_accepted_valid\twords_picked\n' + forms_list.map(([f, n, k]) => `${f}\t${n}\t${k}\n`).join(''));
+fs.writeFileSync(W + '/corpus.inputs', `seed\t${SEED}\nselectors\t${ONLY.join(' ')}\ncompiler\t${compiler.stdout.trim().split(/\r?\n/)[0]}\ncorpus_sha256\t${sha256(fs.readFileSync(W + '/corpus.tsv'))}\nspec_sha256\t${sha256(fs.readFileSync(SPEC))}\n`);
+fs.writeFileSync(W + '/forms.tsv', 'encoding\twords_available\twords_picked\n' + forms_list.map(([f, n, k]) => `${f}\t${n}\t${k}\n`).join(''));
 const sortedEntries = (m: Map<string, number>): [string, number][] => [...m].sort((a, b) => cmp(a[0], b[0]));
 fs.writeFileSync(W + '/skipped_nondet.tsv', sortedEntries(nondet_forms).map(([f, n]) => `${f}\t${n}\n`).join('') + sortedEntries(seq_dropped).map(([f, n]) => `seq:${f}\t${n}\n`).join(''));
 fs.writeFileSync(W + '/skipped_cf.tsv', sortedEntries(cf_forms).map(([f, n]) => `${f}\t${n}\n`).join(''));
-fs.writeFileSync(W + '/remill_skipped.tsv', '# asm failures by isel\n' + sortedEntries(asm_fail).map(([k, v]) => `asm\t${k}\t${v}\n`).join('') + sortedEntries(skipped_text).map(([k, v]) => `skip\t${k}\t${v}\n`).join(''));
+fs.writeFileSync(W + '/remill_skipped.tsv', sortedEntries(skipped_text).map(([k, v]) => `skip\t${k}\t${v}\n`).join(''));
 err(`forms ${forms_list.length}, corpus lines ${lines.length}\n`);

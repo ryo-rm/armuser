@@ -3,7 +3,6 @@
 // (vmem.rs, engine.rs, api.rs) against the borrow rules and looks for data races; the C functions are thin wrappers of the same calls.
 // Six tests reach under the API (armuser_core::__private, Engine::raw) for what it has no word for: whether a cpu runs now, a second claim of a running cpu, the
 // decoded page a running cpu holds, what its attention word says at the start of a run, and how many layouts the engine holds.
-// One function is unsafe: a memory hook that reads the running cpu's registers through the C handle, as a C hook does (mem.h).
 #![deny(unsafe_code)]
 
 use armuser_core::ffi::{self, RawCpu, RawEngine};
@@ -1020,4 +1019,28 @@ fn provide_with_gives_a_frame_that_holds_its_bytes() {
     let mut back = [0u8; 4096];
     assert_eq!(eng.read(CODE, &mut back), Ok(()));
     assert_eq!(back, bytes);
+}
+
+#[allow(unsafe_code)]
+fn call_chain_of(cpu: &Cpu, cap: usize) -> (i32, Vec<u64>) {
+    let mut out = vec![0u64; cap];
+    let mut n = usize::MAX;
+    // The handle is the live cpu's, which is stopped, and out has room for cap entries.
+    let r = unsafe { ffi::armu_cpu_call_chain(cpu.as_raw(), out.as_mut_ptr(), cap, &mut n) };
+    out.truncate(n);
+    (r, out)
+}
+#[test]
+fn the_call_chain_follows_frame_records_through_both_memory_paths() {
+    let eng = machine();
+    assert_eq!(eng.map(MAP, P, Prot::R | Prot::W), Ok(()));
+    let record = |fp: u64, prev: u64, lr: u64| write(&eng, fp, &[prev.to_le_bytes(), lr.to_le_bytes()].concat());
+    record(DATA, MAP, CODE + 0x40);
+    record(MAP, MAP + 0x100, CODE + 0x80);
+    record(MAP + 0x100, 0x7fff_0000, CODE + 0xc0);
+    let mut cpu = eng.new_cpu().expect("a cpu");
+    start(&mut cpu, CODE + 4, &[(29, DATA)]);
+    assert_eq!(call_chain_of(&cpu, 8), (ARMU_OK, vec![CODE + 4, CODE + 0x40, CODE + 0x80, CODE + 0xc0]));
+    assert_eq!(call_chain_of(&cpu, 2), (ARMU_OK, vec![CODE + 4, CODE + 0x40]));
+    assert_eq!(call_chain_of(&cpu, 0), (ARMU_OK, vec![]));
 }

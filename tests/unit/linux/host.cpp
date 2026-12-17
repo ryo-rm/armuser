@@ -110,6 +110,260 @@ TEST_CASE("test_a_write_that_the_host_cannot_take_waits_for_room") {
   CHECK_EQ(std::string(g.host.out.c_str()), "ab");
 }
 
+constexpr uint64_t kPiece = 1ull << 20, kLazyLen = 4 * kPiece, kLazy = (1ull << 47) - kLazyLen;
+
+Guest& lazy_area(Guest &c) { return c.sys(NR_mmap, {0, kLazyLen, 3, 0x22, ~0ull, 0}); }
+
+TEST_CASE("test_a_blocking_write_that_the_host_takes_in_part_waits_and_goes_on_until_all_is_written") {
+  Proc g;
+  Guest c;
+  lazy_area(c).sys(NR_write, {1, kLazy, 3 * kPiece}, 19).finish();
+  g.start(c);
+  g.host.out_room = 1;
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.host.out.size(), kPiece);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.host.out.size(), kPiece);
+  g.host.out_room = 1;
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.host.out.size(), 2 * kPiece);
+  g.host.out_room = 1;
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (int64_t) (3 * kPiece));
+  CHECK_EQ(g.host.out.size(), 3 * kPiece);
+}
+
+TEST_CASE("test_a_blocking_write_goes_on_with_the_bytes_after_those_that_went_in") {
+  Proc g;
+  std::string data(2 * kPiece + 3, 'x');
+  for (size_t i = 0; i < data.size(); i++) data[i] = (char) (i % 251);
+  g.host.add("/in", false, data);
+  Guest c;
+  lazy_area(c).sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 20).sys(NR_read, {3, kLazy, data.size()}, 21).sys(NR_write, {1, kLazy, data.size()}, 19).finish();
+  g.start(c);
+  g.put_str(kPath, "/in");
+  g.host.out_room = 1;
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  g.host.out_room = 1;
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  g.host.out_room = 1;
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(21), (int64_t) data.size());
+  CHECK_EQ(g.x(19), (int64_t) data.size());
+  CHECK(g.host.out == data);
+}
+
+TEST_CASE("a_host_write_resumes_at_the_next_byte_and_file_offset") {
+  for (auto nr : {NR_write, NR_writev, NR_pwrite64, NR_pwritev, NR_pwritev2, NR_sendfile, NR_copy_file_range, NR_splice}) {
+    CAPTURE(nr);
+    Proc g;
+    const bool splice = nr == NR_splice, copy = nr == NR_copy_file_range, send = nr == NR_sendfile;
+    const bool positioned = copy || nr == NR_pwrite64 || nr == NR_pwritev || nr == NR_pwritev2;
+    const uint64_t piece = send || copy ? 65536 : kPiece;
+    const uint64_t n = splice ? 4 : piece + 3;
+    std::string data(n, 'x');
+    data.replace(n - 3, 3, "end");
+    g.host.add("/in", false, data);
+    g.host.opens[1] = {"/out", 7};
+    g.table.write = [](void *u, int32_t fd, const void *buf, size_t len) -> int32_t {
+      Fake &f = fk(u);
+      const int32_t r = kTable.write(u, fd, buf, len);
+      if (r > 0) {
+        Open &o = f.opens.at(fd);
+        f.files.at(o.path).data.append(std::to_string(o.pos) + " ");
+        o.pos += (size_t) r;
+      }
+      return r;
+    };
+    g.host.add("/out", false);
+    Guest c;
+    lazy_area(c).sys(NR_openat, {kAtFdcwd, kPath, 0});
+    if (splice) {
+      c.sys(NR_pipe2, {kBuf, 0}).sys(NR_write, {5, kPath2, n}).sys(nr, {4, 0, 1, 0, n, 0}, 19);
+    } else if (send) {
+      c.sys(nr, {1, 3, 0, n}, 19);
+    } else if (copy) {
+      c.sys(nr, {3, kIov, 1, kIov + 8, n, 0}, 19);
+    } else {
+      c.sys(NR_read, {3, kLazy, n});
+      const bool vector = nr == NR_writev || nr == NR_pwritev || nr == NR_pwritev2;
+      c.sys(nr, {1, vector ? kIov : kLazy, vector ? 1 : n, 31, 0, 0}, 19);
+    }
+    c.sys(NR_write, {1, kPath, 3}, 20).finish();
+    g.start(c);
+    g.put_str(kPath, "/in");
+    g.put(kPath2, data.data(), 4);
+    const uint64_t args[] = {copy ? 0 : kLazy, copy ? 31 : n};
+    g.put(kIov, args, sizeof(args));
+    g.host.out_room = splice ? 0 : 1;
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    CHECK(g.host.out == data.substr(0, splice ? 0 : piece));
+    g.host.out_room = INT64_MAX;
+    REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), (int64_t) n);
+    CHECK_EQ(g.x(20), 3);
+    CHECK(g.host.out == data + "/in");
+    const uint64_t start = positioned ? 31 : 7;
+    const auto offsets = std::to_string(start) + " " + (splice ? "" : std::to_string(start + piece) + " ") + std::to_string(positioned ? 7 : 7 + n) + " ";
+    CHECK_EQ(g.host.files.at("/out").data, offsets);
+    if (copy) {
+      CHECK_EQ(g.get64(kIov), n);
+      CHECK_EQ(g.get64(kIov + 8), 31 + n);
+    }
+  }
+}
+
+TEST_CASE("a_failed_seek_on_retry_returns_the_bytes_already_written") {
+  Proc g;
+  g.host.opens[1] = {"/out", 7};
+  Guest c;
+  lazy_area(c).sys(NR_pwrite64, {1, kLazy, kPiece + 3, 31}, 19).sys(NR_write, {1, kPath, 3}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "end");
+  g.host.out_room = 1;
+  REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+  g.host.seek_fails = true;
+  g.host.out_room = INT64_MAX;
+  REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (int64_t) kPiece);
+  CHECK_EQ(g.x(20), 3);
+  CHECK(g.host.out == std::string(kPiece, '\0') + "end");
+}
+
+TEST_CASE("a_same_descriptor_copy_returns_partial_progress_on_a_path_file") {
+  Proc g;
+  static constexpr uint64_t piece = 65536, dest = 2 * piece;
+  g.host.add("/in", false, std::string(piece + 3, 'x'));
+  g.table.write = [](void *u, int32_t fd, const void *buf, size_t n) -> int32_t {
+    if (fd == 1) return kTable.write(u, fd, buf, n);
+    Fake &f = fk(u);
+    if (!f.err.empty()) return -ARMU_ERRNO_EAGAIN;
+    CHECK_EQ(f.opens.at(fd).pos, dest);
+    f.err.append((const char *) buf, n);
+    return (int32_t) n;
+  };
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2}).sys(NR_copy_file_range, {3, kBuf, 3, kBuf + 8, piece + 3, 0}, 19).sys(NR_write, {1, kPath, 3}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "/in");
+  const uint64_t offsets[] = {0, dest};
+  g.put(kBuf, offsets, sizeof(offsets));
+  REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (int64_t) piece);
+  CHECK_EQ(g.get64(kBuf), piece);
+  CHECK_EQ(g.get64(kBuf + 8), dest + piece);
+  CHECK(g.host.err == std::string(piece, 'x'));
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(g.host.out, "/in");
+}
+
+TEST_CASE("a_same_descriptor_copy_advances_the_implicit_output_position") {
+  Proc g;
+  g.host.add("/in", false, "abcd");
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2}).sys(NR_lseek, {3, 4, 0}).sys(NR_copy_file_range, {3, kBuf, 3, 0, 4, 0}, 19).sys(NR_lseek, {3, 0, 1}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "/in");
+  const uint64_t from = 0;
+  g.put(kBuf, &from, sizeof(from));
+  REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 4);
+  CHECK_EQ(g.get64(kBuf), 4u);
+  CHECK_EQ(g.x(20), 8);
+  CHECK_EQ(g.host.files.at("/in").data, "abcdabcd");
+}
+
+TEST_CASE("test_writev_counts_the_partial_second_buffer_when_the_host_runs_out_of_room") {
+  Proc g;
+  Guest c;
+  lazy_area(c).sys(NR_writev, {1, kIov, 2}, 19).finish();
+  g.start(c);
+  const uint64_t iov[] = {kPath, 16, kLazy, 2 * kPiece};
+  g.put(kIov, iov, sizeof(iov));
+  g.put_str(kPath, "0123456789abcdef");
+  g.host.out_room = 17;
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (int64_t) (16 + kPiece));
+  CHECK(g.host.out == "0123456789abcdef" + std::string(kPiece, '\0'));
+}
+
+TEST_CASE("test_a_nonblocking_write_that_the_host_takes_in_part_returns_the_count_and_then_eagain") {
+  Proc g;
+  Guest c;
+  lazy_area(c).sys(NR_fcntl, {1, 4, 04000}, 19).sys(NR_write, {1, kLazy, 3 * kPiece}, 20).sys(NR_write, {1, kLazy, 16}, 21).finish();
+  g.start(c);
+  g.host.out_room = 1;
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), (int64_t) kPiece);
+  CHECK_EQ(g.x(21), -kEagain);
+  CHECK_EQ(g.host.out.size(), kPiece);
+}
+
+TEST_CASE("test_a_signal_that_interrupts_a_blocking_write_after_some_bytes_went_in_gives_the_count") {
+  Proc g;
+  Guest c;
+  lazy_area(c).sys(NR_rt_sigaction, {10, kBuf + 0x100, 0, 8});
+  thread(c, 0, kStacks);
+  c.sys(NR_sched_yield, {}).sys(NR_sched_yield, {}).sys(NR_sched_yield, {}).sys(NR_tgkill, {100, 100, 10}).sys(NR_exit, {0});
+  c.parent().sys(NR_write, {1, kLazy, 3 * kPiece}, 19).finish();
+  const std::vector<uint64_t> act = add_handler(c, 0);
+  g.start(c, kMemSize, kWide);
+  g.put(kBuf + 0x100, act.data(), 32);
+  g.host.out_room = 1;
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (int64_t) kPiece);
+  CHECK_EQ(g.get64(kBuf + 0x300), 10);
+  CHECK_EQ(g.host.out.size(), kPiece);
+}
+
+TEST_CASE("test_a_write_that_the_host_answers_with_epipe_posts_sigpipe_to_the_writing_thread_and_fails") {
+  Proc g;
+  Guest c;
+  c.sys(NR_rt_sigaction, {13, kBuf + 0x100, 0, 8}).sys(NR_write, {1, kPath, 2}, 19).finish();
+  const std::vector<uint64_t> act = add_handler(c, 0);
+  g.start(c);
+  g.put(kBuf + 0x100, act.data(), 32);
+  g.put_str(kPath, "ab");
+  g.host.out_broken = true;
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEpipe);
+  CHECK_EQ(g.get64(kBuf + 0x300), 13);
+}
+
+TEST_CASE("test_a_write_that_the_host_answers_with_epipe_ends_the_process_by_sigpipe_when_the_action_is_the_default") {
+  Proc g;
+  Guest c;
+  c.sys(NR_write, {1, kPath, 2}, 19).sys(NR_write, {1, kPath, 2}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "ab");
+  g.host.out_broken = true;
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 13);
+}
+
+TEST_CASE("test_a_write_that_the_host_answers_with_epipe_after_some_bytes_returns_them_and_posts_sigpipe") {
+  Proc g;
+  Guest c;
+  lazy_area(c).sys(NR_rt_sigaction, {13, kBuf + 0x100, 0, 8}).sys(NR_write, {1, kLazy, 2 * kPiece}, 19).sys(NR_write, {1, kPath, 2}, 20).finish();
+  const std::vector<uint64_t> act = add_handler(c, 0);
+  g.start(c);
+  g.put(kBuf + 0x100, act.data(), 32);
+  g.put_str(kPath, "ab");
+  g.host.out_room = 1;
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  g.host.out_broken = true;
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (int64_t) kPiece);
+  CHECK_EQ(g.x(20), -kEpipe);
+  CHECK_EQ(g.get64(kBuf + 0x300), 13);
+}
+
 TEST_CASE("test_ppoll_pselect6_and_epoll_see_standard_input_not_ready_and_then_ready") {
   Proc g;
   Guest c;

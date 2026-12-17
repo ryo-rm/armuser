@@ -5,7 +5,6 @@
 #include "armuser/mem.h"
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
-#include "run_tests.h"
 
 static const uint64_t kGiB = 1ull << 30;
 static const uint64_t kBase = 0x400000, kSize = 0x10000;
@@ -72,5 +71,5 @@ TEST_CASE("test_the_module_has_64_bit_pointers") { CHECK_EQ(sizeof(void *), 8); 
 
 int main(int argc, char **argv) {
   doctest::Context context(argc, argv);
-  return run_tests(context);
+  return context.run();
 }

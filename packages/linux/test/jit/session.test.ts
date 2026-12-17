@@ -2,149 +2,259 @@
 // they reach every process the run makes, two runs of one instance keep their own settings and counters, a restore takes the settings it is
 // given and no others, installed code runs where nothing can be compiled, a module that leaves a slot empty or writes past its own is refused, and the command line
 // records a run and runs from what it recorded. Every run prints what the run without compiled code prints (tests/e2e/guest/jit_spawn.c).
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
+import { jitTest as base } from './fixtures.ts';
 import { packAot, readAot, type AotPage } from '@armuser/core';
 import { drive, fingerprint, restore, start, type CompiledCodeOptions, type JitStats, type Outcome, type Session, type Snapshot } from '@armuser/linux';
+import { COMPACT_FORMAT, compactPageSource } from '@armuser/linux/snapshot';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
-import { aotSection, indexOf, withIndex, withoutIndex } from '../../../../tests/support/aot.ts';
-import { jitBuilt, jitKind, plainBuilt } from '../../../../tests/support/jit.ts';
+import { aotSection, countAccessHelpers, indexOf, trapAccessHelpers, withIndex, withoutIndex } from '../../../../tests/support/aot.ts';
+import { movz, SVC, tinyElf } from '../../../../tests/support/guest.ts';
+import { checkJitConfig } from '../../../../tests/support/jit.ts';
+import { checkJitLoader } from '../../../../tests/support/jit_loader.ts';
 
 const MEMORY = 64 << 20;
-const files = { jit: jitBuilt(jitKind('armuser_linux_jit.wasm')), aot: jitBuilt(jitKind('armuser_linux_aot.wasm')), guest: jitBuilt('jit_spawn') };
-const modules = { jit: new Uint8Array(fs.readFileSync(files.jit)), aot: new Uint8Array(fs.readFileSync(files.aot)) };
-const elf = new Uint8Array(fs.readFileSync(files.guest));
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-jit-session-'));
-afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
 // At this threshold the parent of a child, which forks, waits and prints, compiles nothing: what is compiled is the child's loop.
 const CHILD_ONLY = { threshold: 500 };
 // The smallest module: instantiated as an installed module it fills no slot.
 const EMPTY_MODULE = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 
-function hostOf(out: string[], stdin: Uint8Array | ReadableStream<Uint8Array> = new Uint8Array()): ReturnType<typeof memoryHost> {
-  const m = new MemoryFs();
-  m.add('/app', 'dir', { mode: 0o755 });
-  m.add('/app/g', 'file', { mode: 0o755, bytes: elf });
-  return memoryHost({ fs: m, stdin, stdout: (b) => out.push(new TextDecoder().decode(b)), stderr: (b) => process.stderr.write(b) });
-}
+const test = base
+  .extend('hostOf', ({ jitElf: elf }) => function (out: string[], stdin: Uint8Array | ReadableStream<Uint8Array> = new Uint8Array()): ReturnType<typeof memoryHost> {
+    const m = new MemoryFs();
+    m.add('/app', 'dir', { mode: 0o755 });
+    m.add('/app/g', 'file', { mode: 0o755, bytes: elf });
+    return memoryHost({ fs: m, stdin, stdout: (b) => out.push(new TextDecoder().decode(b)), stderr: (b) => process.stderr.write(b) });
+  })
+  .extend('secondRun', ({ jitElf: elf }) => function (a: Session, mode: string): { b: Session; p: number | bigint } {
+    const { m, host } = a as Inside;
+    const p = m._armu_wasm_linux_new(MEMORY >> 20, 0, 0, 0, 0n, 0n, 0n);
+    const big = typeof p === 'bigint' ? BigInt : Number;
+    const strings = new TextEncoder().encode(`/app/g\0${mode}\0`);
+    const at = m._malloc(elf.length), sat = m._malloc(strings.length);
+    m.HEAPU8.set(elf, at);
+    m.HEAPU8.set(strings, sat);
+    expect(m._armu_wasm_linux_exec(p, big(at), big(elf.length), big(sat), 2, 0)).toBe(0);
+    return { b: new (a.constructor as new (...args: unknown[]) => Session)(m, p, null, undefined, host), p };
+  })
+  .extend('begin', ({ jitModules: modules, jitElf: elf, hostOf }) => async function (mode: string, code: CompiledCodeOptions, bytes = modules.jit, out: string[] = []): Promise<Session> {
+    return start({ module: bytes, fingerprint: await fingerprint(bytes), elf, argv: ['/app/g', mode], host: hostOf(out), memoryBytes: MEMORY, ...code });
+  })
+  .extend('ran', ({ jitModules: modules, begin }) => async function (mode: string, code: CompiledCodeOptions = {}, bytes = modules.jit): Promise<Ran> {
+    const out: string[] = [];
+    using s = await begin(mode, code, bytes, out);
+    const outcome = await drive(s);
+    const stats = s.jitStats();
+
+    return { outcome, out: out.join(''), stats };
+  })
+  .extend('recordedPages', ({ ran }) => async function (mode: string): Promise<AotPage[]> {
+    const pages: AotPage[] = [];
+    await ran(mode, { jit: { threshold: 0 }, aotRecord: (page) => void pages.push(page) });
+    expect(pages.length, 'pages were recorded').toBeGreaterThan(0);
+    return pages;
+  })
+  .extend('recordedBundle', ({ recordedPages }) => async (mode: string): Promise<WebAssembly.Module[]> => bundleOf(await recordedPages(mode)));
 
 type Ran = { outcome: Outcome; out: string; stats: JitStats };
-async function begin(mode: string, code: CompiledCodeOptions, bytes = modules.jit, out: string[] = []): Promise<Session> {
-  return start({ module: bytes, fingerprint: await fingerprint(bytes), elf, argv: ['/app/g', mode], host: hostOf(out), memoryBytes: MEMORY, ...code });
-}
-async function ran(mode: string, code: CompiledCodeOptions = {}, bytes = modules.jit): Promise<Ran> {
-  const out: string[] = [];
-  const s = await begin(mode, code, bytes, out);
-  const outcome = await drive(s);
-  const stats = s.jitStats();
-  s.free();
-  return { outcome, out: out.join(''), stats };
-}
+
 const same = (a: Ran, b: Ran): void => expect({ outcome: a.outcome, out: a.out }).toEqual({ outcome: b.outcome, out: b.out });
 // Pages recorded (aotRecord), packed and compiled, two pages to a module. Two processes compile a page of the same words under one key: packAot keeps one.
 const bundleOf = (pages: AotPage[]): WebAssembly.Module[] => packAot(pages, { maxPages: 2 }).map((m) => new WebAssembly.Module(m as Uint8Array<ArrayBuffer>));
-// The pages a run at threshold 0 compiles.
-async function recordedPages(mode: string): Promise<AotPage[]> {
+
+test('compiled stack accesses stay inline after the first touch', async ({ compiledLinux }) => {
+  const elf = tinyElf([movz(1, 37), movz(2, 60000), 0xd14043e3, // sub x3, sp, #16, lsl #12
+    0xf9000061, 0xf9400064, 0xf81f0fe4, 0xf94003e0, // str/ldr at x3, str x4, [sp, #-16]!, ldr x0, [sp]
+    0x910043ff, 0xf1000442, 0x54ffff41, movz(8, 93), SVC]); // restore SP, decrement x2 and loop
+  using s = await start({ ...compiledLinux.jit, elf, argv: ['/g'], host: memoryHost(), jit: { threshold: 64 },
+    compile: (bytes) => new WebAssembly.Module(bytes.length === EMPTY_MODULE.length ? EMPTY_MODULE : trapAccessHelpers(bytes)) });
+  expect(await drive(s)).toEqual({ kind: 'exit', code: 37 });
+  expect(s.jitStats().insns).toBeGreaterThan(400000);
+});
+
+test.for(['installed', 'restored'] as const)('%s code bounds general helper calls per million compiled instructions', async (mode, { compiledLinux }) => {
+  const elf = tinyElf([movz(1, 37), movz(2, 60000), 0xd10043ff, 0x910003e3, 0xf9000061,
+    0xf9400060, 0xf1000442, 0x54ffffa1, movz(8, 93), SVC]);
+  const build = compiledLinux.jit;
+  const options = { ...build, elf, argv: ['/g'], memoryBytes: MEMORY, host: memoryHost() };
   const pages: AotPage[] = [];
-  await ran(mode, { jit: { threshold: 0 }, aotRecord: (page) => void pages.push(page) });
-  expect(pages.length, 'pages were recorded').toBeGreaterThan(0);
-  return pages;
-}
-const recordedBundle = async (mode: string): Promise<WebAssembly.Module[]> => bundleOf(await recordedPages(mode));
+  using seed = await start({ ...options, compactReserveBytes: 64 << 20, jit: { threshold: 0 }, aotRecord: (pg) => void pages.push(pg) });
+  const snap = mode === 'restored' ? seed.compactSnapshot({ groupPages: 1 }) : undefined;
+  if (!snap) expect(await drive(seed)).toEqual({ kind: 'exit', code: 37 });
+  using s = snap
+    ? await restore({ module: build.bytes, fingerprint: build.fingerprint, host: memoryHost(),
+      snapshot: { format: COMPACT_FORMAT, head: snap.head }, pageSource: compactPageSource(snap) })
+    : await start({ ...options, host: memoryHost() });
+  const { m, p } = s as Inside;
+  const counter = m._malloc(4);
+  const instrument = (bytes: Uint8Array): WebAssembly.Module => new WebAssembly.Module(bytes.length === EMPTY_MODULE.length ? EMPTY_MODULE : countAccessHelpers(bytes, counter, typeof p === 'bigint', mode === 'installed'));
+  try {
+    new DataView(m.HEAPU8.buffer).setUint32(counter, 0, true);
+    if (mode === 'installed') {
+      m.compiled.apply(p, { aot: packAot(pages).map(instrument) });
+    } else {
+      m.compiled.apply(p, { jit: { threshold: 64 }, compile: instrument });
+    }
+    expect(await drive(s)).toEqual({ kind: 'exit', code: 37 });
+    const stats = s.jitStats();
+    expect(stats.insns).toBeGreaterThan(150000);
+    if (mode === 'installed') {
+      expect(stats.aotMatches).toBeGreaterThan(0);
+      expect(stats.pagesCompiled).toBe(0);
+    }
+    const calls = new DataView(m.HEAPU8.buffer).getUint32(counter, true);
+    expect(calls * 1e6 / stats.insns).toBeLessThan(50);
+  } finally {
+    m._free(counter);
+  }
+});
+
+test('a cached guest piece checks the high address bits', async ({ compiledLinux }) => {
+  const elf = tinyElf([0x910003e3, movz(2, 60000), 0xd2c00024, // mov x3, sp; movz x4, #1, lsl #32
+    0xf9400060, 0xf1000442, 0x54ffffcc, 0x5400006b, // ldr x0, [x3]; subs x2, x2, #1; b.gt load; b.lt exit
+    0x8b040063, 0x17fffffb, movz(8, 93), SVC]); // add x3, x3, x4; b load
+  using s = await start({ ...compiledLinux.jit, elf, argv: ['/g'], host: memoryHost(), jit: { threshold: 64 } });
+  expect(await drive(s)).toMatchObject({ kind: 'signal', signal: 'SIGSEGV' });
+  expect(s.jitStats().insns).toBeGreaterThan(100000);
+});
 
 describe('the processes of a run', () => {
-  test.each(['fork', 'exec'])('a process made by %s gets the settings of the run', async (mode) => {
+  test.for(['fork', 'exec'])('a process made by %s gets the settings of the run', async (mode, { ran }) => {
     const interp = await ran(mode), jit = await ran(mode, { jit: CHILD_ONLY });
     expect(interp.out).toMatch(/child 0\ndone\n$/);
     expect(interp.stats.pagesCompiled).toBe(0);
+    expect(jit.stats.workerRefusals).toBe(0);
+    expect(jit.stats.workerKeyFailures).toBe(0);
     expect(jit.stats.pagesCompiled, 'the child, which has gone, compiled its loop').toBeGreaterThan(0);
     same(jit, interp);
   });
 
-  test('the parent alone compiles nothing at that threshold', async () => {
-    const s = await begin('fork', { jit: CHILD_ONLY });
+  test('the default threshold matches an explicit 30000 in a forked process', async ({ ran }) => {
+    const explicit = await ran('fork', { jit: { threshold: 30000 } });
+    expect(explicit.stats.insns).toBeGreaterThan(0);
+    expect(await ran('fork', { jit: {} })).toEqual(explicit);
+  });
+
+  test('a compiler failure in a child survives its exit in the session counters', async ({ ran }) => {
+    const got = await ran('fork', { jit: CHILD_ONLY, compile(bytes) {
+      if (bytes.length > 8) throw new WebAssembly.CompileError('injected');
+      return new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>);
+    } });
+    same(got, await ran('fork'));
+    expect(got.stats.loadFailures).toBeGreaterThan(0);
+    expect(got.stats.failureSerial).toBeGreaterThan(0);
+    expect(got.stats.workerKeyFailures).toBe(0);
+    expect(got.stats).toMatchObject({ lastFailure: 2, insns: 0, codeBytes: 0 });
+  });
+
+  test('the session installs grouped exports', async ({ ran }) => {
+    let bodies = 0;
+    const got = await ran('two', { jit: { threshold: 0, groupPages: true }, compile(bytes) {
+      const module = new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>);
+      bodies += WebAssembly.Module.exports(module).length;
+      return module;
+    } });
+    same(got, await ran('two'));
+    expect(got.stats.pagesCompiled).toBe(bodies);
+    expect(got.stats.pagesCompiled).toBeGreaterThan((await ran('two', { jit: { threshold: 0 } })).stats.pagesCompiled);
+  });
+
+  test('the parent alone compiles nothing at that threshold', async ({ begin }) => {
+    using s = await begin('fork', { jit: CHILD_ONLY });
     let r;
     // Up to the fork: the run has one process, which has not compiled.
     do r = s.step(1000); while (r.kind === 'yield' && s.memoryReport().processes.length === 1);
     expect(s.jitStats().pagesCompiled).toBe(0);
-    s.free();
   });
 
-  test('the pages of a process that has gone are not live', async () => {
-    const s = await begin('fork', { jit: CHILD_ONLY });
+  test('the pages of a process that has gone are not live', async ({ begin }) => {
+    using s = await begin('fork', { jit: CHILD_ONLY });
     let r, seen = 1;
     // Until the child has gone and the parent, which compiled nothing, is the only process again.
     do { r = s.step(1000); seen = Math.max(seen, s.memoryReport().processes.length); } while (r.kind === 'yield' && !(seen > 1 && s.memoryReport().processes.length === 1));
     const stats = s.jitStats();
     expect(stats.pagesCompiled, 'the child compiled').toBeGreaterThan(0);
     expect({ livePages: stats.livePages, codeBytes: stats.codeBytes }).toEqual({ livePages: 0, codeBytes: 0 });
-    s.free();
   });
 });
 
 // A second run of the instance of a session, made with the entries the session uses, as a session of its own.
-type Inside = Session & { m: { _malloc(n: number): number; HEAPU8: Uint8Array; _armu_wasm_linux_new(...a: unknown[]): number | bigint; _armu_wasm_linux_exec(...a: unknown[]): number;
-  compiled: { apply(p: number | bigint, code: CompiledCodeOptions): void } }; host: unknown };
-function secondRun(a: Session, mode: string): { b: Session; p: number | bigint } {
-  const { m, host } = a as Inside;
-  const p = m._armu_wasm_linux_new(MEMORY >> 20, 0, 0, 0, 0n);
-  const big = typeof p === 'bigint' ? BigInt : Number;
-  const strings = new TextEncoder().encode(`/app/g\0${mode}\0`);
-  const at = m._malloc(elf.length), sat = m._malloc(strings.length);
-  m.HEAPU8.set(elf, at);
-  m.HEAPU8.set(strings, sat);
-  expect(m._armu_wasm_linux_exec(p, big(at), big(elf.length), big(sat), 2, 0)).toBe(0);
-  return { b: new (a.constructor as new (...args: unknown[]) => Session)(m, p, null, undefined, host), p };
-}
+type Inside = Session & { p: number | bigint; m: { _malloc(n: number): number; _free(ptr: number): void; HEAPU8: Uint8Array; _armu_wasm_linux_new(...a: unknown[]): number | bigint; _armu_wasm_linux_exec(...a: unknown[]): number;
+  compiled: { imports(): WebAssembly.ModuleImports; slots: { first: number; count: number }; x: { __indirect_function_table: WebAssembly.Table; memory: WebAssembly.Memory; armu_jit_slots(first: number, count: number): number; armu_jit_forget_slots(): void; armu_linux_jit_enable(p: number | bigint, cfg: number | bigint): number }; apply(p: number | bigint, code: CompiledCodeOptions): void } }; host: unknown };
 
-test('two runs of one instance keep their own settings and counters', async () => {
+test('loader count, reservation and missing-export rollback', async ({ begin }) => {
+  using s = await begin('loop', {});
+  const { m, p } = s as Inside, { x, slots } = m.compiled;
+  const at = m._malloc(512);
+  try {
+    x.__indirect_function_table.grow((typeof p === 'bigint' ? 1n : 1) as number);
+    x.armu_jit_forget_slots();
+    expect(x.armu_jit_slots(slots.first + 1, slots.count)).toBe(0);
+    checkJitLoader(m.compiled.imports(), x.__indirect_function_table, slots.first + 1, slots.count, x.memory, typeof p === 'bigint' ? BigInt(at) : at);
+  } finally {
+    m._free(at);
+  }
+});
+
+test('Linux reads the same JIT configuration boundaries as core', async ({ begin }) => {
+  using s = await begin('loop', {});
+  const { m, p } = s as Inside;
+  const x = m.compiled.x, cfg = m._malloc(65537);
+  try {
+    checkJitConfig(x.memory, cfg, () => x.armu_linux_jit_enable(p, typeof p === 'bigint' ? BigInt(cfg) : cfg));
+  } finally {
+    m._free(cfg);
+  }
+});
+
+test('two runs of one instance keep their own settings and counters', async ({ begin, jitModules: modules, secondRun }) => {
   const out: string[] = [];
-  const a = await begin('loop', { jit: { threshold: 0 } }, modules.jit, out);
+  using a = await begin('loop', { jit: { threshold: 0 } }, modules.jit, out);
   await drive(a);
   const alone = a.jitStats();
   expect(alone.pagesCompiled).toBeGreaterThan(0);
   const first = out.splice(0).join('');
-  const { b } = secondRun(a, 'loop');
+  using b = secondRun(a, 'loop').b;
   await drive(b);
   expect(out.splice(0).join(''), 'the second run prints what the first did').toBe(first);
   expect(b.jitStats().pagesCompiled, 'the second run has the settings of its own, none').toBe(0);
   expect(a.jitStats()).toEqual(alone);
   // A third run compiles, in a child that goes: its counters are its own, and the first run's stay.
-  const { b: c, p } = secondRun(a, 'fork');
-  (a as Inside).m.compiled.apply(p, { jit: CHILD_ONLY });
+  const third = secondRun(a, 'fork');
+  using c = third.b;
+  (a as Inside).m.compiled.apply(third.p, { jit: CHILD_ONLY });
   await drive(c);
   expect(c.jitStats().pagesCompiled).toBeGreaterThan(0);
   expect(a.jitStats()).toEqual(alone);
   expect(b.jitStats().pagesCompiled).toBe(0);
-  for (const s of [c, b, a]) s.free();
 });
 
 describe('a restore', () => {
-  // The guest waits for a line before its loop: the snapshot of a run that compiles, taken there.
-  async function waiting(code: CompiledCodeOptions, bytes = modules.jit): Promise<Snapshot> {
-    const s = await start({ module: bytes, fingerprint: await fingerprint(bytes), elf, argv: ['/app/g', 'wait'], host: hostOf([], new ReadableStream({ start() {} })), memoryBytes: MEMORY, ...code });
-    let r;
-    do r = s.step(1 << 24); while (r.kind === 'yield');
-    expect(r.kind).toBe('wait');
-    const snap = s.snapshot();
-    s.free();
-    return snap;
-  }
-  async function resumed(snap: Snapshot, code: CompiledCodeOptions, bytes = modules.jit): Promise<Ran & { compiledAfter: number }> {
-    const out: string[] = [];
-    const s = await restore({ module: bytes, fingerprint: await fingerprint(bytes), host: hostOf(out, new TextEncoder().encode('go\n')), snapshot: snap, ...code });
-    const before = s.jitStats().pagesCompiled;
-    const outcome = await drive(s);
-    const stats = s.jitStats();
-    s.free();
-    return { outcome, out: out.join(''), stats, compiledAfter: stats.pagesCompiled - before };
-  }
+  const waitingTest = test
+    .extend('waiting', ({ jitModules: modules, jitElf: elf, hostOf }) => async function (code: CompiledCodeOptions, bytes = modules.jit): Promise<Snapshot> {
+      using s = await start({ module: bytes, fingerprint: await fingerprint(bytes), elf, argv: ['/app/g', 'wait'], host: hostOf([], new ReadableStream({ start() {} })), memoryBytes: MEMORY, ...code });
+      let r;
+      do r = s.step(1 << 24); while (r.kind === 'yield');
+      expect(r.kind).toBe('wait');
+      const snap = s.snapshot();
 
-  test('takes the settings it is given, off, on and changed', async () => {
+      return snap;
+    })
+    .extend('resumed', ({ jitModules: modules, hostOf }) => async function (snap: Snapshot, code: CompiledCodeOptions, bytes = modules.jit): Promise<Ran & { compiledAfter: number }> {
+      const out: string[] = [];
+      using s = await restore({ module: bytes, fingerprint: await fingerprint(bytes), host: hostOf(out, new TextEncoder().encode('go\n')), snapshot: snap, ...code });
+      const before = s.jitStats().pagesCompiled;
+      const outcome = await drive(s);
+      const stats = s.jitStats();
+
+      return { outcome, out: out.join(''), stats, compiledAfter: stats.pagesCompiled - before };
+    });
+
+  waitingTest('takes the settings it is given, off, on and changed', async ({ waiting, ran, resumed }) => {
     const snap = await waiting({ jit: { threshold: 0 }, aotRecord: () => {} });
     const interp = await ran('loop');
     const off = await resumed(snap, {});
@@ -159,16 +269,16 @@ describe('a restore', () => {
     for (const r of [off, on, changed]) expect(r.out).toBe(interp.out);
   });
 
-  test('twice leaves the memory of the module as the first did', async () => {
+  waitingTest('twice leaves the memory of the module as the first did', async ({ recordedPages, waiting, jitModules: modules, hostOf }) => {
     // Many entries, which match no page: what a restore kept of them would show.
     const [real] = packAot(await recordedPages('loop'));
     const keys = Array.from({ length: 512 }, (_, i) => i.toString(16).padStart(16, '0') + 'f'.repeat(16));
     const bundle = [new WebAssembly.Module(withIndex(EMPTY_MODULE, indexOf(real, keys)))];
     const snap = await waiting({});
     const again = async (s0: Snapshot): Promise<Snapshot> => {
-      const s = await restore({ module: modules.jit, fingerprint: await fingerprint(modules.jit), host: hostOf([]), snapshot: s0, aot: bundle, jit: { threshold: 0 } });
+      using s = await restore({ module: modules.jit, fingerprint: await fingerprint(modules.jit), host: hostOf([]), snapshot: s0, aot: bundle, jit: { threshold: 0 } });
       const s1 = s.snapshot();
-      s.free();
+
       return s1;
     };
     // The first restore of a snapshot without entries allocates where the next ones free and allocate again: the second and the third are compared.
@@ -184,7 +294,7 @@ describe('a restore', () => {
 describe('where nothing can be compiled', () => {
   const refuse = (): WebAssembly.Module => { throw new Error('this host compiles nothing'); };
 
-  test('installed code runs', async () => {
+  test('installed code runs', async ({ recordedBundle, ran, jitModules: modules }) => {
     const bundle = await recordedBundle('fork');
     const interp = await ran('fork');
     for (const bytes of [modules.jit, modules.aot]) {
@@ -194,19 +304,18 @@ describe('where nothing can be compiled', () => {
     }
   });
 
-  test('the compiler is refused by name', async () => {
+  test('the compiler is refused by name', async ({ begin }) => {
     await expect(begin('loop', { jit: {}, compile: refuse })).rejects.toMatchObject({ code: 'ERR_ARMUSER_NO_COMPILE' });
   });
 
-  test('a module without the feature refuses the options', async () => {
+  test('a module without the feature refuses the options', async ({ begin, jitModules: modules, plainJitBytes: plain }) => {
     await expect(begin('loop', { jit: {} }, modules.aot)).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
     await expect(begin('loop', { aotRecord: () => {} }, modules.aot)).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
-    const plain = new Uint8Array(fs.readFileSync(plainBuilt()));
     await expect(begin('loop', { aot: [] }, plain)).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
   });
 });
 
-test('an installed module that leaves a slot empty is refused, and its page interpreted', async () => {
+test('an installed module that leaves a slot empty is refused, and its page interpreted', async ({ recordedPages, ran, jitModules: modules }) => {
   const [bundle] = packAot(await recordedPages('loop'));
   const empty = [new WebAssembly.Module(withIndex(EMPTY_MODULE, (() => { const v = aotSection(bundle); return new Uint8Array(v.buffer, v.byteOffset, v.byteLength); })()))];
   const interp = await ran('loop'), refused = await ran('loop', { aot: empty }, modules.aot);
@@ -215,7 +324,7 @@ test('an installed module that leaves a slot empty is refused, and its page inte
   same(refused, interp);
 });
 
-test('an installed module whose element segment is longer than its index is refused before it fills a slot', async () => {
+test('an installed module whose element segment is longer than its index is refused before it fills a slot', async ({ recordedPages, ran, jitModules: modules }) => {
   // Each page with one more page, of a key above every page's, that the index leaves out.
   const overlong = [...new Map((await recordedPages('loop')).map((p) => [p.key, p])).values()].map((p) => {
     const [whole] = packAot([p, { ...p, key: 'f'.repeat(32) }]);
@@ -230,18 +339,16 @@ test('an installed module whose element segment is longer than its index is refu
   same(refused, interp);
 });
 
-// As for every host function: an exception of aotRecord, called inside a step, is the step's, and the session has failed for good (nothing enters
-// the module again, which was left inside a run).
-test('an aotRecord that throws fails the session as a host function that throws does', async () => {
+test('an aotRecord that throws fails the session as a host function that throws does', async ({ begin }) => {
   const boom = new Error('aotRecord failed');
-  const s = await begin('loop', { jit: { threshold: 0 }, aotRecord: () => {
+  using s = await begin('loop', { jit: { threshold: 0 }, aotRecord: () => {
     throw boom;
   } });
   await expect(drive(s)).rejects.toBe(boom);
   expect(() => s.step()).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_STATE' }));
 });
 
-test('a page whose words are not those of its record is not entered there', async () => {
+test('a page whose words are not those of its record is not entered there', async ({ recordedPages, ran, jitModules: modules }) => {
   // One page to a module; the words of the first record changed, its key kept.
   const bundle = packAot(await recordedPages('loop'), { maxPages: 1 });
   const altered = bundle.slice();
@@ -256,19 +363,27 @@ test('a page whose words are not those of its record is not entered there', asyn
 describe('the command line', () => {
   const manifestUrl = new URL(import.meta.resolve('@armuser/linux/package.json'));
   const command = fileURLToPath(new URL((JSON.parse(fs.readFileSync(manifestUrl, 'utf8')) as { bin: { armuser: string } }).bin.armuser, manifestUrl));
-  const armuserOn = (program: string[], ...args: string[]): { status: number | null; stdout: string; stats: JitStats | null } => {
-    const r = spawnSync(process.execPath, [command, '--module', files.jit, ...args, ...program], { encoding: 'utf8' });
-    const line = r.stderr.trim().split('\n').at(-1) ?? '';
-    return { status: r.status, stdout: r.stdout, stats: line.startsWith('{') ? (JSON.parse(line) as JitStats) : null };
-  };
-  const armuser = (...args: string[]): ReturnType<typeof armuserOn> => armuserOn([files.guest, 'fork'], ...args);
+  const armuserOnTest = test
+    .extend('armuserOn', ({ jitFiles: files, runChild }) => async (program: string[], ...args: string[]) => {
+      const r = await runChild(process.execPath, [command, '--module', files.jit, ...args, ...program], { allowFailure: true });
+      const line = r.stderr.trim().split('\n').at(-1) ?? '';
+      return { status: r.status, stdout: r.stdout, stats: line.startsWith('{') ? (JSON.parse(line) as JitStats) : null };
+    })
+    .extend('armuser', ({ armuserOn, jitFiles: files }) => (...args: string[]): ReturnType<typeof armuserOn> => armuserOn([files.guest, 'fork'], ...args));
 
-  test('records a run to a bundle module and runs from it without the compiler', () => {
+  armuserOnTest('--jit default uses the page-entry threshold of 30000', async ({ armuser }) => {
+    const explicit = await armuser('--jit', '30000', '--jit-stats');
+    expect(explicit.status).toBe(0);
+    expect(explicit.stats?.insns).toBeGreaterThan(0);
+    expect(await armuser('--jit', 'default', '--jit-stats')).toEqual(explicit);
+  });
+
+  armuserOnTest('records a run to a bundle module and runs from it without the compiler', async ({ tempDir: scratch, armuser }) => {
     const file = path.join(scratch, 'recorded.wasm');
-    const interp = armuser('--jit-stats');
-    const recording = armuser('--jit', '0', '--aot-record', file, '--jit-stats');
+    const interp = await armuser('--jit-stats');
+    const recording = await armuser('--jit', '0', '--aot-record', file, '--jit-stats');
     expect(WebAssembly.Module.customSections(new WebAssembly.Module(fs.readFileSync(file)), 'armuser.aot').length, 'a bundle module').toBe(1);
-    const replay = armuser('--aot', file, '--jit-stats');
+    const replay = await armuser('--aot', file, '--jit-stats');
     expect(interp.stdout).toMatch(/done\n$/);
     expect(interp.stats?.pagesCompiled).toBe(0);
     expect(recording.stats?.pagesCompiled).toBeGreaterThan(0);
@@ -277,53 +392,52 @@ describe('the command line', () => {
     for (const r of [recording, replay]) expect({ status: r.status, stdout: r.stdout }).toEqual({ status: interp.status, stdout: interp.stdout });
   });
 
-  test('splits what it records by a bound, gathers runs by recording what an earlier bundle lacks, and runs from all the files', () => {
+  armuserOnTest('splits what it records by a bound, gathers runs by recording what an earlier bundle lacks, and runs from all the files', async ({ jitFiles: files, armuserOn, tempDir: scratch }) => {
     // A program whose two loops are in two pages of code.
     const pair = [files.guest, 'two'];
-    const interp = armuserOn(pair, '--jit-stats');
+    const interp = await armuserOn(pair, '--jit-stats');
     const split = path.join(scratch, 'split.wasm');
-    const first = armuserOn(pair, '--jit', '0', '--aot-max-pages', '1', '--aot-record', split, '--jit-stats');
+    const first = await armuserOn(pair, '--jit', '0', '--aot-max-pages', '1', '--aot-record', split, '--jit-stats');
     const parts = fs.readdirSync(scratch).filter((f) => /^split-\d+\.wasm$/.test(f)).sort().map((f) => path.join(scratch, f));
     expect(parts.length, 'one file per module').toBeGreaterThan(1);
     expect(fs.existsSync(split), 'a numbered file, not the name itself').toBe(false);
     for (const f of parts) expect(readAot(new WebAssembly.Module(fs.readFileSync(f))).pages.length).toBe(1);
-    const replay = armuserOn(pair, ...parts.flatMap((f) => ['--aot', f]), '--jit-stats');
+    const replay = await armuserOn(pair, ...parts.flatMap((f) => ['--aot', f]), '--jit-stats');
     expect(replay.stats?.pagesCompiled).toBe(0);
     expect(replay.stats?.aotMatches).toBe(first.stats?.pagesCompiled);
     // A run that has the first file records the pages it lacks alone; the two files together run all.
     const rest = path.join(scratch, 'rest.wasm');
-    const second = armuserOn(pair, '--jit', '0', '--aot', parts[0], '--aot-record', rest, '--jit-stats');
+    const second = await armuserOn(pair, '--jit', '0', '--aot', parts[0], '--aot-record', rest, '--jit-stats');
     expect(second.stats?.pagesCompiled, 'the pages of the first file are not compiled again').toBeLessThan(first.stats?.pagesCompiled ?? 0);
-    const both = armuserOn(pair, '--aot', parts[0], '--aot', rest, '--jit-stats');
+    const both = await armuserOn(pair, '--aot', parts[0], '--aot', rest, '--jit-stats');
     expect(both.stats?.pagesCompiled).toBe(0);
     expect(both.stats?.aotMatches).toBe(first.stats?.pagesCompiled);
     for (const r of [first, replay, second, both]) expect({ status: r.status, stdout: r.stdout }).toEqual({ status: interp.status, stdout: interp.stdout });
-    for (const bound of ['0', 'many']) expect(armuserOn(pair, '--jit', '0', '--aot-max-pages', bound, '--aot-record', split).status, `a bound of ${bound}`).toBe(125);
-    expect(armuserOn(pair, '--aot-max-bytes', '9999').status, 'a bound without --aot-record').toBe(125);
+    for (const bound of ['0', 'many']) expect((await armuserOn(pair, '--jit', '0', '--aot-max-pages', bound, '--aot-record', split)).status, `a bound of ${bound}`).toBe(125);
+    expect((await armuserOn(pair, '--aot-max-bytes', '9999')).status, 'a bound without --aot-record').toBe(125);
   });
 
-  test('takes a limit of compiled bytes and refuses a threshold that is no number', () => {
-    const limited = armuser('--jit', '0', '--jit-max-code-bytes', '1', '--jit-stats');
+  armuserOnTest('takes a limit of compiled bytes and refuses a threshold that is no number', async ({ armuser, tempDir: scratch }) => {
+    const limited = await armuser('--jit', '0', '--jit-max-code-bytes', '1', '--jit-stats');
     expect(limited.stats?.pagesOverBudget).toBeGreaterThan(0);
-    expect(armuser('--jit', 'often').status).toBe(125);
-    expect(armuser('--jit-max-code-bytes', '1').status, 'a limit without --jit').toBe(125);
-    expect(armuser('--aot-record', path.join(scratch, 'unused')).status, 'recording without --jit').toBe(125);
+    expect((await armuser('--jit', 'often')).status).toBe(125);
+    expect((await armuser('--jit-max-code-bytes', '1')).status, 'a limit without --jit').toBe(125);
+    expect((await armuser('--aot-record', path.join(scratch, 'unused'))).status, 'recording without --jit').toBe(125);
   });
 
-  test('refuses a file that is no bundle module, and a bundle of the other kind by its header', () => {
+  armuserOnTest('refuses a file that is no bundle module, and a bundle of the other kind by its header', async ({ runChild, otherAotPath: other, tempDir: scratch, jitFiles: files, armuser }) => {
     const empty = path.join(scratch, 'empty.wasm');
     fs.writeFileSync(empty, EMPTY_MODULE);
-    const notBundle = spawnSync(process.execPath, [command, '--module', files.jit, '--aot', empty, files.guest, 'fork'], { encoding: 'utf8' });
+    const notBundle = await runChild(process.execPath, [command, '--module', files.jit, '--aot', empty, files.guest, 'fork'], { allowFailure: true });
     expect(notBundle.status).toBe(125);
     expect(notBundle.stderr).toMatch(/aot module 0 has no custom section armuser.aot/);
     const dir = path.join(scratch, 'not-a-file');
     fs.mkdirSync(dir);
-    expect(spawnSync(process.execPath, [command, '--module', files.jit, '--aot', dir, files.guest, 'fork'], { encoding: 'utf8' }).status, 'a directory').toBe(125);
+    expect((await runChild(process.execPath, [command, '--module', files.jit, '--aot', dir, files.guest, 'fork'], { allowFailure: true })).status, 'a directory').toBe(125);
     // A bundle recorded by the module built with or without wasm-float, given to the module of the other kind.
     const file = path.join(scratch, 'own.wasm');
-    expect(armuser('--jit', '0', '--aot-record', file).status).toBe(0);
-    const other = jitBuilt(jitKind('armuser_linux_aot.wasm') === 'armuser_linux_aot.wasm' ? 'armuser_linux_aot_float.wasm' : 'armuser_linux_aot.wasm');
-    const crossed = spawnSync(process.execPath, [command, '--module', other, '--aot', file, files.guest, 'fork'], { encoding: 'utf8' });
+    expect((await armuser('--jit', '0', '--aot-record', file)).status).toBe(0);
+    const crossed = await runChild(process.execPath, [command, '--module', other, '--aot', file, files.guest, 'fork'], { allowFailure: true });
     expect(crossed.status).toBe(125);
     expect(crossed.stderr).toMatch(/aot module 0 was made for another build: its wasmFloat is/);
   });

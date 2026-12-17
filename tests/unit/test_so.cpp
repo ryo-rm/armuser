@@ -17,7 +17,6 @@
 #include "linux/process.h"
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
-#include "run_tests.h"
 
 namespace {
 
@@ -1141,5 +1140,5 @@ TEST_CASE("test_the_loader_agrees_with_the_dynamic_linker_of_a_c_library") {
 int main(int argc, char **argv) {
   doctest::Context context(argc, argv);
   if (argc > 1 && argv[argc - 1][0] != '-') g_dir = argv[argc - 1];
-  return run_tests(context);
+  return context.run();
 }

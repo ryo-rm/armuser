@@ -2,7 +2,7 @@
 // each group of system calls are in linux/.
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "linux_fixture.h"
-#include "run_tests.h"
+#include "thread_wait.h"
 
 TEST_CASE("test_hwcaps_name_the_features_the_core_reports") {
   Proc g;
@@ -2346,5 +2346,5 @@ TEST_CASE("test_a_structure_that_straddles_the_end_or_wraps_is_refused_whole_and
 
 int main(int argc, char **argv) {
   doctest::Context context(argc, argv);
-  return run_tests(context);
+  return thread_test_result(context.run());
 }

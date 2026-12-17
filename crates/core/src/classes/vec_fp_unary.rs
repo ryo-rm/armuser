@@ -15,11 +15,11 @@ pub const ENDS_BLOCK: bool = false;
 pub const TOP: u32 = super::top(&[0x0e, 0x1e]);
 
 // Insn: a = the kind below, b = 1 for double precision, c = 1 for a 128-bit vector, imm = 1 for the scalar forms, rn and rd.
-const FABS: u8 = 0;
-const FNEG: u8 = 1;
+pub(crate) const FABS: u8 = 0;
+pub(crate) const FNEG: u8 = 1;
 const FRECPE: u8 = 2;
 const FRSQRTE: u8 = 3;
-const FSQRT: u8 = 4;
+pub(crate) const FSQRT: u8 = 4;
 const URECPE: u8 = 5;
 const URSQRTE: u8 = 6;
 const FRECPX: u8 = 7;

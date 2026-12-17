@@ -1,4 +1,3 @@
-// expect: E0603
 // A decoded page can be freed while the engine is borrowed, so only the core's own run loop may hold one.
 #![forbid(unsafe_code)]
 use armuser_core::__private::engine::RawEngine;

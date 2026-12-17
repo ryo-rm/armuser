@@ -23,6 +23,6 @@ int main(int argc, char **argv) {
   char text[32];
   snprintf(text, sizeof text, "%u.%u.%u", (unsigned)ARMU_VERSION_MAJOR, (unsigned)ARMU_VERSION_MINOR, (unsigned)ARMU_VERSION_PATCH);
   printf("armuser %s\n", text);
-  if (DECLARED != 8 || jit_config.size != sizeof(armu_jit_config)) return 1;
+  if (DECLARED != 8 || jit_config.size != sizeof(armu_jit_config) || jit_config.threshold != 30000) return 1;
   return v == ARMU_VERSION && argc == 2 && strcmp(text, argv[1]) == 0 ? 0 : 1;
 }

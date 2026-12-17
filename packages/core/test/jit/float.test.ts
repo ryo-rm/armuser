@@ -1,20 +1,22 @@
-// The modules built with the feature wasm-float against those built without it (cmake/compiled_modules.cmake, run with JIT_FLOAT only): the oracle
-// of the comparisons (driver.ts) has no floating-point instruction, so its results are the integer kernels'; and the bundle of the pages one build
-// records is refused by the other, since the feature is part of the header a bundle carries (jit.h, armu_aot_header), even where their code is the same.
-import fs from 'node:fs';
-import { expect, test } from 'vitest';
+// @module-tag standard-jit
+import { expect, inject } from 'vitest';
+import { wasmOps } from '../../../../tests/support/wasm_ops.ts';
+import { coreTest as test } from '../fixtures.ts';
 import type { AotPage, Core } from '@armuser/core';
-import { jitBuilt } from '../../../../tests/support/jit.ts';
-import { floatInstructions, total } from '../../../../tests/support/wasm_ops.ts';
-import { core, install, installed, oracleFile, runLoop, stats, words, type LoopRun } from './driver.ts';
+import { core, install, installed, runLoop, stats, words, type LoopRun } from './driver.ts';
 
-const file = (name: string): WebAssembly.Module => new WebAssembly.Module(fs.readFileSync(jitBuilt(name)));
-const ops = (name: string): number => total(floatInstructions(fs.readFileSync(jitBuilt(name))));
+test('the integer and wasm-float modules use only the expected instructions', ({ buildBytes }) => {
+  for (const kind of ['jit', 'aot']) {
+    expect(wasmOps(buildBytes(`armuser_core_${kind}.wasm`))).toEqual({ float: false, relaxed: [] });
+    expect(wasmOps(buildBytes(`armuser_core_${kind}_float.wasm`))).toEqual({ float: true, relaxed: [] });
+  }
+});
 
-test('the oracle is the interpreter without wasm-float', () => {
-  expect(total(floatInstructions(fs.readFileSync(oracleFile))), 'floating-point instructions of the oracle').toBe(0);
-  expect(ops('armuser_core_aot.wasm'), 'of the installer without wasm-float').toBe(0);
-  expect(ops('armuser_core_jit_float.wasm'), 'of the module with wasm-float (fp/float.rs)').toBeGreaterThan(0);
+test.skipIf(!inject('jit').float)('the oracle is the interpreter without wasm-float', async ({ buildModule, oracleModule }) => {
+  for (const [module, enabled] of [[oracleModule, false], [buildModule('armuser_core_aot.wasm'), false], [buildModule('armuser_core_jit_float.wasm'), true]] as const) {
+    using engine = (await core(module, null)).newEngine();
+    expect(engine.aotHeader().wasmFloat).toBe(enabled);
+  }
 });
 
 // loop: ldr x3, [x0], #8; add x3, x3, #5; str x3, [x1], #8; subs x2, x2, #1; b.ne loop; brk #0
@@ -23,11 +25,11 @@ const N = 4096;
 const input = new Uint8Array(words(2 * N, 7).buffer);
 const run = (c: Core): LoopRun => runLoop(c, CODE, input, N, 8 * N);
 
-test('a bundle recorded with or without wasm-float installs only in a build of the same kind, and the other refuses it by its header', async () => {
-  const want = run(await core(null));
+test.skipIf(!inject('jit').float)('a bundle recorded with or without wasm-float installs only in a build of the same kind, and the other refuses it by its header', async ({ oracleModule, buildModule }) => {
+  const want = run(await core(oracleModule, null));
   const recorded = async (name: string): Promise<AotPage[]> => {
     const rec: AotPage[] = [];
-    expect(run(await core(0, rec, file(name))), `the recording run of ${name}`).toEqual(want);
+    expect(run(await core(buildModule(name), 0, rec)), `the recording run of ${name}`).toEqual(want);
     expect(rec.length, 'compiled pages were recorded').toBeGreaterThan(0);
     return rec;
   };
@@ -37,7 +39,7 @@ test('a bundle recorded with or without wasm-float installs only in a build of t
   for (const [rec, aot, matches] of [[float, 'armuser_core_aot_float.wasm', true], [plain, 'armuser_core_aot_float.wasm', false],
     [plain, 'armuser_core_aot.wasm', true], [float, 'armuser_core_aot.wasm', false]] as const) {
     const name = `${rec === float ? 'with' : 'without'} wasm-float into ${aot}`;
-    const a = await installed(install(rec), file(aot));
+    const a = await installed(install(rec), buildModule(aot));
     if (!matches) {
       expect(() => run(a), name).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_MODULE', message: expect.stringMatching(/aot module 0 .*its wasmFloat is/) }));
       continue;
@@ -45,4 +47,19 @@ test('a bundle recorded with or without wasm-float installs only in a build of t
     expect(run(a), name).toEqual(want);
     expect(stats(a).aotMatched, name).toBeGreaterThan(0);
   }
+});
+
+test('a dense page still compiles and records when only the compact access form fits', async ({ module, oracleModule, aotModule }) => {
+  const insns = new Uint32Array(1024).fill(0x4c400001); // ld4 {v1.16b-v4.16b}, [x0]
+  insns[0] = 0x14000001;
+  insns.fill(0x4e22cc20, 1, 461); // fmla v0.4s, v1.4s, v2.4s
+  insns[1023] = 0xd4200000;
+  const program = (c: Core): LoopRun => runLoop(c, Buffer.from(insns.buffer), new Uint8Array(words(16, 7).buffer), 1, 8);
+  const want = program(await core(oracleModule, null)), pages: AotPage[] = [];
+  expect(program(await core(module, 0, pages))).toEqual(want);
+  expect(pages).toHaveLength(1);
+  expect(pages[0].code.byteLength).toBeLessThanOrEqual(512 * 1024);
+  const aot = await installed(install(pages), aotModule);
+  expect(program(aot)).toEqual(want);
+  expect(stats(aot).aotMatched).toBeGreaterThan(0);
 });

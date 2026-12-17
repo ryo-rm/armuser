@@ -1,17 +1,3 @@
-// The guest memory of a process: one direct region [lo, lo + size) backed by one block of host memory, and the lazy areas above it, whose pages are
-// pages of the same block (linux.h, "Memory"). Every access the Linux layer makes to guest memory goes through this type, which checks the whole
-// range first. A guest address that does not fit is None, which a system call turns into EFAULT.
-//
-// In the direct region the range must also be memory of the guest: every page of it taken by a mapping (the image, the heap, an area of mmap, the
-// stack). A page that nothing has taken (no mapping is there, or a reservation that mprotect has not opened) is free, or lent to a lazy area and then
-// holds a page of that area, so a read of it would hand out, and a write would destroy, what lives at another address. read, write, fill and the
-// spans refuse it, as a kernel faults. The check is on the bits of Book::own, a word for 64 pages. The functions that do reach pages nobody has
-// taken say so by what they are: take and lend (zero the page they hand out), hold (keeps what the loader wrote through the engine), fork_from
-// (copies page for page), wipe_taken and reset. No caller gets there through read or write.
-//
-// A run that has a page source (linux.h, "Compact snapshot and the page source") has no block: a page has its 4096 bytes in a frame of its own
-// from the first touch on, or in the source, or nowhere while it holds zeros. The books of the block keep their meaning (a page of the block
-// is then a place in the budget and a page number of the source), and the same functions serve both forms: see Frames below.
 use crate::host::Host;
 use armuser_core::ffi::{RawEngine, ARMU_OK};
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -31,7 +17,14 @@ pub(crate) const MAX_AREAS: usize = 65530;
 // The most that one call moves through a copy of a lazy range, as mm.rs copies in pieces of this size.
 const BOUNCE: u64 = 1 << 20;
 
+const PIECE_BYTES: usize = 1 << 16;
+const LIBRARY_WINDOW: usize = 4 << 20;
+
+const PLAIN: bool = cfg!(all(target_family = "wasm", target_os = "unknown"));
+
 pub struct GuestMem {
+    pieces: BTreeMap<usize, *mut u8>,
+    piece_frames: Option<PieceTable>,
     host: *mut u8,
     lo: u64,
     size: u64,
@@ -46,10 +39,11 @@ pub struct GuestMem {
 // lent (the memory of one page of a lazy area, which the page map of the core shows at the address of that page). The pages that are not free are
 // what the process holds of its budget.
 struct Book {
-    eng: *mut RawEngine,       // the engine whose page map shows the lent pages; null until Machine::new
-    used: Vec<u64>,            // one bit per page of the block: taken or lent
-    own: Vec<u64>,             // one bit per page of the block: taken (used, and not lent)
-    ever: Vec<u64>,            // one bit per page of the block: handed out (taken, lent or held) since the block was fresh or last reset
+    pages: usize,
+    eng: *mut RawEngine, // the engine whose page map shows the lent pages; null until Machine::new
+    used: Bits,
+    own: Bits,
+    ever: Bits,
     free: u64,                 // pages whose bit is clear
     peak: u64,                 // the most pages that were in use at a time
     first: usize,              // no word of used below this index has a clear bit
@@ -57,10 +51,10 @@ struct Book {
     owner: BTreeMap<u32, u64>, // the same pairs the other way round
     areas: Vec<(u64, u64)>,    // the lazy areas [first, second), sorted by address, disjoint, neighbours joined
     short: bool,               // a page of a lazy area needed memory and no page was free
-    fresh: bool,               // no program has been started in the block: it is zero but for what the loader writes
+    fresh: bool,
     // Recording of first touches (linux.h, "First touch"). Off, and then the fields below stay empty and cost nothing.
     record: bool,
-    shown: Vec<u64>, // one bit per page of the block: the page is on the page map of the engine at its own address (the direct region is not)
+    shown: Bits,
     shown_pages: u64,
     peak_held: u64,           // the most pages that had memory (shown or lent) at a time
     touched: Vec<(u64, u64)>, // the runs [address, pages) that got memory since take_touched
@@ -76,38 +70,98 @@ pub enum Touch {
     Fetch,   // a page needs its frame and the page source answered ARMU_HOST_FETCH_FIRST: the step ends asking for it (fetch.rs)
 }
 
-// The blocks of the plain WebAssembly module. Memory that the module has just grown by is zero, and zeros written to it would make the host hold
-// its pages: so a block is taken from the linear memory itself and not from the allocator, whose zeroed blocks are written. Memory that was grown
-// cannot be given back, so a block that is freed waits here, zeroed, for the next process. It is kept out of the allocator's large-block list, which
-// splits blocks and never joins them: a block split once could never serve a process again, and the next fork would grow the memory by a whole block.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[allow(unsafe_code)]
-mod blocks {
-    struct Spare(core::cell::UnsafeCell<Vec<(usize, usize)>>);
-    unsafe impl Sync for Spare {} // only the stepping thread makes and frees blocks (exec, fork, exit): workers hand system calls back
-    static SPARE: Spare = Spare(core::cell::UnsafeCell::new(Vec::new()));
+pub(crate) mod blocks {
+    use super::{zero_page, PAGE, PIECE_BYTES};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
-    pub unsafe fn get(size: usize) -> *mut u8 {
-        let spare = &mut *SPARE.0.get();
-        if let Some(at) = spare.iter().position(|b| b.1 == size) {
-            return spare.swap_remove(at).0 as *mut u8;
-        }
-        #[cfg(target_arch = "wasm32")]
-        let grown = core::arch::wasm32::memory_grow(0, size.div_ceil(65536));
-        #[cfg(target_arch = "wasm64")]
-        let grown = core::arch::wasm64::memory_grow(0, size.div_ceil(65536));
-        match grown {
-            usize::MAX => core::ptr::null_mut(),
-            page => (page * 65536) as *mut u8,
+    use std::collections::BTreeMap;
+    struct Blocks {
+        recycled: BTreeMap<usize, Vec<usize>>,
+        fresh: core::ops::Range<usize>,
+    }
+    struct Spares(core::cell::UnsafeCell<Blocks>);
+    unsafe impl Sync for Spares {} // only the stepping thread makes and frees blocks
+    static SPARE: Spares = Spares(core::cell::UnsafeCell::new(Blocks { recycled: BTreeMap::new(), fresh: 0..0 }));
+    struct Dirty(core::cell::UnsafeCell<Vec<(usize, usize)>>);
+    unsafe impl Sync for Dirty {} // same ownership as SPARE
+    static DIRTY: Dirty = Dirty(core::cell::UnsafeCell::new(Vec::new()));
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) struct Run;
+
+    impl Run {
+        pub(crate) fn new() -> Self {
+            RUNS.fetch_add(1, Ordering::Relaxed);
+            // Only the stepping thread creates runs or returns their blocks. No host call occurs during the scrub.
+            unsafe {
+                for (addr, size) in (*DIRTY.0.get()).drain(..) {
+                    clear(addr as *mut u8, size);
+                    (*SPARE.0.get()).recycled.entry(size).or_default().push(addr);
+                }
+            }
+            Run
         }
     }
-    // The block must be zero.
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            RUNS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    unsafe fn clear(host: *mut u8, size: usize) {
+        for offset in (0..size).step_by(PAGE as usize) {
+            let page = host.add(offset);
+            if !zero_page(page) {
+                page.write_bytes(0, PAGE as usize);
+            }
+        }
+    }
+
+    fn grow(pages: usize) -> usize {
+        #[cfg(target_arch = "wasm32")]
+        use core::arch::wasm32::memory_grow;
+        #[cfg(target_arch = "wasm64")]
+        use core::arch::wasm64::memory_grow;
+        memory_grow(0, pages)
+    }
+
+    pub unsafe fn get(size: usize) -> *mut u8 {
+        const STEP: usize = 8;
+        let spare = &mut *SPARE.0.get();
+        if let Some(at) = spare.recycled.get_mut(&size).and_then(Vec::pop) {
+            return at as *mut u8;
+        }
+        if size == PIECE_BYTES {
+            if let Some(page) = spare.fresh.next() {
+                return (page * PIECE_BYTES) as *mut u8;
+            }
+            let page = grow(STEP);
+            if page != usize::MAX {
+                spare.fresh = page + 1..page + STEP;
+                return (page * PIECE_BYTES) as *mut u8;
+            }
+        }
+        match grow(size.div_ceil(PIECE_BYTES)) {
+            usize::MAX => core::ptr::null_mut(),
+            page => (page * PIECE_BYTES) as *mut u8,
+        }
+    }
     pub unsafe fn put(host: *mut u8, size: usize) {
-        (*SPARE.0.get()).push((host as usize, size));
+        if RUNS.load(Ordering::Relaxed) == 0 {
+            (*DIRTY.0.get()).push((host as usize, size));
+        } else {
+            clear(host, size);
+            (*SPARE.0.get()).recycled.entry(size).or_default().push(host as usize);
+        }
     }
     // The spare blocks are forgotten: a compact snapshot does not hold their memory, so the instance that restores it must not be told of them.
     pub unsafe fn forget() {
-        *SPARE.0.get() = Vec::new();
+        let spare = &mut *SPARE.0.get();
+        spare.recycled.clear();
+        spare.fresh = 0..0;
     }
 }
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -125,6 +179,35 @@ mod blocks {
         }
     }
     pub unsafe fn forget() {}
+}
+
+struct PieceTable {
+    ptr: core::ptr::NonNull<AtomicPtr<u8>>,
+    pages: usize,
+    bytes: usize,
+}
+#[allow(unsafe_code)]
+impl PieceTable {
+    fn new(pages: usize) -> Option<Self> {
+        let bytes = pages.checked_mul(core::mem::size_of::<AtomicPtr<u8>>())?.checked_next_multiple_of(PIECE_BYTES)?;
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return None;
+        }
+        // blocks::get returns zeroed memory aligned to at least a guest page.
+        let ptr = core::ptr::NonNull::new(unsafe { blocks::get(bytes) }.cast())?;
+        Some(Self { ptr, pages, bytes })
+    }
+    fn frames(&self) -> &[AtomicPtr<u8>] {
+        // The allocation holds pages atomic pointers and stays at this address through Drop.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.pages) }
+    }
+}
+impl Drop for PieceTable {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // Machine is dropped before GuestMem. No engine still reads the index.
+        unsafe { blocks::put(self.ptr.as_ptr().cast(), self.bytes) };
+    }
 }
 
 // The frames of the runs that have a page source: 4096 bytes each. In the plain WebAssembly module they are taken from the linear memory
@@ -158,6 +241,7 @@ mod pool {
     }
     // p is a frame of get that nothing points at any more.
     pub unsafe fn put(p: *mut u8) {
+        p.write_bytes(0, FRAME);
         (*POOL.0.get()).put(p);
     }
     // The pool is empty again, for the instance that restores a compact snapshot: its memory ends where the kept memory ends.
@@ -273,32 +357,73 @@ impl Drop for GuestMem {
         if self.frames.is_some() {
             self.fr_free_all();
         }
-        if self.owned {
-            // The next process to get the block must find zeros wherever it looks, also where this one wrote without a mapping. A snapshot taken
-            // after the process exited then holds none of its pages.
-            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-            for page in 0..(self.size / PAGE) as usize {
-                self.wipe(page);
+        if self.pieced() {
+            for (&start, &host) in &self.pieces {
+                unsafe { blocks::put(host, self.piece(start).len()) };
             }
+        } else if self.owned {
             unsafe { blocks::put(self.host, self.size as usize) };
         }
+    }
+}
+
+fn word_mask(i: usize, first: usize, last: usize) -> u64 {
+    let base = i * 64;
+    (u64::MAX << first.saturating_sub(base)) & (u64::MAX >> (64 - (last - base).min(64)))
+}
+
+#[derive(Clone, Default)]
+struct Bits(Vec<(usize, [u64; 8])>);
+
+impl Bits {
+    fn word(&self, i: usize) -> u64 {
+        self.0.binary_search_by_key(&(i / 8), |e| e.0).map_or(0, |at| self.0[at].1[i % 8])
+    }
+    fn word_mut(&mut self, i: usize) -> &mut u64 {
+        let key = i / 8;
+        let at = self.0.binary_search_by_key(&key, |e| e.0).unwrap_or_else(|at| {
+            self.0.insert(at, (key, [0; 8]));
+            at
+        });
+        &mut self.0[at].1[i % 8]
+    }
+    fn bit(&self, page: usize) -> bool {
+        self.word(page / 64) & (1 << (page % 64)) != 0
+    }
+    fn set(&mut self, page: usize, on: bool) {
+        let mask = 1 << (page % 64);
+        if on {
+            *self.word_mut(page / 64) |= mask;
+        } else if self.bit(page) {
+            *self.word_mut(page / 64) &= !mask;
+        }
+    }
+    fn words(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.0.iter().flat_map(|(key, chunk)| chunk.iter().enumerate().filter(|(_, w)| **w != 0).map(move |(j, &w)| (key * 8 + j, w)))
+    }
+    fn pages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words().flat_map(|(i, mut w)| {
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(i * 64 + bit)
+            })
+        })
     }
 }
 
 impl Book {
     // The books of a block of `pages` pages, every one of them free.
     fn new(pages: usize) -> Book {
-        let mut used = vec![0u64; pages.div_ceil(64)];
-        let (own, ever) = (used.clone(), used.clone());
-        // The bits past the last page are never free.
-        if let Some(last) = used.last_mut().filter(|_| !pages.is_multiple_of(64)) {
-            *last = u64::MAX << (pages % 64);
-        }
         Book {
+            pages,
             eng: core::ptr::null_mut(),
-            used,
-            own,
-            ever,
+            used: Bits::default(),
+            own: Bits::default(),
+            ever: Bits::default(),
             free: pages as u64,
             peak: 0,
             first: 0,
@@ -308,44 +433,36 @@ impl Book {
             short: false,
             fresh: true,
             record: false,
-            shown: Vec::new(),
+            shown: Bits::default(),
             shown_pages: 0,
             peak_held: 0,
             touched: Vec::new(),
         }
     }
-    fn pages(&self) -> usize {
-        self.used.len().saturating_mul(64)
-    }
     fn bit(&self, page: usize) -> bool {
-        self.used.get(page / 64).is_some_and(|w| w >> (page % 64) & 1 != 0)
+        self.used.bit(page)
     }
     fn set(&mut self, page: usize, on: bool) {
-        if let Some(w) = self.used.get_mut(page / 64) {
-            if on {
-                *w |= 1 << (page % 64);
-                // Every page that is handed out passes here (take, hold, lend), so the mark costs nothing on an access.
-                if let Some(e) = self.ever.get_mut(page / 64) {
-                    *e |= 1 << (page % 64);
-                }
-            } else {
-                *w &= !(1 << (page % 64));
-                self.first = self.first.min(page / 64);
-            }
+        self.used.set(page, on);
+        if on {
+            self.ever.set(page, true);
+        } else {
+            self.first = self.first.min(page / 64);
         }
     }
     // A free page outside [avoid.0, avoid.1): near if that is one, else the first of the lowest RUN free pages in a row, else the lowest.
     fn find(&mut self, near: Option<usize>, avoid: (usize, usize)) -> Option<usize> {
         let outside = |p: usize| p < avoid.0 || p >= avoid.1;
-        if let Some(p) = near.filter(|&p| p < self.pages() && !self.bit(p) && outside(p)) {
+        if let Some(p) = near.filter(|&p| p < self.pages && !self.bit(p) && outside(p)) {
             return Some(p);
         }
-        while self.used.get(self.first).is_some_and(|&w| w == u64::MAX) {
+        while self.used.word(self.first) == u64::MAX {
             self.first += 1;
         }
         // The search for a run gives up a few thousand pages past the lowest free page, so that a block in small pieces costs no long search.
         let (mut lowest, mut run) = (None, 0usize);
-        for (i, &w) in self.used.iter().enumerate().skip(self.first) {
+        for i in self.first..self.pages.div_ceil(64) {
+            let w = self.used.word(i);
             if lowest.is_some_and(|l: usize| i * 64 > l + 4096) {
                 break;
             }
@@ -353,7 +470,7 @@ impl Book {
                 run = 0;
                 continue;
             }
-            for b in 0..64 {
+            for b in 0..64.min(self.pages - i * 64) {
                 let p = i * 64 + b;
                 if w >> b & 1 != 0 || !outside(p) {
                     run = 0;
@@ -397,23 +514,17 @@ impl Book {
         }
     }
     fn own_bit(&self, page: usize) -> bool {
-        self.own.get(page / 64).is_some_and(|w| w >> (page % 64) & 1 != 0)
+        self.own.bit(page)
     }
     fn set_own(&mut self, page: usize, on: bool) {
-        if let Some(w) = self.own.get_mut(page / 64) {
-            if on {
-                *w |= 1 << (page % 64);
-            } else {
-                *w &= !(1 << (page % 64));
-            }
-        }
+        self.own.set(page, on);
     }
     // The pages from `first` on that are taken, in a row, counted up to `most`. A word of own answers for 64 pages.
     fn own_run(&self, first: usize, most: usize) -> usize {
         let mut n = 0usize;
         while n < most {
             let Some(page) = first.checked_add(n) else { break };
-            let Some(&w) = self.own.get(page / 64) else { break };
+            let w = self.own.word(page / 64);
             // The shift brings zeros in at the top, so the count ends at the end of the word.
             let ones = (!(w >> (page % 64))).trailing_zeros() as usize;
             n += ones;
@@ -424,29 +535,21 @@ impl Book {
         n.min(most)
     }
     fn count(&mut self) {
-        let used = (self.pages() as u64).saturating_sub(self.free);
+        let used = (self.pages as u64).saturating_sub(self.free);
         self.peak = self.peak.max(used);
         if self.record {
             self.peak_held = self.peak_held.max(self.shown_pages + self.lent.len() as u64);
         }
     }
     fn shown_bit(&self, page: usize) -> bool {
-        self.shown.get(page / 64).is_some_and(|w| w >> (page % 64) & 1 != 0)
+        self.shown.bit(page)
     }
     fn set_shown(&mut self, page: usize, on: bool) {
-        if let Some(w) = self.shown.get_mut(page / 64) {
-            if on {
-                *w |= 1 << (page % 64);
-            } else {
-                *w &= !(1 << (page % 64));
-            }
-        }
+        self.shown.set(page, on);
     }
 }
 
 impl GuestMem {
-    // Allocates size zeroed bytes aligned to 4 KiB to serve as the guest region starting at lo: the block of a process, every page of it free.
-    // None if the allocation fails or size is not a multiple of 4 KiB.
     #[allow(unsafe_code)]
     pub fn alloc(lo: u64, size: u64) -> Option<GuestMem> {
         let bytes = usize::try_from(size).ok().filter(|_| size.is_multiple_of(PAGE) && size != 0)?;
@@ -454,17 +557,150 @@ impl GuestMem {
         if u32::try_from(pages).is_err() {
             return None;
         }
-        let host = unsafe { blocks::get(bytes) };
-        if host.is_null() {
+        let host = if PLAIN {
+            core::ptr::null_mut()
+        } else {
+            let host = unsafe { blocks::get(bytes) };
+            if host.is_null() {
+                return None;
+            }
+            host
+        };
+        Some(GuestMem {
+            pieces: BTreeMap::new(),
+            piece_frames: None,
+            host,
+            lo,
+            size,
+            owned: true,
+            frames: None,
+            book: Some(Box::new(Book::new(pages))),
+        })
+    }
+    fn pieced(&self) -> bool {
+        PLAIN && self.owned
+    }
+
+    fn library_end(&self) -> usize {
+        let size = self.size as usize;
+        (size - crate::default_stack_limit(self.size) as usize) & !(PIECE_BYTES - 1)
+    }
+
+    fn piece(&self, off: usize) -> std::ops::Range<usize> {
+        let end = self.library_end();
+        let libraries = end.saturating_sub(LIBRARY_WINDOW)..end;
+        if libraries.contains(&off) {
+            libraries
+        } else {
+            let start = off & !(PIECE_BYTES - 1);
+            start..start.saturating_add(PIECE_BYTES).min(self.size as usize)
+        }
+    }
+
+    fn part_len(&self, off: usize, len: usize) -> usize {
+        if self.pieced() {
+            len.min(self.piece(off).end - off)
+        } else {
+            len
+        }
+    }
+
+    fn pointer(&self, off: usize) -> Option<*mut u8> {
+        if self.pieced() {
+            let start = self.piece(off).start;
+            self.pieces.get(&start).map(|p| p.wrapping_add(off - start))
+        } else {
+            Some(self.host.wrapping_add(off))
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn materialize(&mut self, off: usize) -> Option<*mut u8> {
+        if let Some(p) = self.pointer(off) {
+            return Some(p);
+        }
+        let b = self.book.as_ref()?;
+        let piece = self.piece(off);
+        let p = unsafe { blocks::get(piece.len()) };
+        if p.is_null() {
             return None;
         }
-        Some(GuestMem { host, lo, size, owned: true, frames: None, book: Some(Box::new(Book::new(pages))) })
+        if !b.record && self.piece_frames.is_none() {
+            let addr = self.lo + piece.start as u64;
+            let size = piece.len() as u64;
+            let mapped = if piece.end == self.library_end() {
+                unsafe { armuser_core::ffi::armu_mem_map_direct(b.eng, addr, size, p.cast(), 7) == ARMU_OK }
+            } else {
+                Self::map_host(b.eng, addr, size, p)
+            };
+            if !mapped {
+                unsafe { blocks::put(p, piece.len()) };
+                return None;
+            }
+        } else if !b.record {
+            let first = piece.start / PAGE as usize;
+            let count = piece.len() / PAGE as usize;
+            let Some(frames) = self.piece_frames.as_ref().and_then(|table| table.frames().get(first..first + count)) else {
+                unsafe { blocks::put(p, piece.len()) };
+                return None;
+            };
+            for (i, frame) in frames.iter().enumerate().rev() {
+                frame.store(p.wrapping_add(i * PAGE as usize), Ordering::Release);
+            }
+            unsafe { armuser_core::__private::published_fixed_pieces(b.eng, self.lo + piece.start as u64, piece.len() as u64) };
+        }
+        self.pieces.insert(piece.start, p);
+        Some(p.wrapping_add(off - piece.start))
+    }
+
+    #[allow(unsafe_code)]
+    fn map_host(eng: *mut RawEngine, addr: u64, size: u64, host: *mut u8) -> bool {
+        !eng.is_null() && unsafe { armuser_core::ffi::armu_mem_map(eng, addr, size, 7, host.cast()) == ARMU_OK }
+    }
+
+    fn materialize_range(&mut self, mut off: usize, mut len: usize) -> Option<()> {
+        while len != 0 {
+            self.materialize(off)?;
+            let part = self.part_len(off, len);
+            off += part;
+            len -= part;
+        }
+        Some(())
+    }
+
+    #[allow(unsafe_code)]
+    fn read_block(&self, mut off: usize, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            let (part, rest) = out.split_at_mut(self.part_len(off, out.len()));
+            if let Some(p) = self.pointer(off) {
+                unsafe { core::ptr::copy_nonoverlapping(p, part.as_mut_ptr(), part.len()) };
+            } else {
+                part.fill(0);
+            }
+            off += part.len();
+            out = rest;
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn write_block(&mut self, mut off: usize, mut bytes: &[u8]) -> Option<()> {
+        if self.part_len(off, bytes.len()) < bytes.len() {
+            self.materialize_range(off, bytes.len())?;
+        }
+        while !bytes.is_empty() {
+            let (part, rest) = bytes.split_at(self.part_len(off, bytes.len()));
+            let p = self.materialize(off)?;
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), p, part.len()) };
+            off += part.len();
+            bytes = rest;
+        }
+        Some(())
     }
     // host must point to size bytes that stay valid and are not otherwise borrowed for as long as the value is used.
     #[allow(unsafe_code)]
     #[cfg_attr(not(kani), allow(dead_code))] // the proof harnesses below make their regions with it
     pub unsafe fn new(host: *mut u8, lo: u64, size: u64) -> GuestMem {
-        GuestMem { host, lo, size, owned: false, frames: None, book: None }
+        GuestMem { pieces: BTreeMap::new(), piece_frames: None, host, lo, size, owned: false, frames: None, book: None }
     }
     pub fn lo(&self) -> u64 {
         self.lo
@@ -517,8 +753,7 @@ impl GuestMem {
                 let within = off % PAGE;
                 let pages = most.saturating_add(within).div_ceil(PAGE);
                 let run = b.own_run((off / PAGE) as usize, usize::try_from(pages).unwrap_or(usize::MAX)) as u64;
-                // Frames are not neighbours in host memory, so a range of them goes to the host as a copy, bounded as that of a lazy range is.
-                let bounce = if self.frames.is_some() { bounce } else { u64::MAX };
+                let bounce = if self.frames.is_some() || self.pieced() { bounce } else { u64::MAX };
                 (run * PAGE).saturating_sub(within).min(self.size - off).min(most).min(bounce)
             }
             _ => self.book.as_ref().and_then(|b| b.area_end(addr)).map_or(0, |end| (end - addr).min(self.size).min(bounce).min(most)),
@@ -551,7 +786,7 @@ impl GuestMem {
         }
         let Some(off) = self.direct(addr, u64::try_from(out.len()).ok()?)? else { return self.far_read(addr, out) };
         // The range is inside the region (direct), and out is host memory that cannot overlap the guest's.
-        unsafe { core::ptr::copy_nonoverlapping(self.host.add(off), out.as_mut_ptr(), out.len()) };
+        self.read_block(off, out);
         Some(())
     }
     // Copies data to addr. An empty write succeeds at any address, as armu_mem_write does. It does not drop decoded code (Proc::put does).
@@ -565,8 +800,7 @@ impl GuestMem {
         }
         let Some(off) = self.direct(addr, u64::try_from(data.len()).ok()?)? else { return self.far_write(addr, data, false) };
         self.expose(off, data.len() as u64)?;
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.host.add(off), data.len()) };
-        Some(())
+        self.write_block(off, data)
     }
     // Sets the n bytes at addr to byte. An empty range succeeds at any address. Zeros for a page of a lazy area that has no memory change nothing.
     #[allow(unsafe_code)]
@@ -593,14 +827,24 @@ impl GuestMem {
         // A page that has no memory yet reads as zeros, so zeros for it change nothing (see expose).
         if byte != 0 {
             self.expose(off, n)?;
+            self.materialize_range(off, n as usize)?;
         }
-        unsafe { core::ptr::write_bytes(self.host.add(off), byte, usize::try_from(n).ok()?) };
+        let mut off = off;
+        let mut left = usize::try_from(n).ok()?;
+        while left != 0 {
+            let k = self.part_len(off, left);
+            if let Some(at) = self.pointer(off) {
+                unsafe { core::ptr::write_bytes(at, byte, k) };
+            }
+            off += k;
+            left -= k;
+        }
         Some(())
     }
     // Copies n bytes from src at src_addr to this memory at addr. src is another region, so the ranges cannot overlap. Both ranges must lie inside
     // the regions, also when n is 0.
     #[allow(unsafe_code)]
-    #[cfg_attr(not(kani), allow(dead_code))] // only the proof harnesses below call it
+    #[cfg(kani)]
     pub fn copy_from(&mut self, addr: u64, src: &GuestMem, src_addr: u64, n: u64) -> Option<()> {
         let (to, from) = (self.offset(addr, n)?, src.offset(src_addr, n)?);
         self.taken(to, n)?;
@@ -641,7 +885,7 @@ impl GuestMem {
             return None;
         }
         let off = self.direct(addr, 4)??;
-        let at = self.host.wrapping_add(off);
+        let Some(at) = self.pointer(off) else { return Some(0) };
         if !(at as usize).is_multiple_of(4) {
             return None;
         }
@@ -681,6 +925,18 @@ impl GuestMem {
         Err(CStrError::TooLong)
     }
 
+    #[allow(unsafe_code)]
+    fn with_block_buffer<R>(len: usize, use_buffer: impl FnOnce(&mut [u8]) -> R) -> R {
+        let mut bytes = vec![0; len];
+        let result = use_buffer(&mut bytes);
+        // The embedder can observe freed bytes via linear memory. Volatile stores
+        // preserve the scrub even when the allocator is inlined.
+        for byte in &mut bytes {
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        result
+    }
+
     // For a large buffer that goes to the host: calls f with the n bytes at addr, which f hands to the host without a copy. None if the range is not
     // inside. The span is valid only inside f: it borrows this memory for the call, and f cannot return it. A range in the lazy areas goes to the
     // host without a copy when its pages are neighbours in the block, and as a copy otherwise.
@@ -695,7 +951,7 @@ impl GuestMem {
             if !self.far(addr, n.max(1)) {
                 return None;
             }
-            if let Some(ptr) = if n == 0 { Some(self.host) } else { self.far_run(addr, n) } {
+            if let Some(ptr) = if n == 0 { Some(core::ptr::NonNull::<u8>::dangling().as_ptr()) } else { self.far_run(addr, n) } {
                 return Some(f(GuestSpan { ptr, len: usize::try_from(n).ok()?, _mem: core::marker::PhantomData }));
             }
             let mut copy = self.read_vec(addr, n)?;
@@ -703,7 +959,13 @@ impl GuestMem {
         };
         self.taken(off, n)?;
         let len = usize::try_from(n).ok()?;
-        Some(f(GuestSpan { ptr: self.host.wrapping_add(off), len, _mem: core::marker::PhantomData }))
+        if let Some(ptr) = self.pointer(off).filter(|_| self.part_len(off, len) == len) {
+            return Some(f(GuestSpan { ptr, len, _mem: core::marker::PhantomData }));
+        }
+        Some(Self::with_block_buffer(len, |bytes| {
+            self.read_block(off, bytes);
+            f(GuestSpan { ptr: bytes.as_mut_ptr(), len, _mem: core::marker::PhantomData })
+        }))
     }
     // The same for a large buffer that the host fills: f returns its result and how many bytes from the start of the span it filled. Of the copy
     // of a range in the lazy areas only those bytes are written back, without the pages that are still zeros and have no memory: a buffer larger
@@ -729,7 +991,7 @@ impl GuestMem {
             if !self.far(addr, n.max(1)) {
                 return None;
             }
-            if let Some(ptr) = if n == 0 { Some(self.host) } else { self.far_run(addr, n) } {
+            if let Some(ptr) = if n == 0 { Some(core::ptr::NonNull::<u8>::dangling().as_ptr()) } else { self.far_run(addr, n) } {
                 return Some(f(GuestSpanMut { ptr, len: usize::try_from(n).ok()?, _mem: core::marker::PhantomData }).0);
             }
             let mut copy = self.read_vec(addr, n)?;
@@ -740,7 +1002,16 @@ impl GuestMem {
         self.taken(off, n)?;
         self.expose(off, n)?;
         let len = usize::try_from(n).ok()?;
-        Some(f(GuestSpanMut { ptr: self.host.wrapping_add(off), len, _mem: core::marker::PhantomData }).0)
+        if self.part_len(off, len) == len {
+            let ptr = if len == 0 { core::ptr::NonNull::<u8>::dangling().as_ptr() } else { self.materialize(off)? };
+            return Some(f(GuestSpanMut { ptr, len, _mem: core::marker::PhantomData }).0);
+        }
+        self.materialize_range(off, len)?;
+        Self::with_block_buffer(len, |bytes| {
+            let (r, filled) = f(GuestSpanMut { ptr: bytes.as_mut_ptr(), len, _mem: core::marker::PhantomData });
+            self.write_block(off, bytes.get(..filled.min(n) as usize)?)?;
+            Some(r)
+        })
     }
 }
 
@@ -833,7 +1104,7 @@ impl GuestMem {
         for (i, x) in out.iter_mut().enumerate() {
             let Some(off) = (i as u64).checked_mul(PAGE).and_then(|d| addr.checked_add(d)).and_then(|a| self.offset(a, 1)) else { continue };
             let page = off / PAGE as usize;
-            *x = bits.get(page / 64).is_some_and(|w| w >> (page % 64) & 1 != 0) as u8;
+            *x = bits.bit(page) as u8;
         }
     }
 
@@ -856,52 +1127,50 @@ impl GuestMem {
         if self.frames.is_some() {
             return self.fr_wipe(page);
         }
-        // The page lies in the block (the test above), which is aligned to 4 KiB (alloc), so the words are aligned.
+        if let Some(at) = self.pointer(page * PAGE as usize) {
+            Self::wipe_host(at);
+        }
+    }
+
+    // Every caller holds the aligned page in its process until the wipe ends.
+    #[allow(unsafe_code)]
+    fn wipe_host(at: *mut u8) {
         unsafe {
-            let at = self.host.add(page * PAGE as usize);
-            let words = at as *const u64;
-            let mut any = 0u64;
-            for i in 0..(PAGE as usize / 8) {
-                any |= words.add(i).read();
-            }
-            if any != 0 {
-                core::ptr::write_bytes(at, 0, PAGE as usize);
+            if !zero_page(at) {
+                at.write_bytes(0, PAGE as usize);
             }
         }
     }
-    // Copies page from of the block src to page to of this block, unless it is all zeros and zeros says that the target is zero already.
+    // The source is a full page of this or another block. The destination is a
+    // different page.
     #[allow(unsafe_code)]
-    fn copy_page(&mut self, to: usize, src: *const u8, src_pages: u64, from: usize, zeros: bool) {
-        if to as u64 >= self.size / PAGE || from as u64 >= src_pages {
-            return;
+    fn copy_page(&mut self, to: usize, src: *const u8, zeros: bool) -> Option<()> {
+        if zeros && unsafe { zero_page(src) } {
+            return Some(());
         }
-        // Both pages lie in their blocks (the test above), which are aligned to 4 KiB. They are different pages, or of different blocks.
-        unsafe {
-            let (s, d) = (src.add(from * PAGE as usize), self.host.add(to * PAGE as usize));
-            if zeros {
-                let words = s as *const u64;
-                let mut any = 0u64;
-                for i in 0..(PAGE as usize / 8) {
-                    any |= words.add(i).read();
-                }
-                if any == 0 {
-                    return;
-                }
-            }
-            core::ptr::copy_nonoverlapping(s, d, PAGE as usize);
-        }
+        let d = self.materialize(to * PAGE as usize)?;
+        unsafe { core::ptr::copy_nonoverlapping(src, d, PAGE as usize) };
+        Some(())
     }
-    // Shows page `page` of the block at the page number v of the page map.
-    #[allow(unsafe_code)]
-    fn show(&self, eng: *mut RawEngine, v: u64, page: usize, pages: usize) -> bool {
+
+    fn show(&mut self, eng: *mut RawEngine, v: u64, page: usize, pages: usize) -> bool {
         if eng.is_null() || (page as u64).saturating_add(pages as u64) > self.size / PAGE {
             return false;
         }
-        // The pages lie in the block, which outlives the engine (Proc keeps the machine before the memory).
-        unsafe {
-            let host = self.host.add(page * PAGE as usize) as *mut core::ffi::c_void;
-            armuser_core::ffi::armu_mem_map(eng, v.saturating_mul(PAGE), pages as u64 * PAGE, 7, host) == ARMU_OK
+        let mut off = page * PAGE as usize;
+        let mut addr = v.saturating_mul(PAGE);
+        let mut left = pages * PAGE as usize;
+        while left != 0 {
+            let k = self.part_len(off, left);
+            let Some(host) = self.materialize(off) else { return false };
+            if !Self::map_host(eng, addr, k as u64, host) {
+                return false;
+            }
+            addr += k as u64;
+            off += k;
+            left -= k;
         }
+        true
     }
     #[allow(unsafe_code)]
     // Whether the range is off the page map. The core builds a new layout for an unmap and can refuse it for want of memory: a frame must be
@@ -975,8 +1244,10 @@ impl GuestMem {
                     return false;
                 }
             } else {
-                let (host, pages) = (self.host as *const u8, self.size / PAGE);
-                self.copy_page(to, host, pages, page as usize, false);
+                let Some(source) = self.pointer(page as usize * PAGE as usize) else { return false };
+                if self.copy_page(to, source, false).is_none() {
+                    return false;
+                }
                 if !self.show(eng, v, to, 1) {
                     return false;
                 }
@@ -1027,7 +1298,6 @@ impl GuestMem {
         }
         true
     }
-    // Whether the block is as it was allocated but for what a loader wrote: zero everywhere else. The first program started in it ends that.
     pub fn fresh(&self) -> bool {
         self.book.as_ref().is_some_and(|b| b.fresh)
     }
@@ -1041,11 +1311,13 @@ impl GuestMem {
     pub fn hold(&mut self, addr: u64, n: u64) -> bool {
         let Some((first, last)) = self.span_pages(addr, n) else { return false };
         let Some(b) = self.book.as_mut() else { return false };
-        for page in first..last {
-            if !b.bit(page) {
-                b.set(page, true);
-                b.set_own(page, true);
-                b.free = b.free.saturating_sub(1);
+        for i in first / 64..last.div_ceil(64) {
+            let mask = word_mask(i, first, last) & !b.used.word(i);
+            if mask != 0 {
+                *b.used.word_mut(i) |= mask;
+                *b.ever.word_mut(i) |= mask;
+                *b.own.word_mut(i) |= mask;
+                b.free -= u64::from(mask.count_ones());
             }
         }
         b.count();
@@ -1080,13 +1352,6 @@ impl GuestMem {
             Self::hide(b.eng, addr, n);
         }
     }
-    // Forgets every page and every lazy area: the memory of a program that is gone. Its bytes go with it: the program that follows can read, with
-    // an instruction, every page of the direct region, also where it has no mapping (linux.h, "Memory"), so every page that was handed out since
-    // the block was fresh or last reset (Book::ever: taken, lent or held, also one given back since) is made zero, and the cost follows the memory
-    // the program used, not the size of the block. Not covered: a page that was never handed out and that the program stored to by an instruction
-    // all the same. It keeps those bytes until it is handed out (take and lend make it zero) or the block is freed (drop makes every page zero).
-    // The whole pages [next, next + n) are left to the caller, who takes them before a program runs (the stack of the new program: take makes
-    // them zero, and one pass over them is enough). They keep their bytes and their mark until then, so a reset that follows instead still finds them.
     pub fn reset(&mut self, next: u64, n: u64) {
         let pages = (self.size / PAGE) as usize;
         // With frames nothing is left to the caller: a page that keeps its frame could be reached before it is taken. The frames of the lazy
@@ -1100,22 +1365,28 @@ impl GuestMem {
                 return;
             }
         }
-        let words = self.book.as_ref().map_or(0, |b| b.ever.len());
-        for i in 0..words {
-            let mut w = self.book.as_ref().and_then(|b| b.ever.get(i).copied()).unwrap_or(0);
-            let mut kept = 0u64;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                let page = i * 64 + bit;
-                if page >= skip_lo && page < skip_hi {
-                    kept |= 1 << bit;
+        let pieced = self.pieced();
+        let Some(b) = self.book.as_mut() else { return };
+        let ever = std::mem::take(&mut b.ever);
+        if pieced {
+            b.fresh = true;
+            for (&off, &host) in &self.pieces {
+                for delta in (0..self.piece(off).len()).step_by(PAGE as usize) {
+                    let page = (off + delta) / PAGE as usize;
+                    if ever.bit(page) || (skip_lo..skip_hi).contains(&page) {
+                        Self::wipe_host(host.wrapping_add(delta));
+                    }
+                }
+            }
+        } else {
+            for page in ever.pages() {
+                if (skip_lo..skip_hi).contains(&page) {
+                    if let Some(b) = self.book.as_mut() {
+                        b.ever.set(page, true);
+                    }
                 } else {
                     self.wipe(page);
                 }
-                w &= w - 1;
-            }
-            if let Some(e) = self.book.as_mut().and_then(|b| b.ever.get_mut(i)) {
-                *e = kept;
             }
         }
         let Some(b) = self.book.as_mut() else { return };
@@ -1127,15 +1398,12 @@ impl GuestMem {
         b.owner.clear();
         if b.record {
             Self::hide(b.eng, self.lo, self.size);
-            b.shown.fill(0);
+            b.shown = Bits::default();
             b.shown_pages = 0;
             b.touched.clear();
         }
-        b.used.fill(0);
-        b.own.fill(0);
-        if let Some(last) = b.used.last_mut().filter(|_| !pages.is_multiple_of(64)) {
-            *last = u64::MAX << (pages % 64);
-        }
+        b.used = Bits::default();
+        b.own = Bits::default();
         (b.free, b.first, b.short) = (pages as u64, 0, false);
     }
 
@@ -1179,6 +1447,17 @@ impl GuestMem {
         let mut did = Touch::Outside;
         for v in addr / PAGE..=last / PAGE {
             let Some(b) = self.book.as_ref() else { return Touch::Outside };
+            if self.pieced() && !b.record {
+                if let Some(off) = self.offset(v * PAGE, 1) {
+                    if self.pointer(off).is_none() {
+                        if self.materialize(off).is_none() {
+                            return Touch::Short;
+                        }
+                        did = Touch::Mapped;
+                    }
+                    continue;
+                }
+            }
             // A page of the direct region that is taken and not on the page map yet (only when first touches are recorded).
             if let Some(off) = self.offset(v * PAGE, 1).filter(|_| b.record) {
                 // A page lent to a lazy area is held there, and has no address of its own.
@@ -1213,9 +1492,7 @@ impl GuestMem {
             let part = out.get_mut(done..(done + PAGE as usize - within).min(out.len()))?;
             match b.lent.get(&(at / PAGE)).filter(|&&p| (p as u64) < self.size / PAGE) {
                 // The page lies in the block and the part ends inside the page.
-                Some(&p) => unsafe {
-                    core::ptr::copy_nonoverlapping(self.host.add(p as usize * PAGE as usize + within), part.as_mut_ptr(), part.len())
-                },
+                Some(&p) => self.read_block(p as usize * PAGE as usize + within, part),
                 None => part.fill(0),
             }
             done += part.len();
@@ -1254,7 +1531,7 @@ impl GuestMem {
             };
             if (page as u64) < self.size / PAGE {
                 // The page lies in the block and the part ends inside the page.
-                unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), self.host.add(page as usize * PAGE as usize + within), part.len()) };
+                self.write_block(page as usize * PAGE as usize + within, part)?;
             }
         }
         Some(())
@@ -1273,7 +1550,8 @@ impl GuestMem {
         if off.checked_add(n)? > self.size {
             return None;
         }
-        Some(self.host.wrapping_add(usize::try_from(off).ok()?))
+        let off = usize::try_from(off).ok()?;
+        self.pointer(off).filter(|_| self.part_len(off, n as usize) == n as usize)
     }
 
     // A new lazy area of len bytes, first fit from the top. None if the address space has no room.
@@ -1426,20 +1704,27 @@ impl GuestMem {
         if self.size != src.size || self.book.as_ref()?.free != self.size / PAGE {
             return None;
         }
-        let pages = (self.size / PAGE) as usize;
-        for page in (0..pages).filter(|&p| from.bit(p)) {
-            self.copy_page(page, src.host as *const u8, src.size / PAGE, page, true);
+        if src.pieced() {
+            for (&off, &host) in &src.pieces {
+                let start = off / PAGE as usize;
+                let pages = src.piece(off).len() / PAGE as usize;
+                for i in 0..pages {
+                    if from.bit(start + i) {
+                        self.copy_page(start + i, host.wrapping_add(i * PAGE as usize), true)?;
+                    }
+                }
+            }
+        } else {
+            for page in from.used.pages() {
+                self.copy_page(page, src.host.wrapping_add(page * PAGE as usize), true)?;
+            }
         }
         let b = self.book.as_mut()?;
         let eng = b.eng;
         b.used = from.used.clone();
         b.own = from.own.clone();
-        // The pages written above are those the source uses. The bits past the last page name no page.
-        for (e, &u) in b.ever.iter_mut().zip(&from.used) {
-            *e |= u;
-        }
-        if let Some(last) = b.ever.last_mut().filter(|_| !pages.is_multiple_of(64)) {
-            *last &= !(u64::MAX << (pages % 64));
+        for (i, word) in from.used.words() {
+            *b.ever.word_mut(i) |= word;
         }
         (b.free, b.first, b.short, b.fresh) = (from.free, from.first, false, false);
         b.count();
@@ -1471,7 +1756,7 @@ impl GuestMem {
         }
         // The pages of the direct region that the parent had touched are on the child's page map too.
         let mut shown: Option<(usize, usize)> = None;
-        for page in (0..pages).filter(|&p| from.shown_bit(p)).map(Some).chain(std::iter::once(None)) {
+        for page in from.shown.pages().map(Some).chain(std::iter::once(None)) {
             shown = match (shown, page) {
                 (Some((first, k)), Some(p)) if first + k == p => Some((first, k + 1)),
                 (other, next) => {
@@ -1494,7 +1779,6 @@ impl GuestMem {
     pub fn set_recording(&mut self) {
         if let Some(b) = self.book.as_mut() {
             b.record = true;
-            b.shown = vec![0; b.used.len()];
         }
     }
     pub fn recording(&self) -> bool {
@@ -1537,14 +1821,29 @@ impl GuestMem {
         }
         Some(())
     }
-    // The whole direct region on the page map, for the loader, which writes through the engine; hide_all takes it off again.
-    pub fn show_all(&self) -> bool {
-        self.book.as_ref().filter(|b| b.record).is_none_or(|b| self.show(b.eng, self.lo / PAGE, 0, (self.size / PAGE) as usize))
+    pub fn needs_load_mapping(&self) -> bool {
+        self.pieced() || self.framed() || self.recording()
+    }
+
+    pub fn prepare_load(&mut self, addr: u64, n: u64) -> bool {
+        if self.framed() {
+            return self.load_frames(addr, n);
+        }
+        let Some((first, last)) = self.span_pages(addr, n) else { return false };
+        let Some(b) = self.book.as_mut() else { return false };
+        for i in first / 64..last.div_ceil(64) {
+            *b.ever.word_mut(i) |= word_mask(i, first, last);
+        }
+        if self.recording() {
+            let eng = self.book.as_ref().map_or(core::ptr::null_mut(), |b| b.eng);
+            return self.show(eng, addr / PAGE, first, last - first);
+        }
+        self.materialize_range(first * PAGE as usize, (last - first) * PAGE as usize).is_some()
     }
     pub fn hide_all(&mut self) {
         if let Some(b) = self.book.as_mut().filter(|b| b.record) {
             Self::hide(b.eng, self.lo, self.size);
-            b.shown.fill(0);
+            b.shown = Bits::default();
             b.shown_pages = 0;
         }
     }
@@ -1566,7 +1865,7 @@ impl GuestMem {
         // A page that holds a page of a lazy area (it was free, inside a reservation) is not taken, and is counted with that area. Only a taken
         // page is ever shown.
         let bits = if b.record { &b.shown } else { &b.own };
-        (first..last).filter(|&p| bits.get(p / 64).is_some_and(|w| w >> (p % 64) & 1 != 0)).count() as u64
+        (first / 64..last.div_ceil(64)).map(|i| u64::from((bits.word(i) & word_mask(i, first, last)).count_ones())).sum()
     }
 }
 
@@ -1734,7 +2033,16 @@ impl GuestMem {
         let frames = Self::new_frames(h, 0, pages, vec![0u64; pages.div_ceil(64)])?;
         let mut book = Book::new(pages);
         book.fresh = false;
-        Some(GuestMem { host: core::ptr::null_mut(), lo, size, owned: false, frames: Some(frames), book: Some(Box::new(book)) })
+        Some(GuestMem {
+            pieces: BTreeMap::new(),
+            piece_frames: None,
+            host: core::ptr::null_mut(),
+            lo,
+            size,
+            owned: false,
+            frames: Some(frames),
+            book: Some(Box::new(book)),
+        })
     }
     fn new_frames(h: Host, block: u32, pages: usize, stored: Vec<u64>) -> Option<Box<Frames>> {
         let mut table = Vec::new();
@@ -1748,28 +2056,20 @@ impl GuestMem {
     // Whether page `page` of the block is all zeros. The block form only.
     #[allow(unsafe_code)]
     fn is_zero(&self, page: usize) -> bool {
-        if self.host.is_null() || page as u64 >= self.size / PAGE {
+        if self.framed() || page as u64 >= self.size / PAGE {
             return true;
         }
-        // The page lies in the block, which is aligned to 4 KiB (alloc), so the words are aligned.
-        unsafe {
-            let words = self.host.add(page * PAGE as usize) as *const u64;
-            let mut any = 0u64;
-            for i in 0..(PAGE as usize / 8) {
-                any |= words.add(i).read();
-            }
-            any == 0
-        }
+        self.pointer(page * PAGE as usize).is_none_or(|p| unsafe { zero_page(p) })
     }
     // Copies page `page` of the block to out, 4096 bytes, if a mapping or a lazy area holds it, and says whether one does: a page that
     // nobody holds is given as zeros, whatever lies there. The block form only (armu_linux_block_read).
     #[allow(unsafe_code)]
     pub(crate) fn block_page(&self, page: usize, out: &mut [u8]) -> bool {
         let held =
-            !self.host.is_null() && out.len() == PAGE as usize && (page as u64) < self.size / PAGE && self.book.as_ref().is_some_and(|b| b.bit(page));
+            !self.framed() && out.len() == PAGE as usize && (page as u64) < self.size / PAGE && self.book.as_ref().is_some_and(|b| b.bit(page));
         if held {
             // The page lies in the block and out has its length.
-            unsafe { core::ptr::copy_nonoverlapping(self.host.add(page * PAGE as usize), out.as_mut_ptr(), PAGE as usize) };
+            self.read_block(page * PAGE as usize, out);
         } else {
             out.fill(0);
         }
@@ -1783,8 +2083,9 @@ impl GuestMem {
         let b = self.book.as_ref().filter(|b| !b.record && self.frames.is_none())?;
         let pages = (self.size / PAGE) as usize;
         let mut stored = Vec::new();
-        stored.try_reserve_exact(b.used.len()).ok()?;
-        for (i, &used) in b.used.iter().enumerate() {
+        stored.try_reserve_exact(pages.div_ceil(64)).ok()?;
+        stored.resize(pages.div_ceil(64), 0);
+        for (i, used) in b.used.words() {
             let (mut w, mut bits) = (used, 0u64);
             while w != 0 {
                 let bit = w.trailing_zeros() as usize;
@@ -1794,10 +2095,19 @@ impl GuestMem {
                 }
                 w &= w - 1;
             }
-            stored.push(bits);
+            stored[i] = bits;
         }
         let frames = Self::new_frames(h, block, pages, stored)?;
-        Some(GuestMem { host: core::ptr::null_mut(), lo: self.lo, size: self.size, owned: false, frames: Some(frames), book: None })
+        Some(GuestMem {
+            pieces: BTreeMap::new(),
+            piece_frames: None,
+            host: core::ptr::null_mut(),
+            lo: self.lo,
+            size: self.size,
+            owned: false,
+            frames: Some(frames),
+            book: None,
+        })
     }
     // The second half of the change: this memory, made by frames_twin of old, takes the books of old, and eng is the engine that has it
     // as its frame region. old holds nothing afterwards and gives its block back when it is dropped.
@@ -1809,12 +2119,6 @@ impl GuestMem {
         if let Some(fr) = self.frames.as_ref() {
             let away: u64 = fr.stored.iter().map(|w| w.count_ones() as u64).sum();
             fr.h.state().source.remembered(away);
-        }
-        // In the plain module a block cannot be given back to the system, and it must not wait for the next process either: the memory of
-        // a compact snapshot ends below it. It is left behind, unwiped.
-        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-        {
-            old.owned = false;
         }
     }
     // Nothing of the layer points at memory outside the allocator's any more: the spare blocks and the pool of frames are forgotten. For
@@ -1829,9 +2133,8 @@ impl GuestMem {
     // the lazy areas that have a place in the block, as (page number, page of the block).
     pub(crate) fn taken_runs(&self) -> Vec<(u64, u64)> {
         let Some(b) = self.book.as_ref() else { return Vec::new() };
-        let pages = (self.size / PAGE) as usize;
         let mut runs: Vec<(u64, u64)> = Vec::new();
-        for page in (0..pages).filter(|&p| b.own_bit(p)) {
+        for page in b.own.pages() {
             let at = self.lo + page as u64 * PAGE;
             match runs.last_mut() {
                 Some(r) if r.0 + r.1 == at => r.1 += PAGE,
@@ -2335,7 +2638,12 @@ impl GuestMem {
             return true;
         }
         let Some((first, last)) = self.span_pages(addr, n) else { return false };
-        (first..last).all(|page| self.fr_frame_in(page, true, self.lo / PAGE + page as u64).is_some())
+        (first..last).all(|page| {
+            if let Some(b) = self.book.as_mut() {
+                b.ever.set(page, true);
+            }
+            self.fr_frame_in(page, true, self.lo / PAGE + page as u64).is_some()
+        })
     }
     pub fn load_done(&mut self, addr: u64, n: u64) {
         let Some((first, last)) = self.span_pages(addr, n).filter(|_| self.frames.is_some()) else { return };
@@ -2353,16 +2661,12 @@ impl GuestMem {
         if self.size != src.size || self.book.as_ref()?.free != self.size / PAGE {
             return None;
         }
-        let pages = (self.size / PAGE) as usize;
         let b = self.book.as_mut()?;
         let eng = b.eng;
         b.used = from.used.clone();
         b.own = from.own.clone();
-        for (e, &u) in b.ever.iter_mut().zip(&from.used) {
-            *e |= u;
-        }
-        if let Some(last) = b.ever.last_mut().filter(|_| !pages.is_multiple_of(64)) {
-            *last &= !(u64::MAX << (pages % 64));
+        for (i, word) in from.used.words() {
+            *b.ever.word_mut(i) |= word;
         }
         (b.free, b.first, b.short, b.fresh) = (from.free, from.first, false, false);
         b.count();
@@ -2391,8 +2695,8 @@ impl GuestMem {
             unsafe { core::ptr::copy_nonoverlapping(frame as *const u8, mine, PAGE as usize) };
             Some(mine)
         };
-        for (page, p) in sf.table.iter().enumerate() {
-            let word = p.load(Ordering::Acquire);
+        for page in from.ever.pages() {
+            let word = sf.table.get(page)?.load(Ordering::Acquire);
             if bare(word).is_null() {
                 continue;
             }
@@ -2400,6 +2704,7 @@ impl GuestMem {
             let mine = copy(bare(word))?;
             let clean = if sf.written(page) { 0 } else { word.addr() & CLEAN };
             fr.table.get(page)?.store(mine.map_addr(|a| a | clean), Ordering::Release);
+            b.ever.set(page, true);
             st.framed(fr.stored(page));
         }
         let theirs = sf.far.try_borrow().ok()?;
@@ -2465,11 +2770,11 @@ impl GuestMem {
     // Every frame goes back to the pool and the counts of the run forget this memory (drop). Nothing is taken off a page map.
     #[allow(unsafe_code)]
     fn fr_free_all(&mut self) {
-        let Some(fr) = self.frames.as_mut() else { return };
-        let h = fr.h;
-        let st = &h.state().source;
-        for (page, p) in fr.table.iter().enumerate() {
-            let frame = bare(p.swap(core::ptr::null_mut(), Ordering::AcqRel));
+        let (Some(fr), Some(book)) = (self.frames.as_mut(), self.book.as_ref()) else { return };
+        let st = &fr.h.state().source;
+        for page in book.ever.pages() {
+            let Some(p) = fr.table.get_mut(page) else { continue };
+            let frame = bare(*p.get_mut());
             if !frame.is_null() {
                 unsafe { pool::put(frame) };
                 st.unframed(fr.stored(page));
@@ -2485,11 +2790,14 @@ impl GuestMem {
                 st.swap_framed(false, 1);
             }
         }
-        st.dropped(fr.stored.iter().map(|w| w.count_ones() as u64).sum());
-        fr.stored.fill(0);
-        // Every written page has lost its frame by now.
-        st.swap_framed(true, fr.written.iter().map(|w| w.count_ones() as u64).sum());
-        fr.written = Vec::new();
+        let mut stored = 0;
+        let mut written = 0;
+        for (i, _) in book.ever.words() {
+            stored += fr.stored.get(i).map_or(0, |w| w.count_ones() as u64);
+            written += fr.written.get(i).map_or(0, |w| w.count_ones() as u64);
+        }
+        st.dropped(stored);
+        st.swap_framed(true, written);
         if let Some(block) = fr.swap.take() {
             st.give_swap_block(block);
         }
@@ -2514,8 +2822,8 @@ impl GuestMem {
                 page = 0;
             }
             // The stored bits, or with swap the pages that are taken or lent, are passed over a word at a time where none is set.
-            let bits = if swap { &b.used } else { &fr.stored };
-            let ahead = bits.get(page / 64).map_or(0, |w| w >> (page % 64));
+            let word = if swap { b.used.word(page / 64) } else { fr.stored.get(page / 64).copied().unwrap_or(0) };
+            let ahead = word >> (page % 64);
             let skip = if ahead == 0 { 64 - page % 64 } else { ahead.trailing_zeros() as usize };
             if skip != 0 {
                 let skip = skip.min(pages - page);
@@ -3031,28 +3339,13 @@ mod proofs {
     const PAGES: usize = 66;
     const SIZE: u64 = PAGES as u64 * PAGE;
     fn booked(own: [u64; 2]) -> core::mem::ManuallyDrop<GuestMem> {
-        let own = own.to_vec();
-        let (used, ever) = (own.clone(), own.clone());
-        let book = Book {
-            eng: core::ptr::null_mut(),
-            used,
-            own,
-            ever,
-            free: 0,
-            peak: 0,
-            first: 0,
-            lent: BTreeMap::new(),
-            owner: BTreeMap::new(),
-            areas: Vec::new(),
-            short: false,
-            fresh: false,
-            record: false,
-            shown: Vec::new(),
-            shown_pages: 0,
-            peak_held: 0,
-            touched: Vec::new(),
-        };
+        let mut book = Book::new(PAGES);
+        for (i, word) in own.into_iter().enumerate() {
+            *book.own.word_mut(i) = word;
+        }
         core::mem::ManuallyDrop::new(GuestMem {
+            pieces: BTreeMap::new(),
+            piece_frames: None,
             host: core::ptr::null_mut(),
             lo: 0,
             size: SIZE,
@@ -3068,19 +3361,17 @@ mod proofs {
     // the run of taken pages from addr, cut at most and at the end of the block. Bound: 66 pages. Assumes a range that lies in the block (offset
     // has checked it) of at least one byte.
     #[kani::proof]
-    #[kani::unwind(70)]
+    #[kani::unwind(6)]
     fn own_bitmap_decides_taken_and_room() {
-        let mem = booked([kani::any(), kani::any::<u64>() & TAIL]);
+        let words = [kani::any(), kani::any::<u64>() & TAIL];
+        let bits = u128::from(words[0]) | (u128::from(words[1]) << 64);
+        let mem = booked(words);
         let b = mem.book.as_ref().unwrap();
         let (off, n, most): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
         kani::assume(off < SIZE && n >= 1 && n <= SIZE - off);
         let (fp, lp) = ((off / PAGE) as usize, ((off + n - 1) / PAGE) as usize);
-        let mut all = true;
-        let mut p = fp;
-        while p <= lp {
-            all &= b.own_bit(p);
-            p += 1;
-        }
+        let mask = (1u128 << (lp + 1)) - (1u128 << fp);
+        let all = bits & mask == mask;
         assert!(mem.taken(off as usize, n).is_some() == all);
         let room = mem.room(off, most);
         assert!(room <= most && room <= SIZE - off);
@@ -3095,21 +3386,17 @@ mod proofs {
         kani::cover!(!all);
     }
 
-    // own_run against a count bit by bit: the pages from `first` on whose bits are set, in a row, up to `most`, for any two words, any first page
-    // (also one past the words, and one so large that first + n would wrap) and any most (also 0). A run goes on from the last bit of a word into
-    // the next word and ends with the words. Bound: two words, 128 bits. No assumption.
     #[kani::proof]
-    #[kani::unwind(130)]
+    #[kani::unwind(6)]
     fn own_run_counts_the_set_bits_in_a_row() {
-        let mem = booked([kani::any(), kani::any()]);
+        let words = [kani::any(), kani::any()];
+        let bits = u128::from(words[0]) | (u128::from(words[1]) << 64);
+        let mem = booked(words);
         let b = mem.book.as_ref().unwrap();
         let (first, most): (usize, usize) = (kani::any(), kani::any());
-        let mut want = 0usize;
-        while want < most && first < 128 && want < 128 - first && b.own_bit(first + want) {
-            want += 1;
-        }
+        let ones = if first < 128 { (bits >> first).trailing_ones() as usize } else { 0 };
         let run = b.own_run(first, most);
-        assert!(run == want);
+        assert!(run == most.min(ones));
         kani::cover!(first < 64 && run > 64 - first, "a run that crosses from one word into the next");
         kani::cover!(first == 63 && run == 1, "a run that ends with the last bit of a word");
         kani::cover!(first == 64 && run == 64, "a whole word from its first bit");
@@ -3490,7 +3777,19 @@ impl Machine {
                     fr.table.as_ptr() as *const *mut core::ffi::c_void,
                     ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X | ARMU_FRAMES_CLEAN_BIT,
                 );
-            } else if r == ARMU_OK && !mem.recording() {
+            } else if r == ARMU_OK && !mem.recording() && mem.pieced() && mem.size <= u64::from(u32::MAX) {
+                let pages = mem.size as usize / PAGE as usize;
+                if mem.piece_frames.is_none() {
+                    mem.piece_frames = PieceTable::new(pages);
+                }
+                if let Some(table) = &mem.piece_frames {
+                    r = armuser_core::__private::map_fixed_frames(eng, mem.lo, mem.size, table.frames());
+                    if r == armuser_core::ffi::ARMU_ERR_NOMEM {
+                        mem.piece_frames = None;
+                        r = ARMU_OK;
+                    }
+                }
+            } else if r == ARMU_OK && !mem.recording() && !mem.pieced() {
                 r = armuser_core::ffi::armu_mem_map_direct(
                     eng,
                     mem.lo,
@@ -3562,5 +3861,21 @@ pub fn strerror(code: i32) -> String {
     #[allow(unsafe_code)]
     unsafe {
         std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
+mod book_tests {
+    use super::*;
+
+    #[test]
+    fn untouched_words_need_no_storage() {
+        let pages = (1536 << 20) / PAGE as usize;
+        let mut book = Book::new(pages);
+        assert!(book.own.0.is_empty());
+        book.set_own(pages - 1, true);
+        assert_eq!(book.own.0.len(), 1);
+        assert!(book.own_bit(pages - 1));
+        assert!(!book.own_bit(0));
     }
 }

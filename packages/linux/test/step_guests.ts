@@ -90,7 +90,11 @@ export const POLL_TWICE = tinyElf(assemble([
   movSp(0), movz(1, 1), 0x910043e2, movz(3, 0), movz(4, 0), ...sys(73), mov(20, 0),
   0x8b130680, ...sys(94),   // add x0, x20, x19, lsl 1
 ]), 'a');
-/** The process of the fork writes "high" and a newline from standard input: the second of three processes is above 2 GiB of a module that gives each 1100 MiB. */
+export const CROSSING_CAT = tinyElf(assemble([
+  movz(1, 0xfffc), movk(1, 0x1ff, 1), movz(2, 8), movz(0, 0), ...sys(63),
+  0xf9400023, movk(1, 0x1fd, 1), 0xf9000023,  // ldr x3, [x1]; str x3, [x1] at the second boundary
+  movz(0, 1), ...sys(64), ...EXIT,
+]));
 export const FORKED_CAT = tinyElf(assemble([
   ...FORK, ['cbnz', 0, 'first'], ...FORK, ['cbnz', 0, 'second'],
   SUB_SP_16, movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT,

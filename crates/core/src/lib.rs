@@ -69,6 +69,7 @@ mod decode;
 #[allow(unsafe_code)]
 mod api;
 mod branch;
+mod chain;
 #[cfg(test)]
 mod decode_exhaustive;
 #[allow(unsafe_code)]
@@ -165,8 +166,8 @@ pub mod ffi {
         armu_aot_clear, armu_aot_header, armu_aot_install, armu_jit_after_restore, armu_jit_forget_slots, armu_jit_slots, armu_jit_stats, RawJitStats,
     };
     pub use crate::api::{
-        armu_code_cache_bytes, armu_code_invalidate, armu_cpu_clear_exclusive, armu_cpu_free, armu_cpu_new, armu_cpu_request_stop, armu_cpu_run,
-        armu_cpu_state_ptr,
+        armu_code_cache_bytes, armu_code_invalidate, armu_cpu_call_chain, armu_cpu_clear_exclusive, armu_cpu_free, armu_cpu_new,
+        armu_cpu_request_stop, armu_cpu_run, armu_cpu_state_ptr,
     };
     pub use crate::api::{
         armu_engine_features, armu_engine_free, armu_engine_hwcaps, armu_engine_new, armu_engine_set_breakpoints, armu_engine_set_hostcall_region,
@@ -177,7 +178,7 @@ pub mod ffi {
         armu_features_default,
     };
     #[cfg(feature = "jit")]
-    pub use crate::api::{armu_jit_disable, armu_jit_enable, armu_jit_record, RawJitConfig, JIT_CONFIG_MEMBER_ENDS};
+    pub use crate::api::{armu_jit_disable, armu_jit_enable, armu_jit_record, RawJitConfig, RawJitGroupConfig, JIT_CONFIG_MEMBER_ENDS};
     pub use crate::api::{
         armu_level_count, armu_level_features, armu_level_missing, armu_level_name, armu_strerror, armu_sysreg_read, armu_sysreg_write, armu_version,
     };
@@ -209,7 +210,12 @@ pub mod ffi {
 // from one release to the next, which is why those crates name the exact version of this one.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::api::abort;
+    #[cfg(feature = "aot")]
+    pub use crate::api::worker_key_failures;
+    pub use crate::api::{abort, map_fixed_frames, published_fixed_pieces};
+    pub mod chain {
+        pub use crate::chain::*;
+    }
     pub mod decode {
         pub use crate::decode::*;
     }

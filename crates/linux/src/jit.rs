@@ -69,13 +69,21 @@ mod on {
     use core::cell::{Cell, RefCell};
 
     // The counters of armu_jit_stats, in its order.
-    const COUNTERS: usize = 15;
+    const COUNTERS: usize = 19;
+
+    fn merge(sum: &mut [u64; COUNTERS], v: [u64; COUNTERS]) {
+        for (a, b) in sum.iter_mut().zip(v).take(17) {
+            *a = a.wrapping_add(b);
+        }
+        if v[18] > sum[18] {
+            sum[17..].copy_from_slice(&v[17..]);
+        }
+    }
 
     #[derive(Default)]
     pub(crate) struct Session {
-        // armu_linux_jit_enable: the threshold and max_code_bytes of armu_jit_config, or None for no compiling.
         #[cfg(feature = "jit")]
-        jit: Cell<Option<(u32, u64)>>,
+        jit: Cell<Option<armuser_core::ffi::RawJitGroupConfig>>,
         // armu_linux_jit_record.
         #[cfg(feature = "jit")]
         record: Cell<bool>,
@@ -113,7 +121,7 @@ mod on {
             #[cfg(feature = "jit")]
             {
                 let r = match self.jit.get() {
-                    Some((threshold, max_code_bytes)) => enable(e, threshold, max_code_bytes),
+                    Some(cfg) => unsafe { armuser_core::ffi::armu_jit_enable(e, core::ptr::addr_of!(cfg).cast()) },
                     None if !fresh => unsafe { armuser_core::ffi::armu_jit_disable(e) },
                     None => ARMU_OK,
                 };
@@ -126,14 +134,6 @@ mod on {
             }
             ARMU_OK
         }
-    }
-
-    #[cfg(feature = "jit")]
-    #[allow(unsafe_code)]
-    fn enable(e: *mut RawEngine, threshold: u32, max_code_bytes: u64) -> i32 {
-        let cfg = armuser_core::ffi::RawJitConfig { size: core::mem::size_of::<armuser_core::ffi::RawJitConfig>() as u32, threshold, max_code_bytes };
-        // e is a live engine.
-        unsafe { armuser_core::ffi::armu_jit_enable(e, &cfg) }
     }
 
     pub(crate) fn made<'a>(m: &'a mut Machine, s: &HostState) -> Result<&'a mut Machine, i32> {
@@ -171,10 +171,12 @@ mod on {
                 s.aot_loads,
                 s.aot_mismatches,
                 s.pages_no_slot,
+                s.worker_refusals,
+                s.load_failures,
+                s.last_failure,
+                s.failure_serial,
             ];
-            for (a, b) in sum.iter_mut().zip(v) {
-                *a = a.wrapping_add(b);
-            }
+            merge(sum, v);
         }
     }
 
@@ -187,9 +189,7 @@ mod on {
             add_stats(e, &mut engine);
             // live_pages and code_bytes (4 and 5) are of the engines that exist: an engine that has gone holds none.
             (engine[4], engine[5]) = (0, 0);
-            for (a, b) in sum.iter_mut().zip(engine) {
-                *a = a.wrapping_add(b);
-            }
+            merge(&mut sum, engine);
             s.gone.set(sum);
         }
         e
@@ -304,23 +304,13 @@ mod on {
             Ok(s) => s,
             Err(r) => return r,
         };
-        if cfg.is_null() {
-            return ARMU_ERR_ARG;
-        }
-        // As armu_jit_enable reads it (core api.rs): the size first, a shorter structure at the end of a member, a longer one with zeros past ours.
-        let size = (cfg as *const u32).read_unaligned() as usize;
-        let ours = core::mem::size_of::<armuser_core::ffi::RawJitConfig>();
-        if size > 65536
-            || (size < ours && !armuser_core::ffi::JIT_CONFIG_MEMBER_ENDS.contains(&size))
-            || (ours..size).any(|at| (cfg as *const u8).add(at).read() != 0)
-        {
-            return ARMU_ERR_SIZE;
-        }
-        let mut c = armuser_core::ffi::RawJitConfig::default();
-        core::ptr::copy_nonoverlapping(cfg as *const u8, &mut c as *mut armuser_core::ffi::RawJitConfig as *mut u8, size.min(ours));
-        let r = each_engine(p, |e| enable(e, c.threshold, c.max_code_bytes));
+        let c = match armuser_core::ffi::RawJitGroupConfig::read(cfg) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let r = each_engine(p, |e| armuser_core::ffi::armu_jit_enable(e, core::ptr::addr_of!(c).cast()));
         if r == ARMU_OK {
-            s.jit.set(Some((c.threshold, c.max_code_bytes)));
+            s.jit.set(Some(c));
         }
         r
     }
@@ -380,7 +370,7 @@ mod on {
         for q in (*p).procs.iter() {
             add_stats(q.core.engine(), &mut sum);
         }
-        let [pages_compiled, pages_refused, pages_over_budget, pages_released, live_pages, code_bytes, entries, insns, links, misses, aot_lookups, aot_matches, aot_loads, aot_mismatches, pages_no_slot] =
+        let [pages_compiled, pages_refused, pages_over_budget, pages_released, live_pages, code_bytes, entries, insns, links, misses, aot_lookups, aot_matches, aot_loads, aot_mismatches, pages_no_slot, worker_refusals, load_failures, last_failure, failure_serial] =
             sum;
         let r = RawJitStats {
             size: size as u32,
@@ -400,7 +390,12 @@ mod on {
             aot_loads,
             aot_mismatches,
             pages_no_slot,
-            reserved: [0; 6],
+            worker_refusals,
+            load_failures,
+            last_failure,
+            failure_serial,
+            reserved: [0; 2],
+            worker_key_failures: armuser_core::__private::worker_key_failures(),
         };
         core::ptr::copy_nonoverlapping(&r as *const RawJitStats as *const u8, out as *mut u8, size.min(ours));
         core::ptr::write_bytes((out as *mut u8).add(size.min(ours)), 0, size - size.min(ours));

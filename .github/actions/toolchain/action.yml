@@ -3,7 +3,7 @@ description: The tools of mise.toml (the one mise-action of the repository), the
 
 inputs:
   preset:
-    description: "native, wasm32 or wasm64; 'none' installs the tools of mise.toml only (and the nightly Rust toolchain if `nightly` says so)."
+    description: "native, wasm32, wasm64 or wasi32; 'none' installs the tools of mise.toml only (and the nightly Rust toolchain if `nightly` says so)."
     default: 'none'
   tools:
     description: "The tools of mise.toml to install, separated by spaces; empty installs every tool of the file."
@@ -14,8 +14,14 @@ inputs:
   emscripten:
     description: "'true' installs Emscripten and the AArch64 guest tools for the native preset too (the wasm presets always have them)."
     default: 'false'
+  build:
+    description: "CMake build preset for the Cargo cache. Empty disables it."
+    default: ''
+  tlc:
+    description: "'true' enables the shared TLC jar cache."
+    default: 'false'
   cache:
-    description: "'true' restores and saves the downloads and the SDK in the cache. A release build passes 'false': it installs everything itself."
+    description: "'false' disables the caches managed by this action."
     default: 'true'
 
 runs:
@@ -36,6 +42,13 @@ runs:
       with:
         install_args: ${{ inputs.tools }}
         version: 2026.12.3
+
+    - name: Install bsdtar for the Debian example tests
+      if: runner.os == 'Linux' && inputs.preset == 'wasm32'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends libarchive-tools
 
     - name: AArch64 guest compiler for the x86-64 Linux SDK
       if: runner.os == 'Linux' && runner.arch == 'X64' && (inputs.preset == 'wasm32' || inputs.preset == 'wasm64' || (inputs.preset == 'native' && inputs.emscripten == 'true'))
@@ -67,7 +80,7 @@ runs:
       with:
         path: build/ext
         # The preset is in the key: the presets fetch different files, and a key is saved once, so one shared key would freeze on whatever the first job to finish fetched.
-        key: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'tests/e2e/inputs.cmake') }}
+        key: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'cmake/wasmtime.cmake', 'tests/e2e/inputs.cmake') }}
         # An older cache is safe to restore: cmake/fetch.cmake checks every file by its hash and fetches the rest.
         restore-keys: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-
 
@@ -90,8 +103,77 @@ runs:
         emsdk/emsdk install "$EMSCRIPTEN_VERSION"
         emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
 
-    # pnpm (mise.toml, the version of packageManager in package.json, which pnpm checks) installs the devDependencies of
-    # pnpm-lock.yaml (TypeScript, workerd) and links packages/core, packages/linux and packages/node-api, which the tests and the examples import by name.
+    - name: Cache TLC
+      if: inputs.cache == 'true' && inputs.tlc == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/ext/tla2tools.jar
+        key: tla2tools-${{ hashFiles('proofs/CMakeLists.txt') }}
+        restore-keys: tla2tools-
+
+    - name: Identify the Cargo build
+      if: inputs.cache == 'true' && inputs.build != ''
+      id: cargo
+      shell: bash
+      env:
+        PRESET: ${{ inputs.build }}
+        VARIANT: ${{ github.job == 'jit' && 'compiled' || 'default' }}
+        CONFIG: ${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/loom/Cargo.lock', 'CMakePresets.json', 'CMakeLists.txt', 'cmake/*.cmake', 'tools/drop_builtin_mem.sh', '.github/actions/toolchain/action.yml') }}
+      run: |
+        echo "prefix=cargo-$RUNNER_OS-$RUNNER_ARCH-$PRESET-$VARIANT-$CONFIG-" >> "$GITHUB_OUTPUT"
+        git ls-tree HEAD crates examples/core-rust tests/loom | sha256sum | awk '{print "sources=" $1}' >> "$GITHUB_OUTPUT"
+
+    - name: Cache Cargo targets
+      if: inputs.cache == 'true' && inputs.build != ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          build/${{ inputs.build }}/cargo*
+          build/${{ inputs.build }}/rust-loom
+        key: ${{ steps.cargo.outputs.prefix }}${{ steps.cargo.outputs.sources }}
+        restore-keys: ${{ steps.cargo.outputs.prefix }}
+
+    - name: Preserve Cargo input times for unchanged sources
+      if: inputs.cache == 'true' && inputs.build != ''
+      shell: bash
+      env:
+        PRESET: ${{ inputs.build }}
+      run: |
+        stamps="build/$PRESET/cargo-inputs"
+        mkdir -p "$stamps"
+        preserve_input_time() {
+          local dir=$1 pattern=$2 stamp="$stamps/${1##*/}" digest
+          digest=$(find "$dir" -type f -name "$pattern" -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+          if [[ -f "$stamp" && $(<"$stamp") == "$digest" ]]; then
+            find "$dir" -type f -name "$pattern" -exec touch -r "$stamp" {} +
+          else
+            echo "$digest" > "$stamp"
+          fi
+        }
+        for dir in crates/* examples/core-rust tests/loom; do
+          [[ -d "$dir" ]] || continue
+          preserve_input_time "$dir" '*.rs'
+        done
+        if [[ -n ${RUST_NIGHTLY:-} ]]; then
+          sysroot=$(rustc +"$RUST_NIGHTLY" --print sysroot)
+          preserve_input_time "$sysroot/lib/rustlib/src/rust/library" '*'
+        fi
+
+    - name: Locate the pnpm store
+      if: inputs.cache == 'true' && github.workflow == 'ci' && inputs.preset != 'none'
+      id: pnpm
+      shell: bash
+      run: |
+        store=$(pnpm store path)
+        echo "store=$store" >> "$GITHUB_OUTPUT"
+
+    - name: Cache the pnpm store
+      if: inputs.cache == 'true' && github.workflow == 'ci' && inputs.preset != 'none'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pnpm.outputs.store }}
+        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml') }}
+
     - name: pnpm, and the packages of the workspace
       if: inputs.preset != 'none'
       shell: bash

@@ -1,7 +1,5 @@
 // The hostile cases of the fields of a core file, one row a field: each changes that field alone in a core the layer wrote
 // (tests/unit/linux/core_hostile.cpp) and names the answer of the start. A run that starts must end within the bounds of that file.
-// The tests of the decoders (crates/linux/src/core_note.rs, crates/linux/src/resume.rs and crates/elf/src/core_read.rs) derive the fields they read
-// and fail for a field without a row, and for a row of no field.
 //
 // ARMUSER_FIELD(tag, record, offset, width, value, answer): the field at offset of the payload of a record of the note ARMUSER (tag 0: its header).
 // record is the index among the records of the tag, or 100 + k for the first file of kind k. The offsets are those of the first entry of a list;

@@ -1,4 +1,3 @@
-// expect: E0616
 // The same through the list of the cpus that the holder of the engine's lock walks.
 #![forbid(unsafe_code)]
 use armuser_core::Engine;

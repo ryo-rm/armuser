@@ -1,0 +1,48 @@
+import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { packAot, type AotPage } from '@armuser/core';
+import { drive, fingerprint, start } from '@armuser/linux';
+import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
+import type { TestProject } from 'vitest/node';
+import { jitBuild } from '../../../../tests/support/projects.ts';
+
+declare module 'vitest' {
+  interface ProvidedContext {
+    recorded: {
+      oracle: string; aot: string; bundles: string[]; guest: Uint8Array; mode: string; pages: number; output: string;
+      oracleFingerprint: string; aotFingerprint: string;
+    };
+  }
+}
+
+const MODE = 'two';
+
+export default async function setup(project: TestProject) {
+  const { dir } = jitBuild(process.env);
+  const read = (file: string) => new Uint8Array(fs.readFileSync(path.join(dir, file)));
+  const jit = read('armuser_linux_jit_float.wasm'), elf = read('jit_spawn');
+  const oracle = read('armuser_linux_aot.wasm'), aot = read('armuser_linux_aot_float.wasm');
+  const m = new MemoryFs();
+  m.add('/app', 'dir', { mode: 0o755 });
+  m.add('/app/g', 'file', { mode: 0o755, bytes: elf });
+  const recorded: AotPage[] = [], out: string[] = [];
+  {
+    using s = await start({ module: jit, fingerprint: await fingerprint(jit), elf, argv: ['/app/g', MODE], memoryBytes: 64 << 20, jit: { threshold: 0 }, aotRecord: (p) => void recorded.push(p),
+      host: memoryHost({ fs: m, stdin: new Uint8Array(), stdout: (b) => out.push(new TextDecoder().decode(b)), stderr: () => {} }) });
+    await drive(s);
+  }
+  using cleanup = new DisposableStack();
+  const tmp = cleanup.use(fs.mkdtempDisposableSync(path.join(tmpdir(), 'armuser-bundles-'))).path;
+  const bundles = packAot(recorded, { maxPages: 2 }).map((b, i) => {
+    const file = path.join(tmp, `bundle${i}.wasm`);
+    fs.writeFileSync(file, b);
+    return file;
+  });
+  project.provide('recorded', {
+    oracle: path.join(dir, 'armuser_linux_aot.wasm'), aot: path.join(dir, 'armuser_linux_aot_float.wasm'), bundles, guest: elf, mode: MODE,
+    pages: recorded.length, output: out.join(''), oracleFingerprint: await fingerprint(oracle), aotFingerprint: await fingerprint(aot),
+  });
+  const files = cleanup.move();
+  return () => files.dispose();
+}

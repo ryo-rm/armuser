@@ -63,7 +63,7 @@ export interface StartOptions extends FfiStartOptions {
  *  - No async_hooks: napi_async_init, napi_make_callback and the callback scopes make no async resource, and do not run the tick queue.
  *  - napi_fatal_error ends the guest and throws; it does not abort the process.
  */
-export interface NodeApiGuest {
+export interface NodeApiGuest extends Disposable {
   /** The process of @armuser/linux/ffi that holds the add-ons. */
   readonly guest: GuestProcess;
   /** dlopen of an add-on and of what it names, and its constructors: nothing is registered. Loading a path twice is loading it once. */
@@ -87,6 +87,8 @@ export interface NodeApiGuest {
   snapshot(options?: SnapshotOptions): NodeApiSnapshot;
   /** Runs teardown and frees the guest. Each outstanding Node-API deferred rejects with an ArmuserError (ERR_ARMUSER_STATE). A promise already resolved to a thenable continues to follow it. */
   close(): void;
+  /** Calls `close()` at scope exit. */
+  [Symbol.dispose](): void;
 }
 
 /** What snapshot() returns and restore() takes. Plain data. */
@@ -165,6 +167,7 @@ class NodeApiGuestImpl implements NodeApiGuest {
     if (this.registrations) throw new ArmuserError('ERR_ARMUSER_STATE', `snapshot(): ${this.registrations} registration${this.registrations === 1 ? '' : 's'} made: JavaScript values are not in a snapshot, so take it before require()`);
     return { format: SNAPSHOT_FORMAT, guest: this.guest.snapshot(options), nextId: this.api.nextId, addons: [...this.libs.values()].map((l) => ({ path: l.path, registered: l.registered })) };
   }
+  [Symbol.dispose](): void { this.close(); }
   close(): void {
     const api = this.api;
     if (api.tornDown) return;

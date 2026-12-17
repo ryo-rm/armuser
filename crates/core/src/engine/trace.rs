@@ -1,5 +1,5 @@
 // The record of the steps of compiled code with shared memory that proofs/core/CoreJit.tla has as actions, for the check of runs against the
-// model (proofs/core/CoreJitTrace.tla, tools/jit_trace.ts). Built only with cfg(armuser_jit_trace), which the traced build of the thread tests
+// model (proofs/core/CoreJitTrace.tla). Built only with cfg(armuser_jit_trace), which the traced build of the thread tests
 // sets (cmake/compiled_modules.cmake): no other build has a line of it.
 //
 // An event is EVENT words: its kind, the thread (the JavaScript worker, below), and up to six values. Every event is appended under one lock of its own, the
@@ -25,7 +25,6 @@ extern "C" {
     fn armu_test_trace_thread(next: *const AtomicU32) -> u32;
 }
 
-// The kinds (tools/jit_trace.ts has the same list).
 pub const RUN: u32 = 1; // e, cpu: the running flag of the cpu went from 0 to 1 (Gate::enter)
 pub const END: u32 = 2; // e, cpu: the flag went down (Drop for Running)
 pub const END_IDLE: u32 = 3; // e: the end of the run found nothing retired
@@ -58,7 +57,7 @@ pub const SWAP_SLOT: u32 = 29; // page, w, new, old
 pub const CALL: u32 = 30; // slot: the call of compiled code
 pub const MISS: u32 = 31; // page of the redo, redo: a MISS returned
 pub const QUIET: u32 = 32; // e, call, busy: quiet found the cpus (not) running, under mu
-pub const INSTALL_CMP: u32 = 33; // e, same: install compared the index, under mu
+pub const INSTALL_CMP: u32 = 33;
 pub const HOLD: u32 = 34; // e, cpu, won: the compare-exchange of a running flag of hold
 pub const FORGET: u32 = 35; // page: the sweep forgets the page's compiled code
 pub const SWEEP_RAISE: u32 = 36; // e: the sweep raised ATTN_CODE for every cpu
@@ -71,6 +70,9 @@ pub const SLOTS: u32 = 42; // first, count, result
 pub const INSTALL_SAME: u32 = 43; // e, w: install with the same index looked again for the calling worker, under mu
 pub const CALL_BEGIN: u32 = 44; // e, call (1 enable, 2 disable, 3 install, 4 clear): a call of jit.h begins
 pub const COLLECT: u32 = 45; // e: collect read the running flags (under mu)
+
+pub const GROUP_SLOT: u32 = 46;
+pub const GROUP_BYTES: u32 = 47;
 
 fn lock() {
     while LOCK.swap(1, Acquire) != 0 {

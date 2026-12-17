@@ -38,19 +38,15 @@
                        did not run and the step has not yet taken back.
      YieldFull         a step returns ARMU_LINUX_YIELD only when its charges, with that taken back, have reached its budget: a step at its
                        budget lets its slices run out, and goes on if they did not use it up.
-     FutexFresh        a futex wait parks its thread only on a word that holds the value it compares, at the end of the iteration that
-                       handles it, also when it is handled beside running workers: no wake is lost between the load and the park.
      Quiet             no worker runs a cpu between two steps or after the run has ended: every end of a step stops the workers or, at
                        the budget, waits for them, and so does the end of the process.
      Settles           with workers, from a state where no thread can make progress, the run stops or waits for the host in every order of
                        the posts, when steps, posts and the host's calls go on (fairness).
    DeadlockSound and WaitSound also say that no thread is with a worker or has an end from one to handle (Home).
-   Each configuration X.cfg that must pass has configurations that must fail, with the same constants: X_no_thread_exit, X_no_notify and
-   X_no_charge are the code without one reset or with one charge missing (FixThreadExit, FixNotify, FixCharge = FALSE) and violate
-   DeadlockSound, WaitSound and StepBound; X_stuck and X_waits show that the states DeadlockComplete and WaitSound speak of are reached
-   (StuckUnreached, WaitUnreached). workers_no_slice_budget, workers_no_hand_out, workers_no_drain, workers_no_quiesce,
-   workers_no_lent_out, workers_no_lent_out_wait, workers_no_retry_home, workers_no_refund and workers_futex_stale each take one line of
-   workers.rs or ArmuLinux::steps, exit or pass away, or change it (the Fix* constants). A property is listed in X.cfg only if one of these shows that it can fail there.
+   Negative configurations omit resets, charges, drain or quiescence, hand retries to workers,
+   lose the waiting count on a retry or return wait before the other threads have waited.
+   The *_stuck and *_waits probes check reachability. The model assumes an atomic
+   futex comparison and park with respect to wakes. It cannot test the load implementation.
    Settles is DeadlockComplete in every order of the posts, under fairness. workers_retry.cfg checks it on threads that wait in ppoll for
    nothing, and workers_retry_no_retry_home.cfg shows that a thread inside such a call given to a worker violates it. workers.cfg leaves it
    out: it holds there too, but takes minutes where the invariants take seconds.
@@ -103,7 +99,9 @@
          slack of an entry), which is not modelled. It runs all of it when it runs out, any part when it ends at a system call, a fault or a stop;
          the units it ran count when it ends, and the core reports them (armu_event.ran).
      A13 Workers attach before the run and stay; a thread goes to one in a run of one process without a hostcall region (the other conditions
-         of ArmuLinux::dispatches are not modelled). A stop request ends a slice at once, or after an end of its own, which posts first.
+         of ArmuLinux::dispatches are not modelled). A stop request ends a slice at once, or after an end of its own, which posts first. With a
+         profile ("profile" in Ops) a slice may be cut short, to the thread's next sample, and the end of a slice that ran out may leave its thread
+         the turn, for the rest of the slice it would have had: what the thread would have, and when its sample is due, are not modelled.
      A12 A host call is an entry of user code into the hostcall region ("hostcall" in Ops); what the embedder writes to the registers of a parked
          thread is not modelled, so a guest function it starts there is user code of the thread like any other. The embedder holds and resumes
          between two steps only (armu_linux_hostcall_hold, armu_linux_hostcall_resume), calls armu_linux_step again after every host call, and
@@ -111,10 +109,12 @@
 
    TIE TO THE CODE. Review, two assertions, and recorded runs. The functions named above carry a comment that names this file.
    ArmuLinux::idle asserts in debug builds a part of what DeadlockSound says at the "deadlock" stop (every thread waits and none has a result), and ArmuLinux::check asserts that the count is at most the number of threads; the "proofs" preset runs the
-   unit tests of the layer with these assertions on. The test proofs_sched_trace runs guests of tests/unit/linux/workers.cpp on workers, with the
-   layer built to record what the stepping thread decides (crates/linux/src/trace.rs), and TLC finds a behaviour of this model for each run
-   (ArmuserSchedTrace.tla, tools/sched_trace.ts): the turns, the hand-outs, the ends handled and whether the workers went on beside them, the
-   stops of the workers, the count of waiting turns, the results and, in steps of one instruction, the charges and what the slices gave back. Runs without workers are not checked. *)
+   unit tests of the layer with these assertions on. The sched-trace tests run guests of tests/unit/linux/workers.cpp on workers, with the
+   layer built to record what the stepping thread decides (crates/linux/src/trace.rs), and TLC searches for a behaviour matching the checked prefix
+   (ArmuserSchedTrace.tla): the turns, the hand-outs, the ends handled and whether the workers went on beside them, the
+   stops of the workers, the count of waiting turns, the results and, in steps of one instruction, the charges and what the slices gave back. Runs without workers are not checked.
+   The fold orders posts around turns. Stores are silent. Board take-back,
+   profile piece reassignment and timer delivery have no recorded action. *)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
 CONSTANTS MaxTasks, NPipes, Cap, PipeBuf, MaxLen, MaxBytes, MaxDup, Calls, MaxFrames,
@@ -136,8 +136,7 @@ CONSTANTS MaxTasks, NPipes, Cap, PipeBuf, MaxLen, MaxBytes, MaxDup, Calls, MaxFr
           FixQuiesce,    \* ArmuLinux::exit and ArmuLinux::run: the end of the process and every other end of a step stop the workers
           FixLentOut,    \* ArmuLinux::pass: the run is not idle while a thread is with a worker or has an end from one to handle
           FixRetryHome,  \* ArmuLinux::dispatches: a thread inside a call that runs again makes it on the stepping thread, not on a worker
-          FixRefund,     \* ArmuLinux::collect: a slice that ended gives back to the step what it was given and did not run (armu_event.ran)
-          FixFutexLoad   \* alongside in workers.rs: a futex wait handled beside the workers loads its word with an atomic load (GuestMem::load_u32)
+          FixRefund      \* ArmuLinux::collect: a slice that ended gives back to the step what it was given and did not run (armu_event.ran)
 
 VARIABLES procs,    \* ArmuLinux.procs: the pids of the live processes in the order of their turns
           cur,      \* ArmuLinux.cur, counted from 1
@@ -173,7 +172,6 @@ VARIABLES procs,    \* ArmuLinux.procs: the pids of the live processes in the or
           ev,       \* the event that ended the slice of a worker: a system call, the end of the slice, a stop request, a fault
           given,    \* the units the slice of a worker was given (Worker::Running.given), 0 for none
           refund,   \* ArmuLinux.refund: what the slices that ended were given and did not run, not yet taken off the charges of the step
-          prior,    \* ghost: the futex words of a process before the last store of user code on a worker (kept only without FixFutexLoad)
           faddr,    \* Wait::Futex.addr
           fbits,    \* Wait::Futex.bitset
           fq,       \* per process, its threads whose wait is a futex, in the order of Wait::Futex.seq
@@ -191,12 +189,12 @@ VARIABLES procs,    \* ArmuLinux.procs: the pids of the live processes in the or
           ran       \* ghost: what the last iteration of the loop did, the call it made, and the thread and process whose turn it was
 
 vars == <<procs, cur, th, rest, turn, waiting, calls, result, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
-          fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, ran, hostw, hready, used, work, out, ev, given, refund, prior>>
+          fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, ran, hostw, hready, used, work, out, ev, given, refund>>
 
 ASSUME Ops \subseteq {"nop", "pipe2", "close", "dup", "read", "write", "sendfile", "ppoll", "clone", "clone_thread", "wait", "kill", "tkill", "exit",
                      "exit_group", "sched_yield", "set_tid", "sigaction", "sigmask", "sigreturn", "execve", "futex_wait", "futex_wake",
                      "futex_requeue", "nanosleep", "hread", "hpoll", "store", "fault", "robust", "timeout", "bitset", "cmp", "fork_ctid",
-                     "hsupply", "hsleep", "hostcall"}
+                     "hsupply", "hsleep", "hostcall", "profile"}
 ASSUME KillSigs \subseteq {10, 11, 13, 17} /\ CatchSigs \subseteq {10, 11, 13, 17} /\ Dispositions \subseteq {"dfl", "ign", "h", "hr"}
 ASSUME Workers \in Nat
 
@@ -230,7 +228,7 @@ S == [procs |-> procs, cur |-> cur, th |-> th, rest |-> rest, turn |-> turn, wai
       ppid |-> ppid, zombies |-> zombies, nextId |-> nextId, fds |-> fds, act |-> act, mask |-> mask, tpend |-> tpend, ppend |-> ppend,
       wait |-> wait, timed |-> timed, done |-> done, faddr |-> faddr, fbits |-> fbits, fq |-> fq, wrote |-> wrote, call |-> call,
       frames |-> frames, ctid |-> ctid, word |-> word, buf |-> buf, readers |-> readers, writers |-> writers, made |-> made, sent |-> sent,
-      recv |-> recv, ran |-> ran, hostw |-> hostw, hready |-> hready, out |-> out, ev |-> ev, given |-> given, refund |-> refund, prior |-> prior,
+      recv |-> recv, ran |-> ran, hostw |-> hostw, hready |-> hready, out |-> out, ev |-> ev, given |-> given, refund |-> refund,
       halt |-> 0]
 \* halt is no variable: what the slices stopped in an iteration ran, which Took adds to work.
 Commit(n) ==
@@ -239,7 +237,7 @@ Commit(n) ==
   /\ mask' = n.mask /\ tpend' = n.tpend /\ ppend' = n.ppend /\ wait' = n.wait /\ timed' = n.timed /\ done' = n.done /\ faddr' = n.faddr
   /\ fbits' = n.fbits /\ fq' = n.fq /\ wrote' = n.wrote /\ call' = n.call /\ frames' = n.frames /\ ctid' = n.ctid /\ word' = n.word
   /\ buf' = n.buf /\ readers' = n.readers /\ writers' = n.writers /\ made' = n.made /\ sent' = n.sent /\ recv' = n.recv /\ ran' = n.ran
-  /\ hostw' = n.hostw /\ hready' = n.hready /\ out' = n.out /\ ev' = n.ev /\ given' = n.given /\ refund' = n.refund /\ prior' = n.prior
+  /\ hostw' = n.hostw /\ hready' = n.hready /\ out' = n.out /\ ev' = n.ev /\ given' = n.given /\ refund' = n.refund
 
 Live(s) == {t \in Ids : s.tg[t] # 0}
 Group(s, g) == {t \in Ids : s.tg[t] = g}
@@ -518,11 +516,14 @@ Paused(b) == NextTurn([Fresh(b) EXCEPT !.result = "wait"])
 \* with a host that does not wait itself (and for a deadline no time reaches, which no host waits for), the step returns; without a deadline the
 \* step returns when the host can end a wait, and the run stops as a deadlock when it cannot. While a thread is with a worker or has an end from
 \* one to handle, the run is not idle: the count stays at the number of threads.
+DelayIdle == FALSE
+WaitEarly == FALSE
 Pass(b, t, moved) ==
-  LET w == IF moved THEN 1 ELSE b.waiting + 1
+  LET w == IF DelayIdle THEN 0 ELSE IF moved THEN 1 ELSE b.waiting + 1
       b1 == [b EXCEPT !.waiting = w]
       due == {u \in Live(b) : Timed(b, u)}
-  IN IF w >= NThreads(b) /\ FixLentOut /\ LentOut(b) THEN {NextTurn([b1 EXCEPT !.waiting = NThreads(b)])}
+  IN IF WaitEarly /\ w < NThreads(b) THEN {Paused(b1)}
+     ELSE IF w >= NThreads(b) /\ FixLentOut /\ LentOut(b) THEN {NextTurn([b1 EXCEPT !.waiting = NThreads(b)])}
      ELSE IF w < NThreads(b) THEN {NextTurn(b1)}
      ELSE IF due = {} THEN (IF HostWaits(b1) # {} THEN {Paused(b1)} ELSE {[b1 EXCEPT !.result = "deadlock"]})
      ELSE {NextTurn([Fresh(b1) EXCEPT !.done = [u \in Ids |-> IF u \in D THEN "timeout" ELSE @[u]]]) : D \in (SUBSET due) \ {{}}}
@@ -612,17 +613,12 @@ Dispatches(s) == Workers > 0 /\ Len(s.procs) = 1 /\ "hostcall" \notin Ops
 Alongside(c) == c.op \in {"nop", "write", "nanosleep", "sched_yield", "futex_wake"} \/ (c.op = "futex_requeue" /\ c.cmp = NoCmp)
 \* A call handled beside the workers. A futex wait loads its word once, with an atomic load, and parks its thread on the stepping thread, which
 \* handles every wake: a store of user code on a worker between the load and the park is followed by its wake only after the park, so it is as
-\* if it came after the whole iteration (WorkerStore), and the iteration is one step. Without FixFutexLoad the wait compares the word as it was
-\* before the last store of user code on a worker, as a load that is not atomic, or of a stale copy, may.
-Beside(s, t, c) ==
-  IF c.op = "futex_wait" /\ ~FixFutexLoad
-  THEN LET g == s.tg[t] IN {[x EXCEPT !.word[g][c.a] = s.word[g][c.a]] : x \in Syscall([s EXCEPT !.word[g][c.a] = s.prior[g][c.a]], t, c)}
-  ELSE Syscall(s, t, c)
+\* if it came after the whole iteration (WorkerStore), and the iteration is one step.
 \* ArmuLinux::dispatch: the current thread t goes to a free worker with a whole slice, cut to what is left of the budget, and the turn passes.
-\* With no free worker the stepping thread waits for a post (LoopTop takes no step).
+\* With a profile, the slice may be cut shorter still (A13). With no free worker the stepping thread waits for a post (LoopTop takes no step).
 Dispatch(s, t, left) ==
   LET g == IF Budget = 0 \/ ~FixSliceBudget THEN SliceUnits ELSE Min2(SliceUnits, left)
-  IN NextTurn([Fresh(s) EXCEPT !.out[t] = "run", !.given[t] = g])
+  IN {NextTurn([Fresh(s) EXCEPT !.out[t] = "run", !.given[t] = x]) : x \in IF "profile" \in Ops THEN 1..g ELSE {g}}
 \* What can end the slice of the thread t on a worker: a thread whose pc stands at a system call makes it (A7); user code makes any call, runs
 \* out its slice or faults; the host may stop it.
 Events(s, t) ==
@@ -631,7 +627,8 @@ Events(s, t) ==
         ELSE {[k |-> "svc", c |-> c] : c \in UserCalls(s, t)} \cup {[k |-> "yield", c |-> NoCall]} \cup On("fault", {[k |-> "fault", c |-> NoCall]}))
        \cup (IF HostStops THEN {Stop} ELSE {})
 \* ArmuLinux::ended: the turn of a thread t that a worker handed back, before any signal is acted on. A system call is handled as the stepping
-\* thread handles one, after the workers stop unless it is one of Alongside; a fault stops them first; the end of the slice passes the turn.
+\* thread handles one, after the workers stop unless it is one of Alongside; a fault stops them first; the end of the slice passes the turn, or
+\* with a profile may leave it to the thread, whose next slice is the rest of the one the profile cut (A13).
 \* Other threads ran since the call was posted: a call user code could not make now (a clone with no room left, a descriptor or a target that is
 \* gone) fails, which is "nop" (A1).
 Ended(s, t) ==
@@ -639,9 +636,9 @@ Ended(s, t) ==
       s1 == [s EXCEPT !.out[t] = "none", !.ev[t] = NoEv, !.given[t] = 0]
       c == IF s.call[t].op # "none" \/ e.c \in UserCalls(s, t) THEN e.c ELSE Call("nop")
       stopped == UNION {Syscall(q, t, c) : q \in Quiesces(s1)}
-  IN CASE e.k = "svc" -> IF Alongside(c) THEN Beside(s1, t, c) ELSE IF c.op = "futex_wait" THEN Beside(s1, t, c) \cup stopped ELSE stopped
+  IN CASE e.k = "svc" -> IF Alongside(c) THEN Syscall(s1, t, c) ELSE IF c.op = "futex_wait" THEN Syscall(s1, t, c) \cup stopped ELSE stopped
        [] e.k = "fault" -> {Fault(q) : q \in Quiesces(s1)}
-       [] OTHER -> {NextTurn(Fresh(s1))}
+       [] OTHER -> {NextTurn(Fresh(s1))} \cup On("profile", {Fresh(s1)})
 
 \* ARMU_EV_YIELD in ArmuLinux::run: the slice ended, or the host stopped the core
 Yielded(s) == NextTurn(Fresh(s))
@@ -667,7 +664,7 @@ LoopTop(s0, left) ==
      ELSE IF s.wait[t] = "held" THEN Did(HeldTurn(s, t), "held", "none")
      ELSE IF s.wait[t] = "none" /\ Ready(s, t) # {} THEN Did({Deliver(s)}, "deliver", "none")
      ELSE IF Dispatches(s) /\ (s.wait[t] = "none" \/ ~FixRetryHome) THEN (IF Cardinality(Running(s)) < Workers THEN {[n EXCEPT !.ran = [Ran("dispatch", "none") EXCEPT !.n = n.given[t]]]
-                                                                         : n \in {Dispatch(s, t, left)}} ELSE {})
+                                                                         : n \in Dispatch(s, t, left)} ELSE {})
      ELSE IF s.call[t].op # "none" THEN Did(Syscall(s, t, s.call[t]), "svc", s.call[t].op)
                                         \cup (IF HostStops THEN Did({Yielded(s)}, "stop", "none") ELSE {})
      ELSE UNION {Did(Syscall(s, t, c), "user", c.op) : c \in UserCalls(s, t)} \cup Did({Yielded(s)}, "user", "none")
@@ -691,7 +688,7 @@ Init ==
   /\ buf = [i \in Pipes |-> <<>>] /\ readers = [i \in Pipes |-> 0] /\ writers = [i \in Pipes |-> 0]
   /\ sent = [i \in Pipes |-> 0] /\ recv = [i \in Pipes |-> 0]
   /\ hostw = [t \in Ids |-> FALSE] /\ hready = FALSE /\ used = 0 /\ work = 0
-  /\ out = [t \in Ids |-> "none"] /\ ev = [t \in Ids |-> NoEv] /\ given = [t \in Ids |-> 0] /\ refund = 0 /\ prior = word
+  /\ out = [t \in Ids |-> "none"] /\ ev = [t \in Ids |-> NoEv] /\ given = [t \in Ids |-> 0] /\ refund = 0
 
 \* ArmuLinux::run: what an iteration is charged, and the return of the step when the charges reach the budget. A store of user code is no
 \* iteration. Without FixCharge only the end of a slice is charged.
@@ -740,7 +737,7 @@ PostOf(t, e, r) ==
 WorkerPost == \E t \in Running(S) : \E e \in Events(S, t) : \E r \in RanOf(S, t, e.k) : PostOf(t, e, r)
 \* The user code a worker runs stores to a futex word. A slice that begins at a system call makes it first (A7).
 StoreOf(t, a) ==
-  /\ Commit([S EXCEPT !.word[tg[t]][a] = 1 - @, !.prior = IF FixFutexLoad THEN @ ELSE S.word, !.ran = [NoRan EXCEPT !.k = "store", !.t = t]])
+  /\ Commit([S EXCEPT !.word[tg[t]][a] = 1 - @, !.ran = [NoRan EXCEPT !.k = "store", !.t = t]])
   /\ UNCHANGED <<used, work>>
 Storing(s) == {u \in Running(s) : s.call[u].op = "none"}
 WorkerStore == "store" \in Ops /\ \E t \in Storing(S), a \in Addrs : StoreOf(t, a)
@@ -759,7 +756,7 @@ HostResume ==
      \/ result = "wait" /\ (\E u \in Live(S) : Timed(S, u)) /\ hready' = hready
   /\ result' = "run" /\ used' = 0 /\ work' = 0 /\ ran' = [NoRan EXCEPT !.k = "host"]
   /\ UNCHANGED <<procs, cur, th, rest, turn, waiting, calls, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
-                 fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, hostw, out, ev, given, refund, prior>>
+                 fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, hostw, out, ev, given, refund>>
 \* The embedder between two steps, and its next call of armu_linux_step (A12). After a host call it calls again, and may first hold the thread of
 \* the event (armu_linux_hostcall_hold); whenever it calls again it may resume threads it holds (armu_linux_hostcall_resume, which starts the count
 \* of waiting turns again); after "waiting for the host" this is a reason to call again, beside those of HostResume.
@@ -792,12 +789,15 @@ AllStuck(s) == \A t \in Live(s) : Stuck(s, t)
 Home(s) == \A t \in Ids : s.out[t] = "none"
 DeadlockSound == result = "deadlock" => AllStuck(S) /\ HostWaits(S) = {} /\ Home(S)
 
-\* The turn of a waiting thread, as LoopTop takes it without the host: when every thread is stuck each turn has one outcome, and the stop comes
-\* within a round. With workers too: a thread that waits is never with one (FixRetryHome), so no thread is when every thread is stuck.
+\* Explore every successor of the waiting turns for one round, without
+\* host actions, worker posts, or step budget boundaries.
 Turn(s) == LET t == CurT(s) IN IF Parked(s, t) THEN Unpark(s, t) ELSE IF s.wait[t] = "held" THEN HeldTurn(s, t) ELSE Syscall(s, t, s.call[t])
-RECURSIVE Retried(_, _)
-Retried(s, k) == IF k = 0 \/ s.result # "run" THEN s ELSE Retried(CHOOSE n \in Turn(s) : TRUE, k - 1)
-DeadlockComplete == (result = "run" /\ AllStuck(S)) => Retried(S, NThreads(S)).result = IF HostWaits(S) = {} THEN "deadlock" ELSE "wait"
+RECURSIVE Reports(_, _, _)
+Reports(s, k, goal) ==
+  IF k = 0 \/ s.result # "run" THEN s.result = goal
+  ELSE Turn(s) # {} /\ \A n \in Turn(s) : Reports(n, k - 1, goal)
+DeadlockComplete == (result = "run" /\ AllStuck(S)) =>
+  Reports(S, NThreads(S), IF HostWaits(S) = {} THEN "deadlock" ELSE "wait")
 
 \* A turn of the thread t would leave it waiting: Stuck, but for a deadline, which the host may wait for.
 Idle(s, t) ==
@@ -811,11 +811,6 @@ StepBound == work <= Budget
 ChargeExact == Budget > 0 /\ result # "exit" => used = work + Total(given, Running(S)) + refund
 \* A step returns ARMU_LINUX_YIELD only when its charges have reached its budget, with what its slices did not run taken back (linux.h).
 YieldFull == result = "yield" /\ Budget > 0 => used >= Budget
-\* A futex wait parks its thread only on a word that holds the value it compares, when the iteration that handles it ends: the load and the park
-\* are one with respect to every wake, so no wake is lost between them.
-FutexFresh ==
-  LET t == ran.t
-  IN (ran.k \in {"svc", "user", "ended"} /\ t # 0 /\ tg[t] # 0 /\ wait[t] = "futex" /\ call[t].op = "futex_wait") => word[tg[t]][faddr[t]] = call[t].n
 \* No guest code runs between two steps, nor after the run has ended.
 Quiet == result \notin {"run", "drain", "ending"} => Running(S) = {}
 

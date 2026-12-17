@@ -1,21 +1,11 @@
-// The record of what the stepping thread decides about the workers, for the check of runs against the scheduler model (proofs/sched/ArmuserSched.tla,
-// proofs/sched/ArmuserSchedTrace.tla, tools/sched_trace.ts). Built only with cfg(armuser_sched_trace), which the traced build of the worker tests sets
-// (cmake/tests.cmake): no other build has a line of it.
-//
-// Every event is recorded on the stepping thread, inside armu_linux_step, so the events of a run have the order of its steps. The workers record
-// nothing: what a worker posted is recorded when the stepping thread takes it (POST), which is when the scheduler first sees it. An event is EVENT words:
-// its kind and up to nine values. Each run keeps its own events, at most CAP; later ones are dropped and counted. armu_linux_free appends the events of
-// the run to the file that the environment variable ARMUSER_SCHED_TRACE names, after a head of four words: "ARTS", the events, those dropped, EVENT.
+use crate::sched_log::{self, Event};
 use crate::thread::{Thread, Wait, Worker};
 use crate::ArmuLinux;
-use std::io::Write;
 use std::sync::Mutex;
 
-pub(crate) const EVENT: usize = 10;
 const CAP: usize = 1 << 20;
 
-// The kinds (tools/sched_trace.ts has the same list).
-pub(crate) const STEP: u32 = 1; // budget (low, high word), workers attached, tid of the current thread: armu_linux_step begins
+const STEP: u32 = 1;
 pub(crate) const STEP_END: u32 = 2; // what the step returns
 pub(crate) const BEGIN: u32 = 3; // tid, its worker (0 none, 1 running, 2 posted), its wait (wait_code): an iteration of the loop begins
 pub(crate) const END: u32 = 4; // the count of waiting turns, result, reason, the wait of the thread of the iteration, what the iteration was charged
@@ -72,7 +62,8 @@ pub(crate) fn wait_code(t: Option<&Thread>) -> u32 {
 
 struct Run {
     id: usize,
-    events: Vec<[u32; EVENT]>,
+    events: Vec<Event>,
+    had_workers: bool,
     dropped: u32,
     // The open iteration: its thread and what the step was charged when it began.
     open: Option<(i64, u64)>,
@@ -86,7 +77,7 @@ fn with_run<R>(p: *const ArmuLinux, f: impl FnOnce(&mut Run) -> R) -> R {
     let at = match runs.iter().position(|r| r.id == id) {
         Some(at) => at,
         None => {
-            runs.push(Run { id, events: Vec::new(), dropped: 0, open: None });
+            runs.push(Run { id, events: Vec::new(), had_workers: false, dropped: 0, open: None });
             runs.len() - 1
         }
     };
@@ -98,7 +89,7 @@ fn append(r: &mut Run, kind: u32, v: &[u32]) {
         r.dropped = r.dropped.saturating_add(1);
         return;
     }
-    let mut e = [0u32; EVENT];
+    let mut e = Event::default();
     e[0] = kind;
     for (to, from) in e[1..].iter_mut().zip(v) {
         *to = *from;
@@ -122,7 +113,10 @@ impl ArmuLinux {
     pub(crate) fn trace_step(&self, budget: u64) {
         let attached = self.board().map_or(0, |b| b.counts().0);
         let tid = self.procs.get(self.cur).map_or(0, |p| p.th.tid);
-        self.trace(STEP, &[budget as u32, (budget >> 32) as u32, attached, tid as u32]);
+        with_run(self, |r| {
+            r.had_workers |= attached != 0;
+            append(r, STEP, &[budget as u32, (budget >> 32) as u32, attached, tid as u32]);
+        });
     }
 
     // An iteration begins: the current thread, its worker and its wait.
@@ -157,11 +151,8 @@ pub(crate) fn flush(p: *const ArmuLinux) {
         runs.swap_remove(at)
     };
     let Some(to) = std::env::var_os("ARMUSER_SCHED_TRACE") else { return };
-    let mut words = vec![0x5354_5241u32, word(run.events.len() as u64), run.dropped, EVENT as u32];
-    words.extend(run.events.iter().flatten());
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let wrote = std::fs::OpenOptions::new().create(true).append(true).open(to).and_then(|mut f| f.write_all(&bytes));
-    if let Err(e) = wrote {
-        eprintln!("armuser: the scheduler trace was not written: {e}");
+    if let Err(e) = sched_log::write(to.as_ref(), &run.events, run.dropped, run.had_workers) {
+        eprintln!("armuser: could not write scheduler trace: {e}");
+        std::process::exit(1);
     }
 }

@@ -1,6 +1,6 @@
 // node bench.mjs WORKLOAD CONFIG TAG -> one run of a real program under the Linux layer; prints a JSON line and appends it to $OUT/results.jsonl
 // (OUT defaults to the current directory). CONFIG: stock (build/wasm32/armuser_linux.wasm), off (the JIT module without --jit), on (the JIT
-// module with --jit $THRESHOLD or 64; also any name starting with "on"); MODULE overrides the JIT module's path. The counters of compiled code are
+// module with --jit $THRESHOLD or --jit default; also any name starting with "on"); MODULE overrides the JIT module's path. The counters of compiled code are
 // the line --jit-stats prints last on stderr.
 // The guest root ($ROOT) is the pinned Alpine aarch64 packages of tests/e2e/inputs.cmake (musl, lua5.4, python3, perl, sqlite, xz and the
 // libraries they link), each unpacked with tar -xzf PKG -C $ROOT --exclude '.*', plus this directory's work/ copied to $ROOT/work with
@@ -30,7 +30,7 @@ fs.mkdirSync(`${S}/stats`, { recursive: true });
 fs.rmSync(timesFile, { force: true });
 const { ARMUSER_MODULE: _c, ...base } = process.env;
 const env = { ...base, ARMU_JIT_TIMES: timesFile };
-const jit = cfg === 'stock' ? [] : [...(cfg.startsWith('on') ? ['--jit', process.env.THRESHOLD ?? '64'] : []), '--jit-stats'];
+const jit = cfg === 'stock' ? [] : [...(cfg.startsWith('on') ? ['--jit', process.env.THRESHOLD ?? 'default'] : []), '--jit-stats'];
 const argv = [...(process.env.PROF ? ['--cpu-prof', '--cpu-prof-dir', process.env.PROF] : []), '--import', process.env.PRELOAD ?? `${here}/preload.mjs`, `${W}/packages/linux/dist/host-node/run.js`, '--root', ROOT, '--module', mod, ...jit, '--memory', mem,
   '--argv0', elf, '--env', 'PATH=/usr/bin:/bin', '--env', 'HOME=/root', ...(process.env.GUEST_ENV ? ['--env', process.env.GUEST_ENV] : []), `${ROOT}${elf}`, ...args];
 const t0 = process.hrtime.bigint();

@@ -10,7 +10,7 @@ set(CMAKE_SKIP_INSTALL_PREP_TARGETS ON)
 
 install(DIRECTORY include/armuser DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.h")
 install(FILES ${ARMU_LIBRARY_FILES} DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES LICENSE THIRD-PARTY-NOTICES DESTINATION ${CMAKE_INSTALL_DOCDIR})
 # With compiled code (ARMUSER_JIT or ARMUSER_AOT): the Emscripten JavaScript library of the host functions of jit.h, beside the libraries. The package
 # names it in armuser_JS_LIBRARY and has the component jit or aot; the pkg-config files in the variable jslibrary. The pkg-config files also define the macros
 # of jit.h in Cflags, as the targets do (ARMU_COMPILED_DEFINITIONS).

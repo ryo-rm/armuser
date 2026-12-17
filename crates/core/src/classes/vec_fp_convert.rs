@@ -29,15 +29,15 @@ pub const TOP: u32 = super::top(&[0x0e, 0x0f, 0x1e, 0x1f]);
 
 // Insn: a = the kind below, b = the rounding mode of a float to integer conversion (RN..RA), c bit 0 = unsigned, c bit 1 = scalar form, sf = Q,
 // imm = log2 of the byte size of a source lane (1 half, 2 single, 3 double), imm2 = number of fraction bits (the fixed-point forms, else 0).
-const TO_INT: u8 = 0;
-const FROM_INT: u8 = 1;
+pub(crate) const TO_INT: u8 = 0;
+pub(crate) const FROM_INT: u8 = 1;
 const FCVTL: u8 = 2;
 const FCVTN: u8 = 3;
 const FCVTXN: u8 = 4;
 const RN: u8 = 0;
 const RP: u8 = 1;
 const RM: u8 = 2;
-const RZ: u8 = 3;
+pub(crate) const RZ: u8 = 3;
 const RA: u8 = 4;
 
 pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {

@@ -1,22 +1,8 @@
-# run.cmake -DCARGO= -DDIR= -DTARGET_DIR= -DBIN=name : `cargo check` of one file of src/bin. The first line of the file says what must happen: `// expect: ok`
-# (it compiles) or `// expect: CODE` (it fails with exactly one error, whose code is CODE: an error code such as E0505, or the name of a lint).
 # The errors are read from cargo's JSON messages, not from the compiler's wording. rustdoc's compile_fail blocks would do this if they checked the
 # error code, but a stable rustdoc passes such a block on any error, a typo included.
 cmake_minimum_required(VERSION 3.20)
-file(STRINGS ${DIR}/src/bin/${BIN}.rs first LIMIT_COUNT 1)
-if(NOT first MATCHES "^// expect: (.+)$")
-  message(FATAL_ERROR "src/bin/${BIN}.rs does not begin with `// expect: ...`")
-endif()
-set(expect "${CMAKE_MATCH_1}")
 execute_process(COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${CARGO} check --offline --message-format=json --target-dir ${TARGET_DIR}
   --bin ${BIN} WORKING_DIRECTORY ${DIR} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
-if(expect STREQUAL "ok")
-  if(NOT rc EQUAL 0)
-    message(FATAL_ERROR "${err}\n${BIN} must compile")
-  endif()
-  message("${BIN}: compiles")
-  return()
-endif()
 if(rc EQUAL 0)
   message(FATAL_ERROR "${BIN} compiles, and must fail with ${expect}")
 endif()

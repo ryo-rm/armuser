@@ -11,7 +11,7 @@ WebAssembly.instantiate = async function (...args) {
   if (typeof x.armu_wasm_linux_step !== 'function') return r;
   const w = {};
   for (const k of Object.keys(x)) w[k] = x[k];
-  w.armu_wasm_linux_new = (a, b, c, d, e) => x.armu_wasm_linux_new(a, b, c, 1, e);
+  w.armu_wasm_linux_new = (a, b, c, d, ...rest) => x.armu_wasm_linux_new(a, b, c, 1, ...rest);
   w.armu_wasm_linux_step = (p, b, o) => { const v = x.armu_wasm_linux_step(p, b, o); charged += BigInt(x.armu_wasm_linux_charged(p)); steps++; return v; };
   const fake = Object.create(WebAssembly.Instance.prototype, { exports: { value: w } });
   return r instanceof WebAssembly.Instance ? fake : { module: r.module, instance: fake };

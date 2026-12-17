@@ -16,7 +16,7 @@ pub const TOP: u32 = super::top(&[0x0e, 0x1e]);
 
 // Insn: a = 1 for double, b = bit 0 minimum, bit 1 NM variant, c = the form below, imm = number of lanes of a vector form, rd, rn, rm.
 const SCALAR: u8 = 0;
-const VECTOR: u8 = 1;
+pub(crate) const VECTOR: u8 = 1;
 const PAIRWISE: u8 = 2;
 const SCALAR_PAIRWISE: u8 = 3;
 const ACROSS: u8 = 4;

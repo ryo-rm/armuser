@@ -21,7 +21,10 @@ export interface Host {
    * and `ftruncate` may answer it too, and no other function.
    */
   read(fd: number, buf: Uint8Array): number;
-  /** armu_host.write: writes `buf` at the position of `fd` and advances it. Returns the bytes written. From fd 1 or 2, -11 (EAGAIN) is "not now", as for read. */
+  /**
+   * Writes `buf` at the position of `fd` and advances it. Returns the bytes written. From fd 1 or 2, -11 (EAGAIN) is "not now", as for read.
+   * Returning -32 (EPIPE) sends SIGPIPE to the writing guest thread. If the system call returns, it reports the bytes already written by that call, or EPIPE if none were written.
+   */
   write(fd: number, buf: Uint8Array): number;
   /** armu_host.seek: moves the position and returns the new one (a negated errno, as a bigint, on failure). `whence`: 0 SET, 1 CUR, 2 END. */
   seek(fd: number, offset: bigint, whence: number): bigint;

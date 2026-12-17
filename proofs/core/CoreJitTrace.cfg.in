@@ -1,0 +1,35 @@
+INIT TInit
+NEXT TNext
+CONSTANTS
+  TraceCase = "@case@"
+  StepLimit = @limit@
+  Threads <- TrThreads
+  FreeOnly <- TrFreeOnly
+  Nums <- TrNums
+  Slots <- TrSlots
+  Pages <- TrPages
+  Decoded <- TrDecoded
+  Engines <- TrEngines
+  Cpus <- TrCpus
+  MaxVer <- TrVer
+  MaxNew <- TrNew
+  MaxStores <- TrStores
+  MaxCalls <- TrMaxCalls
+  Calls <- TrCalls
+  MaxRestores <- TrRestores
+  MaxRedo <- TrRedo
+  HostRefuses <- TrRefuses
+  Headers = {1}
+  ModPages <- TrModPages
+  ModCount <- TrModCount
+  Compile = FALSE
+  Links = FALSE
+  Avoid = {}
+  Mut = {}
+  NoT = 0
+  Track = FALSE
+  ProbeTag = "none"
+  AnyCpu <- TRUE
+  GroupPairs <- TrPairs
+INVARIANT TraceNotDone
+CHECK_DEADLOCK FALSE

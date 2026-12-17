@@ -23,18 +23,15 @@ const file = (name: string): Buffer => fs.readFileSync(new URL(import.meta.resol
 
 async function run(name: string, options: EngineOptions): Promise<{ event: unknown; x0: string; state: string; stats: JitStats | null }> {
   const core = await loadCore({ module: file(name) });
-  const engine = core.newEngine(options);
+  using engine = core.newEngine(options);
   engine.map(BASE, 65536n, { read: true, write: true, execute: true });
   const code = new DataView(new ArrayBuffer(4 * WORDS.length));
   WORDS.forEach((w, i) => code.setUint32(4 * i, w, true));
   engine.write(BASE, new Uint8Array(code.buffer));
-  const cpu = engine.newCpu();
+  using cpu = engine.newCpu();
   cpu.state.pc = BASE;
   const event = cpu.run();
-  const out = { event, x0: String(cpu.state.x(0)), state: Buffer.from(cpu.state.save()).toString('hex'), stats: options.jit || options.aot ? engine.jitStats() : null };
-  cpu.free();
-  engine.free();
-  return out;
+  return { event, x0: String(cpu.state.x(0)), state: Buffer.from(cpu.state.save()).toString('hex'), stats: options.jit || options.aot ? engine.jitStats() : null };
 }
 
 const pages: AotPage[] = [];

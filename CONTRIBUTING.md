@@ -13,7 +13,7 @@ mise exec -- pnpm install --frozen-lockfile
 mise exec -- hk install --mise
 ```
 
-Check the [build requirements](README.md#build-and-test) for your platform. The native tests use Emscripten to build AArch64 guest programs. Install and activate the SDK at the revision in the [CI toolchain setup](.github/actions/toolchain/action.yml), then source `emsdk_env.sh` from that installation. From the repository root, run the native preset with the tools and Node version from mise.
+Check the [build requirements](#build-requirements) for your platform. The native tests use Emscripten to build AArch64 guest programs. Install and activate the SDK at the revision in the [CI toolchain setup](.github/actions/toolchain/action.yml), then source `emsdk_env.sh` from that installation. From the repository root, run the native preset with the tools and Node version from mise.
 
 ```sh
 mise exec -- cmake --preset native
@@ -21,7 +21,70 @@ mise exec -- cmake --build --preset native
 mise exec -- ctest --preset native --no-tests=error
 ```
 
-The [build and proof commands](AGENTS.md#build-and-test) cover the WebAssembly presets and the checks for each kind of change.
+The [build and proof commands](AGENTS.md#build-and-test) cover the WebAssembly presets and the checks for each kind of change. The `wasi32` preset runs the standalone interpreter tests with Wasmtime by default. Set `-DCMAKE_CROSSCOMPILING_EMULATOR="path/to/runner;arg"` at configure time to select another WASI runner.
+
+For a scheduler or compiled-code trace failure, the CI artifact contains the case's recording (`SchedulerLog.tla` or `JitLog.tla`), its configuration and CTest's `LastTest.log`.
+The largest `next event` in an exhausted TLC search identifies the first unmatched action. The number after `raw` indexes `Order` in the recording, starting at one.
+To replay the capture, copy the model and its three trace modules from `proofs/sched/` or `proofs/core/` beside the recording and configuration. Set `TLA2TOOLS` to the pinned jar and run the corresponding command there.
+
+```sh
+java -Xmx4g -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -difftrace -config ArmuserSchedTrace.cfg ArmuserSchedTrace.tla
+java -Xmx8g -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -difftrace -config CoreJitTrace.cfg CoreJitTrace.tla
+```
+
+## Build requirements
+
+The Debian example tests require bsdtar (libarchive-tools on Ubuntu). For the browser tests, run `pnpm exec playwright install --with-deps chromium firefox webkit` after installing the workspace packages. After configuring each WebAssembly preset, `ctest --preset wasm32 -L browser -V` and `ctest --preset wasm64 -L browser -V` build the inputs and print the per-engine results.
+
+[AGENTS.md](AGENTS.md#build-and-test) has the presets and commands: `native`, `wasm32`, `wasm64`, `wasi32` and `proofs`; `-DARMUSER_COMPILED_MODULES=ON` on `wasm32` or `wasm64` adds the modules with compiled code and their tests. The toolchain is pinned in `rust-toolchain.toml`. Except for the [native-only hardware comparison](#full-hardware-comparison), every preset needs CMake 3.25 or later, a C++20 compiler, `base64` (for the Arm files, which their repository serves encoded), Node and pnpm (the versions of `mise.toml`, which `mise install` installs); `native` also pkg-config (the consume tests) and Emscripten 7.0.3 on the PATH (its LLVM tools build the guest libraries of the shared-object tests and the `load_so` example); the `wasm` presets need Emscripten 7.0.3 and Node, and pkg-config with `-DARMUSER_COMPILED_MODULES=ON`; both also the nightly toolchain that `ARMU_NIGHTLY` of the `emscripten` preset in `CMakePresets.json` names, with `rust-src` (`wasm64` builds every module with it, `wasm32` the plain module over a shared memory); `wasi32` runs the single-threaded interpreter tests under Wasmtime with the stable Rust toolchain and the activated Emscripten SDK; `proofs` also Java. On x86-64 Linux the SDK's clang lacks the AArch64 target. With mise 2026.12.3 as in CI, trust the guest compiler configuration with `mise trust cmake/guest-clang/mise.toml` and install it with `mise -C cmake/guest-clang install --locked conda:clang-23`. The npm inputs are locked in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`); every other external input is named by URL and SHA-256 in CMake where it is used and downloaded into `build/ext/` by the test that needs it. The inputs of the hardware test are described under [How correctness is established](#how-correctness-is-established).
+
+Set `-DARMUSER_WASMTIME=/path/to/wasmtime` to use a local executable for the standalone module compilation check or the default WASI test runner. On hosts without a pinned Wasmtime archive, Emscripten builds still configure and the standalone check reports the missing executable when run.
+
+## How correctness is established
+
+- The [hardware comparison](#full-hardware-comparison) runs instructions on an AArch64 CPU and the core and compares registers, flags and memory. The native preset includes the smoke tests on macOS arm64 and Linux arm64.
+- Kernel: `tests/e2e/linux/` holds system-call programs whose output on the layer must equal the output recorded on a Linux kernel booted under qemu (`tests/e2e/linux/expected/`, recorded again by `oracle.mjs`). The ID registers a program can read are recorded the same way.
+- Real programs: the programs listed under "What is supported" in packages/linux/README.md check their own results.
+- Compiled code: the tests of label `jit` run their guests interpreted, compiled and from installed bundles, and compare the results, the floating-point forms with an interpreter built with integer arithmetic only.
+- Checks beyond the tests: TLA+ models of the core (the page map with the decoded pages, the lock of doubleword pairs and shared compiled code) and of the scheduler's count of waiting turns, written from the code and kept in step with it by review, with prefixes of twelve wasm32 worker recordings checked against the compiled-code model and six native worker recordings checked against the scheduler model; Kani harnesses for the guest-memory accessors, the page and frame bookkeeping, the floating-point fast paths, and, for a start from a core file, the walk of its notes, the reads of the note of armuser and the order of the memory runs its check accepts, each within a stated bound; the safe API of the core under Miri; and a test of all 2^32 instruction words through the decoder (`proofs/` with `ctest --preset proofs`, and the `rust-proofs` job of `.github/workflows/ci.yml`).
+
+## Full hardware comparison
+
+### Instruction review on Linux arm64 or macOS arm64
+
+Use native GCC or Clang with C++20, Make, CMake 3.25 or later, the Node version pinned in [mise.toml](mise.toml) and the Rust toolchain from [checkout setup](#set-up-a-checkout). The fixtures use sh, awk, base64 and HTTPS access to the pinned inputs. Native-only review skips workspace packages and Wasm32 replay, so it needs neither pnpm nor the Emscripten SDK.
+
+```sh
+cmake --preset native -B build/hardware -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=OFF -DARMUSER_DIFFTEST_NATIVE_ONLY=ON && cmake --build build/hardware -j 2 && ctest --test-dir build/hardware -L difftest-full --no-tests=error -j 2 -V
+```
+
+This compares every form the host can run and replays the recorded vectors through the native core. The report prints the number of baseline forms not covered because the host lacks features. CTest fetches the inputs, generates seed 1 and runs the shards two at a time. The report and recordings are under `tests/difftest/full/` in the build directory.
+
+### Release comparison
+
+A release requires every baseline GREEN form and both replays. List the optional features directly from the baseline before choosing a host. The harness treats CLRBHB as a comparable hint and probes LOR and XS where no OS flag exists.
+
+```sh
+awk -F '\t' '$1 == "GREEN" && $9 != "-" { print $9 }' tests/difftest/gate_baseline.tsv | tr ' ' '\n' | LC_ALL=C sort -u
+```
+
+After [checkout setup](#set-up-a-checkout) with the SDK active, run the following on macOS arm64 or Linux arm64. The release comparison including generation and both replays took about 22 minutes on an Apple M4 Pro.
+
+```sh
+cmake --preset native -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=ON -DARMUSER_DIFFTEST_NATIVE_ONLY=OFF && cmake --build --preset native && ctest --preset native -L "difftest-full|difftest-wasm" --no-tests=error -j 2 -V
+```
+
+Configure again with `-DARMUSER_DIFFTEST_FULL=OFF -DARMUSER_DIFFTEST_REQUIRE_ALL=OFF` to return to smoke only.
+
+The generator matches each word against the A64 encodings for the core's feature set in Arm's AARCHMRS JSON. It intersects fixed bits and conditions down the group tree, skips aliases and picks the matching cube with the most fixed bits, breaking ties by encoding name in ASCII order. It samples every in-scope leaf before applying the harness restrictions in `gen.ts`, including reserved harness registers, unsafe control flow and host-specific system state. The random sweep, library code, fixed examples and Remill test bodies add candidates. The C compiler assembles the bodies as AArch64 ELF. The generator emits scalar FMOV hexadecimal immediates as instruction words to preserve the Clang encodings across assemblers. Assembly failures stop generation and identify the body. The generation log lists forms unique to Remill. A baseline GREEN form missing from the corpus fails the gate even on a host without its feature.
+
+Form names include variable fields for width and mode (`Q`, `size`, `sz`, `b5`, `sh`, `shift`, `option`, `S`, `hw`, `rot`, `cmode`, the highest set bit of `immh` and the lowest set bit of `imm5` for SIMD lane operands only), branch `cond`, control fields (`CRm`, `CRn`, `o0`, `op1`, `op2`) and register 31 in `Rn`, `Rd`, `Rt`, `Rs`, `Ra`, `Rm` or `Rt2` outside SIMD data processing. NaN and FPCR trials retain their suffixes. Multi-instruction tests retain their scenario names.
+
+A host SIGILL must occur at the first instruction word the decoder refuses. The generator also samples 256 unallocated words from a reserved major opcode, checking that no encoding matches even with all features enabled. Both sides must refuse those words. The shard results count matching SIGILL trials separately. Other native faults provide no comparison. In the build directory, see `tests/difftest/full/gate_forms.tsv` for the results and `fail*.txt` for mismatches.
+
+The gate uses one baseline on every host. The harness writes a separate `host.tsv` with one host property and a 0 or 1 per line. When the host stores FPSR[31:28] (`FPSR_NZCV_WRITABLE=1`), the harness clears just those four oracle bits before comparison and recording. The core and both replays must still read zero there. A baseline GREEN form is uncovered only if every sample in `corpus.tsv` requires at least one feature marked 0. The coverage line counts each such form once and once per applicable absent feature. See `gate_uncovered.tsv` for the names. A green run with uncovered forms does not certify a release. `ARMUSER_DIFFTEST_REQUIRE_ALL` makes any uncovered form fail.
+
+Missing results still fail. If even one sample can run, the form must remain GREEN. A failed trial or a NOTCOMPARABLE result cannot establish feature absence.
 
 ## Language
 
@@ -40,11 +103,17 @@ The title of an issue or a pull request is in English. Its body is in the natura
 - A change that removes, renames or alters something published: a name, a value, a signature or a layout of the headers of `include/armuser/`, a key of an exports map or a declaration of a package. From 1.0.0 on the interface only grows, and the headers and the `.d.ts` say how.
 - Unimplemented behaviour that returns a guess. It stops by name, or returns the errno a kernel returns.
 - Expected output in `tests/e2e/linux/expected/` that was written by hand. It is recorded from a Linux kernel with `tests/e2e/linux/oracle.mjs`, on an AArch64 host under hvf or KVM (the script says why).
-- A feature in the feature list (`crates/core/src/features.rs`) whose instruction forms were not all compared with hardware. The native preset runs the smoke tests on AArch64. For full review, `tests/difftest/run.sh` compares the hardware results with `tests/difftest/gate_baseline.tsv`. Give `tools/coverage.ts` the same run's `g/gate_forms.tsv` and `g/corpus.tsv` with `--forms` and `--corpus`. The full comparison requires a supported AArch64 host and either the pinned assembler or a matching corpus with its `corpus.inputs` manifest. Ask a reviewer to run the [full hardware comparison](tests/difftest/run.sh) if you lack those inputs.
+- An instruction change that fails the [full hardware comparison](#full-hardware-comparison) on a form the host can run. Review permits uncovered forms due to absent host features. A [release](#release-comparison) requires every baseline form and both replays.
 
 ## Reporting a wrong result
 
-For an incorrect instruction or system-call result, or an unexpected guest stop, open an issue using the **Wrong result** form. Include the smallest input you can reproduce, what armuser returned, and where the expected result came from. If a guest escapes its sandbox or crashes the module itself, follow the [private reporting instructions](README.md#reporting-a-containment-bug).
+For an incorrect instruction or system-call result, or an unexpected guest stop, open an issue using the **Wrong result** form. Include the smallest input you can reproduce, what armuser returned, and where the expected result came from. If a guest escapes its sandbox or crashes the module itself, follow the [private reporting instructions](#reporting-a-containment-bug).
+
+## Reporting a containment bug
+
+If a guest escapes its sandbox (for example, by reading a file outside its configured root) or crashes the emulator itself, [open a private vulnerability report](https://github.com/ryo-rm/armuser/security/advisories/new). Include the armuser version and the behaviour you observed, then select **Submit report**. Only share the reproducer in private.
+
+If the private form is unavailable, go to **Issues → New issue → Blank issue** and ask only how to contact the maintainers privately.
 
 ## Commits and pull requests
 

@@ -18,30 +18,30 @@ pub const TOP: u32 = super::top(&[0x0e, 0x0f, 0x1e, 0x1f]);
 // Insn: b = the form below, a = the operation, c = 1 for a 128-bit vector, imm = the element of a by-element form, imm2 = 1 for FMLAL2 and FMLSL2.
 // The operation of the forms with halves in every lane is U:a:opcode of the encoding (bit 4 = U, bit 3 = the bit that selects the minimum or the subtraction), which is
 // also the operation of the pairwise, across-lane and by-element forms that share it. For FMLAL and FMLSL a = 0 or 1.
-const VECTOR: u8 = 0; // Vd = op(Vn, Vm), or of the pairs of Vn:Vm
+pub(crate) const VECTOR: u8 = 0; // Vd = op(Vn, Vm), or of the pairs of Vn:Vm
 const SCALAR: u8 = 1; // one lane
 const ELEM: u8 = 2; // Vd = op(Vn, Vm[imm])
 const SCALAR_ELEM: u8 = 3;
-const PAIR: u8 = 4; // scalar form: Vn[0] op Vn[1]
+pub(crate) const PAIR: u8 = 4; // scalar form: Vn[0] op Vn[1]
 const ACROSS: u8 = 5; // Vd = the reduction of Vn
-const IMMEDIATE: u8 = 6; // imm = the constant
+pub(crate) const IMMEDIATE: u8 = 6; // imm = the constant
 const LONG: u8 = 7; // FMLAL family
 const LONG_ELEM: u8 = 8;
 
 const FMAXNM: u8 = 0;
 const FMLA: u8 = 1;
-const FADD: u8 = 2;
+pub(crate) const FADD: u8 = 2;
 const FMULX: u8 = 3;
 const FCMEQ: u8 = 4;
 const FMAX: u8 = 6;
 const FRECPS: u8 = 7;
 const FMINNM: u8 = 8;
 const FMLS: u8 = 9;
-const FSUB: u8 = 10;
+pub(crate) const FSUB: u8 = 10;
 const FMIN: u8 = 14;
 const FRSQRTS: u8 = 15;
 const FMAXNMP: u8 = 16;
-const FADDP: u8 = 18;
+pub(crate) const FADDP: u8 = 18;
 const FMUL: u8 = 19;
 const FCMGE: u8 = 20;
 const FACGE: u8 = 21;

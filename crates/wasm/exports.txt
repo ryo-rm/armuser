@@ -1,6 +1,7 @@
 _malloc
 _free
 _armu_wasm_linux_new
+_armu_wasm_linux_set_direct_mmap
 _armu_wasm_linux_exec
 _armu_wasm_linux_step
 _armu_wasm_linux_free
@@ -9,6 +10,7 @@ _armu_wasm_linux_after_restore
 _armu_wasm_linux_drop_code_cache
 _armu_wasm_linux_charged
 _armu_wasm_linux_notify
+_armu_wasm_linux_host_failed
 _armu_wasm_linux_conn_open
 _armu_wasm_linux_conn_read
 _armu_wasm_linux_conn_write
@@ -29,4 +31,6 @@ _armu_wasm_linux_hostcall_resume
 _armu_wasm_linux_mem_read
 _armu_wasm_linux_mem_write
 _armu_wasm_linux_core_write
+_armu_wasm_linux_profile_write
+_armu_wasm_linux_profile_clear
 _armu_wasm_linux_exec_core

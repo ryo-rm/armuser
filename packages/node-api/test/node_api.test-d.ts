@@ -44,3 +44,7 @@ describe('the names of the package', () => {
     expectTypeOf<NodeApiFatalError>().toExtend<Error>();
   });
 });
+
+test('supports synchronous disposal', () => {
+  expectTypeOf<NodeApiGuest>().toExtend<Disposable>();
+});

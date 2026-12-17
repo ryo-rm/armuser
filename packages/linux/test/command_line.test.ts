@@ -1,19 +1,14 @@
 // The command of the package, `armuser [options] ELF args...`: the file that "bin" of the package names, started by the Node that runs the tests, on the
 // module the package ships. The guests are a few hand-assembled instructions, written to files of a directory of this machine.
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { Profile } from 'pprof-format';
+import { describe, expect } from 'vitest';
+import { linuxTest as base } from './fixtures.ts';
 import { drive, start } from '@armuser/linux';
-import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
+import { nodeHost } from '@armuser/linux/host-node';
 import { SVC, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
-
-const manifestUrl = new URL(import.meta.resolve('@armuser/linux/package.json'));
-const manifest = JSON.parse(fs.readFileSync(manifestUrl, 'utf8')) as { bin: { armuser: string } };
-const command: string = fileURLToPath(new URL(manifest.bin.armuser, manifestUrl));
-const shippedModuleFile: string = fileURLToPath(import.meta.resolve('@armuser/linux/armuser_linux.wasm'));
 
 const USAGE = /^(armuser: [^\n]*\n)?usage: /;
 
@@ -88,158 +83,211 @@ function asLinuxWrites(core: Uint8Array, path: string): Uint8Array {
   return out;
 }
 
-describe('the command line', () => {
-  let work: string, root: string;
-  const file = (name: string) => path.join(work, name);
+const commandTest = base.extend('armuser', ({ runChild }) => {
+  const manifestUrl = new URL(import.meta.resolve('@armuser/linux/package.json'));
+  const manifest = JSON.parse(fs.readFileSync(manifestUrl, 'utf8')) as { bin: { armuser: string } };
+  const command: string = fileURLToPath(new URL(manifest.bin.armuser, manifestUrl));
+  return async (args: string[], env: Record<string, string> = {}) => {
+    const { status, stdout, stderr } = await runChild(process.execPath, [command, ...args], { env: { ARMUSER_MODULE: undefined, ...env }, allowFailure: true });
+    return { status, stdout, stderr };
+  };
+});
 
-  beforeAll(() => {
-    work = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-command-line-'));
-    root = file('root');
+describe('the command line', () => {
+  base('is named armuser once installed', ({ manifest: { bin } }) => {
+    expect(Object.keys(bin)).toEqual(['armuser']);
+  });
+
+  base('runs a static guest with no module path', async ({ runChild, exampleDir: work, manifest: { bin } }) => {
+    const { status, stdout } = await runChild(process.execPath, [fileURLToPath(new URL(`../${bin.armuser}`, import.meta.url)), '--root', path.join(work, 'DIR'), path.join(work, 'program')], { allowFailure: true, env: { ARMUSER_MODULE: undefined } });
+    expect([status, stdout.split('\n')[0]]).toEqual([0, 'counter 80000 ids 1 2 3 4']);
+  });
+
+  const test = commandTest.extend('files', ({ tempDir }) => {
+    const file = (name: string) => path.join(tempDir, name);
+    const root = file('root');
     fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'file.txt'), 'one\ntwo\n');
     const guests: Record<string, Uint8Array> = { hello: HELLO_EXIT_7, ptrace: PTRACE, kill: KILL_SELF_WITH_SIGTERM, fault: STORE_TO_8, argv: strings(false), env: strings(true), cat: CAT_FILE, touch: TOUCH_100_MIB };
     for (const [name, elf] of Object.entries(guests)) fs.writeFileSync(file(name), elf);
     fs.writeFileSync(file('not-an-elf'), 'hello\n');
+    return { file, root };
   });
-  afterAll(() => fs.rmSync(work, { recursive: true, force: true }));
-
-  // The child inherits the environment of the runner except ARMUSER_MODULE, so that it runs the shipped module unless a test names another.
-  const { ARMUSER_MODULE: _inherited, ...base } = process.env;
-  const armuser = (args: string[], env: Record<string, string> = {}) => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [command, ...args], { env: { ...base, ...env }, input: '', encoding: 'utf8', timeout: 60000 });
-    return { status, stdout, stderr };
-  };
 
   describe('runs a guest', () => {
-    test('whose files are the directory of --root', () => {
-      expect(armuser(['--root', root, file('cat')])).toEqual({ status: 0, stdout: 'one\ntwo\n', stderr: '' });
+    test('whose files are the directory of --root', async ({ armuser, files: { file, root } }) => {
+      expect(await armuser(['--root', root, file('cat')])).toEqual({ status: 0, stdout: 'one\ntwo\n', stderr: '' });
     });
 
-    test('and ends with the exit status of the guest', () => {
-      expect(armuser([file('hello')])).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
+    test('places a large anonymous mapping in the direct block only with --direct-mmap', async ({ armuser, files: { file, root }, program }) => {
+      const smaps = file('smaps');
+      fs.writeFileSync(smaps, await program('smaps'));
+      for (const direct of [false, true]) {
+        const result = await armuser(['--root', root, ...(direct ? ['--direct-mmap'] : []), smaps]);
+        expect(result.status).toBe(0);
+        const area = /^region area (0x[0-9a-f]+) /m.exec(result.stdout);
+        expect(area).toBeTruthy();
+        expect(Number(area![1]) < 65536 + (64 << 20)).toBe(direct);
+      }
     });
 
-    test('that a stop ended with status 125 and the reason on stderr', () => {
-      expect(armuser([file('ptrace')])).toEqual({ status: 125, stdout: '', stderr: 'armuser: unimplemented system call ptrace (117)\n' });
+    test('and ends with the exit status of the guest', async ({ armuser, files: { file } }) => {
+      expect(await armuser([file('hello')])).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
     });
 
-    test('that a signal killed with 128 plus the number of the signal', () => {
-      expect(armuser([file('kill')])).toEqual({ status: 143, stdout: '', stderr: 'armuser: the program was killed by SIGTERM\n' });
+    test('that a stop ended with status 125 and the reason on stderr', async ({ armuser, files: { file } }) => {
+      expect(await armuser([file('ptrace')])).toEqual({ status: 125, stdout: '', stderr: 'armuser: unimplemented system call ptrace (117)\n' });
     });
 
-    test('and writes the core file of --core when a signal that dumps core kills it, and no file for one that does not', () => {
+    test('that a signal killed with 128 plus the number of the signal', async ({ armuser, files: { file } }) => {
+      expect(await armuser([file('kill')])).toEqual({ status: 143, stdout: '', stderr: 'armuser: the program was killed by SIGTERM\n' });
+    });
+
+    test('and writes the core file of --core when a signal that dumps core kills it, and no file for one that does not', async ({ armuser, files: { file } }) => {
       const core = file('core');
-      expect(armuser(['--core', core, file('fault')])).toEqual({ status: 139, stdout: '', stderr: `armuser: the program was killed by SIGSEGV (core written to ${core})\n` });
+      expect(await armuser(['--core', core, file('fault')])).toEqual({ status: 139, stdout: '', stderr: `armuser: the program was killed by SIGSEGV (core written to ${core})\n` });
       const bytes = fs.readFileSync(core);
       expect([bytes.subarray(0, 4).toString('latin1'), bytes.readUInt16LE(16), bytes.readUInt16LE(18)]).toEqual(['\x7fELF', 4, 183]);   // ET_CORE, EM_AARCH64
       expect(bytes.includes(Buffer.from([0x34, 0x12, 0, 0, 0, 0, 0, 0]))).toBe(true);   // x20 in NT_PRSTATUS
       fs.rmSync(core);
-      expect(armuser(['--core', core, file('kill')]).status).toBe(143);
+      expect((await armuser(['--core', core, file('kill')])).status).toBe(143);
       expect(fs.existsSync(core)).toBe(false);
     });
 
-    test('from the core file of --from-core in place of ELF, which goes on where the core was written', () => {
+    test('from the core file of --from-core in place of ELF, which goes on where the core was written', async ({ armuser, files: { file } }) => {
       const core = file('fault.core');
-      expect(armuser(['--core', core, file('fault')]).status).toBe(139);
+      expect((await armuser(['--core', core, file('fault')])).status).toBe(139);
       // The core is of the store that faulted: the run starts at it, with x20 as it was, and faults again.
       const again = file('again.core');
-      expect(armuser(['--core', again, '--from-core', core])).toEqual({ status: 139, stdout: '', stderr: `armuser: the program was killed by SIGSEGV (core written to ${again})\n` });
+      expect(await armuser(['--core', again, '--from-core', core])).toEqual({ status: 139, stdout: '', stderr: `armuser: the program was killed by SIGSEGV (core written to ${again})\n` });
       expect(fs.readFileSync(again).includes(Buffer.from([0x34, 0x12, 0, 0, 0, 0, 0, 0]))).toBe(true);
-      expect(armuser(['--from-core', core, file('fault')]).status).toBe(125);   // ELF and a core: a usage error
-      expect(armuser(['--from-core', file('hello')])).toMatchObject({ status: 126 });   // no core file
+      expect((await armuser(['--from-core', core, file('fault')])).status).toBe(125);
+      expect(await armuser(['--from-core', file('hello')])).toMatchObject({ status: 126 });
       // --core naming the file of --from-core, by its name or by another link, would empty the file the run reads its pages from: refused, the file kept.
       const before = fs.readFileSync(core);
       const link = file('fault-link.core');
       fs.linkSync(core, link);
       for (const name of [core, link]) {
-        expect(armuser(['--core', name, '--from-core', core])).toEqual({ status: 125, stdout: '', stderr: `armuser: --core ${name} names the file of --from-core\n` });
+        expect(await armuser(['--core', name, '--from-core', core])).toEqual({ status: 125, stdout: '', stderr: `armuser: --core ${name} names the file of --from-core\n` });
         expect(fs.readFileSync(core).equals(before)).toBe(true);
       }
     });
 
-    test('from a core of Linux, whose pages of a mapped file are read from the file of --root that the core names', async () => {
-      const host = nodeHost({ root });
-      const session = await start({ ...moduleOptions(), elf: PRINT_MAPPED_FILE, argv: ['guest'], host });
-      expect(await drive(session, { budget: 10000 })).toMatchObject({ kind: 'yield' });
-      const pieces: Buffer[] = [];
-      const size = Number(session.writeCore(100, (offset, bytes) => void (pieces[Number(offset)] = Buffer.from(bytes))));
-      const whole = Buffer.alloc(size);
-      pieces.forEach((bytes, offset) => bytes.copy(whole, offset));
-      session.free();
-      host.dispose();
+    test('from a core of Linux, whose pages of a mapped file are read from the file of --root that the core names', async ({ armuser, files: { file, root }, module }) => {
+      let whole: Buffer;
+      {
+        using host = nodeHost({ root });
+        using session = await start({ module, elf: PRINT_MAPPED_FILE, argv: ['guest'], host });
+        expect(await drive(session, { budget: 10000 })).toMatchObject({ kind: 'yield' });
+        const pieces: Buffer[] = [];
+        const size = Number(session.writeCore(100, (offset, bytes) => void (pieces[Number(offset)] = Buffer.from(bytes))));
+        whole = Buffer.alloc(size);
+        pieces.forEach((bytes, offset) => bytes.copy(whole, offset));
+      }
       const core = file('linux.core');
       fs.writeFileSync(core, asLinuxWrites(whole, '/file.txt'));
-      expect(armuser(['--root', root, '--from-core', core])).toEqual({ status: 0, stdout: 'one\ntwo\n', stderr: '' });
+      expect(await armuser(['--root', root, '--from-core', core])).toEqual({ status: 0, stdout: 'one\ntwo\n', stderr: '' });
     });
   });
 
   describe('gives the guest', () => {
-    test('the variables of --env, in order', () => {
-      expect(armuser(['--env', 'A=1', '--env', 'PATH=/bin:/usr/bin', file('env')])).toEqual({ status: 0, stdout: 'A=1\0PATH=/bin:/usr/bin\0', stderr: '' });
+    test('the variables of --env, in order', async ({ armuser, files: { file } }) => {
+      expect(await armuser(['--env', 'A=1', '--env', 'PATH=/bin:/usr/bin', file('env')])).toEqual({ status: 0, stdout: 'A=1\0PATH=/bin:/usr/bin\0', stderr: '' });
     });
 
-    test('no environment without --env', () => {
-      expect(armuser([file('env')])).toEqual({ status: 0, stdout: '', stderr: '' });
+    test('no environment without --env', async ({ armuser, files: { file } }) => {
+      expect(await armuser([file('env')])).toEqual({ status: 0, stdout: '', stderr: '' });
     });
 
-    test('the path of the file as its name without --argv0', () => {
-      expect(armuser([file('argv')])).toEqual({ status: 0, stdout: `${file('argv')}\0`, stderr: '' });
+    test('the path of the file as its name without --argv0', async ({ armuser, files: { file } }) => {
+      expect(await armuser([file('argv')])).toEqual({ status: 0, stdout: `${file('argv')}\0`, stderr: '' });
     });
 
-    test('the name of --argv0', () => {
-      expect(armuser(['--argv0', 'env', file('argv')])).toEqual({ status: 0, stdout: 'env\0', stderr: '' });
+    test('the name of --argv0', async ({ armuser, files: { file } }) => {
+      expect(await armuser(['--argv0', 'env', file('argv')])).toEqual({ status: 0, stdout: 'env\0', stderr: '' });
     });
 
-    test('the words after the file, flags included', () => {
-      expect(armuser([file('argv'), '-n', 'x'])).toEqual({ status: 0, stdout: `${file('argv')}\0-n\0x\0`, stderr: '' });
+    test('the words after the file, flags included', async ({ armuser, files: { file } }) => {
+      expect(await armuser([file('argv'), '-n', 'x'])).toEqual({ status: 0, stdout: `${file('argv')}\0-n\0x\0`, stderr: '' });
     });
 
     // A value that begins with a dash is the value of the option before it ("-sh" is the name of a login shell).
-    test.each([[['--argv0', '-sh'], '-sh\0', 'argv'], [['--argv0=-sh'], '-sh\0', 'argv'], [['--env', '-A=1'], '-A=1\0', 'env']])('%j: a value that begins with a dash', (options, stdout, guest) => {
-      expect(armuser([...options, file(guest)])).toEqual({ status: 0, stdout, stderr: '' });
+    test.for([[['--argv0', '-sh'], '-sh\0', 'argv'], [['--argv0=-sh'], '-sh\0', 'argv'], [['--env', '-A=1'], '-A=1\0', 'env']] as const)('%j: a value that begins with a dash', async ([options, stdout, guest], { armuser, files: { file } }) => {
+      expect(await armuser([...options, file(guest)])).toEqual({ status: 0, stdout, stderr: '' });
     });
 
-    test('an option written as --option=value', () => {
-      expect(armuser([`--root=${root}`, '--env=A=1', file('env')])).toEqual({ status: 0, stdout: 'A=1\0', stderr: '' });
+    test('an option written as --option=value', async ({ armuser, files: { file, root } }) => {
+      expect(await armuser([`--root=${root}`, '--env=A=1', file('env')])).toEqual({ status: 0, stdout: 'A=1\0', stderr: '' });
     });
   });
 
   describe('--memory', () => {
-    // The default memory, 64 MiB, does not hold 100 MiB that a guest uses: the out-of-memory kill.
-    test('without it is 64 MiB', () => {
-      expect(armuser([file('touch')])).toEqual({ status: 137, stdout: '', stderr: 'armuser: the program was killed by SIGKILL\n' });
+    test('without it is 64 MiB', async ({ armuser, files: { file } }) => {
+      expect(await armuser([file('touch')])).toEqual({ status: 137, stdout: '', stderr: 'armuser: the program was killed by SIGKILL\n' });
     });
 
-    test.each(['256M', '256m', '268435456', '262144K', '1G'])('%s holds 100 MiB that a guest uses', (size) => {
-      expect(armuser(['--memory', size, file('touch')])).toEqual({ status: 0, stdout: '', stderr: '' });
+    test.for(['256M', '256m', '268435456', '262144K', '1G'])('%s holds 100 MiB that a guest uses', async (size, { armuser, files: { file } }) => {
+      expect(await armuser(['--memory', size, file('touch')])).toEqual({ status: 0, stdout: '', stderr: '' });
     });
 
     // The size is bytes, or a number with K, M or G of 1024; 1 MiB to 1 TiB, in whole MiB.
-    test.each([['--memory', '0'], ['--memory', 'x'], ['--memory', '1048577M'], ['--memory', '4294967360M'], ['--memory', '1.5'], ['--memory', '-1M'], ['--memory', '64X'],
-      ['--memory-mib', '256'], ['--env', 'NOEQUALS'], ['--env', '=v']])('%s %s is refused with the usage', (option, value) => {
-      const result = armuser([option, value, file('hello')]);
+    test.for([['--memory', '0'], ['--memory', 'x'], ['--memory', '1048577M'], ['--memory', '4294967360M'], ['--memory', '1.5'], ['--memory', '-1M'], ['--memory', '64X'],
+      ['--memory-mib', '256'], ['--env', 'NOEQUALS'], ['--env', '=v']] as const)('%s %s is refused with the usage', async ([option, value], { armuser, files: { file } }) => {
+      const result = await armuser([option, value, file('hello')]);
       expect(result.status).toBe(125);
       expect(result.stderr).toMatch(USAGE);
     });
   });
 
+  describe('--profile', () => {
+    test('writes the profile with the names of the functions, and without them with --profile-raw', async ({ armuser, files: { file }, threadsPath }) => {
+      for (const [raw, named] of [[[], true], [['--profile-raw'], false]] as const) {
+        const out = file(`threads${named ? '' : '-raw'}.pb`);
+        expect((await armuser(['--profile', out, ...raw, threadsPath, 'compute'])).status).toBe(0);
+        const profile = Profile.decode(fs.readFileSync(out));
+        const names = profile.function.map((fn) => profile.stringTable.strings[Number(fn.name)]);
+        if (named) expect(names).toContain('compute');
+        else expect(names).toEqual([]);
+      }
+    });
+
+    test('writes the profile when the run throws after it ended', async ({ armuser, files: { file } }) => {
+      const out = file('fault.pb');
+      const result = await armuser(['--core', file('no-such-dir/core'), '--profile', out, file('fault')]);
+      expect(result.status).toBe(125);
+      expect(Profile.decode(fs.readFileSync(out)).sample.length).toBeGreaterThan(0);
+    });
+
+    test.for([['--profile-period', '5'], ['--profile-raw']] as const)('%s without --profile is refused with the usage', async (options, { armuser, files: { file } }) => {
+      const result = await armuser([...options, file('hello')]);
+      expect(result.status).toBe(125);
+      expect(result.stderr).toMatch(USAGE);
+    });
+  });
+
+  test('--first-touch names functions of a program with a GNU build id outside the root', async ({ armuser, files: { file, root }, touchPath }) => {
+    const out = file('touch.folded');
+    expect((await armuser(['--root', root, '--first-touch', out, touchPath])).status).toBe(0);
+    expect(fs.readFileSync(out, 'utf8')).toMatch(/^_start;start_c;main;warm_cache;fill 28672$/m);
+  });
+
   describe('--first-touch-frames', () => {
-    test.each(['abc', '0', '129', '1.5'])('%s is refused with the usage instead of recording nothing', (frames) => {
-      const result = armuser(['--first-touch', file('touch.folded'), '--first-touch-frames', frames, file('hello')]);
+    test.for(['abc', '0', '129', '1.5'])('%s is refused with the usage instead of recording nothing', async (frames, { armuser, files: { file } }) => {
+      const result = await armuser(['--first-touch', file('touch.folded'), '--first-touch-frames', frames, file('hello')]);
       expect(result.status).toBe(125);
       expect(result.stderr).toMatch(/^usage: /);
     });
   });
 
   describe('prints', () => {
-    test('its usage for --help', () => {
-      const result = armuser(['--help']);
+    test('its usage for --help', async ({ armuser }) => {
+      const result = await armuser(['--help']);
       expect(result.status).toBe(0);
-      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--jit THRESHOLD\] .*\[--jit-stats\] \[--core FILE\] \(ELF args\.\.\. \| --from-core FILE\)\n$/);
+      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--jit THRESHOLD\|default\] .*\[--jit-stats\] \[--core FILE\] \(ELF args\.\.\. \| --from-core FILE\)\n( {7}armuser --root DIR --write-assets OUT\n)?$/);
     });
 
-    test('what was wrong and then the usage for an unknown option', () => {
-      const result = armuser(['--no-such-option', file('hello')]);
+    test('what was wrong and then the usage for an unknown option', async ({ armuser, files: { file } }) => {
+      const result = await armuser(['--no-such-option', file('hello')]);
       expect(result.status).toBe(125);
       expect(result.stderr).toMatch(/^armuser: [^\n]*'--no-such-option'[^\n]*\nusage: /);
     });
@@ -248,20 +296,20 @@ describe('the command line', () => {
   describe('--module', () => {
     const missing = '/no/such/module.wasm';
 
-    test('runs a plain module from a path or a file URL containing escaped characters', () => {
+    test('runs a plain module from a path or a file URL containing escaped characters', async ({ armuser, files: { file }, modulePath }) => {
       const module = file('linux %20 #1.wasm');
-      fs.copyFileSync(shippedModuleFile, module);
+      fs.copyFileSync(modulePath, module);
       for (const name of [module, pathToFileURL(module).href]) {
-        expect(armuser(['--module', name, file('hello')])).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
+        expect(await armuser(['--module', name, file('hello')])).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
       }
     });
 
-    test('wins over the variable ARMUSER_MODULE', () => {
-      expect(armuser(['--module', shippedModuleFile, file('hello')], { ARMUSER_MODULE: missing })).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
+    test('wins over the variable ARMUSER_MODULE', async ({ armuser, files: { file }, modulePath }) => {
+      expect(await armuser(['--module', modulePath, file('hello')], { ARMUSER_MODULE: missing })).toEqual({ status: 7, stdout: 'hi\n', stderr: '' });
     });
 
-    test('names a module that is not there, and so does ARMUSER_MODULE', () => {
-      const result = armuser([file('hello')], { ARMUSER_MODULE: missing });
+    test('names a module that is not there, and so does ARMUSER_MODULE', async ({ armuser, files: { file } }) => {
+      const result = await armuser([file('hello')], { ARMUSER_MODULE: missing });
       expect(result.status).toBe(125);
       expect(result.stderr).toMatch(/^armuser: the module \/no\/such\/module.wasm: no such file or directory\n/);
     });
@@ -269,15 +317,15 @@ describe('the command line', () => {
 
   // A file or a directory that the command line names and that is not there is the user's mistake: one line and a status, never a stack trace.
   describe('names in one line', () => {
-    test.each([
-      ['a root that is not there with 125', 125, () => ['--root', file('no-such-root'), file('hello')]],
-      ['a root that is a file with 125', 125, () => ['--root', file('hello'), file('hello')]],
-      ['a program that is not there with 127', 127, () => [file('no-such-program')]],
-      ['a directory given as the program with 126', 126, () => [root]],
-      ['a program that is no ELF file with 126', 126, () => [file('not-an-elf')]],
-      ['a first-touch report that cannot be written with 125', 125, () => ['--first-touch', file('missing/report'), file('hello')]],
-    ])('%s', (_, status, args) => {
-      const result = armuser(args());
+    test.for<[string, number, (file: (name: string) => string) => string[]]>([
+      ['a root that is not there with 125', 125, (file) => ['--root', file('no-such-root'), file('hello')]],
+      ['a root that is a file with 125', 125, (file) => ['--root', file('hello'), file('hello')]],
+      ['a program that is not there with 127', 127, (file) => [file('no-such-program')]],
+      ['a directory given as the program with 126', 126, (file) => [file('root')]],
+      ['a program that is no ELF file with 126', 126, (file) => [file('not-an-elf')]],
+      ['a first-touch report that cannot be written with 125', 125, (file) => ['--first-touch', file('missing/report'), file('hello')]],
+    ])('%s', async ([_, status, args], { armuser, files: { file } }) => {
+      const result = await armuser(args(file));
       expect(result.status).toBe(status);
       expect(result.stderr).toMatch(/^armuser: [^\n]+\n$/);
     });

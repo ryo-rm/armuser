@@ -19,6 +19,11 @@ describe('the memory host', () => {
     expectTypeOf(memoryHost({ fs, stdout: (chunk) => void chunk.length })).toExtend<Host>();
   });
 
+  test('takes a standard output and error that are functions, and no stream: a pipe is for spawn', () => {
+    expectTypeOf<NonNullable<Parameters<typeof memoryHost>[0]>['stdout']>().toEqualTypeOf<((chunk: Uint8Array) => void) | undefined>();
+    expectTypeOf<NonNullable<Parameters<typeof memoryHost>[0]>['stderr']>().toEqualTypeOf<((chunk: Uint8Array) => void) | undefined>();
+  });
+
   test('takes the stdin as a stream, and says how long to wait for it', async () => {
     const fed = memoryHost({ stdin: new ReadableStream<Uint8Array>(), sleep: false });
     expectTypeOf(fed.wait).toBeFunction();
@@ -80,4 +85,8 @@ describe('the errors', () => {
     expectTypeOf(new ArmuserError('ERR_ARMUSER_FORMAT', 'x').code).toEqualTypeOf<ArmuserErrorCode | (string & {})>();
     expectTypeOf(new ArmuserError('ERR_ARMUSER_STATE', 'a second drive').name).toBeString();
   });
+});
+
+test('supports synchronous disposal', () => {
+  expectTypeOf<ReturnType<typeof nodeHost>>().toExtend<Disposable>();
 });

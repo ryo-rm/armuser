@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "assets": "node scripts/assets.mjs",
+    "assets": "armuser --write-assets assets --root",
     "snapshot": "node scripts/snapshot.mjs",
     "dev": "cf dev",
     "build": "cf build",
@@ -12,7 +12,7 @@
     "test": "npm run typecheck && tsc -p test && vitest run"
   },
   "dependencies": {
-    "@armuser/linux": "^1.4.0"
+    "@armuser/linux": "^1.5.0"
   },
   "overrides": {
     "miniflare@5.20261127.1-beta": { "ws": "8.23.1" }

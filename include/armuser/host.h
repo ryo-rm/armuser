@@ -205,6 +205,8 @@ typedef struct armu_host {
   /* Read or write at most n bytes at the position of fd and advance it. They return the number of bytes moved. A read returns 0 at the end of the file.
      ARMU_ERRNO_EAGAIN from a standard stream is "not now" (above). ARMU_HOST_FETCH_FIRST from a file opened by its path is "fetch first" (above): nothing moved. */
   int32_t (*read)(void *user, int32_t fd, void *buf, size_t n);
+  /* ARMU_ERRNO_EPIPE from write means the read end is closed. The writing guest thread gets SIGPIPE. If the call returns, it reports
+     the bytes already written by this system call, or EPIPE if none were written. */
   int32_t (*write)(void *user, int32_t fd, const void *buf, size_t n);
   /* Move the position of fd and return the new position. ARMU_ERRNO_ESPIPE for a stream. On a directory only offset 0 with ARMU_HOST_SEEK_SET is valid: it rewinds readdir. */
   int64_t (*seek)(void *user, int32_t fd, int64_t offset, int32_t whence);

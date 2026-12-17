@@ -2,7 +2,7 @@
 
 armuser is an AArch64 user-mode emulator with C, Rust and JavaScript APIs.
 Start with [checkout setup](CONTRIBUTING.md#set-up-a-checkout) and the
-[platform prerequisites](README.md#build-and-test).
+[platform prerequisites](CONTRIBUTING.md#build-requirements).
 
 ## Layout
 
@@ -44,21 +44,24 @@ Run each ordinary preset from the repository root. Keep WebAssembly builds seria
 cmake --preset native && cmake --build --preset native && ctest --preset native
 emcmake cmake --preset wasm32 && cmake --build --preset wasm32 && ctest --preset wasm32
 emcmake cmake --preset wasm64 && cmake --build --preset wasm64 && ctest --preset wasm64
+cmake --preset wasi32 && cmake --build --preset wasi32 && ctest --preset wasi32
 mise exec -- hk check --all
 ```
 
 - For instruction changes, run `ctest --preset native -L difftest-smoke` on AArch64.
-  The [full hardware comparison](CONTRIBUTING.md#rejected-outright) needs the pinned
-  assembler or a matching corpus and manifest. Ask a reviewer if you lack those inputs.
+  For [full review](CONTRIBUTING.md#full-hardware-comparison) on macOS or Linux arm64, compare every form the host can run and check the printed count of forms not covered.
+  Run `cmake --preset native -B build/hardware -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=OFF -DARMUSER_DIFFTEST_NATIVE_ONLY=ON && cmake --build build/hardware -j 2 && ctest --test-dir build/hardware -L difftest-full --no-tests=error -j 2 -V`.
 - For compiled code, configure a WebAssembly preset with `-DARMUSER_COMPILED_MODULES=ON` and run
-  `ctest --preset wasm32 -L jit`, and the same on `wasm64`. `hk` lints the features `jit` and `wasm-relaxed-simd`.
+  `ctest --preset wasm32 -L jit`, and the same on `wasm64`. On wasm32, `jit-trace` checks prefixes of twelve worker recordings against `CoreJit.tla`. `hk` lints the features `jit` and `wasm-relaxed-simd`.
 - For core or `crates/linux/src/guest.rs` changes, run `proofs-core` and the Kani, Miri
   and decoder checks in [ci.yml](.github/workflows/ci.yml). For scheduler, host-call or
   notification changes, run `proofs-sched` and the notification Miri check. Update the
-  corresponding TLA+ model in `proofs/` when a modeled operation changes.
+  corresponding TLA+ model in `proofs/` when a modeled operation changes. The `sched-trace` label runs the six native worker recordings against that model.
 - Configure and build with `cmake --preset proofs && cmake --build --preset proofs`.
   Use `ctest --preset proofs -L proofs-core` or `-L proofs-sched` for the selected family.
-- Before release, run `ctest --preset proofs`, the `rust-proofs` CI job and the full hardware gate.
+- Before release, run `ctest --preset proofs`, the `rust-proofs` CI job and the full hardware gate with `ARMUSER_DIFFTEST_REQUIRE_ALL=ON` and both replays.
+  Choose a host using the [feature list generated from the baseline](CONTRIBUTING.md#release-comparison).
+  Run `cmake --preset native -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=ON -DARMUSER_DIFFTEST_NATIVE_ONLY=OFF && cmake --build --preset native && ctest --preset native -L "difftest-full|difftest-wasm" --no-tests=error -j 2 -V`.
   Align Cargo and npm versions, `include/armuser/version.h`, example ranges and lockfiles. The [release workflow](.github/workflows/release.yml)
   requires an annotated tag on the commit that passed push CI on `main`. Run the manual
   `ci.yml` workflow on that same commit to verify Rust proofs. It runs only those proofs, so start it

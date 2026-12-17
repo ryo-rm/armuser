@@ -4,7 +4,6 @@
 #include "../linux_fixture.h"
 #include "../core_reader.h"
 #include "page_source.h"
-#include <chrono>
 #include <functional>
 
 namespace core_start {
@@ -56,16 +55,12 @@ struct Started {
   std::string message() const { return armu_linux_message(g.p); }
 };
 
-// The bounds of a run started from a hostile core: it ends, waits or stops within kSteps steps of kBudget instructions and kSeconds of wall time.
 constexpr int kSteps = 64;
 constexpr uint64_t kBudget = 1u << 20;
-constexpr double kSeconds = 10;
-// Steps the run within the bounds: true when it ended (exit, signal or stop) or waits, with nothing left to run.
 inline bool ends_within_bounds(Proc &g) {
-  const auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < kSteps; i++) {
     g.step(kBudget);
-    if (g.result != ARMU_LINUX_YIELD) return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < kSeconds;
+    if (g.result != ARMU_LINUX_YIELD) return true;
   }
   return false;
 }

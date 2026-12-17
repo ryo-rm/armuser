@@ -1265,6 +1265,7 @@ export class NodeApi {
   /** @internal */
   // As napi_create_external_arraybuffer, over a SharedArrayBuffer.
   node_api_create_external_sharedarraybuffer(r: Arguments) {
+    if (typeof SharedArrayBuffer !== 'function') return GENERIC_FAILURE;
     const copy = new SharedArrayBuffer(r.x(2));
     new Uint8Array(copy).set(this.mem.read(r.x(1), r.x(2)));
     if (r.x(3)) this.track(copy, r.x(3), r.x(1), r.x(4));
@@ -1299,6 +1300,7 @@ export class NodeApi {
   node_api_is_sharedarraybuffer(r: Arguments) { this.mem.setUint8(r.x(2), globalThis.SharedArrayBuffer && this.get(r.x(1)) instanceof SharedArrayBuffer ? 1 : 0); }
   /** @internal */
   node_api_create_sharedarraybuffer(r: Arguments) {
+    if (typeof SharedArrayBuffer !== 'function') return GENERIC_FAILURE;
     const buffer = new SharedArrayBuffer(r.x(1)), at = r.x(2) ? this.pin(new Uint8Array(buffer)) : 0;
     if (r.x(2)) this.mem.setPointer(r.x(2), at);
     return this.put(r.x(3), buffer);

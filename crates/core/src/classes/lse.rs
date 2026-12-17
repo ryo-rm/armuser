@@ -17,9 +17,9 @@ pub const TOP: u32 = super::top(&[0x08, 0x18]);
 
 // Insn: a = log2 of the size of one register's access, b = the kind below, rm = Rs, rd = Rt.
 // 0..7 are the opc field of the load-and-operate instructions: LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN.
-const SWP: u8 = 8;
-const CAS: u8 = 9;
-const CASP: u8 = 10;
+pub(crate) const SWP: u8 = 8;
+pub(crate) const CAS: u8 = 9;
+pub(crate) const CASP: u8 = 10;
 
 pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
     let mut i = Insn { op: Op::LSE, rd: (w & 31) as u8, rn: ((w >> 5) & 31) as u8, rm: ((w >> 16) & 31) as u8, a: (w >> 30) as u8, ..EMPTY };

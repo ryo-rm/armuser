@@ -1,9 +1,15 @@
-// The tests of the package: test/*.test.ts run on Node, and test/*.test-d.ts are type tests, which the compiler checks with the other files of test/tsconfig.json.
 import { defineConfig } from 'vitest/config';
+import { integration, unit } from '../../tests/support/projects.ts';
+
+const upstream = 'test/node_tests.test.ts', packed = 'test/packed.test.ts';
 
 export default defineConfig({
   test: {
-    include: ['test/**/*.test.ts'],
-    typecheck: { enabled: true, tsconfig: 'test/tsconfig.json', include: ['test/**/*.test-d.ts'] },
+    projects: [
+      { test: { ...unit, exclude: [upstream, packed] } },
+      { test: { ...integration, include: [upstream], globalSetup: ['./test/node_suite_setup.ts'] } },
+      { test: { ...integration, name: 'packed', include: [packed], globalSetup: ['./test/packed_setup.ts'],
+        provide: { compiled: process.env.ARMUSER_COMPILED_MODULES !== 'OFF', jitDir: process.env.ARMUSER_JIT_DIR || '' } } },
+    ],
   },
 });

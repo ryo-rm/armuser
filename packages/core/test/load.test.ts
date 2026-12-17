@@ -1,27 +1,22 @@
 // loadCore over the module the package ships: the version it reports, the forms of a module it takes and the modules it refuses before any other call.
-import fs from 'node:fs';
-import { beforeAll, describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
 import * as exported from '@armuser/core';
 import { ArmuserError, loadCore } from '@armuser/core';
 import { versionModule } from '../../../tests/support/guest.ts';
-import { moduleBytes } from './module.ts';
-
-let bytes: Uint8Array<ArrayBuffer>;
-beforeAll(() => { bytes = moduleBytes(); });
+import { coreTest as test } from './fixtures.ts';
 
 describe('loadCore', () => {
-  test('the version of the module is the version of the package', async () => {
-    const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+  test('the version of the module is the version of the package', async ({ moduleBytes: bytes, packageVersion: version }) => {
     const core = await loadCore({ module: bytes });
     expect([core.version.major, core.version.minor, core.version.patch]).toEqual(version.split('.').map(Number));
   });
 
-  test.each([
-    ['a compiled WebAssembly.Module', () => WebAssembly.compile(bytes)],
-    ['a Response', () => new Response(bytes)],
-    ['an ArrayBuffer', () => bytes.buffer],
-  ])('takes %s', async (_, module) => {
-    const core = await loadCore({ module: await module() });
+  test.for([
+    ['a compiled WebAssembly.Module', (bytes: Uint8Array<ArrayBuffer>) => WebAssembly.compile(bytes)],
+    ['a Response', (bytes: Uint8Array<ArrayBuffer>) => new Response(bytes)],
+    ['an ArrayBuffer', (bytes: Uint8Array<ArrayBuffer>) => Uint8Array.from(bytes).buffer],
+  ] as const)('takes %s', async ([, module], { moduleBytes: bytes }) => {
+    const core = await loadCore({ module: await module(bytes) });
     expect(core.levels()).toHaveLength(16);
   });
 
@@ -37,7 +32,7 @@ describe('loadCore', () => {
     await expect(loadCore({ module: new Response('not found', { status: 404 }) })).rejects.toThrow(/404/);
   });
 
-  test('reports a failed fetch or an unreadable response as a module error', async () => {
+  test('reports a failed fetch or an unreadable response as a module error', async ({ moduleBytes: bytes }) => {
     const consumed = new Response(bytes);
     await consumed.arrayBuffer();
     for (const module of [new URL('unsupported-scheme://core/module'), consumed]) {
@@ -69,7 +64,7 @@ describe('the errors of the package', () => {
     expect(Object.keys(exported).sort()).toEqual(['ArmuserError', 'aotEntries', 'loadCore', 'packAot', 'readAot']);
   });
 
-  test('a loaded core has no strerror: the message of an error is its text', async () => {
-    expect('strerror' in (await loadCore({ module: bytes }))).toBe(false);
+  test('a loaded core has no strerror: the message of an error is its text', ({ core }) => {
+    expect('strerror' in core).toBe(false);
   });
 });

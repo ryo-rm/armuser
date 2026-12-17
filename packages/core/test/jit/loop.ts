@@ -30,21 +30,17 @@ const CODE = 0x10000n, IN = 0x100000n, END = 0x1000000n;
  * after them, x2 = n; it ends at the brk that is its last word.
  */
 export function runLoop(core: Core, code: Buffer, input: Uint8Array, n: number, outBytes: number): LoopRun {
-  const e = core.newEngine();
-  try {
-    e.mapDirect(CODE, END - CODE, { read: true, write: true, execute: true });
-    const cpu = e.newCpu();
-    const out = IN + BigInt(input.length);
-    e.write(CODE, code);
-    e.write(IN, input);
-    cpu.state.setX(0, IN); cpu.state.setX(1, out); cpu.state.setX(2, BigInt(n)); cpu.state.pc = CODE;
-    const ev = cpu.run();
-    const brk = CODE + BigInt(code.length - 4);
-    if (!(ev.kind === 'fault' && ev.fault === 'brk' && ev.addr === brk)) throw new Error('unexpected event ' + JSON.stringify(ev, (_, v) => (typeof v === 'bigint' ? String(v) : v)));
-    return { out: Buffer.from(e.read(out, outBytes)), input: Buffer.from(e.read(IN, input.length)), state: Buffer.from(cpu.state.save()) };
-  } finally {
-    e.free();
-  }
+  using e = core.newEngine();
+  e.mapDirect(CODE, END - CODE, { read: true, write: true, execute: true });
+  using cpu = e.newCpu();
+  const out = IN + BigInt(input.length);
+  e.write(CODE, code);
+  e.write(IN, input);
+  cpu.state.setX(0, IN); cpu.state.setX(1, out); cpu.state.setX(2, BigInt(n)); cpu.state.pc = CODE;
+  const ev = cpu.run();
+  const brk = CODE + BigInt(code.length - 4);
+  if (!(ev.kind === 'fault' && ev.fault === 'brk' && ev.addr === brk)) throw new Error('unexpected event ' + JSON.stringify(ev, (_, v) => (typeof v === 'bigint' ? String(v) : v)));
+  return { out: Buffer.from(e.read(out, outBytes)), input: Buffer.from(e.read(IN, input.length)), state: Buffer.from(cpu.state.save()) };
 }
 
 /** The bytes of an output record of the integer loop. */

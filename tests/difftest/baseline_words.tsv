@@ -182,3 +182,628 @@ b86383ff	swpl w3, wzr, [sp]
 93403fff	sxth xzr, wzr
 36a8001f	tbz wzr, #21, #0
 9ba0ffff	umnegl xzr, wzr, w0
+3a1f021c	adcs w28, w16, wzr
+8b3c4bff	add sp, sp, w28, uxtw #2
+8b3fce3f	add sp, x17, wzr, sxtw #3
+8b3f0abf	add sp, x21, wzr, uxtb #2
+0b3f4b9f	add wsp, w28, wzr, lsl #2
+0b3fef1f	add wsp, w24, wzr, sxtx #3
+0b3f0c3f	add wsp, w1, wzr, uxtb #3
+0b3f6cbf	add wsp, w5, wzr, uxtx #3
+0b3073ff	add wsp, wsp, w16, uxtx #4
+8b3fa3f8	add x24, sp, wzr, sxth
+8b3fcbee	add x14, sp, wzr, sxtw #2
+8b3f4bf4	add x20, sp, wzr, uxtw #2
+8b5f6bff	add xzr, xzr, xzr, lsr #26
+2b3f53f8	adds w24, wsp, wzr, lsl #4
+2b3f2bf6	adds w22, wsp, wzr, uxth #2
+ab3fabeb	adds x11, sp, wzr, sxth #2
+ab3fcfe9	adds x9, sp, wzr, sxtw #3
+ab3f2fe2	adds x2, sp, wzr, uxth #3
+ab3f4bf1	adds x17, sp, wzr, uxtw #2
+0a5f3fed	and w13, wzr, wzr, lsr #15
+1adf2be8	asr w8, wzr, wzr
+eaff92bf	bics xzr, x21, xzr, ror #36
+eab147ff	bics xzr, xzr, x17, asr #17
+ab2003ff	cmn sp, w0, uxtb
+ab336bff	cmn sp, x19, lsl #2
+2b5f389f	cmn w4, wzr, lsr #14
+2b3fe61f	cmn w16, wzr, sxtx #1
+eb2003ff	cmp sp, w0, uxtb
+eb3f73ff	cmp sp, xzr, lsl #4
+6b3fcd7f	cmp w11, wzr, sxtw #3
+6b5f3fff	cmp wzr, wzr, lsr #15
+eb3fd19f	cmp x12, wzr, sxtw #4
+eb3f2e9f	cmp x20, wzr, uxth #3
+eb1f0cbf	cmp x5, xzr, lsl #3
+eb58c3ff	cmp xzr, x24, lsr #48
+1adf51ff	crc32cb wzr, w15, wzr
+9adf5f1f	crc32cx wzr, w24, xzr
+cabf8bff	eon xzr, xzr, xzr, asr #34
+4c4063ff	ld1 { v31.16b, v0.16b, v1.16b }, [sp]
+4cdf63ff	ld1 { v31.16b, v0.16b, v1.16b }, [sp], #48
+0c406fff	ld1 { v31.1d, v0.1d, v1.1d }, [sp]
+0cdf6fff	ld1 { v31.1d, v0.1d, v1.1d }, [sp], #24
+0cdf2fff	ld1 { v31.1d, v0.1d, v1.1d, v2.1d }, [sp], #32
+0c406bff	ld1 { v31.2s, v0.2s, v1.2s }, [sp]
+0c402bff	ld1 { v31.2s, v0.2s, v1.2s, v2.2s }, [sp]
+0cdf2bff	ld1 { v31.2s, v0.2s, v1.2s, v2.2s }, [sp], #32
+0c40a7e3	ld1 { v3.4h, v4.4h }, [sp]
+0c4067ff	ld1 { v31.4h, v0.4h, v1.4h }, [sp]
+0cdf67ff	ld1 { v31.4h, v0.4h, v1.4h }, [sp], #24
+0cdf27ff	ld1 { v31.4h, v0.4h, v1.4h, v2.4h }, [sp], #32
+4c406bff	ld1 { v31.4s, v0.4s, v1.4s }, [sp]
+4c402bff	ld1 { v31.4s, v0.4s, v1.4s, v2.4s }, [sp]
+4cdf2bff	ld1 { v31.4s, v0.4s, v1.4s, v2.4s }, [sp], #64
+0c4023ff	ld1 { v31.8b, v0.8b, v1.8b, v2.8b }, [sp]
+4c4067ff	ld1 { v31.8h, v0.8h, v1.8h }, [sp]
+4cdf67ff	ld1 { v31.8h, v0.8h, v1.8h }, [sp], #48
+4c4027ff	ld1 { v31.8h, v0.8h, v1.8h, v2.8h }, [sp]
+4cdf27ff	ld1 { v31.8h, v0.8h, v1.8h, v2.8h }, [sp], #64
+0dcfc7f6	ld1r { v22.4h }, [sp], x15
+4cdd83e3	ld2 { v3.16b, v4.16b }, [sp], x29
+4cdf8be3	ld2 { v3.4s, v4.4s }, [sp], #32
+4df0e3ef	ld4r { v15.16b, v16.16b, v17.16b, v18.16b }, [sp], x16
+78ff011f	ldaddalh wzr, wzr, [x8]
+38ff23f0	ldeoralb wzr, w16, [sp]
+f87f23f0	ldeorl xzr, x16, [sp]
+3c76cbe2	ldr b2, [sp, w22, sxtw]
+3c7f4a8d	ldr b13, [x20, wzr, uxtw]
+3cffdb07	ldr q7, [x24, wzr, sxtw #4]
+3cff7b21	ldr q1, [x25, xzr, lsl #4]
+bc66dbfd	ldr s29, [sp, w6, sxtw #2]
+bc7f5bf2	ldr s18, [sp, wzr, uxtw #2]
+bc7fd864	ldr s4, [x3, wzr, sxtw #2]
+b860fbe7	ldr w7, [sp, x0, sxtx #2]
+b87fcb88	ldr w8, [x28, wzr, sxtw]
+f87fcbea	ldr x10, [sp, wzr, sxtw]
+f87f58cb	ldr x11, [x6, wzr, uxtw #3]
+f87f4868	ldr x8, [x3, wzr, uxtw]
+f87f7add	ldr x29, [x22, xzr, lsl #3]
+f87feba6	ldr x6, [x29, xzr, sxtx]
+387f49df	ldrb wzr, [x14, wzr, uxtw]
+787fdbf5	ldrh w21, [sp, wzr, sxtw #1]
+787f7bf0	ldrh w16, [sp, xzr, lsl #1]
+787fc965	ldrh w5, [x11, wzr, sxtw]
+787f58ae	ldrh w14, [x5, wzr, uxtw #1]
+787fea97	ldrh w23, [x20, xzr, sxtx]
+38ff59dc	ldrsb w28, [x14, wzr, uxtw #0]
+38bffb15	ldrsb x21, [x24, xzr, sxtx #0]
+38a8dbff	ldrsb xzr, [sp, w8, sxtw #0]
+38aac81f	ldrsb xzr, [x0, w10, sxtw]
+38bfdaff	ldrsb xzr, [x23, wzr, sxtw #0]
+78ffe8c2	ldrsh w2, [x6, xzr, sxtx]
+78ff6b0c	ldrsh w12, [x24, xzr]
+78bfc834	ldrsh x20, [x1, wzr, sxtw]
+78b84bff	ldrsh xzr, [sp, w24, uxtw]
+b8bf7bea	ldrsw x10, [sp, xzr, lsl #2]
+b8bffbf8	ldrsw x24, [sp, xzr, sxtx #2]
+b8bf4b89	ldrsw x9, [x28, wzr, uxtw]
+b8bf7a86	ldrsw x6, [x20, xzr, lsl #2]
+b8bf6bbf	ldrsw xzr, [x29, xzr]
+38bf33bf	ldsetab wzr, wzr, [x29]
+f8e933ff	ldsetal x9, xzr, [sp]
+78bf43f3	ldsmaxah wzr, w19, [sp]
+f8ff433f	ldsmaxal xzr, xzr, [x25]
+f83f520c	ldsmin xzr, x12, [x16]
+f8bf509f	ldsmina xzr, xzr, [x4]
+1b1fffac	mneg w12, w29, wzr
+9b17ffe3	mneg x3, xzr, x23
+d53b441f	mrs xzr, FPCR
+d51b441f	msr FPCR, xzr
+aa7307ff	mvn xzr, x19, lsr #1
+cb1ff7ff	neg xzr, xzr, lsl #61
+cb5f9fff	neg xzr, xzr, lsr #39
+aadff1ff	orr xzr, x15, xzr, ror #60
+aa9f2fff	orr xzr, xzr, xzr, asr #11
+f8bf7bec	prfm plil3keep, [sp, xzr, lsl #3]
+f8bf6aac	prfm plil3keep, [x21, xzr]
+f8bfd9d3	prfm pstl2strm, [x14, wzr, sxtw #3]
+9b3f0fe2	smaddl x2, wzr, wzr, x3
+9b3f1fff	smaddl xzr, wzr, wzr, x7
+4c9773e3	st1 { v3.16b }, [sp], x23
+0c9f6fe4	st1 { v4.1d, v5.1d, v6.1d }, [sp], #24
+4c00abf3	st1 { v19.4s, v20.4s }, [sp]
+4c006bfc	st1 { v28.4s, v29.4s, v30.4s }, [sp]
+0d2013ea	st2 { v10.b, v11.b }[4], [sp]
+b83f219f	steor wzr, [x12]
+fc3f5be6	str d6, [sp, wzr, uxtw #3]
+fc3f5979	str d25, [x11, wzr, uxtw #3]
+fc3fe95d	str d29, [x10, xzr, sxtx]
+fc3f69fc	str d28, [x15, xzr]
+7c3fea7f	str h31, [x19, xzr, sxtx]
+3cbf4823	str q3, [x1, wzr, uxtw]
+bc3f4bf9	str s25, [sp, wzr, uxtw]
+bc3febe2	str s2, [sp, xzr, sxtx]
+bc3f49db	str s27, [x14, wzr, uxtw]
+bc3f6836	str s22, [x1, xzr]
+b83fdbf4	str w20, [sp, wzr, sxtw #2]
+b83ff9cf	str w15, [x14, xzr, sxtx #2]
+f83fd9f3	str x19, [x15, wzr, sxtw #3]
+f83fc97f	str xzr, [x11, wzr, sxtw]
+383fc94f	strb w15, [x10, wzr, sxtw]
+383f69c1	strb w1, [x14, xzr]
+783f7856	strh w22, [x2, xzr, lsl #1]
+783f696b	strh w11, [x11, xzr]
+4b3fafe6	sub w6, wsp, wzr, sxth #3
+4b3fe7e5	sub w5, wsp, wzr, sxtx #1
+6b3f73ea	subs w10, wsp, wzr, uxtx #4
+78bf83f3	swpah wzr, w19, [sp]
+b87f82e2	swpl wzr, w2, [x23]
+6a1f0fff	tst wzr, wzr, lsl #3
+ea9057ff	tst xzr, x16, asr #21
+9bbf4fec	umaddl x12, wzr, wzr, x19
+0b9f215f	add wzr, w10, wzr, asr #8
+2b9f57ed	adds w13, wzr, wzr, asr #21
+0adf27ee	and w14, wzr, wzr, ror #9
+6a1f4fee	ands w14, wzr, wzr, lsl #19
+6adf0feb	ands w11, wzr, wzr, ror #3
+0a3f6bbf	bic wzr, w29, wzr, lsl #26
+2b384bff	cmn wsp, w24, lsl #2
+2b3887ff	cmn wsp, w24, sxtb #1
+2b2303ff	cmn wsp, w3, uxtb
+4a0103ff	eor wzr, wzr, w1
+4a0853ff	eor wzr, wzr, w8, lsl #20
+4a1f7fff	eor wzr, wzr, wzr, lsl #31
+2a3f03ee	mvn w14, wzr
+2a3f2be8	mvn w8, wzr, lsl #10
+2aff13ff	mvn wzr, wzr, ror #4
+4b5f53f5	neg w21, wzr, lsr #20
+4b4e37ff	neg wzr, w14, lsr #13
+2abf379f	orn wzr, w28, wzr, asr #13
+4b2cefff	sub wsp, wsp, w12, sxtx #3
+6a1f3b3f	tst w25, wzr, lsl #14
+2f423020	fcmla v0.4h, v1.4h, v2.h[0], #90
+1e588031	fcvtzs w17, d1, #32
+1ed88030	fcvtzs w16, h1, #32
+1e188023	fcvtzs w3, s1, #32
+1e58803f	fcvtzs wzr, d1, #32
+1ed8983f	fcvtzs wzr, h1, #26
+1e18803f	fcvtzs wzr, s1, #32
+1e598020	fcvtzu w0, d1, #32
+1ed98023	fcvtzu w3, h1, #32
+1e198035	fcvtzu w21, s1, #32
+1e59803f	fcvtzu wzr, d1, #32
+1ed9803f	fcvtzu wzr, h1, #32
+1e19803f	fcvtzu wzr, s1, #32
+3a40b883	CCMN_32_condcmp_imm
+3a40eac0	CCMN_32_condcmp_imm
+3a40098f	CCMN_32_condcmp_imm
+3a402904	CCMN_32_condcmp_imm
+3a400aa4	CCMN_32_condcmp_imm
+3a400800	CCMN_32_condcmp_imm
+3a40baa7	CCMN_32_condcmp_imm
+3a4098c8	CCMN_32_condcmp_imm
+3a40088c	CCMN_32_condcmp_imm
+3a40d8e3	CCMN_32_condcmp_imm
+3a4088ad	CCMN_32_condcmp_imm
+3a405b0f	CCMN_32_condcmp_imm
+3a400be0	CCMN_32_condcmp_imm
+3a40bbea	CCMN_32_condcmp_imm
+3a40cbea	CCMN_32_condcmp_imm
+3a491900	CCMN_32_condcmp_imm
+3a51d800	CCMN_32_condcmp_imm
+3a51b800	CCMN_32_condcmp_imm
+3a51c800	CCMN_32_condcmp_imm
+3a511800	CCMN_32_condcmp_imm
+3a51a800	CCMN_32_condcmp_imm
+3a4fd96b	CCMN_32_condcmp_imm
+3a45db8d	CCMN_32_condcmp_imm
+3a59b8e6	CCMN_32_condcmp_imm
+3a55fba0	CCMN_32_condcmp_imm
+3a4b3a2d	CCMN_32_condcmp_imm
+3a43d92d	CCMN_32_condcmp_imm
+3a41cbe4	CCMN_32_condcmp_imm
+3a4ddbe3	CCMN_32_condcmp_imm
+3a555be5	CCMN_32_condcmp_imm
+3a5b8be5	CCMN_32_condcmp_imm
+3a411be4	CCMN_32_condcmp_imm
+3a5d2bea	CCMN_32_condcmp_imm
+3a5f6be6	CCMN_32_condcmp_imm
+3a49cbee	CCMN_32_condcmp_imm
+3a499bea	CCMN_32_condcmp_imm
+3a512be6	CCMN_32_condcmp_imm
+3a491be0	CCMN_32_condcmp_imm
+3a5ffbef	CCMN_32_condcmp_imm
+3a421964	CCMN_32_condcmp_imm
+3a5a39a2	CCMN_32_condcmp_imm
+3a422804	CCMN_32_condcmp_imm
+3a464b86	CCMN_32_condcmp_imm
+3a4aa9ee	CCMN_32_condcmp_imm
+3a4efb2e	CCMN_32_condcmp_imm
+3a52f9a1	CCMN_32_condcmp_imm
+3a42292b	CCMN_32_condcmp_imm
+3a5e2a63	CCMN_32_condcmp_imm
+3a5e3b02	CCMN_32_condcmp_imm
+3a52e94c	CCMN_32_condcmp_imm
+3a52d9c7	CCMN_32_condcmp_imm
+3a5a3be2	CCMN_32_condcmp_imm
+3a5e3be5	CCMN_32_condcmp_imm
+3a4aabea	CCMN_32_condcmp_imm
+3a42ebe3	CCMN_32_condcmp_imm
+3a464be4	CCMN_32_condcmp_imm
+3a5eabe2	CCMN_32_condcmp_imm
+3a5acbe4	CCMN_32_condcmp_imm
+3a469be3	CCMN_32_condcmp_imm
+3a420be8	CCMN_32_condcmp_imm
+3a422be4	CCMN_32_condcmp_imm
+3a566bec	CCMN_32_condcmp_imm
+3a52abe2	CCMN_32_condcmp_imm
+3a441b20	CCMN_32_condcmp_imm
+3a4c38e8	CCMN_32_condcmp_imm
+3a4c294c	CCMN_32_condcmp_imm
+3a5c2a26	CCMN_32_condcmp_imm
+3a5ccae9	CCMN_32_condcmp_imm
+3a54ba05	CCMN_32_condcmp_imm
+3a445a87	CCMN_32_condcmp_imm
+3a54e822	CCMN_32_condcmp_imm
+3a5ce926	CCMN_32_condcmp_imm
+3a4c1905	CCMN_32_condcmp_imm
+3a444928	CCMN_32_condcmp_imm
+3a5c78a9	CCMN_32_condcmp_imm
+3a548be4	CCMN_32_condcmp_imm
+3a5c1be7	CCMN_32_condcmp_imm
+3a4cfbec	CCMN_32_condcmp_imm
+3a441be4	CCMN_32_condcmp_imm
+3a543be7	CCMN_32_condcmp_imm
+3a441be0	CCMN_32_condcmp_imm
+3a487862	CCMN_32_condcmp_imm
+3a58aa88	CCMN_32_condcmp_imm
+3a48fac7	CCMN_32_condcmp_imm
+3a584aaa	CCMN_32_condcmp_imm
+3a48eae6	CCMN_32_condcmp_imm
+3a584983	CCMN_32_condcmp_imm
+3a48a884	CCMN_32_condcmp_imm
+3a488ace	CCMN_32_condcmp_imm
+3a583841	CCMN_32_condcmp_imm
+3a589949	CCMN_32_condcmp_imm
+3a4858e2	CCMN_32_condcmp_imm
+3a482aac	CCMN_32_condcmp_imm
+3a485be4	CCMN_32_condcmp_imm
+3a506a6d	CCMN_32_condcmp_imm
+3a502b28	CCMN_32_condcmp_imm
+3a50d9a2	CCMN_32_condcmp_imm
+3a50688a	CCMN_32_condcmp_imm
+3a50b825	CCMN_32_condcmp_imm
+3a506824	CCMN_32_condcmp_imm
+3a50894f	CCMN_32_condcmp_imm
+3a50b868	CCMN_32_condcmp_imm
+3a50896b	CCMN_32_condcmp_imm
+3a50cb81	CCMN_32_condcmp_imm
+3a5078a7	CCMN_32_condcmp_imm
+3a5068a0	CCMN_32_condcmp_imm
+3a506bed	CCMN_32_condcmp_imm
+3a50abef	CCMN_32_condcmp_imm
+ba403a62	CCMN_64_condcmp_imm
+ba40c9c5	CCMN_64_condcmp_imm
+ba400b07	CCMN_64_condcmp_imm
+ba402a06	CCMN_64_condcmp_imm
+ba40382c	CCMN_64_condcmp_imm
+ba40486e	CCMN_64_condcmp_imm
+ba40f9ea	CCMN_64_condcmp_imm
+ba408845	CCMN_64_condcmp_imm
+ba409b0c	CCMN_64_condcmp_imm
+ba40caa4	CCMN_64_condcmp_imm
+ba400800	CCMN_64_condcmp_imm
+ba405bee	CCMN_64_condcmp_imm
+ba400be0	CCMN_64_condcmp_imm
+ba418900	CCMN_64_condcmp_imm
+ba430942	CCMN_64_condcmp_imm
+ba51d800	CCMN_64_condcmp_imm
+ba511800	CCMN_64_condcmp_imm
+ba4189c0	CCMN_64_condcmp_imm
+ba4189e0	CCMN_64_condcmp_imm
+ba5b7ba5	CCMN_64_condcmp_imm
+ba418aa6	CCMN_64_condcmp_imm
+ba415840	CCMN_64_condcmp_imm
+ba57f84e	CCMN_64_condcmp_imm
+ba4d398d	CCMN_64_condcmp_imm
+ba5f79a4	CCMN_64_condcmp_imm
+ba5b6be7	CCMN_64_condcmp_imm
+ba5ffbef	CCMN_64_condcmp_imm
+ba430be2	CCMN_64_condcmp_imm
+ba476bea	CCMN_64_condcmp_imm
+ba4b9be4	CCMN_64_condcmp_imm
+ba47bbe3	CCMN_64_condcmp_imm
+ba4bdbeb	CCMN_64_condcmp_imm
+ba43ebec	CCMN_64_condcmp_imm
+ba513be3	CCMN_64_condcmp_imm
+ba45dbef	CCMN_64_condcmp_imm
+ba57cbec	CCMN_64_condcmp_imm
+ba4f8be1	CCMN_64_condcmp_imm
+ba4a1922	CCMN_64_condcmp_imm
+ba5a984b	CCMN_64_condcmp_imm
+ba4aa8e4	CCMN_64_condcmp_imm
+ba56ca0b	CCMN_64_condcmp_imm
+ba4aaaea	CCMN_64_condcmp_imm
+ba4a89c4	CCMN_64_condcmp_imm
+ba5e8a00	CCMN_64_condcmp_imm
+ba46892c	CCMN_64_condcmp_imm
+ba422b8f	CCMN_64_condcmp_imm
+ba4e3889	CCMN_64_condcmp_imm
+ba5a3bac	CCMN_64_condcmp_imm
+ba4e5a64	CCMN_64_condcmp_imm
+ba560be4	CCMN_64_condcmp_imm
+ba468be0	CCMN_64_condcmp_imm
+ba4a1be2	CCMN_64_condcmp_imm
+ba520bef	CCMN_64_condcmp_imm
+ba566be9	CCMN_64_condcmp_imm
+ba4aabea	CCMN_64_condcmp_imm
+ba42cbe8	CCMN_64_condcmp_imm
+ba4a8be9	CCMN_64_condcmp_imm
+ba4efbe3	CCMN_64_condcmp_imm
+ba5c5ae1	CCMN_64_condcmp_imm
+ba5c086b	CCMN_64_condcmp_imm
+ba4cf9cc	CCMN_64_condcmp_imm
+ba4ce8c8	CCMN_64_condcmp_imm
+ba4c8acd	CCMN_64_condcmp_imm
+ba449b29	CCMN_64_condcmp_imm
+ba5c882e	CCMN_64_condcmp_imm
+ba440a64	CCMN_64_condcmp_imm
+ba54f865	CCMN_64_condcmp_imm
+ba44ca0d	CCMN_64_condcmp_imm
+ba445868	CCMN_64_condcmp_imm
+ba547889	CCMN_64_condcmp_imm
+ba44dbe2	CCMN_64_condcmp_imm
+ba541bee	CCMN_64_condcmp_imm
+ba54abe3	CCMN_64_condcmp_imm
+ba5cdbe3	CCMN_64_condcmp_imm
+ba486840	CCMN_64_condcmp_imm
+ba58b822	CCMN_64_condcmp_imm
+ba48e882	CCMN_64_condcmp_imm
+ba58bb01	CCMN_64_condcmp_imm
+ba48f981	CCMN_64_condcmp_imm
+ba489a69	CCMN_64_condcmp_imm
+ba48fa0f	CCMN_64_condcmp_imm
+ba4879a0	CCMN_64_condcmp_imm
+ba5869ec	CCMN_64_condcmp_imm
+ba480b0e	CCMN_64_condcmp_imm
+ba58d9e7	CCMN_64_condcmp_imm
+ba589967	CCMN_64_condcmp_imm
+ba48dbee	CCMN_64_condcmp_imm
+ba58bbec	CCMN_64_condcmp_imm
+ba501a64	CCMN_64_condcmp_imm
+ba50796b	CCMN_64_condcmp_imm
+ba501aaa	CCMN_64_condcmp_imm
+ba50d806	CCMN_64_condcmp_imm
+ba50d9ad	CCMN_64_condcmp_imm
+ba503826	CCMN_64_condcmp_imm
+ba5018c5	CCMN_64_condcmp_imm
+ba5078ae	CCMN_64_condcmp_imm
+ba503842	CCMN_64_condcmp_imm
+ba508841	CCMN_64_condcmp_imm
+ba50d941	CCMN_64_condcmp_imm
+ba50a9a9	CCMN_64_condcmp_imm
+ba506bec	CCMN_64_condcmp_imm
+7a401804	CCMP_32_condcmp_imm
+7a409904	CCMP_32_condcmp_imm
+7a400ac4	CCMP_32_condcmp_imm
+7a401a80	CCMP_32_condcmp_imm
+7a40aa84	CCMP_32_condcmp_imm
+7a401800	CCMP_32_condcmp_imm
+7a40d8e9	CCMP_32_condcmp_imm
+7a40c903	CCMP_32_condcmp_imm
+7a4018cc	CCMP_32_condcmp_imm
+7a40aa6b	CCMP_32_condcmp_imm
+7a401a66	CCMP_32_condcmp_imm
+7a40598d	CCMP_32_condcmp_imm
+7a400be4	CCMP_32_condcmp_imm
+7a404beb	CCMP_32_condcmp_imm
+7a401be0	CCMP_32_condcmp_imm
+7a403be4	CCMP_32_condcmp_imm
+7a401bef	CCMP_32_condcmp_imm
+7a40abe4	CCMP_32_condcmp_imm
+7a409be2	CCMP_32_condcmp_imm
+7a405be4	CCMP_32_condcmp_imm
+7a40dbe1	CCMP_32_condcmp_imm
+7a401be4	CCMP_32_condcmp_imm
+7a40dbe4	CCMP_32_condcmp_imm
+7a403be0	CCMP_32_condcmp_imm
+7a4d1aa4	CCMP_32_condcmp_imm
+7a512800	CCMP_32_condcmp_imm
+7a451900	CCMP_32_condcmp_imm
+7a51c800	CCMP_32_condcmp_imm
+7a472980	CCMP_32_condcmp_imm
+7a450940	CCMP_32_condcmp_imm
+7a51dbae	CCMP_32_condcmp_imm
+7a515a23	CCMP_32_condcmp_imm
+7a578820	CCMP_32_condcmp_imm
+7a4b3841	CCMP_32_condcmp_imm
+7a453a6f	CCMP_32_condcmp_imm
+7a451a08	CCMP_32_condcmp_imm
+7a57bbe1	CCMP_32_condcmp_imm
+7a410be0	CCMP_32_condcmp_imm
+7a531be4	CCMP_32_condcmp_imm
+7a4f7bea	CCMP_32_condcmp_imm
+7a41abe4	CCMP_32_condcmp_imm
+7a410be4	CCMP_32_condcmp_imm
+7a5b1be4	CCMP_32_condcmp_imm
+7a5ffbef	CCMP_32_condcmp_imm
+7a431be4	CCMP_32_condcmp_imm
+7a450be0	CCMP_32_condcmp_imm
+7a411be8	CCMP_32_condcmp_imm
+7a436be1	CCMP_32_condcmp_imm
+7a4a1900	CCMP_32_condcmp_imm
+7a421900	CCMP_32_condcmp_imm
+7a4a1a84	CCMP_32_condcmp_imm
+7a429922	CCMP_32_condcmp_imm
+7a422900	CCMP_32_condcmp_imm
+7a429900	CCMP_32_condcmp_imm
+7a427964	CCMP_32_condcmp_imm
+7a42c8c0	CCMP_32_condcmp_imm
+7a56eaa4	CCMP_32_condcmp_imm
+7a5e780b	CCMP_32_condcmp_imm
+7a5a3aef	CCMP_32_condcmp_imm
+7a4298e8	CCMP_32_condcmp_imm
+7a460be2	CCMP_32_condcmp_imm
+7a564be7	CCMP_32_condcmp_imm
+7a422be0	CCMP_32_condcmp_imm
+7a4a1be4	CCMP_32_condcmp_imm
+7a56ebeb	CCMP_32_condcmp_imm
+7a429be2	CCMP_32_condcmp_imm
+7a421be0	CCMP_32_condcmp_imm
+7a5e4be1	CCMP_32_condcmp_imm
+7a46abe8	CCMP_32_condcmp_imm
+7a5eebec	CCMP_32_condcmp_imm
+7a4a0be0	CCMP_32_condcmp_imm
+7a421be4	CCMP_32_condcmp_imm
+7a440a00	CCMP_32_condcmp_imm
+7a441904	CCMP_32_condcmp_imm
+7a440920	CCMP_32_condcmp_imm
+7a4419e4	CCMP_32_condcmp_imm
+7a54980e	CCMP_32_condcmp_imm
+7a54b90d	CCMP_32_condcmp_imm
+7a4429e6	CCMP_32_condcmp_imm
+7a5c0ba9	CCMP_32_condcmp_imm
+7a5caa0f	CCMP_32_condcmp_imm
+7a4cfa85	CCMP_32_condcmp_imm
+7a4c78cf	CCMP_32_condcmp_imm
+7a445881	CCMP_32_condcmp_imm
+7a5c8be4	CCMP_32_condcmp_imm
+7a4c8bea	CCMP_32_condcmp_imm
+7a440be0	CCMP_32_condcmp_imm
+7a546be4	CCMP_32_condcmp_imm
+7a4c4beb	CCMP_32_condcmp_imm
+7a441be4	CCMP_32_condcmp_imm
+7a481a24	CCMP_32_condcmp_imm
+7a48a920	CCMP_32_condcmp_imm
+7a481922	CCMP_32_condcmp_imm
+7a483ac1	CCMP_32_condcmp_imm
+7a5868c4	CCMP_32_condcmp_imm
+7a58998c	CCMP_32_condcmp_imm
+7a48c9ce	CCMP_32_condcmp_imm
+7a5889ea	CCMP_32_condcmp_imm
+7a48b94f	CCMP_32_condcmp_imm
+7a48188e	CCMP_32_condcmp_imm
+7a4888c4	CCMP_32_condcmp_imm
+7a582a0c	CCMP_32_condcmp_imm
+7a48abe0	CCMP_32_condcmp_imm
+7a481be4	CCMP_32_condcmp_imm
+7a482bef	CCMP_32_condcmp_imm
+7a481be2	CCMP_32_condcmp_imm
+7a5019e4	CCMP_32_condcmp_imm
+7a505ac1	CCMP_32_condcmp_imm
+7a50c98d	CCMP_32_condcmp_imm
+7a507927	CCMP_32_condcmp_imm
+7a500862	CCMP_32_condcmp_imm
+7a505ba7	CCMP_32_condcmp_imm
+7a50088b	CCMP_32_condcmp_imm
+7a507861	CCMP_32_condcmp_imm
+7a504a02	CCMP_32_condcmp_imm
+7a50998c	CCMP_32_condcmp_imm
+7a505987	CCMP_32_condcmp_imm
+7a50eae6	CCMP_32_condcmp_imm
+7a501be4	CCMP_32_condcmp_imm
+7a507be7	CCMP_32_condcmp_imm
+fa409a24	CCMP_64_condcmp_imm
+fa401984	CCMP_64_condcmp_imm
+fa405944	CCMP_64_condcmp_imm
+fa409904	CCMP_64_condcmp_imm
+fa401900	CCMP_64_condcmp_imm
+fa400920	CCMP_64_condcmp_imm
+fa401942	CCMP_64_condcmp_imm
+fa40fbab	CCMP_64_condcmp_imm
+fa40a8ce	CCMP_64_condcmp_imm
+fa408aca	CCMP_64_condcmp_imm
+fa40682f	CCMP_64_condcmp_imm
+fa40ba64	CCMP_64_condcmp_imm
+fa401be4	CCMP_64_condcmp_imm
+fa400be4	CCMP_64_condcmp_imm
+fa401be0	CCMP_64_condcmp_imm
+fa405be4	CCMP_64_condcmp_imm
+fa400be0	CCMP_64_condcmp_imm
+fa402be4	CCMP_64_condcmp_imm
+fa409be4	CCMP_64_condcmp_imm
+fa5f0904	CCMP_64_condcmp_imm
+fa51a800	CCMP_64_condcmp_imm
+fa410900	CCMP_64_condcmp_imm
+fa512800	CCMP_64_condcmp_imm
+fa510800	CCMP_64_condcmp_imm
+fa511800	CCMP_64_condcmp_imm
+fa5f28c1	CCMP_64_condcmp_imm
+fa555884	CCMP_64_condcmp_imm
+fa5d5909	CCMP_64_condcmp_imm
+fa41ba07	CCMP_64_condcmp_imm
+fa5dd868	CCMP_64_condcmp_imm
+fa47f960	CCMP_64_condcmp_imm
+fa431be2	CCMP_64_condcmp_imm
+fa41ebef	CCMP_64_condcmp_imm
+fa41bbe3	CCMP_64_condcmp_imm
+fa410be0	CCMP_64_condcmp_imm
+fa5b2bed	CCMP_64_condcmp_imm
+fa41abe8	CCMP_64_condcmp_imm
+fa476be4	CCMP_64_condcmp_imm
+fa51ebe8	CCMP_64_condcmp_imm
+fa551be6	CCMP_64_condcmp_imm
+fa47fbeb	CCMP_64_condcmp_imm
+fa5bebe0	CCMP_64_condcmp_imm
+fa5f4bef	CCMP_64_condcmp_imm
+fa42ab08	CCMP_64_condcmp_imm
+fa42a908	CCMP_64_condcmp_imm
+fa5ea888	CCMP_64_condcmp_imm
+fa5e5842	CCMP_64_condcmp_imm
+fa5e88e6	CCMP_64_condcmp_imm
+fa5279e9	CCMP_64_condcmp_imm
+fa4a88af	CCMP_64_condcmp_imm
+fa5a5963	CCMP_64_condcmp_imm
+fa423aea	CCMP_64_condcmp_imm
+fa5248a4	CCMP_64_condcmp_imm
+fa56b88a	CCMP_64_condcmp_imm
+fa52baab	CCMP_64_condcmp_imm
+fa5a9beb	CCMP_64_condcmp_imm
+fa42abe8	CCMP_64_condcmp_imm
+fa469be0	CCMP_64_condcmp_imm
+fa4a4bed	CCMP_64_condcmp_imm
+fa42abe6	CCMP_64_condcmp_imm
+fa4aabea	CCMP_64_condcmp_imm
+fa524be3	CCMP_64_condcmp_imm
+fa56bbeb	CCMP_64_condcmp_imm
+fa469be3	CCMP_64_condcmp_imm
+fa56abe9	CCMP_64_condcmp_imm
+fa465be3	CCMP_64_condcmp_imm
+fa429bec	CCMP_64_condcmp_imm
+fa441944	CCMP_64_condcmp_imm
+fa5cf90c	CCMP_64_condcmp_imm
+fa5c7943	CCMP_64_condcmp_imm
+fa5cdaa1	CCMP_64_condcmp_imm
+fa5c994c	CCMP_64_condcmp_imm
+fa44f947	CCMP_64_condcmp_imm
+fa4419a6	CCMP_64_condcmp_imm
+fa542800	CCMP_64_condcmp_imm
+fa4459e6	CCMP_64_condcmp_imm
+fa5ca900	CCMP_64_condcmp_imm
+fa4c7983	CCMP_64_condcmp_imm
+fa44d9a9	CCMP_64_condcmp_imm
+fa54ebe7	CCMP_64_condcmp_imm
+fa5cfbeb	CCMP_64_condcmp_imm
+fa4cdbe9	CCMP_64_condcmp_imm
+fa441be4	CCMP_64_condcmp_imm
+fa449be5	CCMP_64_condcmp_imm
+fa480a23	CCMP_64_condcmp_imm
+fa4829a9	CCMP_64_condcmp_imm
+fa4878c4	CCMP_64_condcmp_imm
+fa585844	CCMP_64_condcmp_imm
+fa58f92b	CCMP_64_condcmp_imm
+fa480a21	CCMP_64_condcmp_imm
+fa481907	CCMP_64_condcmp_imm
+fa58e965	CCMP_64_condcmp_imm
+fa58e9ae	CCMP_64_condcmp_imm
+fa489988	CCMP_64_condcmp_imm
+fa589ba8	CCMP_64_condcmp_imm
+fa48db26	CCMP_64_condcmp_imm
+fa58ebe3	CCMP_64_condcmp_imm
+fa583bea	CCMP_64_condcmp_imm
+fa500908	CCMP_64_condcmp_imm
+fa50ca08	CCMP_64_condcmp_imm
+fa5019a7	CCMP_64_condcmp_imm
+fa508a6e	CCMP_64_condcmp_imm
+fa505926	CCMP_64_condcmp_imm
+fa50d8af	CCMP_64_condcmp_imm
+fa501aaa	CCMP_64_condcmp_imm
+fa50484f	CCMP_64_condcmp_imm
+fa509909	CCMP_64_condcmp_imm
+fa501a8d	CCMP_64_condcmp_imm
+fa5059ca	CCMP_64_condcmp_imm
+fa50694a	CCMP_64_condcmp_imm
+fa50ebea	CCMP_64_condcmp_imm
+fa500be8	CCMP_64_condcmp_imm

@@ -1,6 +1,7 @@
 // The connections and datagrams that a host hands to the embedder (include/armuser/host.h, "Streams" and "Datagrams"), seen from the host table alone: the
 // tests call the functions as the layer does, with no module and no guest.
-import { describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
+import { linuxTest as test } from './fixtures.ts';
 import { memoryHost } from '@armuser/linux/host-memory';
 import { nodeHost } from '@armuser/linux/host-node';
 
@@ -69,7 +70,7 @@ describe('the end of the guest\'s writing and its close', () => {
   test('on the Node host end the writable of the embedder\'s connection and cancel its readable', async () => {
     const seen: string[] = [];
     const closed = happening(), cancelled = happening();
-    const host = nodeHost({ unixSockets: { '/run/half': () => ({
+    using host = nodeHost({ unixSockets: { '/run/half': () => ({
       readable: new ReadableStream({ cancel() { seen.push('cancel'); cancelled.happen(); } }),
       writable: new WritableStream({ close() { seen.push('close'); closed.happen(); } }),
     }) } });

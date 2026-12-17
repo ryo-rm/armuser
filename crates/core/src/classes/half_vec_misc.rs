@@ -14,8 +14,8 @@ pub const TOP: u32 = super::top(&[0x0e, 0x1e]);
 
 // Insn: a = the kind below, b = the rounding mode of a conversion or FRINT (half.rs), c = 1 for a 128-bit vector, imm = 1 for the scalar forms, rn and rd.
 // An unsigned conversion has its own kind, so the signedness is read from the kind.
-const FABS: u8 = 0;
-const FNEG: u8 = 1;
+pub(crate) const FABS: u8 = 0;
+pub(crate) const FNEG: u8 = 1;
 const FSQRT: u8 = 2;
 const FRINT: u8 = 3;
 const FRINTX: u8 = 4;

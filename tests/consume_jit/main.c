@@ -1,17 +1,17 @@
 /* A program that links the core with compiled code of an install tree (ARMUSER_JIT, or ARMUSER_AOT for the modes of installed code) into its own
    Emscripten module, with the JavaScript library of the tree (include/armuser/jit.h), and calls cpu.h, mem.h and jit.h itself. Its guest code is in
    one direct region at the address of its own memory.
-   usage: consume_jit MODE, run by driver.mjs. MODE jit runs the scenario below on an interpreting engine and on a compiling one that records its
-   pages (Module.armuserAotRecord); crowded is jit with a function table whose slots of compiled code driver.mjs filled with the program's own entries,
+   usage: consume_jit MODE, run by the integration test. MODE jit runs the scenario below on an interpreting engine and on a compiling one that records its
+   pages (Module.armuserAotRecord); crowded is jit with a function table whose slots of compiled code the integration test filled with the program's own entries,
    which no page may overwrite; full is jit with one slot, where pages stay interpreted for want of a slot; again is jit (aot in a tree with the installer alone) after the steps of a restored instance,
    with no engine left: forget the range, refuse, take the library's range again (armu_jit_slots_again); norange expects armu_jit_enable and
-   armu_aot_install to refuse an instance without slots (Module.armuserJitSlots 0) and then gives the range FIRST COUNT that driver.mjs reserved
+   armu_aot_install to refuse an instance without slots (Module.armuserJitSlots 0) and then gives the range FIRST COUNT that the integration test reserved
    (armu_jit_slots) and runs as jit without recording, or as aot in a tree with the installer alone; words prints the guest words alone; aot runs
    it on an interpreting engine and on one that only installs the bundles of Module.armuserAot; pending is aot after armu_aot_entries read
    Module.armuserAotOther for the engine without installing it; tampered does the same with bundles whose recorded
    words are not the pages', and hollow with modules that carry the index of a bundle and no code; refuse expects armu_aot_entries to refuse
    Module.armuserAot. The compiled run must end every step in the interpreter's registers and memory. After the compiled run, a line "stats {...}"
-   gives its counters (armu_jit_stats), which driver.mjs compares with those of @armuser/core for the same steps.
+   gives its counters (armu_jit_stats), which the integration test compares with those of @armuser/core for the same steps.
    The program has several thousand functions of its own whose addresses it takes, so that its function table is longer than 4096 entries before
    it starts, as that of a large program is; each mode checks that they all still answer as they did before. */
 #include <inttypes.h>
@@ -133,7 +133,7 @@ static void open_world(world *w, const char *how) {
   check(armu_engine_new(&cfg, &w->e), "armu_engine_new");
   if (strcmp(how, "jit") == 0 || strcmp(how, "crowded") == 0 || strcmp(how, "full") == 0 || strcmp(how, "norange") == 0 || strcmp(how, "again") == 0) {
 #if defined(ARMU_HAS_JIT)
-    armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+    const armu_jit_config jc = { .size = sizeof(armu_jit_config), .threshold = 0 };
     check(armu_jit_enable(w->e, &jc), "armu_jit_enable");
     if (strcmp(how, "jit") == 0) check(armu_jit_record(w->e, 1), "armu_jit_record");
 #else
@@ -198,6 +198,24 @@ static uint64_t run(world *w, uint64_t pc, uint64_t callee, uint32_t word) {
   return digest(w);
 }
 
+#ifdef ARMU_HAS_JIT
+/* A program supplying its own slots can compile its first page before main. */
+static uint64_t constructor_pages;
+__attribute__((constructor)) static void run_before_main(void) {
+  if (!EM_ASM_INT({ return Module['armuserJitSlots'] === 0; })) return;
+  uint32_t first = EM_ASM_INT({ return Number(wasmTable.grow(typeof wasmTable.length === 'bigint' ? 1n : 1)); });
+  check(armu_jit_slots(first, 1), "constructor registration");
+  world w;
+  open_world(&w, "full");
+  run(&w, w.lo, w.lo + CALLEE, 0);
+  armu_jit_counters st = { .size = sizeof st };
+  check(armu_jit_stats(w.e, &st), "constructor stats");
+  constructor_pages = st.pages_compiled;
+  close_world(&w);
+  armu_jit_forget_slots();
+}
+#endif
+
 static void put_far(world *w, uint32_t imm) {
   const uint32_t callee[] = { ADD_X0(imm), RET };
   check(armu_mem_map(w->e, FAR, 4096, ARMU_PROT_R | ARMU_PROT_X, NULL), "armu_mem_map");
@@ -221,7 +239,7 @@ static void expect(const char *how, const armu_jit_counters *st, int first) {
   if (hollow && (st->pages_compiled != 0 || st->aot_matches == 0)) check(ARMU_ERR_STATE, "the hollow modules were not loaded");
 }
 
-/* The steps, the same in driver.mjs: the digest of each into out, the number of steps returned. */
+/* The steps, the same in the integration test: the digest of each into out, the number of steps returned. */
 static int scenario(world *w, const char *how, uint64_t *out) {
   int k = 0;
   out[k++] = run(w, w->lo, w->lo + CALLEE, 0);
@@ -267,7 +285,7 @@ static int scenario(world *w, const char *how, uint64_t *out) {
   return k;
 }
 
-/* The words at the start of the region, loop and patch in a row, for driver.mjs. */
+/* The words at the start of the region, loop and patch in a row, for the integration test. */
 static void print_words(void) {
   printf("guest");
   for (size_t i = 0; i < sizeof loop / 4; i++) printf(" %08" PRIx32, loop[i]);
@@ -275,7 +293,7 @@ static void print_words(void) {
   printf("\n");
 }
 
-/* norange: without a range, the engine compiles and installs nothing; then the range driver.mjs reserved, which the instance takes once. */
+/* norange: without a range, the engine compiles and installs nothing; then the range the integration test reserved, which the instance takes once. */
 static void give_range(const char *first, const char *count) {
   armu_engine *e;
   armu_config cfg = ARMU_CONFIG_INIT;
@@ -308,6 +326,12 @@ static void restore_again(void) {
 
 int main(int argc, char **argv) {
   const char *mode = argc >= 2 ? argv[1] : "";
+#ifdef ARMU_HAS_JIT
+  if (strcmp(mode, "norange") == 0 && constructor_pages != 1) {
+    printf("FAIL constructor compiled %" PRIu64 " pages with one slot\n", constructor_pages);
+    return 1;
+  }
+#endif
   uintptr_t top = own_intact();
   if (top < 4096) {
     printf("FAIL the program's functions end at the table index %" PRIuPTR ", below 4096\n", top);

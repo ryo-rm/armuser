@@ -251,7 +251,7 @@ export async function attachWorkers(session: object, workers: readonly WorkerLik
   const run = sharedRun(session);
   if (!run) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only a session of the plain module over a shared memory (armuser_linux_threads.wasm) takes workers');
   if (run.state() !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${run.state()}: it takes no workers`);
-  if ((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === false) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'the page is not cross-origin isolated, so its shared memory cannot be posted to a worker: serve it with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp');
+  if ((globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === false || typeof SharedArrayBuffer !== 'function') throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'the page is not cross-origin isolated, so its shared memory cannot be posted to a worker: serve it with Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp');
   if (!canBlock()) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this thread cannot block, which a step with workers does: run the session in a worker, not on the main thread of a page');
   let board = boards.get(session);
   if (!board) boards.set(session, board = { entries: [], busy: false });

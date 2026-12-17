@@ -1,0 +1,35 @@
+INIT TInit
+NEXT TNext
+CONSTANTS
+  PreparedRun <- Collected
+  MaxTasks <- TraceTasks
+  AllowPrefix = @allow_prefix@
+  NPipes = 0
+  Cap = 1
+  PipeBuf = 1
+  MaxLen = 1
+  MaxBytes = 0
+  MaxDup = 1
+  Calls = 256
+  MaxFrames = 0
+  Ops = {"nop", "ppoll", "clone_thread", "exit", "exit_group", "sched_yield", "futex_wait", "futex_wake", "nanosleep", "fault", "store"}
+  KillSigs = {}
+  CatchSigs = {}
+  Dispositions = {"dfl"}
+  FixThreadExit = TRUE
+  HostStops = FALSE
+  Budget <- TraceBudget
+  FixNotify = TRUE
+  FixCharge = TRUE
+  Addrs <- TraceAddrs
+  Bits = {1}
+  Workers <- TraceWorkers
+  FixSliceBudget = TRUE
+  FixHandOut = TRUE
+  FixDrain = TRUE
+  FixQuiesce = TRUE
+  FixLentOut = TRUE
+  FixRetryHome = TRUE
+  FixRefund = TRUE
+INVARIANT TraceNotDone
+CHECK_DEADLOCK FALSE

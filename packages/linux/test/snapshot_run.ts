@@ -1,14 +1,10 @@
-// What the snapshot tests share: the guest of guests/snapshot.c, its root of files, the sinks that keep what it writes, and the cuts of its run.
-// Each test file compiles the guest once, with the clang and lld that the wasm32 build of CMake left in build/guests (the flags are those of the guests CMake builds).
-import { execFileSync } from 'node:child_process';
+import type { RunChild } from '../../../tests/support/child.ts';
 import fs from 'node:fs';
-import os from 'node:os';
+import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { drive, fingerprint, type Outcome, type Session, type StartOptions } from '@armuser/linux';
-import { moduleOptions } from '@armuser/linux/host-node';
-import { shippedModule } from './module.ts';
+import { drive, type Outcome, type Session, type StartOptions } from '@armuser/linux';
 import { built } from '../../../tests/support/built.ts';
 import { SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { hostFactory } from '../../../tests/support/hosts.ts';
@@ -27,26 +23,13 @@ export const CUTS = {
   'after the loop': 'got four\n20000\n',
 };
 
-/** The guest built from guests/snapshot.c: an AArch64 static ELF file. */
-export function buildGuest(): Buffer {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-snapshot-guest-'));
-  try {
-    const bin = built('llvm-bin');
-    const source = fileURLToPath(new URL('guests/snapshot.c', import.meta.url));
-    execFileSync(path.join(bin, 'clang'), ['--target=aarch64-linux-gnu', '-march=armv8-a', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-mno-outline-atomics', '-nostdlib',
-      '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter', '-c', source, '-o', path.join(dir, 'guest.o')], { stdio: 'pipe' });
-    execFileSync(path.join(bin, 'lld'), ['-flavor', 'gnu', '-static', '-o', path.join(dir, 'guest'), path.join(dir, 'guest.o')], { stdio: 'pipe' });
-    return fs.readFileSync(path.join(dir, 'guest'));
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-/** A directory that holds /file.txt, for the host of a run to serve. */
-export function makeRoot(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-snapshot-root-'));
-  fs.writeFileSync(path.join(root, 'file.txt'), FILE);
-  return root;
+export async function buildGuest(dir: string, runChild: RunChild, name = 'snapshot'): Promise<Buffer> {
+  const bin = built('llvm-bin');
+  const source = fileURLToPath(new URL(`guests/${name}.c`, import.meta.url));
+  await runChild(path.join(bin, 'clang'), ['--target=aarch64-linux-gnu', '-march=armv8-a', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-mno-outline-atomics', '-nostdlib',
+    '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter', '-c', source, '-o', path.join(dir, 'guest.o')]);
+  await runChild(path.join(bin, 'lld'), ['-flavor', 'gnu', '-static', '-o', path.join(dir, 'guest'), path.join(dir, 'guest.o')]);
+  return fs.readFileSync(path.join(dir, 'guest'));
 }
 
 /** Identify the one regular file this test keeps open across its snapshots. Holding it prevents reuse of its device/inode pair. */
@@ -70,15 +53,8 @@ export function sinks(before: Buffer[] = []): Sinks {
 }
 export const text = (chunks: Buffer[]): string => Buffer.concat(chunks).toString('latin1');
 
-/** The bytes of armuser_linux.wasm of the package. */
-export const moduleBytes = (): Uint8Array => moduleOptions().module as Uint8Array;
-
 /** The module the package ships, compiled, with its fingerprint: what a snapshot is taken from and restored into. */
 export interface Loaded { module: WebAssembly.Module; fingerprint: string }
-export async function loadShipped(): Promise<Loaded> {
-  return { module: await shippedModule(), fingerprint: await fingerprint(moduleBytes()) };
-}
-
 /** The options of a run of the guest's program `program`. */
 export function guestOptions({ module, fingerprint }: Loaded, elf: Buffer, host: StartOptions['host'], program = 'lines', more: Partial<StartOptions> = {}): StartOptions {
   return { module, fingerprint, elf, argv: ['guest', program], host, memoryBytes: MEMORY, ...more };
@@ -95,9 +71,8 @@ export function stepUntil(session: Session, output: Buffer[], until: string, bud
 
 /** Drives the session to its outcome and frees it. */
 export async function finish(session: Session): Promise<Outcome> {
-  const r = await drive(session);
-  session.free();
-  return r;
+  using running = session;
+  return await drive(running);
 }
 
 /** The outcome of the guest of `tinyRun`. */
@@ -132,12 +107,8 @@ export const indexOf = (snapshot: { head: Uint8Array }) => { const f = fields(sn
 /** The memory a compact run reserves for the layer's own state. */
 export const RESERVE = 64 << 20;
 
-/** A function that makes memory hosts over /file.txt: the memory host copies the directory when it is made, so nothing of it is left on the disk. */
 export function memoryHosts(): ReturnType<typeof hostFactory> {
-  const root = makeRoot();
-  try {
-    return hostFactory('memory', root);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+  const fs = new MemoryFs();
+  fs.add('/file.txt', 'file', { bytes: new TextEncoder().encode(FILE), mode: 0o644 });
+  return (io = {}) => memoryHost({ fs, ...io });
 }

@@ -117,7 +117,8 @@ typedef int32_t (*armu_elf_core_file_fn)(void *user, uint64_t offset, void *dst,
    Returns ARMU_OK; ARMU_ERR_ARG for a NULL engine, read or state and for a thread the core does not have; ARMU_ERR_UNIMPL for an ELF file that is
    no little-endian AArch64 ELF64 core and, before any segment is mapped, for registers no cpu of the engine holds (an FPCR or FPSR bit it does
    not implement, DIT without FEAT_DIT: cpu.h); ARMU_ERR_FORMAT for a file that fails the checks above; the code of read or of armu_mem_map (a segment
-   that overlaps the direct region is its ARMU_ERR_ARG) or armu_mem_write. After an error the engine may have some of the segments mapped. */
+   that overlaps the direct region is its ARMU_ERR_ARG) or armu_mem_write. In a loader callback on this engine, a map that would wait returns
+   ARMU_ERR_BUSY. After an error the engine may have some of the segments mapped. */
 int32_t armu_elf_core_load(armu_engine *e, uint64_t size, armu_elf_core_file_fn read, void *user, uint32_t thread, armu_cpu_state *state);
 
 #ifdef __cplusplus

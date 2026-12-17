@@ -38,12 +38,13 @@ option(ARMUSER_INSTALL "Add the install rules: headers, libraries, the CMake pac
 set(ARMU_BUILD_TESTS OFF)
 if(PROJECT_IS_TOP_LEVEL)
   include(CTest)
+  option(ARMUSER_WASI_TESTS "Build only the single-threaded wasm32 WASI interpreter tests" OFF)
   option(ARMUSER_BUILD_PROOFS "Add the machine-checked models of proofs/ to the tests (needs BUILD_TESTING and Java)" OFF)
   option(ARMUSER_COMPILED_MODULES "wasm32 or wasm64 with tests: also build the WebAssembly modules with compiled code (features jit and aot of the core and of the Linux layer), which the wasm32 build also writes into the npm packages, and add their tests (label jit)" OFF)
   # The workers that get compiled code in the cores built with shared memory for the tests (jit.h, Workers): every decoded page holds a cell for
   # each. The core reads it from ARMU_JIT_WORKERS when it is compiled (crates/core/src/engine/slots.rs), which ARMU_ATOMICS_ENV below sets. The
   # libraries are built without shared memory, so a project that uses this one as a subproject has no such entry.
-  set(ARMUSER_JIT_WORKERS 8 CACHE STRING "With shared memory, the workers that get compiled code, from 1 to 64 (include/armuser/jit.h, Workers)")
+  set(ARMUSER_JIT_WORKERS 8 CACHE STRING "With shared memory, the workers that get compiled code, from 1 to 64; a thread past them runs interpreted until one is given back (include/armuser/jit.h, Workers, and armu_jit_counters.worker_refusals)")
   if(NOT ARMUSER_JIT_WORKERS MATCHES "^[1-9][0-9]?$" OR ARMUSER_JIT_WORKERS GREATER 64)
     message(FATAL_ERROR "ARMUSER_JIT_WORKERS is ${ARMUSER_JIT_WORKERS}, not a number from 1 to 64")
   endif()
@@ -64,6 +65,10 @@ option(ARMUSER_AOT "On WebAssembly, build the libraries with the installer of co
 set(ARMU_MEMORY64 OFF)
 if(EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   set(ARMU_MEMORY64 ON)
+endif()
+
+if(ARMUSER_WASI_TESTS AND (NOT EMSCRIPTEN OR ARMU_MEMORY64 OR NOT ARMU_BUILD_TESTS))
+  message(FATAL_ERROR "ARMUSER_WASI_TESTS needs wasm32 Emscripten and BUILD_TESTING (use the wasi32 preset)")
 endif()
 
 set(ARMU_TOOLCHAIN "")
@@ -136,6 +141,7 @@ endif()
 set(ARMU_CARGO_RUN ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS)
 # The crate at the top of a static library, or of the standalone module, supplies the panic handler: a cfg of that crate alone (crates/core/Cargo.toml).
 set(ARMU_FREESTANDING -- --cfg=armuser_freestanding)
+set(ARMU_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/include)
 if(EMSCRIPTEN)
   set(ARMU_RUST_TARGET ${ARMU_EM_TARGET})
   list(APPEND ARMU_CARGO_ARGS --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD})
@@ -154,6 +160,10 @@ if(EMSCRIPTEN)
     message(FATAL_ERROR "em-config LLVM_ROOT failed: Emscripten 7.0.3 must be on the PATH (tools/drop_builtin_mem.sh needs its llvm-nm)")
   endif()
   set(ARMU_DROP_MEM ${PROJECT_SOURCE_DIR}/tools/drop_builtin_mem.sh ${ARMU_SDK_LLVM_BIN})
+  if(ARMUSER_WASI_TESTS)
+    include(cmake/tests.cmake)
+    return()
+  endif()
   set(ARMU_DROP_CORE COMMAND ${ARMU_DROP_MEM} ${ARMU_CORE_LIB})
   set(ARMU_DROP_ELF COMMAND ${ARMU_DROP_MEM} ${ARMU_LIB_DIR}/libarmuser_elf.a)
   set(ARMU_DROP_LINUX COMMAND ${ARMU_DROP_MEM} ${ARMU_LIB_DIR}/libarmuser_linux.a)
@@ -289,7 +299,6 @@ add_custom_target(armuser_rust ALL
 # Unicorn-compatible API (include/armuser/compat/unicorn.h) with the core in one library. Every library is complete, so a program links exactly one of them:
 # the headers of the layers below are in the include directory of each.
 include(GNUInstallDirs)
-set(ARMU_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/include)
 if(ARMUSER_INSTALL AND (IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" OR IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}"))
   message(FATAL_ERROR "armuser installs a tree that can be moved: CMAKE_INSTALL_LIBDIR and CMAKE_INSTALL_INCLUDEDIR must be relative")
 endif()

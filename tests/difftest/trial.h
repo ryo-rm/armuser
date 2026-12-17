@@ -1,14 +1,15 @@
 // Trial state generator shared by difftest.cpp (native oracle, records vectors) and replay.cpp (native and wasm32 replay of those vectors).
 // A trial is a pure function of (seed, x0-x2 inputs, t): both sides regenerate the same registers and scratch memory, so a vector only stores the oracle's result.
-// Fixed addresses: scratch at kScr and the stub page at kJit lie far above 4 GiB (macOS arm64 refuses a smaller __PAGEZERO) and nothing else of the oracle process is mapped near them
-// (measured with mach_vm_region: the process maps nothing above 0x7db8000000; a 32-bit index shifted by 3 reaches at most 32 GiB). Guest addresses are these values in the interpreter too;
-// the replay backs them with one host buffer (harness.h), so wasm32 needs no fixed linear-memory addresses.
+// Use the gap above the usual macOS arm64 stack and below the shared cache at 6 GiB.
+// Higher ranges can be reserved even when anonymous. Both windows clear PAGEZERO and
+// fit below Linux's 39-bit PIE placement. ADRP can cross a 4 GiB boundary either way.
+// The 64 MiB spacing preserves branch reach and the size of wasm32's backing buffer.
 #pragma once
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
 
-static const uint64_t kScr = 0x400010000000ULL, kJit = 0x400014000000ULL;
+static const uint64_t kScr = 0x174000000ULL, kJit = kScr + (64ULL << 20);
 // 2.5 MiB region (core 256 KiB in the middle). Pointers point into the window in the core; the region around it is mapped and compared too, so index registers up to 1 MiB stay inside.
 static const size_t kReg = 2560 * 1024, kCoreLo = 1024 * 1024, kCore = 256 * 1024, kWinLo = kCoreLo + 96 * 1024, kWinSz = 48 * 1024;
 static const size_t kJitSize = 65536;
@@ -271,5 +272,10 @@ static void gen_trial(Ctx *ctx, uint8_t *snap, uint64_t seed, const uint64_t *in
   }
   if (fp & 8) ctx->fpsr = (uint32_t) (fp >> 8) & 0x0800009f;   // half of the trials start with some of the sticky bits set (QC, IDC, IXC, UFC, OFC, DZC, IOC), the others from 0
   if (t >= kNanT && !fpcr_trial(t)) nan_overlay(ctx, t - kNanT);
+  if (!nin && !(t & 1) && (single_word & 0x3b200c00) == 0x38200800) {
+    const unsigned rn = (single_word >> 5) & 31, rm = (single_word >> 16) & 31;
+    if (rn != 31) ctx->x[rn] = ctx->sp;
+    if (rm != 31) ctx->x[rm] = (t & 2) ? 8 : -8;
+  }
   if (single_word) trial_fixup(ctx, single_word, fpcr_bits);
 }

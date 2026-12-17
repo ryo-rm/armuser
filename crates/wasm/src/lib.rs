@@ -241,10 +241,6 @@ unsafe fn set_message(prefix: &str, reason: *const c_char) {
     buf[n] = 0;
 }
 
-// A run is made of calls: new, exec, run until it returns something other than ARMU_LINUX_YIELD, free. The embedder can bound or stop a guest between
-// the calls of run. mem_mib is the guest memory each process may hold, in MiB (linux.h, "Memory"), code_chunk_insns is armu_linux_config.code_chunk_insns and
-// first_touch_frames is armu_linux_config.first_touch_frames, exact_budget is armu_linux_config.exact_budget and hostcall_region_size is
-// armu_linux_config.hostcall_region_size. Returns null if the process cannot be created: armu_wasm_linux_message(null) names the reason.
 // A module built with the cfg armuser_shared_memory takes armu_linux_config.processors last; the plain module has none, and the guest is told of
 // one processor. A caller that passes it to either module is right: WebAssembly drops an argument a function does not declare.
 // A restore needs nothing: the setting is in the memory of the run.
@@ -255,6 +251,8 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
     first_touch_frames: u32,
     exact_budget: u32,
     hostcall_region_size: u64,
+    profile_period: u64,
+    profile_limit: u64,
     #[cfg(armuser_shared_memory)] processors: u32,
 ) -> *mut ArmuLinux {
     let cfg = ArmuLinuxConfig {
@@ -264,6 +262,8 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
         first_touch_frames,
         exact_budget,
         hostcall_region_size,
+        profile_period,
+        profile_limit,
         #[cfg(armuser_shared_memory)]
         processors,
         ..ArmuLinuxConfig::default()
@@ -275,6 +275,11 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
         return std::ptr::null_mut();
     }
     p
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_set_direct_mmap(p: *mut ArmuLinux, enabled: u32) -> i32 {
+    armuser_linux::armu_linux_set_direct_mmap(p, enabled)
 }
 
 // Loads the ELF file (static, or with an interpreter that the host serves) of elf_len bytes. strings holds argc argument strings and then envc environment strings, each NUL-terminated.
@@ -322,6 +327,12 @@ pub unsafe extern "C" fn armu_wasm_linux_step(p: *mut ArmuLinux, budget: u32, ou
         ARMU_ERR_BUSY => 2,
         _ => 3,
     }
+}
+
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_host_failed(p: *mut ArmuLinux) {
+    armuser_linux::host_failed(p)
 }
 
 // What the last step was charged (armu_linux_charged).
@@ -607,6 +618,21 @@ unsafe extern "C" fn core_sink(_: *mut c_void, offset: u64, bytes: *const c_void
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_core_write(p: *mut ArmuLinux, pid: i32, size: *mut u64) -> i32 {
     armu_linux_core_write(p, pid as i64, Some(core_sink), std::ptr::null_mut(), size)
+}
+unsafe extern "C" fn profile_sink(user: *mut c_void, bytes: *const c_void, n: usize) -> i32 {
+    let offset = &mut *(user as *mut u64);
+    let r = armu_core_sink(*offset, bytes, n);
+    *offset += n as u64;
+    r
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_profile_write(p: *mut ArmuLinux, size: *mut u64) -> i32 {
+    let mut offset = 0u64;
+    armuser_linux::armu_linux_profile_write(p, Some(profile_sink), &mut offset as *mut u64 as *mut c_void, size)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_profile_clear(p: *mut ArmuLinux) -> i32 {
+    armuser_linux::armu_linux_profile_clear(p)
 }
 // A run started from a core file (diagnostics.h, armu_linux_exec_core) of size bytes, read through the import armu_core_source, the read function
 // without its user argument: the n bytes at offset of the file to dst, and 0 or an ARMU_ERR_* code. The run reads pages through it whenever the

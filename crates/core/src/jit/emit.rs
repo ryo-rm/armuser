@@ -48,6 +48,18 @@ pub(super) const SLOW: u32 = 3;
 pub(super) const READ: u32 = 4;
 pub(super) const WRITE: u32 = 5;
 
+#[derive(Clone, Copy)]
+pub(super) struct PieceRegion {
+    pub lo: u64,
+    pub size: u64,
+    pub table: usize,
+    pub slots: usize,
+    pub seed: u64,
+    pub bias: usize,
+}
+pub(super) const PIECE: u64 = 65536;
+pub(super) const CACHE_SLOTS: u64 = 64;
+
 pub(super) struct E<'b> {
     pub(super) b: &'b mut [u8],
     pub(super) n: usize,
@@ -57,7 +69,11 @@ pub(super) struct E<'b> {
     pub(super) lvl: [u32; PAGE_WORDS], // for an entry word, open when its block was opened; 0 for another word
     pub(super) g_ok: bool,             // local G holds the FP guard on every path to here (vfp)
     pub(super) base: u64,              // the guest address of the page when it was compiled, which only E::addr uses
-    pub(super) words: &'b [u32; PAGE_WORDS],
+    pub(super) pieces: Option<PieceRegion>,
+    pub(super) operand_site: u32,
+    pub(super) span_local: u32,
+    pub(super) portable: bool,
+    pub(super) inline_access: bool,
     pub(super) frames: bool, // the engine has a frame region: an access that misses the remembered pages tries it (SLOW) before the helper
 }
 impl E<'_> {
@@ -90,15 +106,6 @@ impl E<'_> {
                 break;
             }
             self.byte(x | 0x80);
-        }
-    }
-    // A padded five-byte LEB128 at `at`, for a size known afterwards.
-    pub(super) fn patch5(&mut self, at: usize, v: u32) {
-        for k in 0..5 {
-            let x = ((v >> (7 * k)) & 0x7f) as u8 | if k < 4 { 0x80 } else { 0 };
-            if let Some(p) = self.b.get_mut(at + k) {
-                *p = x;
-            }
         }
     }
     pub(super) fn op(&mut self, x: u8) {
@@ -338,7 +345,7 @@ impl E<'_> {
         let w = v as u64 | (v as u64) << 32;
         self.vconst(w, w);
     }
-    #[cfg(feature = "wasm-float")]
+
     pub(super) fn splat64(&mut self, v: u64) {
         self.vconst(v, v);
     }
@@ -347,6 +354,13 @@ impl E<'_> {
         for b in lanes {
             self.byte(b);
         }
+    }
+    pub(super) fn store_vector(&mut self, rd: u8, q: bool) {
+        if !q {
+            self.vconst(u64::MAX, 0);
+            self.simd(0x4e);
+        }
+        self.vmem(0x0b, V_OFF + 16 * u32::from(rd & 31));
     }
     pub(super) fn vget(&mut self, n: u8) {
         self.get(ST);

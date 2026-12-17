@@ -2,14 +2,14 @@
 // The report of the layer is compared with the smaps of a kernel: tests/e2e/linux/smaps.c prints the places of its mappings, and its output on AArch64 Linux is
 // recorded in tests/e2e/linux/expected/smaps.txt.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { describe, expect } from 'vitest';
+import { linuxTest as base } from './fixtures.ts';
 import type { MemoryReport } from '@armuser/linux';
 import * as diagnostics from '@armuser/linux/diagnostics';
 import { HOST_KINDS } from '../../../tests/support/hosts.ts';
-import { buildProgram, kernelOutput } from '../../../tests/support/linux_programs.ts';
-import { observe, type Observed } from './diagnostics_run.ts';
+import { kernelOutput } from '../../../tests/support/linux_programs.ts';
+import { observe } from './diagnostics_run.ts';
 
 type Mapping = MemoryReport['processes'][number]['mappings'][number];
 const perms = (m: Mapping) => (m.prot.read ? 'r' : '-') + (m.prot.write ? 'w' : '-') + (m.prot.execute ? 'x' : '-') + (m.shared ? 's' : 'p');
@@ -29,21 +29,17 @@ function smapsWords(regions: { name: string; lo: number; hi: number; rss: number
 }
 
 describe.each(HOST_KINDS)('the memory report of the smaps guest on the %s host', (kind) => {
-  let work: string, r: Observed, maps: Mapping[];
-
-  beforeAll(async () => {
-    work = fs.mkdtempSync(path.join(os.tmpdir(), 'armuser-report-'));
-    const root = path.join(work, 'root');
+  const test = base.extend('observed', async ({ module, tempDir, hostsFor, program }) => {
+    const root = path.join(tempDir, 'root');
     fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'file.txt'), 'one\ntwo\nthree\nfour\n');
-    r = await observe(kind, buildProgram('smaps', path.join(work, 'build')), ['/bin/smaps'], { root });
-    maps = r.report.processes[0]!.mappings;
+    const r = await observe(module, hostsFor(kind, root), await program('smaps'), ['/bin/smaps']);
+    const maps = r.report.processes[0]!.mappings;
+    const by = (name: string) => maps.filter((m) => m.name === name);
+    return { r, maps, by };
   });
-  afterAll(() => fs.rmSync(work, { recursive: true, force: true }));
 
-  const by = (name: string) => maps.filter((m) => m.name === name);
-
-  test('has the mappings of the smaps of a kernel, in size, protection, offset and name', () => {
+  test('has the mappings of the smaps of a kernel, in size, protection, offset and name', ({ observed: { r } }) => {
     expect(r.outcome.kind).toBe('exit');
     const regions = r.stdout.trim().split('\n').map((l) => {
       const [, name, lo, hi, rss] = l.split(' ') as [string, string, string, string, string?];
@@ -53,31 +49,42 @@ describe.each(HOST_KINDS)('the memory report of the smaps guest on the %s host',
     expect(smapsWords(regions, r.report)).toBe(kernelOutput('smaps').replace(/exit 0\n$/, ''));
   });
 
-  test('holds a file whole when it is mapped, and tells no page of it from the file', () => {
+  base('directMmap takes the writable anonymous mapping whole and keeps MAP_NORESERVE lazy', async ({ module, hostsFor, program, tempDir }) => {
+    fs.writeFileSync(path.join(tempDir, 'file.txt'), 'one\n');
+    const r = await observe(module, hostsFor(kind, tempDir), await program('smaps'), ['/bin/smaps'], { directMmap: true });
+    expect(r.outcome.kind).toBe('exit');
+    const maps = r.report.processes[0]!.mappings;
+    const low = Number(r.stdout.split('\n').find((l) => l.startsWith('region area '))!.split(' ')[2]);
+    expect(low).toBeLessThan(65536 + r.report.run.memoryBytes);
+    expect(maps.find((m) => m.start <= low && m.end > low)!.rssBytes).toBeGreaterThanOrEqual(1 << 20);
+    expect(maps.find((m) => m.sizeBytes === 2 << 20 && m.prot.write)!.rssBytes).toBe(2 * 4096);
+  });
+
+  test('holds a file whole when it is mapped, and tells no page of it from the file', ({ observed: { by } }) => {
     expect(by('/file.txt').map((m) => [m.sizeBytes, m.rssBytes, m.privateDirtyBytes, m.offset])).toEqual([[8192, 8192, null, 0]]);
   });
 
-  test('holds the stack whole', () => {
+  test('holds the stack whole', ({ observed: { by } }) => {
     const [stack] = by('[stack]');
     expect(stack!.sizeBytes).toBe(8 << 20);
     expect(stack!.rssBytes).toBe(8 << 20);
   });
 
-  test('names the protections read, write and execute', () => {
+  test('names the protections read, write and execute', ({ observed: { maps } }) => {
     expect(Object.keys(maps[0]!.prot)).toEqual(['read', 'write', 'execute']);
   });
 
-  test('holds the pages of the heap that were touched, and says they are dirty', () => {
+  test('holds the pages of the heap that were touched, and says they are dirty', ({ observed: { by } }) => {
     const [heap] = by('[heap]');
     expect(heap!.rssBytes).toBe(3 * 4096);
     expect(heap!.privateDirtyBytes).toBe(3 * 4096);
   });
 
-  test('holds of a lazy area the pages that were touched', () => {
+  test('holds of a lazy area the pages that were touched', ({ observed: { maps } }) => {
     expect(maps.find((m) => m.sizeBytes === 1 << 20)!.rssBytes).toBe(3 * 4096);
   });
 
-  test('holds nothing of a reservation that was never touched, and whole what a reservation opened', () => {
+  test('holds nothing of a reservation that was never touched, and whole what a reservation opened', ({ observed: { maps } }) => {
     const idle = maps.find((m) => m.sizeBytes === 4 << 20 && unmapped(m))!;
     const opened = maps.find((m) => m.sizeBytes === 8 * 4096 && m.prot.read && m.prot.write && !m.prot.execute && m.start === 0x3000000)!;
     expect(idle.rssBytes).toBe(0);
@@ -85,47 +92,49 @@ describe.each(HOST_KINDS)('the memory report of the smaps guest on the %s host',
     expect(maps.find((m) => m.start === opened.end)!.rssBytes).toBe(0);
   });
 
-  test('holds of a MAP_NORESERVE area what was touched', () => {
+  test('holds of a MAP_NORESERVE area what was touched', ({ observed: { maps } }) => {
     expect(maps.find((m) => m.sizeBytes === 2 << 20 && m.prot.read && m.prot.write && !m.prot.execute)!.rssBytes).toBe(2 * 4096);
   });
 
-  test('lists the mappings in address order', () => {
+  test('lists the mappings in address order', ({ observed: { maps } }) => {
     expect(maps.map((m) => m.start)).toEqual([...maps.map((m) => m.start)].sort((a, b) => a - b));
   });
 
-  test('totals the run: one process, the memory it was given, what it holds, the code cache and the linear memory of the module', () => {
+  test('totals the run: one process, the memory it was given, what it holds, the code cache and the linear memory of the module', ({ observed: { r } }) => {
     expect(r.report.run.processes).toBe(1);
     expect(r.report.run.memoryBytes).toBe(64 << 20);
     expect(r.report.run.heldBytes).toBe(r.report.processes[0]!.heldBytes);
     expect(r.report.run.codeCacheBytes).toBeGreaterThan(0);
-    expect(r.report.run.wasmMemoryBytes).toBeGreaterThanOrEqual(64 << 20);
+    expect(r.report.run.wasmMemoryBytes).toBeGreaterThan(r.report.run.codeCacheBytes);
+    expect(r.report.run.wasmMemoryBytes).toBeLessThan(r.report.run.memoryBytes);
+    expect(r.report.run.wasmMemoryBytes % 65536).toBe(0);
   });
 
-  test('has no first touches in a run that does not record them', () => {
+  test('has no first touches in a run that does not record them', ({ observed: { r } }) => {
     expect(r.touched).toBeNull();
   });
 
   describe('smapsText', () => {
-    test('has one record for each mapping, in the layout of /proc/PID/smaps', () => {
+    test('has one record for each mapping, in the layout of /proc/PID/smaps', ({ observed: { r, maps } }) => {
       const text = diagnostics.smapsText(r.report.processes[0]!);
       const records = text.split(/^(?=[0-9a-f]+-[0-9a-f]+ )/m).filter(Boolean);
       expect(records).toHaveLength(maps.length);
       for (const record of records) expect(record.split('\n')[0]).toMatch(/^[0-9a-f]{8,}-[0-9a-f]{8,} [r-][w-][x-][ps] [0-9a-f]{8,} 00:00 0( +\S.*)?$/);
     });
 
-    test('has the fields Size, Rss and KernelPageSize in kB for each mapping', () => {
+    test('has the fields Size, Rss and KernelPageSize in kB for each mapping', ({ observed: { r } }) => {
       const text = diagnostics.smapsText(r.report.processes[0]!);
       const records = text.split(/^(?=[0-9a-f]+-[0-9a-f]+ )/m).filter(Boolean);
       for (const record of records) for (const field of ['Size', 'Rss', 'KernelPageSize']) expect(record).toMatch(new RegExp(`^${field}: +\\d+ kB$`, 'm'));
     });
 
-    test('has Rss fields that add up to the Rss of the process', () => {
+    test('has Rss fields that add up to the Rss of the process', ({ observed: { r } }) => {
       const rss = [...diagnostics.smapsText(r.report.processes[0]!).matchAll(/^Rss: +(\d+) kB$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
       expect(rss * 1024).toBe(r.report.processes[0]!.rssBytes);
     });
   });
 
-  test('memoryReportText has the section of the run', () => {
+  test('memoryReportText has the section of the run', ({ observed: { r } }) => {
     expect(diagnostics.memoryReportText(r.report)).toMatch(/==> run <==/);
   });
 });

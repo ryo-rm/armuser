@@ -15,8 +15,8 @@ pub const TOP: u32 = super::top(&[0x1e]);
 // imm = the fraction bits.
 const TO_INT: u8 = 0;
 const FROM_INT: u8 = 1;
-const FMOV_TO: u8 = 2;
-const FMOV_FROM: u8 = 3;
+pub(crate) const FMOV_TO: u8 = 2;
+pub(crate) const FMOV_FROM: u8 = 3;
 
 pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
     // sf 0 0 11110 11, then the integer form (bit 21 set, the six bits below bit 10 zero) or the fixed-point form (bit 21 clear)

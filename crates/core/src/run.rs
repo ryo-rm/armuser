@@ -10,7 +10,7 @@
 pub use crate::api::armu_cpu_run;
 use crate::api::Hook;
 use crate::decode::{decode_for, Op};
-use crate::engine::{Chunk, Cursor, Gate, Layout, Page, Pin, Regs, Running};
+use crate::engine::{Chunk, Cursor, Gate, Layout, Page, Regs, Running};
 use crate::memory::{fetch_slow, page_install, peek_word, NoPage};
 use crate::state::*;
 use crate::vmem::Mem;
@@ -74,6 +74,7 @@ fn ends_block(op: Op) -> bool {
             | Op::CBZ
             | Op::TBZ
             | Op::LDST
+            | ldst_offset_ops!()
             | Op::LDSTP
             | Op::LDLIT
             | Op::VLDST
@@ -117,6 +118,10 @@ fn next_chunk<'c>(m: &Mem, cur: &'c Cursor, pc: u64) -> Option<Chunk<'c>> {
         return None;
     }
     m.geo().decoded(page, (off >> 2) as usize)
+}
+
+fn is_hostcall(l: &Layout, pc: u64) -> bool {
+    pc & 3 == 0 && pc.wrapping_sub(l.hlo) < l.hsize
 }
 
 fn is_breakpoint(l: &Layout, pc: u64) -> bool {
@@ -248,10 +253,20 @@ macro_rules! check_attn {
 // the interpreter (skip keeps the loop from entering again before it ran).
 #[cfg(feature = "aot")]
 macro_rules! jit_enter {
-    ($st:ident, $m:ident, $cur:ident, $chunk:ident, $cbase:ident, $pc:ident, $used:ident, $bstart:ident, $limit:ident, $skip:ident, $budget:expr, $stop:expr) => {
-        if $m.engine().jit.on.load(core::sync::atomic::Ordering::Relaxed) && $pc != $skip {
-            let hit = match $cur.page() {
-                Some((page, base)) if $pc.wrapping_sub(base) < PAGE => crate::jit::enter($st, $m, page, base, $pc, &mut $used, $limit),
+    ($on:ident, $st:ident, $m:ident, $cur:ident, $chunk:ident, $cbase:ident, $pc:ident, $used:ident, $bstart:ident, $limit:ident, $skip:ident, $budget:expr, $stop:expr) => {
+        if jit_try!($on, $st, $m, $cur, $chunk, $cbase, $pc, $used, $bstart, $limit, $skip, $budget, $stop) {
+            continue;
+        }
+    };
+}
+#[cfg(feature = "aot")]
+macro_rules! jit_try {
+    ($on:ident, $st:ident, $m:ident, $cur:ident, $chunk:ident, $cbase:ident, $pc:ident, $used:ident, $bstart:ident, $limit:ident, $skip:ident, $budget:expr, $stop:expr) => {
+        $on.is_some() && $pc != $skip && {
+            let hit = match ($cur.page(), $on.as_deref_mut()) {
+                (Some((page, base)), Some(cache)) if $pc & 3 == 0 && $pc.wrapping_sub(base) < PAGE => {
+                    crate::jit::enter($st, $m, page, base, $pc, &mut $used, $limit, cache)
+                }
                 _ => None,
             };
             if let Some(interp) = hit {
@@ -264,15 +279,24 @@ macro_rules! jit_enter {
                         $budget
                     }
                     check_attn!($m, $cur, $chunk, $cbase, $stop);
+                    if is_hostcall($m.latest(), $pc) {
+                        return hostcall($st, $pc, $used);
+                    }
                 }
-                continue;
             }
+            hit.is_some()
         }
     };
 }
 #[cfg(not(feature = "aot"))]
 macro_rules! jit_enter {
     ($($t:tt)*) => {};
+}
+#[cfg(not(feature = "aot"))]
+macro_rules! jit_try {
+    ($($t:tt)*) => {
+        false
+    };
 }
 
 // hooks: the run has a breakpoint, ARMU_RUN_BLOCK_EVENTS or ARMU_RUN_MEM_HOOK. It runs as an exact run with a check per instruction; a run without hooks pays nothing.
@@ -287,6 +311,7 @@ fn run_loop<const EXACT: bool>(
     hooks: bool,
     attn: u32,
     mut shown: Option<&mut Regs>,
+    #[cfg(feature = "aot")] cache: &mut crate::jit::ContextCache,
 ) -> RawEvent {
     let mut pc = st.pc;
     let limit = if budget != 0 { budget } else { u64::MAX };
@@ -298,6 +323,8 @@ fn run_loop<const EXACT: bool>(
     let mut cbase = 0u64;
     #[cfg(feature = "aot")]
     let mut jit_skip = u64::MAX;
+    #[cfg(feature = "aot")]
+    let mut jit_on = (!EXACT && m.engine().jit.on.load(core::sync::atomic::Ordering::Relaxed)).then_some(cache);
 
     let exit = 'run: {
         // A pending stop request is consumed by one YIELD before any instruction runs. attn is the word as the start of the run saw it
@@ -311,6 +338,23 @@ fn run_loop<const EXACT: bool>(
         if let Some(c) = next_chunk(m, &cur, pc) {
             chunk = c;
             cbase = c.base(pc);
+            if !EXACT {
+                let _ = jit_try!(
+                    jit_on,
+                    st,
+                    m,
+                    cur,
+                    chunk,
+                    cbase,
+                    pc,
+                    used,
+                    bstart,
+                    limit,
+                    jit_skip,
+                    break 'run Exit::YieldBudget,
+                    break 'run Exit::YieldStopRequest
+                );
+            }
         }
         loop {
             if EXACT {
@@ -358,6 +402,7 @@ fn run_loop<const EXACT: bool>(
                         cbase = c.base(pc);
                         if !EXACT {
                             jit_enter!(
+                                jit_on,
                                 st,
                                 m,
                                 cur,
@@ -374,7 +419,7 @@ fn run_loop<const EXACT: bool>(
                         }
                         continue;
                     }
-                    Near::Hostcall => break 'run Exit::Hostcall,
+                    Near::Hostcall => return hostcall(st, pc, used),
                     Near::Far => {}
                 }
                 match fetch_page(m, &cur, pc) {
@@ -383,6 +428,7 @@ fn run_loop<const EXACT: bool>(
                         cbase = c.base(pc);
                         if !EXACT {
                             jit_enter!(
+                                jit_on,
                                 st,
                                 m,
                                 cur,
@@ -403,6 +449,10 @@ fn run_loop<const EXACT: bool>(
                 continue;
             }
             let Some(ins) = seen.insn() else { break 'run Exit::Internal }; // never: op is not NONE here
+            #[cfg(feature = "aot")]
+            {
+                jit_skip = u64::MAX;
+            }
             let mut next = pc.wrapping_add(4);
             // An instruction that gets the memory side may call the memory hook, which reads the cpu's registers: in a run with the hook they are set
             // from the run's copy first, with the pc of the accessing instruction and every register the instructions before it wrote. Of the
@@ -472,6 +522,14 @@ fn run_loop<const EXACT: bool>(
                 Op::EXCLP => fast!(access!(mem_ops::exclp(ins, st, m))),
                 Op::LDLIT => fast!(access!(mem_ops::ldlit(ins, st, m))),
                 Op::LDST => fast!(access!(mem_ops::ldst(ins, st, m))),
+                Op::LDRB_OFF => fast!(access!(mem_ops::load_offset::<u8>(ins, st, m))),
+                Op::LDRH_OFF => fast!(access!(mem_ops::load_offset::<u16>(ins, st, m))),
+                Op::LDRW_OFF => fast!(access!(mem_ops::load_offset::<u32>(ins, st, m))),
+                Op::LDRX_OFF => fast!(access!(mem_ops::load_offset::<u64>(ins, st, m))),
+                Op::STRB_OFF => fast!(access!(mem_ops::store_offset::<u8>(ins, st, m))),
+                Op::STRH_OFF => fast!(access!(mem_ops::store_offset::<u16>(ins, st, m))),
+                Op::STRW_OFF => fast!(access!(mem_ops::store_offset::<u32>(ins, st, m))),
+                Op::STRX_OFF => fast!(access!(mem_ops::store_offset::<u64>(ins, st, m))),
                 Op::LDSTP => fast!(access!(mem_ops::ldstp(ins, st, m))),
                 // fp.rs
                 Op::FMOVR => fast!(fp::fmovr(ins, st)),
@@ -557,7 +615,11 @@ fn run_loop<const EXACT: bool>(
                         break 'run Exit::YieldBudget;
                     }
                     check_attn!(m, cur, chunk, cbase, break 'run Exit::YieldStopRequest);
+                    if pc.wrapping_sub(cbase) >= PAGE && is_hostcall(m.latest(), pc) {
+                        return hostcall(st, pc, used);
+                    }
                     jit_enter!(
+                        jit_on,
                         st,
                         m,
                         cur,
@@ -587,6 +649,11 @@ fn run_loop<const EXACT: bool>(
     ev
 }
 
+fn hostcall(st: &mut CpuState, pc: u64, ran: u64) -> RawEvent {
+    st.pc = st.x[30];
+    RawEvent { kind: ARMU_EV_HOSTCALL, code: 0, addr: pc, insn: 0, size: 0, ran, reserved: [0; 4] }
+}
+
 // The event of the run. pc is the instruction the run stopped at. The instruction word is read from the layout published last, without the lock.
 #[inline(never)]
 fn finish(st: &mut CpuState, m: &mut Mem, pc: u64, exit: Exit) -> RawEvent {
@@ -614,11 +681,7 @@ fn finish(st: &mut CpuState, m: &mut Mem, pc: u64, exit: Exit) -> RawEvent {
             name_sysreg(m.cx, w);
             fault_event(st, m, pc, ARMU_FAULT_SYSREG, 0, 0)
         }
-        Exit::Hostcall => {
-            // the pc entered the hostcall region: return to the caller's x30
-            st.pc = st.x[30];
-            event(ARMU_EV_HOSTCALL, 0, pc, 0, 0)
-        }
+        Exit::Hostcall => hostcall(st, pc, 0),
         Exit::Syscall => {
             st.pc = pc.wrapping_add(4);
             m.cx.mon_ok = false;
@@ -715,7 +778,8 @@ pub fn enter<'a>(gate: &Gate<'a>, flags: u32) -> Result<Running<'a>, i32> {
 pub fn state_defined(features: u64, st: &CpuState) -> bool {
     let fpcr_bits = FPCR_BITS & if features & crate::features::Feat::FP16.id() != 0 { !0 } else { !FPCR_FZ16 };
     let pstate_bits = 0xf000_0000 | if features & crate::features::Feat::DIT.id() != 0 { 1 << 24 } else { 0 };
-    (st.fpcr & !fpcr_bits) == 0 && (st.fpsr & !FPSR_BITS) == 0 && (st.pstate & !pstate_bits) == 0 && st.pad == [0; 3] && st.reserved == [0; 26]
+    let invalid = (st.fpcr & !fpcr_bits) | (st.fpsr & !FPSR_BITS) | (st.pstate & !pstate_bits) | st.pad[0] | st.pad[1] | st.pad[2];
+    st.reserved.iter().fold(u64::from(invalid), |bits, word| bits | word) == 0
 }
 
 // The rest of cpu_run, for a cpu whose running flag this thread holds.
@@ -737,8 +801,12 @@ pub fn cpu_run_entered(regs: &mut Regs, cx: &mut Ctx, gate: Gate, mut running: R
         cx.blk_left = 0;
     }
     // layout.load(SeqCst), then seen.store, then attn.load (Pin::new); the breakpoints are read from that layout.
-    let (pin, cur, attn) = Pin::new(&mut running);
+    #[cfg(not(feature = "aot"))]
+    let (pin, cur, attn) = crate::engine::Pin::new(&mut running);
+    #[cfg(feature = "aot")]
+    let ((pin, cur, attn), cache) = running.pin_with_context();
     let mut m = Mem::new(pin, cx);
+    m.stack_view(regs.get().x[31]);
     let hooks = (flags & (ARMU_RUN_BLOCK_EVENTS | ARMU_RUN_MEM_HOOK)) != 0 || !m.layout().breakpoints().is_empty();
     // The running flag falls when `running` is dropped, after the event is made.
     // The hook reads the registers through the cpu's handle while the run is inside an access: the run works on a copy, so that no reference
@@ -749,9 +817,29 @@ pub fn cpu_run_entered(regs: &mut Regs, cx: &mut Ctx, gate: Gate, mut running: R
         None => (regs.get(), None),
     };
     let ev = if (flags & ARMU_RUN_EXACT) != 0 || hooks {
-        run_loop::<true>(st, &mut m, cur, budget, hooks, attn, shown)
+        run_loop::<true>(
+            st,
+            &mut m,
+            cur,
+            budget,
+            hooks,
+            attn,
+            shown,
+            #[cfg(feature = "aot")]
+            cache,
+        )
     } else {
-        run_loop::<false>(st, &mut m, cur, budget, false, attn, None)
+        run_loop::<false>(
+            st,
+            &mut m,
+            cur,
+            budget,
+            false,
+            attn,
+            None,
+            #[cfg(feature = "aot")]
+            cache,
+        )
     };
     if let Some(c) = &copy {
         regs.set(c);

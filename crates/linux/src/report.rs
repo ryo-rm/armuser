@@ -27,11 +27,23 @@ pub(crate) struct Seg {
 #[derive(Clone, Default)]
 pub(crate) struct Vm {
     segs: BTreeMap<u64, Seg>,
+    changes: u64,
+    ids: Vec<(Rc<[u8]>, Rc<[u8]>)>,
 }
 
 impl Vm {
     pub fn clear(&mut self) {
+        if self.segs.values().any(|s| s.prot & PROT_EXEC != 0) {
+            self.changes = self.changes.wrapping_add(1);
+        }
         self.segs.clear();
+        self.ids.clear();
+    }
+    pub fn build_id(&self, name: &[u8]) -> &[u8] {
+        self.ids.iter().find(|(n, _)| &n[..] == name).map_or(&[], |(_, id)| &id[..])
+    }
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
     // Every mapping by its start, in address order.
     pub fn each(&self) -> impl Iterator<Item = (u64, &Seg)> + '_ {
@@ -68,7 +80,11 @@ impl Vm {
         if lo >= hi {
             return;
         }
-        for (k, s) in self.overlapping(lo, hi) {
+        let cut = self.overlapping(lo, hi);
+        if cut.iter().any(|(_, s)| s.prot & PROT_EXEC != 0) {
+            self.changes = self.changes.wrapping_add(1);
+        }
+        for (k, s) in cut {
             self.segs.remove(&k);
             if k < lo {
                 self.segs.insert(k, Seg { end: lo, ..s.clone() });
@@ -93,6 +109,9 @@ impl Vm {
         self.cut(lo, hi);
         if lo >= hi {
             return;
+        }
+        if seg.prot & PROT_EXEC != 0 {
+            self.changes = self.changes.wrapping_add(1);
         }
         let (mut start, mut seg) = (lo, Seg { end: hi, ..seg });
         if let Some((&k, below)) = self.segs.range(..lo).next_back().filter(|(&k, b)| b.end == lo && joins(k, b, lo, &seg)) {
@@ -216,6 +235,9 @@ impl Proc {
     // The mappings of a program the loader placed: each segment as a kernel maps it, the part the file holds under the file's name and the zeros past
     // it anonymous.
     pub(crate) fn map_image(&mut self, file: &[u8], bias: u64, name: Option<&Rc<[u8]>>) {
+        if let (Some(name), Some(id)) = (name, armuser_elf::build_id(file)) {
+            self.vm.ids.push((name.clone(), Rc::from(id)));
+        }
         let mut segs = Vec::new();
         armuser_elf::segments(file, |s| segs.push(s));
         for s in segs {
@@ -495,4 +517,30 @@ pub unsafe extern "C" fn armu_linux_memory_mapping_name(
     }
     len.write(name.len());
     crate::ARMU_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(prot: u8) -> Seg {
+        Seg { end: 0, prot, shared: false, offset: 0, name: None }
+    }
+
+    #[test]
+    fn only_changes_to_executable_mappings_are_counted() {
+        let mut vm = Vm::default();
+        vm.map(0x10000, 0x20000, seg(PROT_READ | PROT_WRITE));
+        vm.cut(0x10000, 0x11000);
+        vm.protect(0x11000, 0x12000, PROT_READ);
+        assert_eq!(vm.changes(), 0);
+        vm.map(0x40000, 0x50000, seg(PROT_READ | PROT_EXEC));
+        assert_eq!(vm.changes(), 1);
+        vm.protect(0x40000, 0x41000, PROT_READ | PROT_WRITE);
+        assert_eq!(vm.changes(), 2);
+        vm.cut(0x48000, 0x49000);
+        assert_eq!(vm.changes(), 3);
+        vm.clear();
+        assert_eq!(vm.changes(), 4);
+    }
 }

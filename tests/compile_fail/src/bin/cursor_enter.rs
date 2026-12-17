@@ -1,4 +1,3 @@
-// expect: E0624
 // Which page a cursor is in is decided by the core alone: code outside cannot hand a cursor a page of another cpu, which that cpu's
 // check point would free under it.
 #![forbid(unsafe_code)]

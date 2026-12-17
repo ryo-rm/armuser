@@ -295,7 +295,7 @@ static void set_counting_registers(armu_cpu_state *st, uint64_t n) {
   st->pc = kBase; st->x[0] = n; st->x[1] = kWord; st->x[5] = kWord + 8; st->x[6] = 1;
 }
 
-TEST_CASE("test_atomic_updates_of_two_cpus_do_not_lose_an_update") {
+TEST_CASE("test_atomic_updates_of_two_cpus_do_not_lose_an_update" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new(&f);
   const uint64_t n = 200000;
   armu_cpu *second;

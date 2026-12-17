@@ -17,6 +17,7 @@ use core::sync::atomic::Ordering::*;
 
 // A run of mapped pages [lo, last] on the page path, backed by contiguous host memory.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Extent {
     pub lo: u64,
     pub last: u64,         // inclusive, so that a range may end at 2^64
@@ -326,7 +327,7 @@ fn publish(op: &Change, l: NewLayout, host: Option<HostAlloc>, raise: bool, drop
         raise_attn(&g);
     }
     e.nlive.store(g.table().ncode, SeqCst);
-    g.collect(); // the caller is outside a run
+    g.collect();
     gen
 }
 
@@ -560,19 +561,22 @@ fn build(old: &Layout, m: Mode, addr: u64, size: u64, prot: u32, host: Option<Sp
         host: alloc,
         // A new map and added permissions do not wait.
         wait: (m == Mode::Map && r.touched) || m == Mode::Unmap || r.removes,
-        gone: if r.touched && m != Mode::Prot { Some((addr >> 12, last >> 12)) } else { None },
+        gone: if r.touched && (m != Mode::Prot || (r.removes && prot & ARMU_PROT_X == 0)) { Some((addr >> 12, last >> 12)) } else { None },
     }))
 }
 
 // The one body of map, unmap and protect (armu_mem_map, armu_mem_unmap, armu_mem_protect): take op, build the new layout from the current one, publish it,
 // and wait when the change takes something away. A change that only adds frees the older layouts that no running cpu holds.
 pub(crate) fn edit(e: &RawEngine, m: Mode, addr: u64, size: u64, prot: u32, host: Option<Span>) -> i32 {
-    let mut op = e.change();
+    let Some(mut op) = e.change() else { return ARMU_ERR_BUSY };
     let b = match build(op.current(), m, addr, size, prot, host) {
         Ok(Some(b)) => b,
         Ok(None) => return ARMU_OK,
         Err(code) => return code,
     };
+    if b.wait && !op.can_wait {
+        return ARMU_ERR_BUSY;
+    }
     let gen = publish(&op, b.l, b.host, b.wait, b.gone);
     if b.wait {
         quiesce(e, gen);
@@ -934,18 +938,18 @@ fn direct_page<'e>(e: &'e RawEngine, l: &Layout, pages: &Pages, idx: u64, host: 
     fill(pages, pg, host, l.dlo + idx * PAGE, from, e.features_off(), (l.hlo, l.hsize)).then_some(pg)
 }
 
-// jit/: decode every word of the page at base that the slot of the direct region or the code table still holds as pg, so that a
-// compiled code of the page sees all of it, and put the words into words. None when they hold another page or none, or the page has no bytes
-// or, on the page map, no right to execute; Some(false) when a word of the page lies in the hostcall region, which no record covers, so that
-// the words do not say what runs there (jit/key.rs, key). A page of the code table has been counted by nlive since it entered the table, as
-// fetch_slow fills it. Some(false) too when a word was decoded from other bytes than it holds now (a store to the direct region or a frame drops no
-// decoded code): code made from those words is not that of the words read, and is neither recorded nor installed under their key.
 #[cfg(feature = "aot")]
-pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_>, base: u64, words: &mut [u32; PAGE_WORDS]) -> Option<bool> {
+pub(crate) fn hostcall_words(l: &Layout, base: u64) -> core::ops::Range<usize> {
+    let word = |addr: u64| addr.saturating_sub(base).min(PAGE).div_ceil(4) as usize;
+    word(l.hlo)..word(l.hlo + l.hsize)
+}
+
+#[cfg(feature = "aot")]
+pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_>, base: u64, words: Option<&mut [u32; PAGE_WORDS]>) -> Option<(Option<u32>, bool)> {
     let mut g = e.lock();
     let (l, t, pages) = g.parts();
     let off = base.wrapping_sub(l.dlo);
-    if off >= l.dsize {
+    let host = if off >= l.dsize {
         let at = code_lower(t, base >> 12);
         let held = t.code.get(at as usize).filter(|c| at < t.ncode && c.page == base >> 12).and_then(|c| e.page(c.code));
         if held.map(|p| p.addr()) != Some(pg.addr()) {
@@ -955,31 +959,44 @@ pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_>, base: u64, words: &mut [u3
         if x.prot & ARMU_PROT_X == 0 {
             return None;
         }
-        let host = x.host.held(l).sub(base - x.lo, PAGE)?;
-        for k in 0..PAGE_WORDS {
-            if pg.load(k).is_empty() {
-                fill(&pages, pg, host, base, k, e.features_off(), (l.hlo, l.hsize));
-            }
+        x.host.held(l).sub(base - x.lo, PAGE)?
+    } else {
+        let idx = off >> 12;
+        let slot = usize::try_from(idx).ok().and_then(|k| l.slots().get(k))?;
+        if e.page(slot.get()).map(|p| p.addr()) != Some(pg.addr()) {
+            return None;
         }
-        return Some(page_words(host, base, (l.hlo, l.hsize), words) && decoded_from(pg, base, words, e.features_off()));
-    }
-    let idx = off >> 12;
-    let slot = usize::try_from(idx).ok().and_then(|k| l.slots().get(k))?;
-    if e.page(slot.get()).map(|p| p.addr()) != Some(pg.addr()) {
-        return None;
-    }
-    let host = region_page(l, idx, false).ok()?;
-    let host = host.held(l);
-    for k in 0..PAGE_WORDS {
+        region_page(l, idx, false).ok()?.held(l)
+    };
+    let mut complete = true;
+    let hostcalls = hostcall_words(l, base);
+    for k in (0..hostcalls.start).chain(hostcalls.end..PAGE_WORDS) {
         if pg.load(k).is_empty() {
-            fill(&pages, pg, host, base, k, e.features_off(), (l.hlo, l.hsize));
+            complete &= fill(&pages, pg, host, base, k, e.features_off(), (l.hlo, l.hsize));
         }
     }
-    Some(page_words(host, base, (l.hlo, l.hsize), words) && decoded_from(pg, base, words, e.features_off()))
+    let keyed = complete
+        && hostcalls.is_empty()
+        && words.is_some_and(|words| page_words(host, base, (l.hlo, l.hsize), words) && decoded_from(pg, base, words, e.features_off()));
+    Some((complete.then_some(hostcalls.len() as u32), keyed))
 }
-// With shared memory: whether the slot of the direct region or the code table holds pg at base still, as fill_whole asks first. A store or a
+#[cfg(feature = "jit")]
+pub(crate) fn decoded_neighbor<'r>(m: &crate::vmem::Mem<'r>, base: u64) -> Option<Page<'r>> {
+    let e = m.engine();
+    let mut g = e.lock();
+    let (l, t, _) = g.parts();
+    let off = base.wrapping_sub(l.dlo);
+    if off < l.dsize {
+        return e.page(l.slots().get(usize::try_from(off >> 12).ok()?)?.get());
+    }
+    let at = code_lower(t, base >> 12);
+    let c = t.code.get(at as usize).filter(|c| at < t.ncode && c.page == base >> 12)?;
+    e.page(c.code)
+}
+
+// Whether the slot of the direct region or the code table holds pg at base still, as fill_whole asks first. A store or a
 // change on another thread may retire the page while a worker compiles it (jit/container.rs, compile_page).
-#[cfg(all(feature = "aot", armuser_shared_memory))]
+#[cfg(feature = "jit")]
 pub(crate) fn holds(e: &RawEngine, pg: Page<'_>, base: u64) -> bool {
     let mut g = e.lock();
     let (l, t, _) = g.parts();
@@ -1132,14 +1149,14 @@ fn frames_layout(old: &Layout, lo: u64, size: u64, table: Frames, prot: u32) -> 
 
 // armu_mem_map_direct. host is size bytes of the caller's, or of keep, which the engine then owns until it is freed.
 pub(crate) fn direct(e: &RawEngine, lo: u64, size: u64, host: Span, prot: u32, keep: Option<HostAlloc>) -> i32 {
-    let op = e.change();
+    let Some(op) = e.change() else { return ARMU_ERR_BUSY };
     let l = direct_layout(op.current(), lo, size, host, prot);
     install_region(e, op, l, keep)
 }
 
 // armu_mem_map_frames. table is the caller's, with its frames, until the engine is freed.
 pub(crate) fn frames(e: &RawEngine, lo: u64, size: u64, table: Frames, prot: u32) -> i32 {
-    let op = e.change();
+    let Some(op) = e.change() else { return ARMU_ERR_BUSY };
     let l = frames_layout(op.current(), lo, size, table, prot);
     install_region(e, op, l, None)
 }
@@ -1165,7 +1182,7 @@ fn install_region(e: &RawEngine, mut op: Change, l: Result<Option<NewLayout>, i3
         let gen = g.install(&op, l, keep);
         raise_attn(&g); // the cpus pass the old table at their next check point
         e.nlive.store(g.table().ncode, SeqCst);
-        g.collect(); // the caller is outside a run
+        g.collect();
         gen
     };
     sweep_behind(&mut op, gen, true);
@@ -1198,7 +1215,7 @@ fn exec_layout(old: &Layout, addr: u64, size: u64, on: bool) -> Result<Option<Ne
 // current layout, so none comes back), every cpu is told, and the call waits until each running cpu has passed a check point, where it
 // gave up its cursor (proofs/core/CoreMap.tla: EditStart with xon or xoff, then E3 to E7; split_exec_drop is the order that fails).
 pub fn region_set_exec(e: &RawEngine, addr: u64, size: u64, on: bool) -> i32 {
-    let mut op = e.change();
+    let Some(mut op) = e.change() else { return ARMU_ERR_BUSY };
     let gen = {
         let old = op.current();
         let l = match exec_layout(old, addr, size, on) {
@@ -1207,6 +1224,9 @@ pub fn region_set_exec(e: &RawEngine, addr: u64, size: u64, on: bool) -> i32 {
             Err(code) => return code,
         };
         debug_assert!(well_formed(&l));
+        if !on && !op.can_wait {
+            return ARMU_ERR_BUSY;
+        }
         let mut g = e.lock();
         if !on {
             let (cur, _, pages) = g.parts();
@@ -1216,7 +1236,7 @@ pub fn region_set_exec(e: &RawEngine, addr: u64, size: u64, on: bool) -> i32 {
         let gen = g.install(&op, l, None);
         if !on {
             raise_attn(&g);
-            g.collect(); // the caller is outside a run
+            g.collect();
         }
         gen
     };
@@ -1246,7 +1266,7 @@ pub fn set_hostcall_region(e: &RawEngine, lo: u64, size: u64) -> i32 {
     if lo.checked_add(size).is_none() {
         return ARMU_ERR_ARG;
     }
-    let mut op = e.change();
+    let Some(mut op) = e.change() else { return ARMU_ERR_BUSY };
     let old = op.current();
     if size != 0 && old.dsize != 0 && lo <= old.dlo + (old.dsize - 1) && old.dlo <= lo + (size - 1) {
         return ARMU_ERR_ARG;
@@ -1265,7 +1285,7 @@ pub fn set_breakpoints(e: &RawEngine, addrs: &[u64]) -> i32 {
     if addrs.len() > u32::MAX as usize {
         return ARMU_ERR_ARG;
     }
-    let mut op = e.change();
+    let Some(mut op) = e.change() else { return ARMU_ERR_BUSY };
     let Some(mut l) = layout_clone(op.current(), addrs.len()) else { return ARMU_ERR_NOMEM };
     let ex = l.breakpoints_mut();
     let mut k = 0usize;

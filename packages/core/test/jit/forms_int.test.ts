@@ -1,15 +1,13 @@
-// The forms the compiler completes inline without the FP guard of vfp, and scalar FP compares and arithmetic (jit/): vector bitwise
-// operations, MOVI and MVNI, USHL, FCMP and FCMPE, FMUL/FDIV/FADD/FSUB, LD2-LD4 and ST2-ST4. Each record sets FPCR, FPSR, NZCV, V0-V7, a
-// 64-byte data buffer (x9 points at it) and x10 (the post-index register), runs the form, and stores V0-V7, FPSR, NZCV and x9. Every way
-// writes the records, the data buffers and the final cpu state of the interpreter (with JIT_FLOAT, that of the module built without
-// wasm-float, driver.ts). FCMP, FCMPE and the arithmetic are compiled to floating-point instructions with wasm-float only (expectFloatPages).
-import { beforeAll, expect, test } from 'vitest';
-import { SOAK, WAYS, Ways, expectFloatPages, firstDiff, runLoop, words, type LoopRun } from './driver.ts';
+// @module-tag standard-jit
+import { expect } from 'vitest';
+import { wasmOps } from '../../../../tests/support/wasm_ops.ts';
+import { coreTest as test } from '../fixtures.ts';
+import { WAYS, firstDiff, runLoop, words, type LoopRun } from './driver.ts';
 
-const REC = 224, OREC = 152, RANDOM = 524288 * SOAK, CHUNK = 32768;
+const REC = 224, OREC = 152, CHUNK = 32768;
 type Kind = 'bits' | 'shift' | 'fps' | 'fpd' | 'mem';
 const F: Record<string, [number, Kind]> = {};
-const vbin = { and: 0x0e201c00, bic: 0x0e601c00, orr: 0x0ea01c00, orn: 0x0ee01c00, eor: 0x2e201c00 };
+const vbin = { bsl: 0x2e601c00, bit: 0x2ea01c00, bif: 0x2ee01c00, and: 0x0e201c00, bic: 0x0e601c00, orr: 0x0ea01c00, orn: 0x0ee01c00, eor: 0x2e201c00 };
 for (const [k, w] of Object.entries(vbin)) for (const q of [0, 1]) {
   F[`${k}${q ? 16 : 8}`] = [(w | (q << 30) | (3 << 16) | (1 << 5) | 2) >>> 0, 'bits'];
   F[`${k}${q ? 16 : 8}_alias`] = [(w | (q << 30) | (1 << 16) | (1 << 5) | 1) >>> 0, 'bits'];
@@ -21,6 +19,31 @@ for (const d of [0, 1]) for (const z of [0, 1]) for (const e of [0, 1])
 for (const d of [0, 1]) for (const [op, o] of [['mul', 0], ['div', 1], ['add', 2], ['sub', 3]] as const) {
   F[`f${op}${d ? 'D' : 'S'}`] = [(0x1e200800 | (d << 22) | (3 << 16) | (o << 12) | (2 << 5) | 1) >>> 0, d ? 'fpd' : 'fps'];
   F[`f${op}${d ? 'D' : 'S'}_alias`] = [(0x1e200800 | (d << 22) | (1 << 16) | (o << 12) | (2 << 5) | 1) >>> 0, d ? 'fpd' : 'fps'];
+}
+for (const d of [0, 1]) {
+  const width = d ? 'D' : 'S', size = d << 22;
+  for (const [op, w] of Object.entries({ fmov: 0x1e204041, fmovi: 0x1e2e1001, fabs: 0x1e20c041, fneg: 0x1e214041, fcsel: 0x1e23bc41 }))
+    F[op + width] = [w | size, 'bits'];
+  for (const e of [0, 1]) F['fccmp' + width + e] = [0x1e23b445 | size | (e << 4), d ? 'fpd' : 'fps'];
+  F['faddp' + width] = [0x7e30d841 | size, d ? 'fpd' : 'fps'];
+}
+for (const [lanes, bits] of [['2s', 0], ['4s', 0x40000000], ['2d', 0x40400000]] as const) {
+  const ops: Record<string, number> = {
+    faddp: 0x2e23d441, fdiv: 0x2e23fc41, fsqrt: 0x2ea1f841,
+    fmax: 0x0e23f441, fmin: 0x0ea3f441, fmaxnm: 0x0e23c441, fminnm: 0x0ea3c441,
+    fcmeq: 0x0e23e441, fcmge: 0x2e23e441, fcmgt: 0x2ea3e441,
+    fcmeq0: 0x0ea0d841, fcmge0: 0x2ea0c841, fcmgt0: 0x0ea0c841, fcmle0: 0x2ea0d841,
+  };
+  if (lanes === '2d') Object.assign(ops, { fadd: 0x0e23d441, fsub: 0x0ea3d441, fmul: 0x2e23dc41 });
+  else Object.assign(ops, { scvtf: 0x0e21d841, ucvtf: 0x2e21d841, fcvtzs: 0x0ea1b841 });
+  for (const [op, w] of Object.entries(ops)) F[op + lanes] = [w | bits, lanes === '2d' ? 'fpd' : 'fps'];
+  F['fabs' + lanes] = [0x0ea0f841 | bits, 'bits'];
+  F['fneg' + lanes] = [0x2ea0f841 | bits, 'bits'];
+}
+for (const q of [0, 1]) {
+  for (const [op, w] of Object.entries({ ext: 0x2e033841, rev64: 0x0ea00841, rev32: 0x2e600841, rev16: 0x0e201841 }))
+    F[op + '_' + q] = [w | (q << 30), 'bits'];
+  for (const op of [1, 2, 3, 5, 6, 7]) F['perm' + op + q] = [0x0e830841 | (op << 12) | (q << 30), 'bits'];
 }
 // LD2-LD4 and ST2-ST4 (opcode 8, 4, 0) at x9, with no post-index, an immediate one (Rm 31) or x10; Rt 1, 2 or 30.
 for (const [n, opc] of [[4, 0], [3, 4], [2, 8]]) for (const l of [1, 0]) for (const sz of [0, 1, 2, 3]) for (const q of [0, 1]) {
@@ -45,7 +68,7 @@ function code(w: number): Buffer {
 }
 
 const EDGE32 = [0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x80800000, 0x00800001, 0x7f7fffff, 0xff7fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00001,
-  0x7f800001, 0x7fbfffff, 0x3f800000, 0xbf800000, 0x3f800001, 0x00ffffff, 0x01000000, 0x1f800000, 0x5f800000, 0x33800000];
+  0x7f800001, 0x7fbfffff, 0x3f800000, 0xbf800000, 0x3f800001, 0x00ffffff, 0x01000000, 0x1f800000, 0x5f800000, 0x33800000, 0x4effffff, 0x4f000000, 0xcf000000];
 const EDGE64 = [0n, 1n << 63n, 1n, 0x000fffffffffffffn, 0x0010000000000000n, 0x8010000000000000n, 0x0010000000000001n, 0x7fefffffffffffffn, 0x7ff0000000000000n,
   0xfff0000000000000n, 0x7ff8000000000000n, 0x7ff0000000000001n, 0x3ff0000000000000n, 0xbff0000000000000n, 0x3ff0000000000001n, 0x2000000000000000n, 0x5ff0000000000000n, 0x0020000000000000n];
 const FZ = 1 << 24, DN = 1 << 25, AHP = 1 << 26;
@@ -105,6 +128,7 @@ function directed(kind: Kind): Buffer {
   for (const a of E) for (const b of E) for (const fpcr of [0, FZ, DN, FZ | DN, 1 << 22]) for (const fpsr of [16, 0]) for (const neg of [0n, 1n]) {
     const r = Buffer.alloc(REC);
     r.writeUInt32LE(fpcr, 0); r.writeUInt32LE(fpsr, 4);
+    for (let off = 48; off < 80; off += 4) r.writeUInt32LE(0x3f800000, off);
     if (D) { r.writeBigUInt64LE(a, 48); r.writeBigUInt64LE(b ^ (neg << 63n), 64); }
     else { r.writeUInt32LE(Number(a), 48); r.writeUInt32LE(Number(b ^ (neg << 31n)), 64); }
     recs.push(r);
@@ -119,14 +143,12 @@ function records(r: LoopRun, n: number): Buffer {
   return Buffer.concat(parts);
 }
 
-let ways: Ways;
-beforeAll(async () => { ways = await Ways.create(); });
-
-test.each(Object.keys(F))('%s', async (name) => {
+test.for(Object.keys(F))('%s', async (name, { ways, jit }) => {
+  const randomCount = 524288 * jit.soak;
   const [w, kind] = F[name];
   const seed = Object.keys(F).indexOf(name) + 1;
   const inputs = [directed(kind)];
-  for (let k = 0; k * CHUNK < RANDOM; k++) inputs.push(random(Math.min(CHUNK, RANDOM - k * CHUNK), kind, seed + 1000 * k));
+  for (let k = 0; k * CHUNK < randomCount; k++) inputs.push(random(Math.min(CHUNK, randomCount - k * CHUNK), kind, seed + 1000 * k));
   for (const input of inputs) {
     const n = input.length / REC;
     if (n === 0) continue;
@@ -135,7 +157,11 @@ test.each(Object.keys(F))('%s', async (name) => {
     expect(r.jit0.stats.compiled, 'the compiler compiled the loop').toBeGreaterThan(0);
     expect(r.jit0.stats.refused).toBe(0);
     expect(r.aot.stats.aotMatched, 'the installed compiled page ran').toBeGreaterThan(0);
-    expectFloatPages(ways.recorded, kind === 'fps' || kind === 'fpd');
+    expect(ways.recorded.length, 'pages were recorded').toBeGreaterThan(0);
+    const ops = wasmOps(...ways.recorded.map(page => page.code));
+    if (!jit.float || kind === 'fps' || kind === 'fpd') expect(ops.float).toBe(jit.float);
+    expect(ops.relaxed).toEqual([]);
+    for (const page of ways.recorded) expect(page.header.wasmFloat).toBe(jit.float);
     const want = records(r.interp.result, n);
     for (const way of WAYS) {
       expect(firstDiff(records(r[way].result, n), want, OREC + 64), `${way}: the first record that differs`).toBe(-1);

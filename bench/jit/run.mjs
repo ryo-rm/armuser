@@ -1,6 +1,5 @@
 // Run a flat AArch64 guest (build/jit/*.bin, linked at 0x10000) on a core (wasm32, or wasm64 with --module) and time it.
 // Usage: node bench/jit/run.mjs NAME [--reps N] [--count] [--module PATH] [--pagemap] [--jit THRESHOLD] [--stats] [--slice BUDGET]
-//   The guest memory is one direct region [CODE, STACK + STACK_SIZE) unless --pagemap maps three regions of the page map.
 //   --slice runs in budgets of BUDGET instructions, as the Linux layer does. --jit turns the compiler of a module built with it on (crates/core/src/jit/, EngineOptions.jit); --stats prints its counters (Engine.jitStats).
 //   Each rep makes a fresh engine, so the decode cost is in the wall time. --count adds one exact run (ARMU_RUN_EXACT, budget 2^24 per run)
 //   that sums the instructions executed; its wall time is reported separately and is not the interpreter's normal speed.
@@ -16,16 +15,27 @@ const root = new URL('../../', import.meta.url).pathname;
 const code = readFileSync(`${root}build/jit/${name}.bin`);
 const core = await loadCore({ module: readFileSync(opt('--module', `${root}packages/core/dist/armuser_core.wasm`)) });
 
-const CODE = 0x10000n, DATA = 0x400000n, DATA_SIZE = 0x1000000n, STACK = 0x17f0000n, STACK_SIZE = 0x10000n;
+const calls = name.startsWith('calls_');
+const CODE = 0x10000n, DATA = 0x400000n, DATA_SIZE = calls ? 0x700000n : 0x1000000n, STACK = 0x17f0000n, STACK_SIZE = 0x10000n;
 const pagemap = argv.includes('--pagemap'), jit = opt('--jit', null), stats = argv.includes('--stats'), slice = Number(opt('--slice', 0));
 function setup() {
   const e = core.newEngine(jit === null ? {} : { jit: { threshold: Number(jit) } });
   if (pagemap) {
-    e.map(CODE, BigInt(Math.ceil(code.length / 4096) * 4096), { read: true, execute: true });
+    const pages = calls ? [0, 0xb23000, 0xb51000] : [0];
+    for (const offset of pages) {
+      if (offset >= code.length) continue;
+      const addr = CODE + BigInt(offset);
+      const bytes = calls ? code.subarray(offset, offset + 4096) : code;
+      e.map(addr, BigInt(Math.ceil(bytes.length / 4096) * 4096), { read: true, execute: true });
+      e.write(addr, bytes);
+    }
     e.map(DATA, DATA_SIZE, { read: true, write: true });
     e.map(STACK, STACK_SIZE, { read: true, write: true });
-  } else e.mapDirect(CODE, STACK + STACK_SIZE - CODE, { read: true, write: true, execute: true });
-  e.write(CODE, code);
+  } else {
+    e.mapDirect(CODE, STACK + STACK_SIZE - CODE, { read: true, write: true, execute: true });
+    e.write(CODE, code);
+  }
+  if (calls) e.write(0x500000n, new Uint8Array(0x200000).fill(0xa5));
   const cpu = e.newCpu();
   cpu.state.pc = CODE;
   return { e, cpu };
@@ -39,12 +49,21 @@ const jitStats = (e) => e.jitStats();
 const out = { name, pagemap, jit, slice, runs: [] };
 for (let r = 0; r < reps; r++) {
   const { e, cpu } = setup();
+  const cpu0 = process.threadCpuUsage();
   const t0 = process.hrtime.bigint();
   let ev;
   do ev = slice ? cpu.run({ budget: slice }) : cpu.run();
   while (slice && ev.kind === 'yield' && ev.reason === 'budget');
   const ns = Number(process.hrtime.bigint() - t0);
-  out.runs.push({ ns, checksum: finish(cpu, ev).toString(), ...(stats ? { jit: jitStats(e) } : {}) });
+  const { user, system } = process.threadCpuUsage(cpu0);
+  const cpuNs = (user + system) * 1000;
+  const checksum = finish(cpu, ev);
+  if (calls) {
+    out.insns = 9 + 0x200000 * (name === 'calls_veneers' ? 31 : 27);
+    if (checksum !== 0x200000n || e.read(0x800000n, 0x200000).some(b => b !== 0xa5)) throw new Error('bad copy');
+  }
+  out.runs.push({ ns, cpuNs, checksum: checksum.toString(),
+    ...(calls ? { nsPerInsn: ns / out.insns, cpuNsPerInsn: cpuNs / out.insns } : {}), ...(stats ? { jit: jitStats(e) } : {}) });
   e.free();
 }
 if (count) {

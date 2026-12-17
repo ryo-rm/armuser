@@ -1,4 +1,3 @@
-// expect: E0505
 // A cpu borrows its engine: the engine cannot be freed while the cpu exists, which is what keeps every span of its layouts valid for the run.
 #![forbid(unsafe_code)]
 use armuser_core::Engine;

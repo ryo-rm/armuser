@@ -32,3 +32,14 @@ const usage = [
   restore,
 ];
 void [wasm, usage, core, cpuState, moduleVersion, linux, snapshot, diagnostics, hostNode, hostMemory, ffi, fingerprint, nodeApi];
+
+const options: nodeApi.LoadAddonOptions = {
+  files: { '/usr/lib/libz.so.1': new Uint8Array(1) }, memoryBytes: 1 << 26, env: [], stdout: (chunk: Uint8Array) => void chunk, onUncaught: null,
+};
+const addon: Promise<any> = nodeApi.loadAddon(new ArrayBuffer(0), options);
+const end: (exports: object) => void = nodeApi.unloadAddon;
+const lower: [typeof nodeApi.start, typeof nodeApi.restore] = [nodeApi.start, nodeApi.restore];
+declare const guest: nodeApi.NodeApiGuest;
+void [addon, end, lower, guest];
+// @ts-expect-error the second argument is an options object
+nodeApi.loadAddon(new Uint8Array(0), 1);

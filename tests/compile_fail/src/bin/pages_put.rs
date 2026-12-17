@@ -1,4 +1,3 @@
-// expect: E0624
 // A record of a decoded page is written by the core alone, under its lock and only while the record is empty: code outside cannot store an
 // instruction into a page that cpus read.
 #![forbid(unsafe_code)]

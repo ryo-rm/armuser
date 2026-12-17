@@ -7,3 +7,5 @@ After [setting up the native toolchain](../../CONTRIBUTING.md#set-up-a-checkout)
 mise exec -- cmake --preset native
 mise exec -- ctest --preset native -R '^example_unicorn_port$' --no-tests=error
 ```
+
+The Unicorn-compatible C API (`include/armuser/compat/unicorn.h`, `libarmuser_unicorn_compat.a`, target `armuser::unicorn_compat`) is built on the core API. Unicorn's own arm64 unit tests run against it, all but `test_arm64_mmu` (EL1 and translation tables); `port.c` is a port.

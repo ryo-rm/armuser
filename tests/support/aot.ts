@@ -1,6 +1,12 @@
 // The custom section armuser.aot of a bundle module (packAot of @armuser/core), for the tests that edit a bundle's index or give its index to
 // another module.
 
+import { packAot, type AotPage } from '@armuser/core';
+
+export function install(recorded: AotPage[], per = 4): WebAssembly.Module[] {
+  return packAot(recorded, { maxPages: per }).map((m) => new WebAssembly.Module(m as Uint8Array<ArrayBuffer>));
+}
+
 const NAME = 'armuser.aot';
 const RECORD = 4120;
 const leb = (x: number): number[] => (x < 128 ? [x] : [(x & 0x7f) | 0x80, ...leb(x >>> 7)]);
@@ -61,4 +67,47 @@ export function indexOf(bundle: Uint8Array, keys: string[]): Uint8Array {
     v.setUint32(56 + i * RECORD, i, true);
   });
   return out;
+}
+
+function accessHelpers(bytes: Uint8Array, edit: (body: Uint8Array) => Uint8Array, includeResolver = false): Uint8Array<ArrayBuffer> {
+  let at = 8;
+  const read = (): number => {
+    let value = 0, shift = 0, byte;
+    do { byte = bytes[at++]; value |= (byte & 127) << shift; shift += 7; } while (byte & 128);
+    return value;
+  };
+  while (at < bytes.length) {
+    const section = at, id = bytes[at++], end = read() + at;
+    if (id === 10) {
+      const count = read();
+      const bodies = Array.from({ length: count }, (_, i) => {
+        const size = read(), body = bytes.subarray(at, at + size);
+        at += size;
+        const code = (includeResolver && i === 2) || i === 3 || i === 4 ? edit(body) : body;
+        return [...leb(code.length), ...code];
+      });
+      const code = [...leb(count), ...bodies.flat()];
+      return new Uint8Array([...bytes.subarray(0, section), id, ...leb(code.length), ...code, ...bytes.subarray(end)]);
+    }
+    at = end;
+  }
+  throw new Error('recorded page has no code section');
+}
+
+export function trapAccessHelpers(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return accessHelpers(bytes, () => new Uint8Array([0, 0, 11]));
+}
+
+export function countAccessHelpers(bytes: Uint8Array, counter: number, wide: boolean, includeResolver = false): Uint8Array<ArrayBuffer> {
+  return accessHelpers(bytes, (body) => {
+    let at = 0;
+    const read = (): number => {
+      let n = 0, shift = 0, byte;
+      do { byte = body[at++]; n |= (byte & 127) << shift; shift += 7; } while (byte & 128);
+      return n;
+    };
+    for (let locals = read(); locals > 0; locals--) { read(); at++; }
+    const zero = [wide ? 0x42 : 0x41, 0], memarg = [2, ...leb(counter)];
+    return new Uint8Array([...body.subarray(0, at), ...zero, ...zero, 0x28, ...memarg, 0x41, 1, 0x6a, 0x36, ...memarg, ...body.subarray(at)]);
+  }, includeResolver);
 }

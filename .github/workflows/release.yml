@@ -177,9 +177,11 @@ jobs:
           emcmake cmake --preset wasm32 -DARMUSER_COMPILED_MODULES=ON
           cmake --build --preset wasm32
           ctest --preset wasm32 -L release --no-tests=error
-          pnpm --filter @armuser/node-api exec vitest run test/packed.test.ts
+          packed=$(mktemp -d)
+          trap 'rm -rf "$packed"' EXIT
+          ARMUSER_PACK_DIR="$packed" pnpm --filter @armuser/node-api exec vitest run test/packed.test.ts
           mkdir -p release
-          cp build/wasm32/packed-tarballs/armuser-*.tgz release/
+          cp "$packed"/armuser-*.tgz release/
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

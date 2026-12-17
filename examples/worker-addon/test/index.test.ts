@@ -11,7 +11,7 @@ const get = async (url: string) => {
 const HASH = '$argon2id$v=19$m=1024,t=2,p=1$AAECAwQFBgcICQoLDA0ODw$dyN7iiF9/XdplhfjiTgX+fohW/+IGEnzwAcVTaC0eI0';
 const q = encodeURIComponent;
 
-describe('GET /argon2', { timeout: 30000 }, () => {
+describe('GET /argon2', () => {
   test('/hash answers the hash that the add-on makes on Node', async () => {
     expect(await get('/argon2/hash?password=correct%20horse')).toEqual([200, HASH]);
   });

@@ -1,0 +1,7 @@
+file(SHA256 "${SPEC}" hash)
+if(NOT hash STREQUAL SPEC_HASH)
+  message(FATAL_ERROR "ARMUSER_A64_SPEC must be the pinned Instructions.json")
+endif()
+file(ARCHIVE_EXTRACT INPUT ${EXT}/remill-elfconv-8bfe808.tar.gz PATTERNS "${REMILL}/*")
+file(ARCHIVE_EXTRACT INPUT ${EXT}/secp256k1-kmp-jni-android-0.19.0.aar PATTERNS jni/arm64-v8a/libsecp256k1-jni.so)
+file(ARCHIVE_EXTRACT INPUT ${EXT}/sqlite-bundled-android-2.7.0.aar PATTERNS jni/arm64-v8a/libsqliteJni.so)

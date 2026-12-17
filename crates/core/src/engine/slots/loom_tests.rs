@@ -15,7 +15,7 @@ compile_error!("the Loom tests are of the shared-memory build: RUSTFLAGS=\"--cfg
 
 extern crate std;
 
-use super::{Slots, WORKERS};
+use super::{HostWorker, KeptWorker, Slots, WORKERS};
 use crate::engine::sync::{
     claim_after_hold, count_add, count_add_within, count_sub, hold, lock, next_serial, unhold, AtomicU32, AtomicU64, UnsafeCell,
 };
@@ -60,20 +60,30 @@ struct Mine {
     count: u32,
 }
 
-// The host of one worker: its number (armuJitWorker), the length of its function table, and what the table holds, by slot: the page whose code is
-// there, or PROGRAM for an entry of the program's own.
 struct Host {
     id: u32,
     claims: Cell<u32>,
     mine: Cell<Option<Mine>>,
+    kept: Cell<Option<KeptWorker>>,
     len: Cell<u32>,
     table: RefCell<BTreeMap<u32, u32>>,
 }
 const PROGRAM: u32 = u32::MAX;
+impl HostWorker for Host {
+    fn ask(&self, first: u32, count: u32, numbers: &[AtomicU32], take: bool) -> u32 {
+        self.worker(first, count, numbers, take)
+    }
+    fn kept(&self) -> Option<KeptWorker> {
+        self.kept.get()
+    }
+    fn keep(&self, k: Option<KeptWorker>) {
+        self.kept.set(k)
+    }
+}
 impl Host {
     // A worker whose table has len entries: the first slot of the range on a worker that is not the main thread, which reserved none.
     fn new(id: u32, len: u32) -> Host {
-        Host { id, claims: Cell::new(0), mine: Cell::new(None), len: Cell::new(len), table: RefCell::new(BTreeMap::new()) }
+        Host { id, claims: Cell::new(0), mine: Cell::new(None), kept: Cell::new(None), len: Cell::new(len), table: RefCell::new(BTreeMap::new()) }
     }
     // armu_jit_worker.
     fn worker(&self, first: u32, count: u32, numbers: &[AtomicU32], take: bool) -> u32 {
@@ -108,7 +118,7 @@ impl Host {
         u32::MAX
     }
     fn number(&self, s: &Slots, take: bool) -> Option<u32> {
-        s.worker(take, |f, c, n, t| self.worker(f, c, n, t))
+        s.worker(take, self)
     }
     // armu_jit_load of the code of page into slot.
     fn load(&self, slot: u32, page: u32) {
@@ -139,7 +149,7 @@ impl Host {
     }
     // Page went, and this thread frees its slot (mod.rs, freed).
     fn free(&self, s: &Slots, slot: u32) {
-        s.release(slot, 1, |f, c, n, t| self.worker(f, c, n, t), |k, n| self.release(k, n));
+        s.release(slot, 1, self, |k, n| self.release(k, n));
     }
     // The entry of a worker into compiled code empties what others freed for it first (mod.rs, enter).
     fn drain(&self, s: &Slots, w: u32) {
@@ -407,6 +417,56 @@ fn all_numbers_but_one(s: &Slots) {
     }
 }
 
+#[test]
+fn loom_a_worker_refused_a_number_takes_the_one_given_back() {
+    explore("a_worker_refused_a_number_takes_the_one_given_back", || {
+        let s = Arc::new(Slots::new());
+        assert_eq!(s.set(1, 2), ARMU_OK);
+        all_numbers_but_one(&s);
+        let a = Host::new(1, 1);
+        let na = a.number(&s, true).expect("a number");
+        let b = Host::new(2, 1);
+        assert_eq!(b.number(&s, true), None);
+        assert!(matches!(b.kept.get(), Some(KeptWorker::Refused { .. })), "worker 2 keeps no refusal");
+        let other = {
+            let s = s.clone();
+            thread::spawn(move || {
+                let got = b.number(&s, true);
+                assert!(got.is_none() || got == Some(na), "worker 2 got {got:?}");
+                (b, got)
+            })
+        };
+        s.give_back(&a, |_| {});
+        let (b, got) = other.join().unwrap();
+        assert_eq!(b.number(&s, true), Some(na), "worker 2 did not take the number given back, having got {got:?} beside it");
+        assert_eq!(numbers_taken(&s), WORKERS);
+    });
+}
+
+#[test]
+fn loom_a_saturated_generation_does_not_cache_refusals() {
+    explore("a_saturated_generation_does_not_cache_refusals", || {
+        let s = Slots::new();
+        assert_eq!(s.set(1, 2), ARMU_OK);
+        all_numbers_but_one(&s);
+        let a = Host::new(1, 1);
+        let b = Host::new(2, 1);
+        let n = a.number(&s, true);
+        assert!(n.is_some());
+        s.freed.store(u32::MAX - 1, SeqCst);
+        assert_eq!(s.worker_asked(true, &b), (None, true));
+        assert_eq!(s.worker_asked(true, &b), (None, false));
+        s.give_back(&a, |_| {});
+        assert_eq!(a.number(&s, true), n);
+        assert_eq!(s.worker_asked(true, &b), (None, true));
+        assert_eq!(s.worker_asked(true, &b), (None, true));
+        s.forget();
+        assert_eq!(s.freed.load(SeqCst), u32::MAX);
+        assert_eq!(s.set(1, 2), ARMU_OK);
+        assert!(b.number(&s, true).is_some());
+    });
+}
+
 // A worker gives its number back while another asks for one and, if it gets it, enters a page whose cell of that number held the first worker's
 // slot: the cell is empty once the number is free, so the second worker compiles the page into its own table and never calls the slot of the first.
 #[test]
@@ -445,7 +505,7 @@ fn loom_a_number_given_back_beside_a_claim() {
                 a.free(&s, slot);
             }
         };
-        s.give_back(|f, c, n, t| a.worker(f, c, n, t), sweep);
+        s.give_back(&a, sweep);
         let q = other.join().unwrap().map(|(_b, q)| q);
         assert_eq!(a.table.borrow().len(), 0, "worker 1 keeps code after it gave its number back");
         assert_eq!(used(&s), Vec::from_iter(q), "the slots in use are not that of the page");
@@ -484,7 +544,7 @@ fn loom_a_number_given_back_beside_a_release_and_a_drain() {
                 Some((b, r))
             })
         };
-        s.give_back(|f, c, n, t| a.worker(f, c, n, t), |_| {});
+        s.give_back(&a, |_| {});
         let r = other.join().unwrap().map(|(_b, r)| r);
         assert_eq!(used(&s), Vec::from_iter(r));
         assert_eq!(any_pending(&s), r.is_none(), "a mark is lost, or left after the new holder's entry");
@@ -525,13 +585,13 @@ fn loom_a_number_given_back_beside_a_restore() {
         };
         // forget_worker (control.rs): under mu, nothing once the number is not the caller's.
         let sweep = |w| {
-            let Some(_g) = s.still_held(w, |f, c, n, t| a.worker(f, c, n, t), mu.lock()) else { return };
+            let Some(_g) = s.still_held(w, &a, mu.lock()) else { return };
             let slot = page.swap(0, Relaxed);
             if slot != 0 {
                 a.free(&s, slot);
             }
         };
-        s.give_back(|f, c, n, t| a.worker(f, c, n, t), sweep);
+        s.give_back(&a, sweep);
         let (b, nb, held) = restore.join().unwrap();
         assert_eq!(b.number(&s, false), Some(nb), "worker 2 lost the number it took after the restore");
         if let Some(slot) = held {
@@ -609,6 +669,63 @@ fn loom_a_counter_stops_at_0() {
         sub.join().unwrap();
         let v = c.load(SeqCst);
         assert!(v == 1 || v == 2, "the counter is {v}");
+    });
+}
+
+#[path = "../../jit/heat.rs"]
+mod heat;
+
+#[test]
+fn loom_colliding_first_entries_add_to_the_shared_heat() {
+    explore("colliding_first_entries_add_to_the_shared_heat", || {
+        let shared = Arc::new(AtomicU32::new(0));
+        let collide = |shared: &AtomicU32| {
+            let mut local = heat::Heat::EMPTY;
+            let hot = AtomicU32::new(0);
+            for _ in 0..3 {
+                local.warming(1, &hot, u32::MAX);
+            }
+            local.warming(1025, shared, u32::MAX);
+            local.done(1);
+        };
+        let other = shared.clone();
+        let worker = thread::spawn(move || collide(&other));
+        collide(&shared);
+        worker.join().unwrap();
+        assert_eq!(shared.load(Relaxed), 2);
+    });
+}
+
+#[test]
+fn loom_displaced_page_resumes_from_shared_heat() {
+    explore("displaced_page_resumes_from_shared_heat", || {
+        let mut local = heat::Heat::EMPTY;
+        let a = AtomicU32::new(0);
+        let b = AtomicU32::new(0);
+        for _ in 0..2 {
+            assert!(local.warming(1, &a, 3));
+        }
+        for _ in 0..3 {
+            assert!(local.warming(1025, &b, 3));
+        }
+        assert!(!local.warming(1025, &b, 3));
+        local.done(1025);
+        for _ in 0..3 {
+            assert!(local.warming(1, &a, 3));
+        }
+        assert!(!local.warming(1, &a, 3));
+    });
+}
+
+#[test]
+fn loom_shared_heat_reaches_the_largest_threshold() {
+    explore("shared_heat_reaches_the_largest_threshold", || {
+        let mut local = heat::Heat::EMPTY;
+        let near = AtomicU32::new(u32::MAX - 1);
+        assert!(local.warming(1, &near, u32::MAX));
+        assert!(!local.warming(1, &near, u32::MAX));
+        assert!(local.warming(1025, &near, u32::MAX));
+        assert!(!local.warming(1025, &near, u32::MAX));
     });
 }
 
@@ -725,5 +842,33 @@ fn loom_engines_made_at_once_get_two_serials() {
         let a = next_serial(&c);
         let b = other.join().unwrap();
         assert!(a != b && a != 0 && b != 0, "serials {a} and {b}");
+    });
+}
+
+#[test]
+fn loom_loader_and_mapper() {
+    explore("loader_and_mapper", || {
+        let op = Arc::new(lock());
+        let running = Arc::new(AtomicU32::new(1));
+        let published = Arc::new(AtomicU32::new(0));
+        let mapper = {
+            let published = published.clone();
+            let op = op.clone();
+            let running = running.clone();
+            thread::spawn(move || {
+                let _guard = op.lock_for_change(true).unwrap();
+                published.store(1, SeqCst);
+                while running.load(SeqCst) != 0 {
+                    thread::yield_now();
+                }
+            })
+        };
+        while published.load(SeqCst) == 0 {
+            thread::yield_now();
+        }
+        assert!(op.lock_for_change(false).is_none());
+        running.store(0, SeqCst);
+        mapper.join().unwrap();
+        assert!(op.lock_for_change(false).is_some());
     });
 }

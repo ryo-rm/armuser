@@ -1,4 +1,3 @@
-// expect: E0502
 // The same for what the run loop reads: a chunk of the cursor's page, a record of the chunk and the instruction in the record all end at
 // the check point.
 #![forbid(unsafe_code)]

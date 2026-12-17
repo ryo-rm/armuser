@@ -7,6 +7,12 @@
 #include "armuser/mem.h"
 #include <doctest/doctest.h>
 
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+inline constexpr bool kNoHostThreads = true;
+#else
+inline constexpr bool kNoHostThreads = false;
+#endif
+
 static const uint64_t kBase = 0x400000;      // direct region [kBase, kBase + kSize)
 static const uint64_t kSize = 0x10000;
 static const uint64_t kHost = 0x500000;      // hostcall region (HOSTCALL), outside the direct region

@@ -2,38 +2,36 @@
 // walks the code section, skipping the immediates of the instructions of the core specification with SIMD, the bulk memory and conversion
 // prefix (0xfc) and relaxed SIMD. An opcode it does not know throws.
 
-/** The floating-point instructions (on f32, f64, f32x4 or f64x2 values) in the function bodies of the module, by opcode ("0x92", "fd:0xe6"). */
-export function floatInstructions(bytes: Uint8Array): Map<string, number> {
+export function wasmOps(...modules: Uint8Array[]): { float: boolean; relaxed: number[] } {
+  const relaxed = new Set<number>();
+  let float = false;
+  for (const bytes of modules) scan(bytes, () => { float = true; }, (op) => relaxed.add(op));
+  return { float, relaxed: [...relaxed].sort((a, b) => a - b) };
+}
+
+function scan(bytes: Uint8Array, add: () => void, relaxed: (op: number) => void): void {
   new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>); // valid, so the walk below only has to skip what it does not count
   let at = 8;
   const u = (): number => {
     let v = 0, shift = 0, b;
     do {
       b = bytes[at++];
-      if (shift < 28) v |= (b & 0x7f) << shift;
+      if (shift < 32) v |= (b & 0x7f) << shift;
       shift += 7;
     } while (b & 0x80);
     return v >>> 0;
   };
-  const found = new Map<string, number>();
-  const add = (k: string): void => { found.set(k, (found.get(k) ?? 0) + 1); };
   while (at < bytes.length) {
     const id = bytes[at++], size = u(), end = at + size;
     if (id === 10) {
       for (let n = u(); n > 0; n--) {
         const bodyEnd = u() + at;
         for (let groups = u(); groups > 0; groups--) { u(); at++; }
-        while (at < bodyEnd) instruction(add, u, () => bytes[at++], (k) => { at += k; });
+        while (at < bodyEnd) instruction(add, relaxed, u, () => bytes[at++], (k) => { at += k; });
       }
     }
     at = end;
   }
-  return found;
-}
-
-/** The sum of the counts. */
-export function total(found: Map<string, number>): number {
-  return [...found.values()].reduce((a, b) => a + b, 0);
 }
 
 const isFloat = (op: number): boolean =>
@@ -43,13 +41,14 @@ const isFloatSimd = (op: number): boolean =>
   op === 0x13 || op === 0x14 || (op >= 0x1f && op <= 0x22) || (op >= 0x41 && op <= 0x4c) || op === 0x5e || op === 0x5f || (op >= 0x67 && op <= 0x6a) ||
   op === 0x74 || op === 0x75 || op === 0x7a || op === 0x94 || (op >= 0xe0 && op <= 0xff) || (op >= 0x101 && op <= 0x108) || (op >= 0x10d && op <= 0x110);
 
-function instruction(add: (k: string) => void, u: () => number, byte: () => number, skip: (k: number) => void): void {
+function instruction(add: () => void, relaxed: (op: number) => void, u: () => number, byte: () => number, skip: (k: number) => void): void {
   const op = byte();
   const memarg = (): void => { if (u() & 0x40) u(); u(); };
-  if (isFloat(op)) add('0x' + op.toString(16));
+  if (isFloat(op)) add();
   if (op === 0xfd) {
     const s = u();
-    if (isFloatSimd(s)) add('fd:0x' + s.toString(16));
+    if (isFloatSimd(s)) add();
+    if (s >= 0x100) relaxed(s);
     if (s <= 0x0b || s === 0x5c || s === 0x5d) memarg();
     else if (s === 0x0c || s === 0x0d) skip(16);
     else if (s >= 0x15 && s <= 0x22) skip(1);
@@ -57,9 +56,16 @@ function instruction(add: (k: string) => void, u: () => number, byte: () => numb
     else if (s > 0x114) throw new Error(`unknown SIMD opcode 0x${s.toString(16)}`);
     return;
   }
+  if (op === 0xfe) {
+    const s = u();
+    if (s === 3) byte(); // atomic.fence
+    else if (s <= 2 || (s >= 0x10 && s <= 0x4e)) memarg();
+    else throw new Error(`unknown atomic opcode ${s}`);
+    return;
+  }
   if (op === 0xfc) {
     const s = u();
-    if (s <= 7) add('fc:' + s);
+    if (s <= 7) add();
     else if (s === 8 || s === 10 || s === 12 || s === 14) { u(); u(); }
     else if (s <= 17) u();
     else throw new Error(`unknown 0xfc opcode ${s}`);

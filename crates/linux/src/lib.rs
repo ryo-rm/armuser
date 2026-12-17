@@ -39,8 +39,11 @@ mod lock;
 mod mm;
 mod proc;
 mod procfs;
+mod profile;
 mod report;
 mod resume;
+#[cfg(armuser_sched_trace)]
+mod sched_log;
 mod source;
 mod syscall;
 mod table;
@@ -57,6 +60,7 @@ pub use fetch::{
     ARMU_HOST_FETCH_FIRST, ARMU_LINUX_FETCH,
 };
 pub use hostcall::*;
+pub use profile::{armu_linux_profile_clear, armu_linux_profile_write};
 pub use report::{
     armu_linux_memory_mapping_name, armu_linux_memory_mappings, armu_linux_memory_process, armu_linux_memory_run, ArmuMemoryMapping,
     ArmuMemoryProcess, ArmuMemoryRun,
@@ -190,14 +194,23 @@ pub struct ArmuLinuxConfig {
     pub processors: u32,
     /// 0.
     pub reserved: u32,
+    /// 0, or the instructions each thread runs between two samples of the profile of the run (at most `i64::MAX`).
+    pub profile_period: u64,
+    /// 0, or the most bytes of tables the profile holds (0: 64 MiB).
+    pub profile_limit: u64,
+    /// 0 (default), or 1 to prefer the direct region for eligible anonymous mmap calls (linux.h).
+    pub direct_mmap: u64,
 }
 // No padding at the end, where a library that predates the next member would take it for nothing (linux.h).
 const _: () = {
-    assert!(core::mem::size_of::<ArmuLinuxConfig>() == 56);
+    assert!(core::mem::size_of::<ArmuLinuxConfig>() == 80);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, host) == 8);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, memory_bytes) == 16);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, hostcall_region_size) == 40);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, reserved) == 52);
+    assert!(core::mem::offset_of!(ArmuLinuxConfig, profile_period) == 56);
+    assert!(core::mem::offset_of!(ArmuLinuxConfig, profile_limit) == 64);
+    assert!(core::mem::offset_of!(ArmuLinuxConfig, direct_mmap) == 72);
 };
 impl Default for ArmuLinuxConfig {
     fn default() -> ArmuLinuxConfig {
@@ -213,6 +226,9 @@ impl Default for ArmuLinuxConfig {
             hostcall_region_size: 0,
             processors: 0,
             reserved: 0,
+            profile_period: 0,
+            profile_limit: 0,
+            direct_mmap: 0,
         }
     }
 }
@@ -543,6 +559,8 @@ pub(crate) enum Vforked {
 // One process: a machine (engine, cpus, guest memory), the kernel state of a Linux process and its threads. A thread is one more cpu on the same
 // engine and memory (thread.rs).
 pub(crate) struct Proc {
+    pub space: u64,
+    pub prof_seen: Cell<(u64, u64)>,
     pub pid: i64,
     pub ppid: i64,
     pub h: Host,
@@ -627,18 +645,21 @@ pub struct ArmuLinux {
     pub cpu: *mut RawCpu,
     /// The registers of that cpu.
     pub st: *mut CpuState,
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    _blocks: guest::blocks::Run,
     // The live processes. The first is the initial one and stays until armu_linux_free.
     pub(crate) procs: Vec<Box<Proc>>,
     pub(crate) cur: usize, // the process whose turn it is; its field th is the thread
     pub(crate) zombies: Vec<Zombie>,
-    pub(crate) next_pid: i64,          // the next pid or tid: processes and threads share the numbers
-    pub(crate) waiting: usize,         // turns in a row that ended with the thread waiting
-    pub(crate) calls: u32,             // system calls the current thread made in this turn
+    pub(crate) next_pid: i64,  // the next pid or tid: processes and threads share the numbers
+    pub(crate) waiting: usize, // turns in a row that ended with the thread waiting
+    pub(crate) calls: u32,     // system calls the current thread made in this turn
     pub(crate) stretch: u64, // instructions the current thread is given next: few after a system call, twice as many after each stretch it ran to the end
     pub(crate) turn_ran: u64, // instructions the current thread has run in this turn without a system call, to know when its slice is over
     pub(crate) charged: u64, // what the last armu_linux_step was charged (armu_linux_charged)
-    pub(crate) stretch_left: u64, // exact_budget: what a step's budget cut off the current stretch: the next step runs it first, so that the stretches do not depend on the steps
-    pub(crate) exact: bool,       // armu_linux_config.exact_budget: the core runs every stretch with ARMU_RUN_EXACT
+    pub(crate) stretch_left: u64,
+    pub(crate) exact: bool, // armu_linux_config.exact_budget: the core runs every stretch with ARMU_RUN_EXACT
+    pub(crate) profile: bool,
     pub(crate) again: bool, // the last step ended asking for contents in the middle of the turn of the current thread (ARMU_LINUX_FETCH): the next step runs that thread first, before anything else is looked at
     pub(crate) paused: bool, // every thread waits for the host or for a deadline the host does not wait for: the step returns ARMU_LINUX_WAIT
     pub(crate) timeout_ns: i64, // after ARMU_LINUX_WAIT: the nanoseconds to the earliest deadline, or -1 when no wait has one
@@ -761,6 +782,10 @@ fn program_base(elf: &[u8], size: u64) -> Result<u64, (i32, &'static str)> {
     }
 }
 
+fn default_stack_limit(size: u64) -> u64 {
+    (size / 8).min(8 << 20)
+}
+
 impl Proc {
     // A process with empty guest memory, no program, and the host's standard streams as fds 0, 1 and 2. Err is the ARMU_ERR_* code.
     pub(crate) fn new(h: Host, size: u64, uid: u32, gid: u32, code_chunk_insns: u32) -> Result<Box<Proc>, i32> {
@@ -780,7 +805,10 @@ impl Proc {
             mem.set_recording();
         }
         let machine = Machine::new(&mut mem, code_chunk_insns, h.state().hostcall_region_size.get())?;
+        let space = h.state().new_space();
         jit::made_proc(Box::new(Proc {
+            space,
+            prof_seen: Cell::new((0, 0)),
             pid: proc::FIRST_PID,
             ppid: proc::NO_PARENT,
             h,
@@ -840,7 +868,7 @@ impl Proc {
     // The size of the stack of a program that starts now: the soft limit of the stack in whole pages, between one page and the default (an eighth of guest
     // memory, at most 8 MiB). The layer reserves the stack, which a kernel does not, so an unlimited or a larger limit must not take the address space of mmap and brk.
     pub(crate) fn stack_size(&self) -> u64 {
-        (identity_state::stack(self) & !(PAGE - 1)).clamp(PAGE, (self.size / 8).clamp(PAGE, 8 << 20))
+        (identity_state::stack(self) & !(PAGE - 1)).clamp(PAGE, default_stack_limit(self.size).max(PAGE))
     }
 
     // Loads the program, and its interpreter when it has one, and builds the initial stack, from the top down: the strings and the random bytes, then the
@@ -860,21 +888,11 @@ impl Proc {
         let stack_size = self.stack_size();
         self.stack_lo = top - stack_size;
         let oops = |(code, why): (i32, &str)| (code, why.to_string());
-        // What the program before this one held goes back to the block, the lazy areas with it. In a block that had a program the stack is taken
-        // below, which makes it zero: the reset leaves those pages to it.
-        if self.mem.fresh() {
-            self.mem.reset(0, 0);
-        } else {
-            self.mem.reset(self.stack_lo, stack_size);
-        }
+        self.mem.reset(self.stack_lo, stack_size);
         // A reset the page map refused left the old program's frames in place (guest.rs, reset): the run stops with that reason, not with
         // what loading over them would answer.
         if let Some((_, why)) = self.h.state().source.failure().filter(|_| self.mem.framed()) {
             return Err((ARMU_ERR_NOMEM, why));
-        }
-        // With first touches recorded the loader writes through the engine, which needs the pages on its page map; they go off it again below.
-        if !self.mem.show_all() {
-            return Err((ARMU_ERR_NOMEM, "the page map of the core has no memory for the program".to_string()));
         }
         let short = || (ARMU_ERR_UNMAPPED, "the program and its stack do not fit guest memory".to_string());
         self.maps.clear();
@@ -885,28 +903,24 @@ impl Proc {
         self.dontfork.clear();
         self.wipefork.clear();
         self.h.state().shared_maps.borrow_mut().release_process(self.pid);
-        // With a page source the pages have no frames until they are touched, and the loader writes through the engine: the pages its
-        // segments span get zeroed frames first, and those that no mapping holds in the end lose them again below.
         let mut loaded = [(0u64, 0u64); 2];
-        let mut frames_for = |this: &mut Proc, file: &[u8], base: u64, slot: usize| -> Result<(), (i32, String)> {
-            if !this.mem.framed() {
-                return Ok(());
+        let mut load = |this: &mut Proc, file: &[u8], base: u64, slot: usize| {
+            if this.mem.needs_load_mapping() {
+                let image = armuser_elf::check(file, base).map_err(oops)?;
+                if image.lo < GUEST_LO || image.hi > top {
+                    return Err((ARMU_ERR_UNMAPPED, "PT_LOAD segment is outside guest memory".to_string()));
+                }
+                if !this.mem.prepare_load(image.lo, image.hi - image.lo) {
+                    return Err((ARMU_ERR_NOMEM, "no memory for the frames of the program".to_string()));
+                }
+                loaded[slot] = (image.lo, image.hi);
             }
-            let (lo, hi, _) = armuser_elf::extent(file).map_err(oops)?;
-            let (lo, hi) = (base.saturating_add(lo) & !(PAGE - 1), page_up(base.saturating_add(hi)));
-            if !this.mem.load_frames(lo, hi.saturating_sub(lo)) {
-                return Err((ARMU_ERR_NOMEM, "no memory for the frames of the program".to_string()));
-            }
-            if let Some(range) = loaded.get_mut(slot) {
-                *range = (lo, hi);
-            }
-            Ok(())
+            armuser_elf::load(&this.core.elf_mem(), file, base).map_err(oops)
         };
         let mut interp_image = None;
         if let Some(file) = interp {
             let base = interpreter_base(file, self.size, self.stack_lo).map_err(oops)?;
-            frames_for(self, file, base, 0)?;
-            let image = armuser_elf::load(&self.core.elf_mem(), file, base).map_err(oops)?;
+            let image = load(self, file, base, 0)?;
             // The area runs to the stack: the page or so between the end of the interpreter and the stack is no use to a mapping, and a kernel puts
             // the mappings that follow below the interpreter.
             self.maps.push((image.lo, self.stack_lo));
@@ -919,8 +933,7 @@ impl Proc {
         }
         let low_end = self.maps.first().map_or(self.stack_lo, |m| m.0);
         let base = program_base(elf, self.size).map_err(oops)?;
-        frames_for(self, elf, base, 1)?;
-        self.image = armuser_elf::load(&self.core.elf_mem(), elf, base).map_err(oops)?;
+        self.image = load(self, elf, base, 1)?;
         self.filed.push((self.image.lo, page_up(self.image.hi))); // the kernel fills these pages from the file again after MADV_DONTNEED
                                                                   // What a report says of the program: the name execve was given (or argv[0] for the first program), and the interpreter's own.
         let named: Rc<[u8]> = Rc::from(execfn.or_else(|| argv.first().map(|a| a.as_slice())).unwrap_or(b""));
@@ -942,9 +955,6 @@ impl Proc {
         if self.brk_lo > low_end {
             return Err((ARMU_ERR_UNMAPPED, "the image leaves no room for the stack".to_string()));
         }
-        // The pages of the image hold what the loader wrote. The stack is taken whole and zeroed: the direct region has no page that faults,
-        // so the layer cannot learn of the first touch of a page of it. In a fresh block the stack is zero already and is not even read: the
-        // host then holds only the pages of it that the program uses.
         let lo = self.image.lo & !(PAGE - 1);
         let stack = if self.mem.fresh() {
             self.mem.free_bytes() >= stack_size && self.mem.hold(self.stack_lo, stack_size)
@@ -1082,6 +1092,9 @@ impl ArmuLinux {
         self.stretch = FIRST_STRETCH;
         self.turn_ran = 0;
         self.stretch_left = 0;
+        if let Some(p) = self.procs.get_mut(self.cur) {
+            p.th.slice_rest = 0;
+        }
         if self.procs.get_mut(self.cur).is_some_and(|p| p.rotate()) {
             return;
         }
@@ -1221,17 +1234,21 @@ impl ArmuLinux {
             return None;
         }
         let core = self.procs.get(self.cur).map(|p| p.core)?;
-        // With exact_budget, a stretch the last step's budget cut short goes on where it stopped: the core is run with ARMU_RUN_EXACT, so
-        // the thread's turn, which is made of stretches, is the same whatever the steps are. Without it stretch_left is 0.
+        if let Some(p) = self.procs.get_mut(self.cur) {
+            p.th.slice_rest = 0;
+        }
         let stretch = if self.stretch_left != 0 { self.stretch_left } else { self.stretch.clamp(FIRST_STRETCH, SLICE) };
-        let slice = if budget != 0 { stretch.min(budget - *used) } else { stretch };
+        let given = if budget != 0 { stretch.min(budget - *used) } else { stretch };
+        let slice = if self.profile { given.min(self.procs.get(self.cur).map_or(u64::MAX, |p| p.profile_left())) } else { given };
+        let cut_by_profile = slice < given;
         // The time a thread runs is the time between its entry into the core and its return: what it waits for is not counted, as a kernel
         // counts the time a thread is on a cpu. The clock is the host's, so the count is as steady as the host's monotonic clock.
         let began = self.procs.get(self.cur).map_or(-1, |p| p.h.clock(host::ARMU_HOST_CLOCK_MONOTONIC));
         let ran = core.run(slice, self.exact);
         *used = used.saturating_add(slice);
+        let mut spent = 0;
         if let Some(p) = self.procs.get_mut(self.cur) {
-            let spent = u64::try_from(p.h.clock(host::ARMU_HOST_CLOCK_MONOTONIC).saturating_sub(began)).unwrap_or(0);
+            spent = u64::try_from(p.h.clock(host::ARMU_HOST_CLOCK_MONOTONIC).saturating_sub(began)).unwrap_or(0);
             if began >= 0 {
                 p.cpu_ns = p.cpu_ns.saturating_add(spent);
                 p.h.state().ran_ns.set(p.h.state().ran_ns.get().saturating_add(spent));
@@ -1255,6 +1272,11 @@ impl ArmuLinux {
                 return None;
             }
         };
+        if self.profile {
+            if let Some(p) = self.procs.get_mut(self.cur) {
+                p.profile_ran(ev.ran, if began >= 0 { spent } else { 0 });
+            }
+        }
         match ev.kind {
             ARMU_EV_SYSCALL => {
                 *used = used.saturating_add(ARMU_LINUX_CALL_COST);
@@ -1267,8 +1289,8 @@ impl ArmuLinux {
                 self.waiting = 0;
                 // A stretch that ran to its end is followed by one twice as long for the same thread, until the thread has had a slice.
                 if ev.code == ARMU_YIELD_BUDGET {
-                    self.turn_ran = self.turn_ran.saturating_add(slice);
                     if self.exact {
+                        self.turn_ran = self.turn_ran.saturating_add(slice);
                         // A stretch the step's budget cut short is run to its end by the next step before anything else happens (the core
                         // ran exactly `slice` instructions), and the turn is judged at the end of a stretch, as it is when no budget cuts one.
                         if slice == stretch {
@@ -1280,12 +1302,18 @@ impl ArmuLinux {
                         if self.stretch_left != 0 || self.turn_ran < SLICE {
                             return None;
                         }
+                    } else if cut_by_profile && ev.ran < stretch {
+                        self.turn_ran = self.turn_ran.saturating_add(ev.ran);
+                        self.stretch_left = stretch - ev.ran;
+                        return None;
                     } else {
                         // A stretch the step's budget cut short does not double, and counts only for what it ran: the turn is judged by
                         // turn_ran, so that a thread stepped in small budgets still loses it.
-                        if slice == stretch {
-                            self.stretch = slice.saturating_mul(2);
+                        self.turn_ran = self.turn_ran.saturating_add(if cut_by_profile { stretch } else { slice });
+                        if slice == stretch || cut_by_profile {
+                            self.stretch = self.stretch.clamp(FIRST_STRETCH, SLICE).saturating_mul(2);
                         }
+                        self.stretch_left = 0;
                         if self.turn_ran < SLICE {
                             return None;
                         }
@@ -1697,7 +1725,10 @@ impl ArmuLinux {
         p.th.resumed = matches!(p.th.wait, Wait::Retry | Wait::Poll);
         p.th.wait = Wait::None;
         let wrote = p.th.wrote;
-        let r = p.dispatch(nr, a);
+        let mut r = p.dispatch(nr, a);
+        if matches!(p.after, After::Return) && p.th.wrote != 0 {
+            r = std::mem::take(&mut p.th.wrote) as i64;
+        }
         let moved = p.th.wrote != wrote; // a write that waits for room again after it filled the room there was
         let after = std::mem::take(&mut p.after);
         // The call asked the host for bytes, for room or for events and the host had none: if the thread waits, the host can end the wait.
@@ -1821,13 +1852,31 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         return ARMU_ERR_ARG;
     }
     // The region ends where the addresses of 48 bits end.
-    if cfg.hostcall_region_size > hostcall::REGION_MAX || cfg.processors > MAX_PROCESSORS {
+    if cfg.hostcall_region_size > hostcall::REGION_MAX
+        || cfg.direct_mmap > 1
+        || cfg.processors > MAX_PROCESSORS
+        || i64::try_from(cfg.profile_period).is_err()
+        || usize::try_from(cfg.profile_limit).is_err()
+        || (cfg.profile_period != 0 && (1..864).contains(&cfg.profile_limit))
+    {
         return ARMU_ERR_ARG;
     }
+    let profiler = match cfg.profile_period {
+        0 => None,
+        period => match profile::new_profile(period, cfg.profile_limit) {
+            Some(p) => Some(p),
+            None => return ARMU_ERR_NOMEM,
+        },
+    };
     let state = Shared::new(HostState { table, ..HostState::default() });
     state.touch.borrow_mut().frames = cfg.first_touch_frames;
+    *state.profile.borrow_mut() = profiler;
+    state.profile_period.set(cfg.profile_period);
     state.hostcall_region_size.set(cfg.hostcall_region_size);
+    state.direct_mmap.set(cfg.direct_mmap == 1);
     state.processors.set(cfg.processors.max(1));
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    let blocks = guest::blocks::Run::new();
     let first = match Proc::new(state.host(), size, cfg.uid, cfg.gid, code_chunk_insns) {
         Ok(p) => p,
         Err(r) => return r,
@@ -1844,6 +1893,8 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         eng,
         cpu,
         st,
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        _blocks: blocks,
         procs: vec![first],
         cur: 0,
         zombies: Vec::new(),
@@ -1855,6 +1906,7 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         stretch_left: 0,
         charged: 0,
         exact: cfg.exact_budget != 0,
+        profile: cfg.profile_period != 0,
         again: false,
         paused: false,
         timeout_ns: -1,
@@ -1877,6 +1929,24 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
     ARMU_OK
 }
 
+/// Selects low placement for future eligible anonymous mappings (linux.h).
+///
+/// # Safety
+/// The handle follows the contract of `armu_linux_set_direct_mmap` in linux.h.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn armu_linux_set_direct_mmap(p: *mut ArmuLinux, enabled: u32) -> i32 {
+    if p.is_null() || enabled > 1 {
+        return ARMU_ERR_ARG;
+    }
+    let state = shared_of(p);
+    if state.running.get() {
+        return ARMU_ERR_BUSY;
+    }
+    state.direct_mmap.set(enabled != 0);
+    ARMU_OK
+}
+
 // The configuration and the host table of a caller, each read as far as its own size member says and no further (linux.h, armu_linux_config). A
 // structure shorter than this library's is that of an older caller, and the members it lacks keep their defaults: zero in the configuration, null
 // in the table. A longer one is that of a newer caller: its configuration is taken if what this library does not know is zero, and the functions of
@@ -1886,7 +1956,7 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
     // No structure of any version is longer.
     const SIZE_LIMIT: usize = 65536;
     // Where each member of the configuration after size ends: a smaller structure ends at one of these, or inside a member.
-    const CONFIG_MEMBER_ENDS: [usize; 10] = [
+    const CONFIG_MEMBER_ENDS: [usize; 13] = [
         core::mem::offset_of!(ArmuLinuxConfig, code_chunk_insns) + 4,
         core::mem::offset_of!(ArmuLinuxConfig, host) + core::mem::size_of::<usize>(),
         core::mem::offset_of!(ArmuLinuxConfig, memory_bytes) + 8,
@@ -1897,6 +1967,9 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
         core::mem::offset_of!(ArmuLinuxConfig, hostcall_region_size) + 8,
         core::mem::offset_of!(ArmuLinuxConfig, processors) + 4,
         core::mem::offset_of!(ArmuLinuxConfig, reserved) + 4,
+        core::mem::offset_of!(ArmuLinuxConfig, profile_period) + 8,
+        core::mem::offset_of!(ArmuLinuxConfig, profile_limit) + 8,
+        core::mem::offset_of!(ArmuLinuxConfig, direct_mmap) + 8,
     ];
     let from = cfg as *const u8;
     let size = (from as *const u32).read_unaligned() as usize;
@@ -1925,6 +1998,9 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
     member!(hostcall_region_size);
     member!(processors);
     member!(reserved);
+    member!(profile_period);
+    member!(profile_limit);
+    member!(direct_mmap);
     if c.host.is_null() || c.reserved != 0 {
         return Err(ARMU_ERR_ARG);
     }
@@ -2275,6 +2351,17 @@ pub unsafe extern "C" fn armu_linux_notify(p: *mut ArmuLinux) {
     if !p.is_null() {
         shared_of(p).notified.set(true);
     }
+}
+
+/// Requests the same stop as a failed page source, before the next guest turn.
+///
+/// # Safety
+/// Called by a Wasm host import on the stepping thread with the live handle of its step.
+#[cfg(target_family = "wasm")]
+#[doc(hidden)]
+#[allow(unsafe_code)]
+pub unsafe fn host_failed(p: *mut ArmuLinux) {
+    shared_of(p).source.fail("a host function threw during the step");
 }
 
 // The state a run shares with its host, from the handle alone: nothing of the run is read or written, so armu_linux_step may be running it (Handle).

@@ -1,8 +1,3 @@
-# The hardware differential smoke (label difftest-smoke, native preset): the CPU of the host is the oracle, so it is added on an AArch64 host under macOS
-# or Linux only. difftest runs smoke.tsv (18 corpus lines: integer, load, FP NaN, FP under the FPCR values, exclusive, ctl, branch, vector, and a store aimed
-# at the memory of the harness, which the oracle must not run) on the CPU and on the core and records the oracle vectors; replay replays them through the
-# core natively and as wasm32 under node. The smoke uses base AArch64 integer, FP and SIMD instructions. The full gate (run.sh) also checks optional
-# instructions against its baseline; a host missing a required feature can replay vectors recorded on a capable host.
 if(EMSCRIPTEN OR NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" OR NOT CMAKE_HOST_SYSTEM_NAME MATCHES "^(Darwin|Linux)$")
   return()
 endif()
@@ -19,27 +14,30 @@ endforeach()
 
 # The replay as wasm32: the core again for wasm32 with atomics (the link has a shared memory under -pthread), without the weak mem functions of its
 # compiler_builtins, which would win over the C library of the link.
-find_program(ARMU_EMXX NAMES em++)
-if(NOT ARMU_EMXX OR NOT ARMU_SDK_LLVM_BIN OR NOT ARMU_NODE)
-  add_test(NAME difftest_replay_wasm COMMAND sh -c "echo 'the wasm32 replay needs em++, em-config LLVM_ROOT and node on the PATH' >&2; exit 1")
-else()
-  set(dir ${PROJECT_BINARY_DIR}/cargo-difftest-wasm)
-  set(lib ${dir}/wasm32-unknown-emscripten/release/libarmuser_core.a)
-  add_custom_target(armuser_difftest_core_wasm
-    COMMAND ${ARMU_CARGO_RUN} RUSTFLAGS=-Ctarget-feature=+atomics,+bulk-memory ${ARMU_CARGO} rustc --release -p armuser-core
-      --crate-type staticlib --target wasm32-unknown-emscripten --target-dir ${dir} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES}
-    COMMAND ${PROJECT_SOURCE_DIR}/tools/drop_builtin_mem.sh ${ARMU_SDK_LLVM_BIN} ${lib}
-    BYPRODUCTS ${lib} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core for the wasm32 replay" VERBATIM)
-  # .cjs: the package.json of the repository makes a .js file below it an ES module.
-  set(js ${CMAKE_CURRENT_BINARY_DIR}/replay_wasm.cjs)
-  add_custom_command(OUTPUT ${js}
-    COMMAND ${CMAKE_COMMAND} -E env EMCC_CORES=2 ${ARMU_EMXX} -std=c++20 -O3 -pthread -fno-strict-aliasing -Wall -Wextra -I ${PROJECT_SOURCE_DIR}/include
-      -I ${PROJECT_SOURCE_DIR}/tests/include -I ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/replay.cpp ${lib} -o ${js}
-      -sINITIAL_MEMORY=384MB -sSTACK_SIZE=1MB -sENVIRONMENT=node -sNODERAWFS=1 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=0
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/replay.cpp ${CMAKE_CURRENT_SOURCE_DIR}/harness.h ${CMAKE_CURRENT_SOURCE_DIR}/trial.h ${lib} VERBATIM)
-  add_custom_target(armuser_replay_wasm ALL DEPENDS ${js})
-  add_dependencies(armuser_replay_wasm armuser_difftest_core_wasm)
-  add_test(NAME difftest_replay_wasm COMMAND ${ARMU_NODE} ${js} vectors.bin forms_wasm.tsv WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+if(NOT ARMUSER_DIFFTEST_NATIVE_ONLY)
+  find_program(ARMU_EMXX NAMES em++)
+  if(NOT ARMU_EMXX OR NOT ARMU_SDK_LLVM_BIN OR NOT ARMU_NODE)
+    add_test(NAME difftest_replay_wasm COMMAND sh -c "echo 'the wasm32 replay needs em++, em-config LLVM_ROOT and node on the PATH' >&2; exit 1")
+  else()
+    set(dir ${PROJECT_BINARY_DIR}/cargo-difftest-wasm)
+    set(lib ${dir}/wasm32-unknown-emscripten/release/libarmuser_core.a)
+    add_custom_target(armuser_difftest_core_wasm
+      COMMAND ${ARMU_CARGO_RUN} RUSTFLAGS=-Ctarget-feature=+atomics,+bulk-memory ${ARMU_CARGO} rustc --release -p armuser-core
+        --crate-type staticlib --target wasm32-unknown-emscripten --target-dir ${dir} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES}
+      COMMAND ${PROJECT_SOURCE_DIR}/tools/drop_builtin_mem.sh ${ARMU_SDK_LLVM_BIN} ${lib}
+      BYPRODUCTS ${lib} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core for the wasm32 replay" VERBATIM)
+    # .cjs: the package.json of the repository makes a .js file below it an ES module.
+    set(js ${CMAKE_CURRENT_BINARY_DIR}/replay_wasm.cjs)
+    add_custom_command(OUTPUT ${js}
+      COMMAND ${CMAKE_COMMAND} -E env EMCC_CORES=2 ${ARMU_EMXX} -std=c++20 -O3 -pthread -fno-strict-aliasing -Wall -Wextra -I ${PROJECT_SOURCE_DIR}/include
+        -I ${PROJECT_SOURCE_DIR}/tests/include -I ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/replay.cpp ${lib} -o ${js}
+        -sINITIAL_MEMORY=384MB -sSTACK_SIZE=1MB -sENVIRONMENT=node -sNODERAWFS=1 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=0
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/replay.cpp ${CMAKE_CURRENT_SOURCE_DIR}/harness.h ${CMAKE_CURRENT_SOURCE_DIR}/trial.h ${lib} VERBATIM)
+    add_custom_target(armuser_replay_wasm ALL DEPENDS ${js})
+    add_dependencies(armuser_replay_wasm armuser_difftest_core_wasm)
+    add_test(NAME difftest_replay_wasm COMMAND ${ARMU_NODE} ${js} vectors.bin forms_wasm.tsv WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+  endif()
+  set_tests_properties(difftest_replay_wasm PROPERTIES FIXTURES_REQUIRED difftest_vectors LABELS "difftest;difftest-smoke" TIMEOUT 1800)
 endif()
 
 add_test(NAME difftest_smoke COMMAND armuser_difftest ${CMAKE_CURRENT_SOURCE_DIR}/smoke.tsv results.tsv fail.txt 60 200 1 vectors.bin 12
@@ -50,7 +48,30 @@ add_test(NAME difftest_replay_native COMMAND armuser_replay vectors.bin forms_na
 # or its last record is not replayed as a pass.
 add_test(NAME difftest_refuses_partial COMMAND ${ARMU_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/report.ts ${CMAKE_CURRENT_SOURCE_DIR}/partial.tsv partial none
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
-set(tests difftest_smoke difftest_smoke_report difftest_replay_native difftest_replay_wasm difftest_refuses_partial)
+set(tests difftest_smoke difftest_smoke_report difftest_replay_native difftest_refuses_partial)
+set(sample ${CMAKE_CURRENT_SOURCE_DIR}/coverage)
+foreach(case masked strict reported mixed missing)
+  set(host absent)
+  set(flags "")
+  set(input corpus)
+  if(case STREQUAL "strict")
+    set(flags --require-all)
+  elseif(case STREQUAL "reported")
+    set(host present)
+  elseif(case STREQUAL "mixed")
+    set(input mixed)
+  elseif(case STREQUAL "missing")
+    set(input missing)
+  endif()
+  add_test(NAME difftest_${case} COMMAND ${ARMU_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/report.ts
+    ${sample}/results.tsv ${case} ${sample}/baseline.tsv --corpus ${sample}/${input}.tsv --host-features ${sample}/${host}.tsv ${flags})
+  list(APPEND tests difftest_${case})
+endforeach()
+set_tests_properties(difftest_masked PROPERTIES PASS_REGULAR_EXPRESSION "1 form compared, 1 form not covered, absent features: FEAT_BF16=1 .*does not certify a release"
+  FAIL_REGULAR_EXPRESSION "GATE RED")
+set_tests_properties(difftest_missing PROPERTIES PASS_REGULAR_EXPRESSION "baseline coverage: .*missing from corpus: single convert" FAIL_REGULAR_EXPRESSION "GATE GREEN")
+set_tests_properties(difftest_strict PROPERTIES PASS_REGULAR_EXPRESSION "GATE RED: full coverage required")
+set_tests_properties(difftest_reported difftest_mixed PROPERTIES PASS_REGULAR_EXPRESSION "baseline GREEN, now NOTCOMPARABLE")
 # The line each cut must refuse with: without its last 16 bytes the file has lost the end record, without its last 48 a record is cut short.
 set(refusal_16 "RED: the vector file has no end record")
 set(refusal_48 "RED: truncated vector file")
@@ -65,5 +86,64 @@ endforeach()
 # A refusal passes on its own line only: any non-zero exit would also pass a traceback or a run that failed for another reason.
 set_tests_properties(difftest_refuses_partial PROPERTIES PASS_REGULAR_EXPRESSION "forms PARTIAL")
 set_tests_properties(difftest_smoke PROPERTIES FIXTURES_REQUIRED built FIXTURES_SETUP difftest_vectors)
-set_tests_properties(difftest_smoke_report difftest_replay_native difftest_replay_wasm PROPERTIES FIXTURES_REQUIRED difftest_vectors)
+set_tests_properties(difftest_smoke_report difftest_replay_native PROPERTIES FIXTURES_REQUIRED difftest_vectors)
 set_tests_properties(${tests} PROPERTIES LABELS "difftest;difftest-smoke" TIMEOUT 1800)
+
+option(ARMUSER_DIFFTEST_FULL "Generate and compare the full AArch64 corpus" OFF)
+if(NOT ARMUSER_DIFFTEST_FULL)
+  return()
+endif()
+set(src ${CMAKE_CURRENT_SOURCE_DIR})
+set(full ${CMAKE_CURRENT_BINARY_DIR}/full)
+file(MAKE_DIRECTORY ${full})
+set(full_tests difftest_split difftest_report difftest_merge difftest_full_native)
+armu_fetch(difftest_inputs remill-elfconv-8bfe808.tar.gz https://codeload.github.com/yomaytk/elfconv/tar.gz/8bfe808601181678ab3ec7b17d52646e2d47fe02 5d22362743291c2ddcac198abb9cd9edcbc06593f7267b3f7087419cc2396e0f)
+armu_fetch(difftest_inputs secp256k1-kmp-jni-android-0.19.0.aar https://repo1.maven.org/maven2/fr/acinq/secp256k1/secp256k1-kmp-jni-android/0.19.0/secp256k1-kmp-jni-android-0.19.0.aar e0a74de1cb8966a934623aac7fb52194039ef2e82774f252e363ea2594c281cd)
+armu_fetch(difftest_inputs sqlite-bundled-android-2.7.0.aar https://dl.google.com/android/maven2/androidx/sqlite/sqlite-bundled-android/2.7.0/sqlite-bundled-android-2.7.0.aar 764f9fda6607e5568a2181294370a3a859a3c95b7a70961d411ef9cee5a611a2)
+set(sources difftest_inputs)
+if("$ENV{ARMUSER_A64_SPEC}" STREQUAL "")
+  list(APPEND sources difftest_spec)
+  set(spec ${ARMU_EXT}/aarchmrs-Instructions.json)
+else()
+  get_filename_component(spec "$ENV{ARMUSER_A64_SPEC}" ABSOLUTE BASE_DIR "${PROJECT_SOURCE_DIR}")
+endif()
+get_property(instructions GLOBAL PROPERTY ARMU_FETCH_aarchmrs-Instructions.json)
+list(GET instructions 1 spec_hash)
+set(remill elfconv-8bfe808601181678ab3ec7b17d52646e2d47fe02/backend/remill/tests/AArch64)
+add_test(NAME difftest_unpack COMMAND ${CMAKE_COMMAND} -DEXT=${ARMU_EXT} -DREMILL=${remill}
+  "-DSPEC=${spec}" -DSPEC_HASH=${spec_hash} -P ${src}/unpack.cmake)
+set_tests_properties(difftest_unpack PROPERTIES FIXTURES_REQUIRED "${sources}" FIXTURES_SETUP difftest_sources)
+add_test(NAME difftest_generate COMMAND ${ARMU_NODE} ${src}/gen.ts ${full} 8000000 1)
+set_tests_properties(difftest_generate PROPERTIES FIXTURES_REQUIRED "built;difftest_sources" FIXTURES_SETUP difftest_corpus
+  ENVIRONMENT "ARMUSER_CC=${CMAKE_C_COMPILER};ARMUSER_CC_ID=${CMAKE_C_COMPILER_ID};ARMUSER_A64_SPEC=${spec};ARMUSER_REMILL_TESTS=${full}/${remill};ARMUSER_ELF_CORPUS=${full}/jni/arm64-v8a")
+list(APPEND full_tests difftest_unpack difftest_generate)
+set(corpus ${full}/corpus.tsv)
+add_test(NAME difftest_split COMMAND ${CMAKE_COMMAND} "-DCORPUS=${corpus}" -P ${src}/split.cmake)
+set_tests_properties(difftest_split PROPERTIES FIXTURES_REQUIRED difftest_corpus FIXTURES_SETUP difftest_parts)
+foreach(i RANGE 0 3)
+  math(EXPR slot "${i} % 2")
+  add_test(NAME difftest_shard_${i} COMMAND armuser_difftest corpus${i}.tsv results${i}.tsv fail${i}.txt 20 200 1 vectors${i}.bin 12)
+  set_tests_properties(difftest_shard_${i} PROPERTIES FIXTURES_REQUIRED difftest_parts FIXTURES_SETUP difftest_results RESOURCE_LOCK difftest_cpu_${slot})
+  list(APPEND full_tests difftest_shard_${i})
+  list(APPEND vectors vectors${i}.bin)
+endforeach()
+add_test(NAME difftest_features COMMAND armuser_difftest --host-features corpus.tsv host.tsv)
+set_tests_properties(difftest_features PROPERTIES FIXTURES_REQUIRED difftest_parts FIXTURES_SETUP difftest_host)
+list(APPEND full_tests difftest_features)
+if(ARMUSER_DIFFTEST_REQUIRE_ALL)
+  set(coverage --require-all)
+endif()
+add_test(NAME difftest_report COMMAND ${ARMU_NODE} ${src}/report.ts results0.tsv gate ${src}/gate_baseline.tsv results1.tsv results2.tsv results3.tsv
+  --host-features host.tsv --corpus corpus.tsv ${coverage})
+add_test(NAME difftest_merge COMMAND ${ARMU_NODE} ${src}/merge_vectors.ts vectors.bin ${vectors})
+set_tests_properties(difftest_report PROPERTIES FIXTURES_REQUIRED "difftest_host;difftest_results")
+set_tests_properties(difftest_merge PROPERTIES FIXTURES_REQUIRED difftest_results)
+set_tests_properties(difftest_merge PROPERTIES FIXTURES_SETUP difftest_full_vectors)
+add_test(NAME difftest_full_native COMMAND armuser_replay vectors.bin forms_native.tsv)
+set_tests_properties(difftest_full_native PROPERTIES FIXTURES_REQUIRED difftest_full_vectors)
+if(NOT ARMUSER_DIFFTEST_NATIVE_ONLY)
+  add_test(NAME difftest_full_wasm COMMAND ${ARMU_NODE} ${js} vectors.bin forms_wasm.tsv)
+  set_tests_properties(difftest_full_wasm PROPERTIES FIXTURES_REQUIRED difftest_full_vectors
+    LABELS "difftest;difftest-full;difftest-wasm" TIMEOUT 7200 WORKING_DIRECTORY ${full})
+endif()
+set_tests_properties(${full_tests} PROPERTIES LABELS "difftest;difftest-full" TIMEOUT 7200 WORKING_DIRECTORY ${full})

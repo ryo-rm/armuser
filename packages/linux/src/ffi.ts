@@ -42,15 +42,17 @@ export type Value = number | bigint | boolean | Uint8Array | ArrayBuffer | Array
 export type GuestFunction = (...args: Value[]) => any;
 
 /** A JavaScript function that the guest calls as a C function. */
-export interface Callback {
+export interface Callback extends Disposable {
   /** The function pointer to hand to the guest: an address of the hostcall region. */
   readonly pointer: number;
   /** Releases the address, which a later callback may get. A call of the guest to an address with no open callback ends the guest. */
   close(): void;
+  /** Calls `close()` at scope exit. */
+  [Symbol.dispose](): void;
 }
 
 /** A shared library, loaded by the guest's dynamic linker. */
-export interface Library {
+export interface Library extends Disposable {
   /** The path it was opened with, null for the program itself. */
   readonly path: string | null;
   /** The handle dlopen returned. */
@@ -63,6 +65,8 @@ export interface Library {
   function(name: string, definition: Definition): GuestFunction;
   /** dlclose. */
   close(): void;
+  /** Calls `close()` at scope exit. */
+  [Symbol.dispose](): void;
 }
 
 /**
@@ -130,7 +134,7 @@ export interface GuestSnapshot {
  * thrown by a callback (the caller gets that exception itself) end the guest: `ended` is set and every later call throws it. A refused argument,
  * a failed dlopen and a missing symbol throw and leave the guest usable.
  */
-export interface GuestProcess {
+export interface GuestProcess extends Disposable {
   readonly pid: number;
   /** The thread that runs the calls. */
   readonly tid: number;
@@ -178,6 +182,8 @@ export interface GuestProcess {
   memoryReport(): MemoryReport;
   /** Frees the session. */
   close(): void;
+  /** Calls `close()` at scope exit. */
+  [Symbol.dispose](): void;
 }
 
 export interface StartOptions extends LoadOptions {
@@ -499,6 +505,7 @@ class CallbackImpl implements Callback {
   constructor(guest: GuestProcessImpl, slot: number, plan: Plan, fn: CallbackFunction) {
     Object.assign(this, { guest, slot, plan, fn, pointer: REGION + slot * SLOT_BYTES });
   }
+  [Symbol.dispose](): void { this.close(); }
   close(): void {
     const g = this.guest;
     if (g.callbacks[this.slot] !== this) return;
@@ -530,6 +537,7 @@ class LibraryImpl implements Library {
     if (at === 0) throw new Error(`${this.path ?? 'the program'} has no symbol ${name}`);
     return this.guest.function(at, definition, name);
   }
+  [Symbol.dispose](): void { this.close(); }
   close(): void {
     const g = this.guest;
     if (g.libraries.get(this.path ?? '') !== this.handle) return;
@@ -906,6 +914,7 @@ class GuestProcessImpl implements GuestProcess {
     return { format: SNAPSHOT_FORMAT, session: sparse(this.session.snapshot(options)),
       guest: { pid: this.pid, tid: this.tid, table: this.table, errnoAt: this.errnoAt, libraries: [...this.libraries], nextSlot: this.nextSlot, freeSlots: this.freeSlots.slice(), held: this.held } };
   }
+  [Symbol.dispose](): void { this.close(); }
   close(): void {
     if (this.closed) return;
     this.closed = true;
