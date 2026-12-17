@@ -298,25 +298,38 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  # The Kani harnesses (the `mod proofs` behind cfg(kani)), the core's safe API and the notify test under Miri, and every instruction word through the
-  # decoder: cargo commands, judged by their exit status. Long: run by hand (Actions, Run workflow).
   rust-proofs:
     name: ${{ matrix.check }} on ${{ matrix.os }}
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        check: [kani, miri, decoder]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
+        check: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["kani","miri","decoder"]' || '["kani"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+
+      - name: Check for changes to Kani inputs
+        if: github.event_name == 'pull_request'
+        id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          files=$(git diff --name-only "$BASE" HEAD -- crates/core/ crates/linux/ crates/elf/)
+          if [[ -z "$files" ]]; then
+            echo "Skipping Kani because no files changed in the core, linux or elf crates."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # The tools of mise.toml that the steps use (CMake: the download of the Kani bundle) and, for Miri, the nightly of the Emscripten presets.
       - uses: ./.github/actions/toolchain
+        if: steps.changes.outputs.skip != 'true'
         with:
           tools: cmake
           nightly: ${{ matrix.check == 'miri' && 'true' || 'false' }}
@@ -324,7 +337,7 @@ jobs:
       # Kani installs the nightly toolchain it was built with; -Z stubbing: some harnesses replace a callee by a stand-in that checks its precondition.
       # An unsatisfied cover property does not fail cargo kani, and means a harness proves less than it says, so the step fails on one.
       - name: Kani
-        if: matrix.check == 'kani'
+        if: matrix.check == 'kani' && steps.changes.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
