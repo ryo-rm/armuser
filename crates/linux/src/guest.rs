@@ -3333,16 +3333,25 @@ mod proofs {
         kani::cover!(filled < len as u64 && filled > 0 && addr % PAGE > PAGE - 4);
     }
 
-    // A block of PAGES pages with a Book whose own bitmap is the two words given, and no host memory: for the harnesses of the bitmap check, which
-    // reach no byte. Their loops are those of own_run, one turn for each word and one that finds no word: the bound of 6 is above that. PAGES is 66: two words, the last one partly past the end of the block. Never dropped: tearing down the maps of a Book is what
-    // the verifier would spend its time on.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn two_words_share_one_bitmap_chunk() {
+        let words: [u64; 2] = kani::any();
+        let mut bits = Bits::default();
+        for (i, word) in words.into_iter().enumerate() {
+            *bits.word_mut(i) = word;
+        }
+        assert!(bits.0.len() == 1);
+        assert!(matches!(bits.0[0], (0, [a, b, 0, 0, 0, 0, 0, 0]) if a == words[0] && b == words[1]));
+        kani::cover!(words[0] == u64::MAX && words[1] == 1);
+    }
+
+    // Only an unmasked run starting in the first word can need a third lookup, of the first zero word.
     const PAGES: usize = 66;
     const SIZE: u64 = PAGES as u64 * PAGE;
     fn booked(own: [u64; 2]) -> core::mem::ManuallyDrop<GuestMem> {
         let mut book = Book::new(PAGES);
-        for (i, word) in own.into_iter().enumerate() {
-            *book.own.word_mut(i) = word;
-        }
+        book.own = Bits(vec![(0, [own[0], own[1], 0, 0, 0, 0, 0, 0])]);
         core::mem::ManuallyDrop::new(GuestMem {
             pieces: BTreeMap::new(),
             piece_frames: None,
@@ -3361,7 +3370,7 @@ mod proofs {
     // the run of taken pages from addr, cut at most and at the end of the block. Bound: 66 pages. Assumes a range that lies in the block (offset
     // has checked it) of at least one byte.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(3)]
     fn own_bitmap_decides_taken_and_room() {
         let words = [kani::any(), kani::any::<u64>() & TAIL];
         let bits = u128::from(words[0]) | (u128::from(words[1]) << 64);
@@ -3387,7 +3396,7 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(4)]
     fn own_run_counts_the_set_bits_in_a_row() {
         let words = [kani::any(), kani::any()];
         let bits = u128::from(words[0]) | (u128::from(words[1]) << 64);
@@ -3408,7 +3417,7 @@ mod proofs {
     // which ask direct, serve an empty range there; room with most = 0 is 0. contains is the one that asks for the page an empty range starts on
     // (its contract). Bound: 66 pages, any bits. No assumption beyond an offset inside the block or at its end.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(3)]
     fn a_zero_length_names_no_page() {
         let mem = booked([kani::any(), kani::any::<u64>() & TAIL]);
         let off: u64 = kani::any();
@@ -3424,7 +3433,7 @@ mod proofs {
     // the end of the taken page; from the untaken page room is 0 and one byte is refused. The page is any of the block but its last, so the pair also
     // lies on the two sides of a word of the bitmap (pages 63 and 64). Bound: 66 pages, any other bits. Assumes the two bits as said.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(3)]
     fn a_range_that_leaves_the_taken_pages_is_refused() {
         let mem = booked([kani::any(), kani::any::<u64>() & TAIL]);
         let b = mem.book.as_ref().unwrap();
@@ -3433,7 +3442,7 @@ mod proofs {
         let (within, n, most): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
         kani::assume(within < PAGE);
         let off = page as u64 * PAGE + within;
-        let left = PAGE - within; // the bytes of the taken page from off on
+        let left = PAGE - within;
         kani::assume(n > left && n <= SIZE - off);
         assert!(mem.taken(off as usize, n).is_none());
         assert!(!mem.contains(off, n));
@@ -3453,20 +3462,18 @@ mod proofs {
     // the block needs both pages, and room from there ends with the block or with the first of the two that nobody took. Bound: 66 pages, any
     // bits in both words. Assumes a range of at least one byte that starts in one of the last two pages and lies in the block.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(3)]
     fn the_last_page_ends_the_block() {
         let mem = booked([kani::any(), kani::any()]);
         let b = mem.book.as_ref().unwrap();
         let (within, n, most): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
         kani::assume(within < PAGE);
         let (before, last) = (b.own_bit(PAGES - 2), b.own_bit(PAGES - 1));
-        // In the last page.
         let off = (PAGES as u64 - 1) * PAGE + within;
         kani::assume(n >= 1 && n <= SIZE - off);
         assert!(mem.taken(off as usize, n).is_some() == last);
         assert!(mem.contains(off, n) == last);
         assert!(mem.room(off, most) == if last { (SIZE - off).min(most) } else { 0 });
-        // From the page before it to the last byte of the block.
         let off = (PAGES as u64 - 2) * PAGE + within;
         assert!(mem.taken(off as usize, SIZE - off).is_some() == (before && last));
         assert!(
