@@ -115,7 +115,7 @@ export const programTest = base
     fs.writeFileSync(path.join(root, 'etc', 'passwd'), 'root:x:0:0:root:/root:/bin/sh\n');
     fs.writeFileSync(path.join(root, 'etc', 'group'), 'root:x:0:\n');
     fs.writeFileSync(path.join(root, 'etc', 'hosts'), '127.0.0.1 localhost\n::1 localhost\n');
-    const guest = (runtime: Runtime, args: string[], { input = '', env = ENV, timeout = 28000 }: { input?: string; env?: string[]; timeout?: number } = {}): ReturnType<typeof armuser> =>
+    const guest = (runtime: Runtime, args: string[], { input = '', env = ENV, timeout }: { input?: string; env?: string[]; timeout?: number } = {}): ReturnType<typeof armuser> =>
       armuser(root, ['--argv0', `/usr/bin/${BINARY[runtime]}`, ...env.flatMap((e) => ['--env', e]), '--memory', `${MEMORY[runtime]}M`, path.join(root, 'usr', 'bin', BINARY[runtime]), ...args], { input, timeout });
     const scratch = (name: string): string => {
       fs.mkdirSync(path.join(root, 'work', name), { recursive: true });

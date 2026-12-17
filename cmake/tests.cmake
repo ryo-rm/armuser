@@ -614,14 +614,12 @@ if(EMSCRIPTEN)
   target_link_options(armuser_linux_workers PRIVATE ${ARMU_UNIT_THREADS} -sINITIAL_MEMORY=268435456 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=4 -sNODERAWFS=1)
   armu_unit_tests(linux_workers armuser_linux_workers TIMEOUT 300 LABELS threads ARGS --source-file=*workers.cpp)
   if(NOT ARMU_MEMORY64)
-    # The tests that live with what they test (tests/support/built.ts) find the guests and the tools of the build in build/guests of the repository, as they find the
-    # pinned downloads in build/ext, with no environment variable: the guests above, the stand-in and the library of the packages, and llvm-bin, a link to the
-    # directory of the clang and lld that built them, for a test that builds a guest of its own. Only the wasm32 preset writes it, the one whose modules the packages ship.
     set(ARMU_BUILT_DIR ${PROJECT_SOURCE_DIR}/build/guests)
     add_custom_command(TARGET armuser_guests POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory ${ARMU_BUILT_DIR}
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_GUEST_DIR}/threads ${ARMU_GUEST_DIR}/streams ${ARMU_GUEST_DIR}/touch ${ARMU_GUEST_DIR}/libffi_lib.so ${ARMU_GUEST_DIR}/libffi_dep.so
         ${ARMU_FFI_ELF} ${ARMU_NODE_API_LIB} ${ARMU_BUILT_DIR}
+      COMMAND ${ARMU_LLVM_BIN}/llvm-objcopy --strip-all ${ARMU_GUEST_DIR}/threads ${ARMU_BUILT_DIR}/threads-stripped
       COMMAND ${CMAKE_COMMAND} -E create_symlink ${ARMU_LLVM_BIN} ${ARMU_BUILT_DIR}/llvm-bin
       COMMENT "build/guests: the guests and the tools that the tests find" VERBATIM)
   endif()

@@ -4,7 +4,7 @@ import { B_SELF, SVC, movk, movz, tinyElf } from '../../../tests/support/guest.t
 
 export const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 export const collect = (stream: ReadableStream<Uint8Array>) => new Response(stream).bytes();
-export const idle = (ms = 150) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+export const turn = () => new Promise<void>(resolve => setImmediate(resolve));
 export const adr = (rd: number, bytes: number) => (0x10000000 | ((bytes >> 2) << 5) | rd) >>> 0;
 export const SUB_X1_SP_4096 = 0xd14007e1;   // sub x1, sp, #1, lsl #12: a buffer below the stack pointer
 const MOV_X2_X0 = 0xaa0003e2;
@@ -55,14 +55,21 @@ export function counted(total: number) {
 
 export const counting = () => {
   const original = WebAssembly.instantiate.bind(WebAssembly) as (m: WebAssembly.Module, i: WebAssembly.Imports) => Promise<WebAssembly.Instance>;
-  const calls = { count: 0, instances: 0, steps: 0 };
+  let stepped = Promise.withResolvers<void>();
+  const calls = { count: 0, instances: 0, steps: 0, nextStep: () => stepped.promise };
   vi.spyOn(WebAssembly, 'instantiate').mockImplementation((async (module: WebAssembly.Module, imports: WebAssembly.Imports) => {
     const instance = await original(module, imports);
     calls.instances++;
     const table = { ...instance.exports } as Record<string, unknown>;
     const free = table.armu_wasm_linux_free as (...a: unknown[]) => unknown, step = table.armu_wasm_linux_step as (...a: unknown[]) => unknown;
     table.armu_wasm_linux_free = (...args: unknown[]) => { calls.count++; return free(...args); };
-    table.armu_wasm_linux_step = (...args: unknown[]) => { calls.steps++; return step(...args); };
+    table.armu_wasm_linux_step = (...args: unknown[]) => {
+      const result = step(...args);
+      calls.steps++;
+      stepped.resolve();
+      stepped = Promise.withResolvers<void>();
+      return result;
+    };
     return { exports: table };
   }) as never);
   return calls;

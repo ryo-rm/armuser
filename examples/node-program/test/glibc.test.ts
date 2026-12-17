@@ -27,40 +27,40 @@ describe('programs on glibc', () => {
     ['perl reads and writes the devices', 'perl', ['-e', 'open(my $n, "<", "/dev/null") or die "null: $!"; print read($n, my $b, 10), "\\n"; open(my $o, ">", "/dev/null") or die "out: $!"; print $o "x"; close $o; '
       + 'open(my $z, "<", "/dev/zero") or die "zero: $!"; read($z, $b, 4); print unpack("H*", $b), "\\n"; open(my $f, ">", "/dev/full") or die "full: $!"; print $f "x"; print close($f) ? "closed" : "full: $!", "\\n"'],
     '0\n00000000\nfull: No space left on device\n', 0, ''],
-  ])('%s', { timeout: 30000 }, async ([, name, args, stdout, status, stderr], { glibc }) => {
+  ])('%s', async ([, name, args, stdout, status, stderr], { glibc }) => {
     expect(await glibc(name, args)).toEqual({ status, stdout, stderr });
   });
 
-  test('ls reports the sizes of the files, through statx and the extended attributes', { timeout: 30000 }, async ({ glibc }) => {
+  test('ls reports the sizes of the files, through statx and the extended attributes', async ({ glibc }) => {
     expect(await glibc('ls', ['-n', '/dir/a.txt'])).toEqual({ status: 0, stdout: expect.stringMatching(/^-rw-r--r-- 1 0 0 1 \w{3} [ \d]\d [ \d]\d:\d\d \/dir\/a\.txt\n$/), stderr: '' });
   });
 
-  test('cp copies a file', { timeout: 30000 }, async ({ glibc, glibcRoot: root }) => {
+  test('cp copies a file', async ({ glibc, glibcRoot: root }) => {
     expect(await glibc('cp', ['/file.txt', '/work/copy'])).toEqual({ status: 0, stdout: '', stderr: '' });
     expect(fs.readFileSync(path.join(root, 'work', 'copy'), 'utf8')).toBe(FILE_TEXT);
   });
 
-  test('find walks a directory', { timeout: 30000 }, async ({ glibc }) => {
+  test('find walks a directory', async ({ glibc }) => {
     const found = await glibc('find', ['/dir']);
     expect({ ...found, stdout: found.stdout.split('\n').sort() }).toEqual({ status: 0, stdout: ['', '/dir', '/dir/a.txt', '/dir/b.txt', '/dir/sub'], stderr: '' });
   });
 
   describe('compression and archives, through liblzma, zlib and the library of tar and gzip', () => {
-    test('xz compresses and decompresses', { timeout: 30000 }, async ({ dash }) => {
+    test('xz compresses and decompresses', async ({ dash }) => {
       const numbers = Array.from({ length: 3000 }, (_, i) => `${i + 1}\n`).join('');
       expect(await dash('/usr/bin/seq 1 3000 | /usr/bin/xz -1 -c | /usr/bin/xz -dc | /usr/bin/sha256sum')).toEqual({ status: 0, stdout: `${hex('sha256', numbers)}  -\n`, stderr: '' });
     });
 
-    test('gzip compresses and decompresses', { timeout: 30000 }, async ({ dash }) => {
+    test('gzip compresses and decompresses', async ({ dash }) => {
       expect(await dash('/usr/bin/gzip -c /file.txt | /usr/bin/gzip -dc')).toEqual({ status: 0, stdout: FILE_TEXT, stderr: '' });
     });
 
-    test('tar writes an archive and lists it', { timeout: 30000 }, async ({ dash }) => {
+    test('tar writes an archive and lists it', async ({ dash }) => {
       expect(await dash('/usr/bin/tar -cf /work/t.tar -C / dir && /usr/bin/tar -tf /work/t.tar')).toEqual({ status: 0, stdout: 'dir/\ndir/a.txt\ndir/b.txt\ndir/sub/\n', stderr: '' });
     });
   });
 
-  test('the linker runs as a program with its own library path', { timeout: 30000 }, async ({ armuser, glibcRoot: root }) => {
+  test('the linker runs as a program with its own library path', async ({ armuser, glibcRoot: root }) => {
     const linker = path.join(root, 'usr', 'lib', 'ld-linux-aarch64.so.1');
     expect(await armuser(root, [linker, '--library-path', '/usr/lib/aarch64-linux-gnu', '/usr/bin/echo', 'via the linker'])).toEqual({ status: 0, stdout: 'via the linker\n', stderr: '' });
   });

@@ -5,14 +5,14 @@ import { coreTest as test } from './fixtures.ts';
 describe('the allocator of the module', () => {
   // Each map takes the 4 KiB of its page and replaces the description of the address space with one a range larger. Measured on wasm32: 10,000 maps
   // grow the memory by 1,947 MiB when freed blocks are kept by exact size, and by 41 MiB (39 MiB of them the pages) when they are reused.
-  test('10,000 single pages mapped at scattered addresses grow the memory by less than their pages and 8 MiB', { timeout: 60_000 }, ({ core }) => {
+  test('10,000 single pages mapped at scattered addresses grow the memory by less than their pages and 8 MiB', ({ core }) => {
     using engine = core.newEngine();
     const before = core.memory.buffer.byteLength;
     for (let i = 0; i < 10_000; i++) engine.map(0x100000000n + BigInt(i) * 0x2000n, 4096n, { read: true, write: true });
     expect(core.memory.buffer.byteLength - before).toBeLessThan(10_000 * 4096 + 8 * 1048576);
   });
 
-  test('blocks are zeroed, aligned to 16, apart from each other and keep their contents while others are freed and taken again', { timeout: 60_000 }, ({ allocator: { core, calloc, free } }) => {
+  test('blocks are zeroed, aligned to 16, apart from each other and keep their contents while others are freed and taken again', ({ allocator: { core, calloc, free } }) => {
     const live = new Map<number, { size: number; fill: number }>();
     const bytes = (p: number, n: number): Uint8Array => new Uint8Array(core.memory.buffer, p, n);
     let seed = 1;

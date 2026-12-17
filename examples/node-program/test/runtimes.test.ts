@@ -8,28 +8,26 @@ import { describe, expect } from 'vitest';
 import { programTest as test, type Runtime } from './fixtures.ts';
 
 const EXTENSION: Record<string, string> = { lua: 'lua', perl: 'pl', python: 'py', ruby: 'rb', php: 'php', node: 'js' };
-// The limit of the three Python programs that import many modules or serve and fetch: 4 to 7 s of CPU each on a machine with free processors (30 to 45 s of the clock with a load of 145).
-const SLOW = 90000;
 
 describe('language runtimes', () => {
   test.for([
     ['lua', ['-e', 'print("hello")'], 'hello\n'], ['perl', ['-e', 'print "hello\\n"'], 'hello\n'], ['python', ['-c', 'print("hello")'], 'hello\n'],
     ['ruby', ['-e', 'puts "hello"'], 'hello\n'], ['php', ['-r', 'echo "hello\\n";'], 'hello\n'], ['node', ['-e', 'console.log("hello")'], 'hello\n'],
     ['sqlite', [':memory:', "select 'hello'"], 'hello\n'], ['git', ['--version'], 'git version 2.54.1\n'],
-  ] as [Runtime, string[], string][])('%s: hello world', { timeout: 30000 }, async ([runtime, args, stdout], { runtime: { guest } }) => {
+  ] as [Runtime, string[], string][])('%s: hello world', async ([runtime, args, stdout], { runtime: { guest } }) => {
     expect(await guest(runtime, args)).toEqual({ status: 0, stdout, stderr: '' });
   });
 
   // Runs a program of a language runtime and expects "ok". The program is written to the work directory as a file, because that is how a runtime loads
   // its modules and its start-up reads its own source.
-  function selfCheck(runtime: Runtime, name: string, source: string, { args = [], files = {}, executable = [], timeout = 30000 }: { args?: string[]; files?: Record<string, string>; executable?: string[]; timeout?: number } = {}): void {
-    test(`${runtime}: ${name}`, { timeout }, async ({ runtime: { root, scratch, guest } }) => {
+  function selfCheck(runtime: Runtime, name: string, source: string, { args = [], files = {}, executable = [] }: { args?: string[]; files?: Record<string, string>; executable?: string[] } = {}): void {
+    test(`${runtime}: ${name}`, async ({ runtime: { root, scratch, guest } }) => {
       const dir = scratch(`${runtime}-${name.replace(/\W+/g, '-')}`);
       for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(root, dir, file), text);
       for (const file of executable) fs.chmodSync(path.join(root, dir, file), 0o755);
       const file = `${dir}/main.${EXTENSION[runtime]}`;
       fs.writeFileSync(path.join(root, file), source.replaceAll('@DIR@', dir));
-      expect(await guest(runtime, [...args, file], { timeout: timeout - 2000 })).toEqual({ status: 0, stdout: 'ok\n', stderr: '' });
+      expect(await guest(runtime, [...args, file])).toEqual({ status: 0, stdout: 'ok\n', stderr: '' });
     });
   }
 
@@ -75,7 +73,7 @@ assert zlib.decompress(zlib.compress(b"x" * 1000)) == b"x" * 1000 and struct.pac
 assert base64.b64encode(b"armuser") == b"YXJtdXNlcg==" and unicodedata.name("é") == "LATIN SMALL LETTER E WITH ACUTE"
 assert decimal.Decimal("0.1") + decimal.Decimal("0.2") == decimal.Decimal("0.3") and fractions.Fraction(1, 3) + fractions.Fraction(1, 6) == fractions.Fraction(1, 2)
 assert 2 ** 100 == 1267650600228229401496703205376 and len(str(3 ** 5000)) == 2386
-print("ok")`, { timeout: SLOW });
+print("ok")`);
 selfCheck('python', 'subprocesses with pipes, and signals', String.raw`
 import subprocess, os, signal, sys
 assert subprocess.run(["echo", "hi"], capture_output=True).stdout == b"hi\n"
@@ -91,7 +89,7 @@ assert os.read(r, 100) == b"from child" and os.waitpid(pid, 0)[1] >> 8 == 7
 got = []; signal.signal(signal.SIGUSR1, lambda s, f: got.append(s)); os.kill(os.getpid(), signal.SIGUSR1); assert got == [signal.SIGUSR1]
 print("ok")`, { files: { 'hello.sh': '#!/bin/sh\necho script "$1"\n' }, executable: ['hello.sh'] });
 selfCheck('python', 'threads, a queue and a pool', String.raw`
-import threading, queue, concurrent.futures, time
+import threading, queue, concurrent.futures
 total = 0; lock = threading.Lock()
 def work(n):
     global total
@@ -107,8 +105,8 @@ c = threading.Thread(target=consumer); c.start()
 for i in range(5): q.put(i)
 q.put(None); c.join(); assert res == [0, 1, 4, 9, 16]
 with concurrent.futures.ThreadPoolExecutor(3) as ex: assert list(ex.map(lambda x: x + 1, range(5))) == [1, 2, 3, 4, 5]
-ev = threading.Event(); threading.Timer(0.05, ev.set).start(); assert ev.wait(5)
-print("ok")`, { timeout: SLOW });
+ev = threading.Event(); threading.Timer(0.05, ev.set).start(); assert ev.wait()
+print("ok")`);
 // A server and its clients in one run, over the loopback address and over a socket file: nothing leaves the layer.
 selfCheck('python', 'an HTTP server and its clients on the loopback address', String.raw`
 import http.server, os, socket, threading, urllib.request, urllib.error
@@ -121,15 +119,15 @@ port = srv.server_address[1]
 assert port != 0
 t = threading.Thread(target=srv.serve_forever); t.start()
 for _ in range(3):
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/page.txt", timeout=30) as r:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/page.txt") as r:
         assert r.status == 200 and r.read() == b"served by the guest\n"
 try:
-    urllib.request.urlopen(f"http://127.0.0.1:{port}/none", timeout=30); assert False
+    urllib.request.urlopen(f"http://127.0.0.1:{port}/none"); assert False
 except urllib.error.HTTPError as e:
     assert e.code == 404
 srv.shutdown(); t.join(); srv.server_close()
 try:
-    socket.create_connection(("127.0.0.1", port), timeout=30); assert False
+    socket.create_connection(("127.0.0.1", port)); assert False
 except ConnectionRefusedError:
     pass
 # A socket file, a server in this process and a client in a child.
@@ -151,7 +149,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as l:
         a.sendall(str(n).encode())
     assert os.waitpid(pid, 0)[1] == 0
 os.unlink(path)
-print("ok")`, { timeout: SLOW });
+print("ok")`);
 selfCheck('ruby', 'strings, regular expressions, floats and libraries', String.raw`
 require "json"; require "set"; require "time"; require "securerandom"; require "digest"; require "stringio"
 raise unless JSON.parse(JSON.generate({ "a" => [1, 2.5, nil, "xé"] })) == { "a" => [1, 2.5, nil, "xé"] }
@@ -187,15 +185,15 @@ assert.equal(os.platform(), "linux"); assert.equal(os.arch(), "arm64"); assert.e
 console.log("ok");`);
 
   describe('sqlite: creates a database file and queries it', () => {
-    test('answers the queries', { timeout: 60000 }, ({ database: { result } }) => {
+    test('answers the queries', ({ database: { result } }) => {
       expect(result).toEqual({ status: 0, stdout: '3|7.25|x,y,z\nz\ny\n', stderr: '' });
     });
 
-    test('leaves a database file', { timeout: 60000 }, ({ database: { dir } }) => {
+    test('leaves a database file', ({ database: { dir } }) => {
       expect(fs.readFileSync(path.join(dir, 't.db')).subarray(0, 16).toString('latin1')).toBe('SQLite format 3\0');
     });
 
-    test('leaves no journal', { timeout: 60000 }, ({ database: { dir } }) => {
+    test('leaves no journal', ({ database: { dir } }) => {
       expect(fs.existsSync(path.join(dir, 't.db-journal'))).toBe(false);
     });
   });
@@ -209,27 +207,27 @@ console.log("ok");`);
   describe('git: a repository made in a fresh directory', () => {
     const blob = gitHash('blob', 'hello\n');
 
-    test('add stages the blob under the hash git defines', { timeout: 30000 }, async ({ repository: { git } }) => {
+    test('add stages the blob under the hash git defines', async ({ repository: { git } }) => {
       expect(await git('ls-files', '--stage')).toBe(`100644 ${blob} 0\thello.txt\n`);
     });
 
-    test('commit records the commit under the hash git defines', { timeout: 30000 }, async ({ repository: { git } }) => {
+    test('commit records the commit under the hash git defines', async ({ repository: { git } }) => {
       const tree = gitHash('tree', Buffer.concat([Buffer.from('100644 hello.txt\0'), Buffer.from(blob, 'hex')]));
       const commit = gitHash('commit', `tree ${tree}\nauthor A U Thor <author@example.com> 1000000000 +0000\ncommitter A U Thor <author@example.com> 1000000000 +0000\n\nfirst\n`);
       expect(await git('log', '--format=%H %s')).toBe(`${commit} first\n`);
     });
 
-    test('gc leaves a repository that fsck accepts', { timeout: 60000 }, async ({ repository: { git } }) => {
+    test('gc leaves a repository that fsck accepts', async ({ repository: { git } }) => {
       await git('gc', '-q');
       expect(await git('fsck')).toBe('');
     });
 
-    test('status shows nothing for a committed tree', { timeout: 60000 }, async ({ repository: { git } }) => {
+    test('status shows nothing for a committed tree', async ({ repository: { git } }) => {
       expect(await git('status', '--short')).toBe('');
     });
 
     describe('after a change', () => {
-      test('status and diff see the file that changed', { timeout: 60000 }, async ({ repository: { git, file } }) => {
+      test('status and diff see the file that changed', async ({ repository: { git, file } }) => {
         fs.appendFileSync(file, 'world\n');
         expect(await git('status', '--short')).toBe(' M hello.txt\n');
         expect(await git('diff', '--stat')).toBe(' hello.txt | 1 +\n 1 file changed, 1 insertion(+)\n');

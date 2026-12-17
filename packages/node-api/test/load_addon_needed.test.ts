@@ -5,7 +5,7 @@ import { addonTest as test } from './fixtures.ts';
 
 const failure = (promise: Promise<unknown>): Promise<{ code?: string; message: string }> => promise.then(() => { throw new Error('loadAddon resolved'); }, (e) => e);
 
-describe('libraries that are needed and absent', { timeout: 120000 }, () => {
+describe('libraries that are needed and absent', () => {
   test('are all named in one ArmuserError (ERR_ARMUSER_STATE), in the order they are needed, each as a path of files', async ({ builder }) => {
     const e = await failure(loadAddon(await builder.clockAddon('libstdc++.so.6', 'libgcc_s.so.1')));
     expect(e.code).toBe('ERR_ARMUSER_STATE');
@@ -132,7 +132,7 @@ describe('libraries that are needed and absent', { timeout: 120000 }, () => {
   });
 });
 
-describe('an ELF file whose dynamic section is malformed', { timeout: 120000 }, () => {
+describe('an ELF file whose dynamic section is malformed', () => {
   // The headers of an add-on, read by hand: where its PT_DYNAMIC and its DT_NEEDED entry are, so that each case breaks one value.
   const layout = (bytes: Uint8Array): { view: DataView; dynamic: number; needed: number; strtab: number } => {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), phoff = Number(view.getBigUint64(32, true));

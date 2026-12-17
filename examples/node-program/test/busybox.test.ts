@@ -21,7 +21,7 @@ describe('busybox, statically linked', () => {
       '0.333333 1.41421 inf 3 1.41421\n3.1428571429 7\n', 0, ''],
     ['sha256sum matches the hash Node computes', ['sha256sum', '/file.txt'], `${createHash('sha256').update(FILE_TEXT).digest('hex')}  /file.txt\n`, 0, ''],
     ['a pipeline of three commands sorts what the first one counts', ['sh', '-c', 'seq 1 2000 | sort -rn | head -3'], '2000\n1999\n1998\n', 0, ''],
-  ])('%s', { timeout: 30000 }, async ([, applet, stdout, status, stderr], { armuser, busyboxRoot: { root, busybox } }) => {
+  ])('%s', async ([, applet, stdout, status, stderr], { armuser, busyboxRoot: { root, busybox } }) => {
     expect(await armuser(root, [busybox, ...applet])).toEqual({ status, stdout, stderr });
   });
 });

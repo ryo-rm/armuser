@@ -5,7 +5,7 @@ import { describe, expect } from 'vitest';
 import { PEER, RESOLVER } from '../../../tests/support/dns.ts';
 import { programTest as test } from './fixtures.ts';
 
-describe('nslookup of the static busybox', { timeout: 120000 }, () => {
+describe('nslookup of the static busybox', () => {
   test('asks the name server of /etc/resolv.conf', ({ nslookup: text }) => {
     expect(text).toMatch(new RegExp(`Server:\\s+${RESOLVER.replaceAll('.', '\\.')}\\n`));
   });
@@ -27,7 +27,7 @@ describe('getaddrinfo of glibc in the busybox of the Debian packages', () => {
   test.for([
     ['a name with one address', 'four.example.test'],
     ['a name with several addresses, which it sorts over a netlink socket', 'db.example.test'],
-  ])('resolves %s and nc connects by name', { timeout: 120000 }, async ([, name], { resolveGuest, debianBusybox: { elf, glibc } }) => {
+  ])('resolves %s and nc connects by name', async ([, name], { resolveGuest, debianBusybox: { elf, glibc } }) => {
     await expect(resolveGuest(elf, ['busybox', 'sh', '-c', `echo by glibc | busybox nc ${name} 7004`], glibc)).resolves.toBe('BY GLIBC\nexit 0\n');
   });
 });

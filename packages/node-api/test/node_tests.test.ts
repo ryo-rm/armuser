@@ -10,7 +10,7 @@ import { built } from '../../../tests/support/built.ts';
 import type { RunChild } from '../../../tests/support/child.ts';
 import type { Row } from './node_suite_setup.ts';
 
-const TIMEOUT = 90000, HANG_TIMEOUT = 30000;   // milliseconds a process may run: any, and one that is expected not to end
+const HANG_TIMEOUT = 30000;
 const SEA_TEST = 'node-api/test_sea_addon/test.js';
 const HELLO_TEST = 'node-api/1_hello_world/test.js';
 
@@ -76,7 +76,7 @@ function skipIfReported(stdout: string, skip: TestContext['skip']): void {
 }
 
 // Runs a test file in its directory with the preload that maps a .node file to a guest: how its process ended.
-async function runFile(runChild: RunChild, row: Row, timeout: number, skip: TestContext['skip']) {
+async function runFile(runChild: RunChild, row: Row, timeout: number | undefined, skip: TestContext['skip']) {
   // Node's test/common/tmpdir uses TEST_SERIAL_ID to isolate files while concurrent rows run.
   const preload = new URL('node_tests_preload.ts', import.meta.url);
   preload.searchParams.set('root', root);
@@ -112,17 +112,17 @@ const omitted = Object.keys(unbuilt);
 if (omitted.length !== UNBUILT.length || omitted.some((key, i) => key !== UNBUILT[i])) throw new Error(`Unexpected unbuilt add-ons: ${omitted.join(', ')}`);
 
 describe('a test file of Node\'s own tests', () => {
-  test.concurrent.for(passing)('$key passes', { timeout: 120000 }, async (row, { runChild, skip }) => {
-    expect(await runFile(runChild, row, TIMEOUT, skip)).toEqual({ code: 0, signal: null, timedOut: false });
+  test.concurrent.for(passing)('$key passes', async (row, { runChild, skip }) => {
+    expect(await runFile(runChild, row, undefined, skip)).toEqual({ code: 0, signal: null, timedOut: false });
   });
 
   // A failing file that ends: its process dies of the exception no handler took (status 7, which the preload's handler rethrows).
-  test.concurrent.for(failing.filter((r) => !HANGS.has(r.key)))('$key ends with an uncaught exception', { timeout: 120000 }, async (row, { runChild, skip }) => {
-    expect(await runFile(runChild, row, TIMEOUT, skip)).toEqual({ code: 7, signal: null, timedOut: false });
+  test.concurrent.for(failing.filter((r) => !HANGS.has(r.key)))('$key ends with an uncaught exception', async (row, { runChild, skip }) => {
+    expect(await runFile(runChild, row, undefined, skip)).toEqual({ code: 7, signal: null, timedOut: false });
   });
 
   // A failing file that does not end: the harness kills it.
-  test.concurrent.for(failing.filter((r) => HANGS.has(r.key)))('$key does not end and is killed', { timeout: 120000 }, async (row, { runChild, skip }) => {
+  test.concurrent.for(failing.filter((r) => HANGS.has(r.key)))('$key does not end and is killed', async (row, { runChild, skip }) => {
     expect(await runFile(runChild, row, HANG_TIMEOUT, skip)).toEqual({ code: -1, signal: 'SIGKILL', timedOut: true });
   });
 

@@ -23,14 +23,16 @@ declare module 'vitest' {
   }
 }
 
+export const timeouts = { testTimeout: 120_000, hookTimeout: 120_000 };
 export const unit = {
+  ...timeouts,
   name: 'unit', include: ['test/*.test.ts'],
   typecheck: { enabled: true, tsconfig: 'test/tsconfig.json', include: ['test/*.test-d.ts'] },
 };
-export const jit = { name: 'jit', exclude: ['test/jit/workerd.test.ts'], include: ['test/jit/**/*.test.ts'], testTimeout: 600_000, hookTimeout: 120_000 };
-export const integration = { name: 'integration', include: ['test/integration/**/*.test.{ts,mjs}'], testTimeout: 300_000 };
-export const browser = { name: 'browser', include: ['test/browser/*.test.ts'], testTimeout: 300_000 };
-export const workerd = { name: 'workerd', include: ['test/jit/workerd.test.ts'], globalSetup: ['./test/jit/workerd_setup.ts'], testTimeout: 900_000 };
+export const jit = { ...timeouts, name: 'jit', exclude: ['test/jit/workerd.test.ts'], include: ['test/jit/**/*.test.ts'], testTimeout: 600_000 };
+export const integration = { ...timeouts, name: 'integration', include: ['test/integration/**/*.test.{ts,mjs}'], testTimeout: 300_000 };
+export const browser = { ...timeouts, name: 'browser', include: ['test/browser/*.test.ts'], testTimeout: 300_000 };
+export const workerd = { ...timeouts, name: 'workerd', include: ['test/jit/workerd.test.ts'], globalSetup: ['./test/jit/workerd_setup.ts'], testTimeout: 900_000 };
 export const workerdWorker = {
   remoteBindings: false,
   miniflare: { compatibilityDate: '2026-12-01', compatibilityFlags: ['nodejs_compat'], modulesRules: [{ type: 'CompiledWasm' as const, include: ['**/*.wasm'] }] },

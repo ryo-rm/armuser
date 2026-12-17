@@ -1,5 +1,5 @@
 // loadAddon on Node: the add-on's bytes in, its exports out, and nothing else for the caller to do.
-import { describe, expect } from 'vitest';
+import { describe, expect, vi } from 'vitest';
 import { loadAddon, start, unloadAddon } from '@armuser/node-api';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { addonTest as test } from './fixtures.ts';
@@ -7,7 +7,7 @@ import { ARGON2_OPTIONS, argon2Expected } from './addons.ts';
 
 const code = (promise: Promise<unknown>): Promise<unknown> => promise.then(() => undefined, (e: { code?: string }) => e.code);
 
-describe('@node-rs/argon2, an add-on as npm publishes it', { timeout: 120000 }, () => {
+describe('@node-rs/argon2, an add-on as npm publishes it', () => {
   test('hashSync gives the hash that the host\'s own Argon2 gives', async ({ argon2Bytes }) => {
     using cleanup = new DisposableStack();
     const argon2 = cleanup.adopt(await loadAddon(argon2Bytes), exports => unloadAddon(exports));
@@ -34,20 +34,20 @@ describe('@node-rs/argon2, an add-on as npm publishes it', { timeout: 120000 }, 
 
 // Node's own test add-on of instance data starts a thread that calls a thread-safe function: its callbacks run on the JavaScript side when the guest is stepped,
 // which the embedder of `start` does by pump(). The caller of loadAddon steps nothing, so they must arrive alone.
-describe('a thread-safe function that a thread of the add-on calls', { timeout: 60000 }, () => {
+describe('a thread-safe function that a thread of the add-on calls', () => {
   test('settles with no call of pump', async ({ instanceData }) => {
     const { addon, library } = instanceData;
     using cleanup = new DisposableStack();
     const instance = cleanup.adopt(await loadAddon(addon, { files: { '/usr/lib/libuv_threads.so': library } }), exports => unloadAddon(exports));
     const calls: string[] = [];
     const finalized = new Promise<string>((resolve) => { instance.testThreadsafeFunction(() => calls.push('call'), () => resolve('finalized')); });
-    const outcome = await Promise.race([finalized, new Promise<string>((resolve) => setTimeout(() => resolve('nothing arrived in 20 s'), 20000))]);
+    const outcome = await finalized;
     expect([outcome, calls]).toEqual(['finalized', ['call']]);
   });
 });
 
 // onUncaught: where an exception goes that no JavaScript caller waits for, here a callback of a thread-safe function that threw, called from the thread of the add-on.
-describe('an exception of a callback that a thread of the add-on calls', { timeout: 60000 }, () => {
+describe('an exception of a callback that a thread of the add-on calls', () => {
   const thrown = new Error('thrown by the callback');
   const run = async ({ addon, library }: { addon: Buffer; library: Buffer }, options: { onUncaught?: (error: unknown) => void }): Promise<void> => {
     using cleanup = new DisposableStack();
@@ -65,10 +65,11 @@ describe('an exception of a callback that a thread of the add-on calls', { timeo
     // The runner of the tests listens for uncaughtException and fails the run: its listeners step aside while this one looks.
     const saved = process.listeners('uncaughtException'), seen: unknown[] = [];
     process.removeAllListeners('uncaughtException');
-    process.on('uncaughtException', (e) => seen.push(e));
+    const caught = Promise.withResolvers<void>();
+    process.on('uncaughtException', (e) => { seen.push(e); caught.resolve(); });
     try {
       await run(instanceData, {});
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await caught.promise;
     } finally {
       process.removeAllListeners('uncaughtException');
       for (const listener of saved) process.on('uncaughtException', listener);
@@ -78,7 +79,7 @@ describe('an exception of a callback that a thread of the add-on calls', { timeo
 });
 
 // The guest of start is the lower entry, which gives control: nothing steps it but the caller. Its root is built here by hand, as rootOf of src/loader.ts builds the root of loadAddon, so that the control does not depend on loadAddon.
-describe('the same add-on in a guest of start', { timeout: 60000 }, () => {
+describe('the same add-on in a guest of start', () => {
   test('gets no callback of its thread until the caller steps the guest, and pump() then delivers it', async ({ instanceData, moduleBytes, muslLinker, libraryBin, elfBin }) => {
     const { addon, library } = instanceData;
     const files = new MemoryFs();
@@ -92,27 +93,31 @@ describe('the same add-on in a guest of start', { timeout: 60000 }, () => {
     const instance = node.require('/addon.node');
     let finalized = false;
     instance.testThreadsafeFunction(() => {}, () => { finalized = true; });
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(finalized).toBe(false);
-    await node.pump({ until: () => finalized, timeoutMs: 20000 });
+    await node.pump({ until: () => finalized, timeoutMs: Infinity });
     expect(finalized).toBe(true);
   });
 });
 
-describe('the clock of the add-on', { timeout: 60000 }, () => {
+describe('the clock of the add-on', () => {
   // The realtime clock is the runtime's at each reading, so a guest that is kept reads the time of the day it is asked, not the time it was loaded.
   test('is the clock of the runtime and goes on with it', async ({ clockBytes }) => {
     using cleanup = new DisposableStack();
     const clock = cleanup.adopt(await loadAddon(clockBytes), exports => unloadAddon(exports));
-    const first = clock.now();
-    expect(Math.abs(first - Date.now())).toBeLessThan(2000);
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    expect(clock.now() - first).toBeGreaterThanOrEqual(1400);
-    expect(Math.abs(clock.now() - Date.now())).toBeLessThan(2000);
+    const now = vi.spyOn(Date, 'now');
+    try {
+      now.mockReturnValue(1700000000000);
+      expect(Math.floor(clock.now() / 1000)).toBe(1700000000);
+      now.mockReturnValue(1700000003000);
+      expect(Math.floor(clock.now() / 1000)).toBe(1700000003);
+    } finally {
+      now.mockRestore();
+    }
   });
 });
 
-describe('the options that reach the guest', { timeout: 60000 }, () => {
+describe('the options that reach the guest', () => {
   // env, stdout and stderr of loadAddon: an add-on reads a string of its environment and writes to its descriptors 1 and 2, and each arrives.
   test('env is the environment of the guest, and stdout and stderr receive what it writes to 1 and 2', async ({ clockBytes }) => {
     const out: string[] = [], err: string[] = [], text = new TextDecoder();
@@ -127,7 +132,7 @@ describe('the options that reach the guest', { timeout: 60000 }, () => {
   });
 });
 
-describe('files', { timeout: 60000 }, () => {
+describe('files', () => {
   // libffi_lib.so of build/guests names libffi_dep.so and registers nothing: an add-on with nothing to register is refused after its libraries were found.
   test('a library the add-on names is found at /usr/lib in the files, and without it loadAddon says which one is missing', async ({ ffiLibrary, ffiDependency }) => {
     const lib = ffiLibrary;
@@ -144,7 +149,7 @@ describe('files', { timeout: 60000 }, () => {
   });
 });
 
-describe('what is refused', { timeout: 60000 }, () => {
+describe('what is refused', () => {
   test.each([
     ['text', new TextEncoder().encode('not an add-on')],
     ['no bytes', new Uint8Array(0)],
@@ -166,7 +171,7 @@ describe('what is refused', { timeout: 60000 }, () => {
   });
 });
 
-describe('unloadAddon', { timeout: 120000 }, () => {
+describe('unloadAddon', () => {
   test('rejects every outstanding deferred even if a promise has a throwing species', async ({ argon2Bytes }) => {
     const argon2 = await loadAddon(argon2Bytes);
     const first: Promise<string> = argon2.hash('first', ARGON2_OPTIONS);

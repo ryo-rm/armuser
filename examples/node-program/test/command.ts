@@ -17,7 +17,7 @@ interface Result { status: number; stdout: string; stderr: string }
  * What `armuser --root ROOT ...words` printed and its exit status. `words` begin with the options or the program, a file of this machine.
  * `input` is the program's standard input. A signal rejects the promise. If the command exceeds its timeout the error includes the deadline.
  */
-export async function armuser(runChild: RunChild, command: string, root: string, words: string[], { input = '', timeout = 28000 }: { input?: string; timeout?: number } = {}): Promise<Result> {
+export async function armuser(runChild: RunChild, command: string, root: string, words: string[], { input = '', timeout }: { input?: string; timeout?: number } = {}): Promise<Result> {
   const { status, signal, timedOut, stdout, stderr } = await runChild(process.execPath, [command, '--root', root, ...words], {
     env: { ARMUSER_MODULE: undefined }, input, timeout, allowFailure: true,
   });

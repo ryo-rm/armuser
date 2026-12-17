@@ -179,7 +179,7 @@ describe('the resolver of musl through a name server outside the run', () => {
       })
       .extend('afterATurn', ({ table }) => (query: Parameters<typeof table>[0]) => {
         const answer = table(query);
-        return answer && new Promise<Uint8Array>((resolveAnswer) => setTimeout(() => resolveAnswer(answer), 2));
+        return answer && new Promise<Uint8Array>((resolveAnswer) => setImmediate(() => resolveAnswer(answer)));
       });
 
     // This host has no streams: the names resolve, and the connections find the network out of reach.

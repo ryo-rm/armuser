@@ -31,7 +31,7 @@ const test = base
     const manifestUrl = new URL(import.meta.resolve('@armuser/linux/package.json'));
     const command = fileURLToPath(new URL((JSON.parse(fs.readFileSync(manifestUrl, 'utf8')) as { bin: { armuser: string } }).bin.armuser, manifestUrl));
     return async (args: string[], preload: string[] = []) => {
-      const { status, stdout, stderr } = await runChild(process.execPath, [...preload, command, ...args], { env: { ARMUSER_MODULE: undefined }, allowFailure: true, timeout: 60000 });
+      const { status, stdout, stderr } = await runChild(process.execPath, [...preload, command, ...args], { env: { ARMUSER_MODULE: undefined }, allowFailure: true });
       return { status, stdout, stderr };
     };
   })

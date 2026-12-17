@@ -88,7 +88,7 @@ const commandTest = base.extend('armuser', ({ runChild }) => {
   const manifest = JSON.parse(fs.readFileSync(manifestUrl, 'utf8')) as { bin: { armuser: string } };
   const command: string = fileURLToPath(new URL(manifest.bin.armuser, manifestUrl));
   return async (args: string[], env: Record<string, string> = {}) => {
-    const { status, stdout, stderr } = await runChild(process.execPath, [command, ...args], { env: { ARMUSER_MODULE: undefined, ...env }, allowFailure: true, timeout: 60000 });
+    const { status, stdout, stderr } = await runChild(process.execPath, [command, ...args], { env: { ARMUSER_MODULE: undefined, ...env }, allowFailure: true });
     return { status, stdout, stderr };
   };
 });
@@ -222,7 +222,6 @@ describe('the command line', () => {
   });
 
   describe('--memory', () => {
-    // The default memory, 64 MiB, does not hold 100 MiB that a guest uses: the out-of-memory kill.
     test('without it is 64 MiB', async ({ armuser, files: { file } }) => {
       expect(await armuser([file('touch')])).toEqual({ status: 137, stdout: '', stderr: 'armuser: the program was killed by SIGKILL\n' });
     });
@@ -241,7 +240,7 @@ describe('the command line', () => {
   });
 
   describe('--profile', () => {
-    test('writes the profile with the names of the functions, and without them with --profile-raw', { timeout: 60000 }, async ({ armuser, files: { file }, threadsPath }) => {
+    test('writes the profile with the names of the functions, and without them with --profile-raw', async ({ armuser, files: { file }, threadsPath }) => {
       for (const [raw, named] of [[[], true], [['--profile-raw'], false]] as const) {
         const out = file(`threads${named ? '' : '-raw'}.pb`);
         expect((await armuser(['--profile', out, ...raw, threadsPath, 'compute'])).status).toBe(0);

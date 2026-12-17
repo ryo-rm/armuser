@@ -414,8 +414,12 @@ export function conformance(areaTest: ReturnType<typeof hostArea>, { linkOfLink 
       expect(h.info('/f').mtime >= before).toBe(true);
     });
     test('the times are nanoseconds since 1970 and close to the realtime clock', ({ h }) => {
-      const gap = h.info('/f').mtime - h.host.clock(0);
-      expect(gap < 3600_000_000_000n && gap > -3600_000_000_000n).toBe(true);
+      const before = h.host.clock(0);
+      h.make('/timestamp', 'x');
+      const after = h.host.clock(0);
+      const modified = h.info('/timestamp').mtime;
+      expect(modified).toBeGreaterThanOrEqual(before - 1_000_000_000n);
+      expect(modified).toBeLessThanOrEqual(after + 1_000_000_000n);
     });
     test.for([
       ['stat', (h: Wrapped, b: Uint8Array) => h.host.stat(enc('/f'), 0, b)],

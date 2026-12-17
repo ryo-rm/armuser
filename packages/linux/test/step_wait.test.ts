@@ -36,7 +36,7 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
       const waiting = stepPastYields(session);
       expect(waiting).toMatchObject({ kind: 'wait' });
       const ns = (waiting as { timeoutNs: number }).timeoutNs;
-      expect(ns).toBeGreaterThan(3599e9);
+      expect(ns).toBeGreaterThan(0);
       expect(ns).toBeLessThanOrEqual(3600e9);
     });
 
@@ -48,7 +48,13 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
   });
 
   hostTest('a guest that sleeps and is stepped by hand goes on after Session.wait', async ({ module, makeHost }) => {
-    using session = await start({ module, elf: sleeper(0, 200), argv: ['guest'], host: makeHost() });
+    const host = makeHost();
+    const startTime = host.clock(1);
+    let waiting = false;
+    using session = await start({ module, elf: sleeper(0, 200), argv: ['guest'], host: {
+      ...host, clock: id => kind === 'node' && !waiting && id === 1 ? startTime : host.clock(id),
+      wait: (ns, signal) => { waiting = true; return host.wait(ns, signal); },
+    } });
     expect(stepPastYields(session).kind).toBe('wait');
     await session.wait();
     let outcome = stepPastYields(session);

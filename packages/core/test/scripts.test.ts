@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
 import { coreTest as test } from './fixtures.ts';
 
-test('the fetch script runs concurrently on one empty directory and every run verifies', { timeout: 30_000 }, async ({ tempDir, runChild }) => {
+test('the fetch script runs concurrently on one empty directory and every run verifies', async ({ tempDir, runChild }) => {
   const source = path.join(tempDir, 'data'), out = path.join(tempDir, 'out');
   const data = Buffer.alloc(8 * 1024 * 1024, 7);
   fs.writeFileSync(source, data);

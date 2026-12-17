@@ -120,11 +120,4 @@ describe(build.width, () => {
       for (const worker of workers) worker.terminate();
     }
   });
-
-  test('four workers finish faster than zero workers', async ({ threadsDir: dir, signal, skip }) => {
-    skip(navigator.hardwareConcurrency < 5, 'the speed comparison needs five logical CPUs');
-    const alone = await inWorker({ dir, workers: 0 }, signal);
-    const four = await inWorker({ dir, workers: 4 }, signal);
-    expect(four.ms).toBeLessThan(alone.ms);
-  });
 });

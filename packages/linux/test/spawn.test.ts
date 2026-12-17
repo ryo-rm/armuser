@@ -3,7 +3,7 @@ import { linuxTest as test } from './fixtures.ts';
 import { MemoryFs, spawn, type SpawnOptions } from '@armuser/linux/host-memory';
 import { B_SELF, SVC, floodElf, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
 import {
-  BLOCK, SIZE, adr, SUB_X1_SP_4096, alternates, b, cat, cbz, collect, counted, counting, failing, idle, killsItself, readsData, rootWith, text, writesEnv, writesMuch, writesName, writesOnce,
+  BLOCK, SIZE, adr, SUB_X1_SP_4096, alternates, b, cat, cbz, collect, counted, counting, failing, turn, killsItself, readsData, rootWith, text, writesEnv, writesMuch, writesName, writesOnce,
 } from './spawn_guests.ts';
 
 describe('spawn', () => {
@@ -13,7 +13,9 @@ describe('spawn', () => {
 
   const watchPipe = () => {
     const room = vi.spyOn(WritableStreamDefaultWriter.prototype, 'desiredSize', 'get');
-    return () => vi.waitFor(() => expect(room.mock.results.some(r => r.type === 'return' && r.value !== null && r.value <= 0)).toBe(true));
+    return async () => {
+      while (!room.mock.results.some(r => r.type === 'return' && r.value !== null && r.value <= 0)) await turn();
+    };
   };
 
   t('returns at once an object whose streams are web streams and whose outcome is a promise', ({ base }) => {
@@ -62,10 +64,10 @@ describe('spawn', () => {
         let total = 0, reads = 0;
         for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
           total += chunk.value.length;
-          if (++reads % 64 === 0) await idle(1);
+          if (++reads % 64 === 0) await turn();
         }
         expect([total, await child.outcome]).toEqual([mib << 20, { kind: 'exit', code: mib }]);
-      }, 60_000);
+      });
     }
 
     t('a non-blocking write returns the count the pipe took, and then EAGAIN', async ({ base }) => {
@@ -218,7 +220,7 @@ describe('spawn', () => {
       let read = 0, worst = 0;
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
         read += chunk.value.length;
-        if (read % (256 * 1024) < chunk.value.length) { await idle(5); worst = Math.max(worst, input.pulls * BLOCK - read); }
+        if (read % (256 * 1024) < chunk.value.length) { await turn(); worst = Math.max(worst, input.pulls * BLOCK - read); }
       }
       expect(worst).toBeLessThan(400 * 1024);
       expect(await child.outcome).toEqual({ kind: 'exit', code: 0 });
@@ -241,9 +243,8 @@ describe('spawn', () => {
 
   describe('cancelling and aborting', () => {
     const stopped = async (input: { pulls: number }) => {
-      await idle();
       const before = input.pulls;
-      await idle();
+      await turn();
       return input.pulls === before;
     };
 
@@ -298,8 +299,9 @@ describe('spawn', () => {
 
     t('an abort ends a command that waits for a standard input that does not come', async ({ base }) => {
       const controller = new AbortController();
+      const calls = counting();
       const child = start(base, cat(), { stdin: new ReadableStream<Uint8Array>(), signal: controller.signal });
-      await idle(50);
+      await calls.nextStep();
       controller.abort(new Error('waited enough'));
       await expect(child.outcome).rejects.toThrow('waited enough');
     });
@@ -370,14 +372,15 @@ describe('spawn', () => {
   describe('the output nobody reads', () => {
     t('stays within the bound whatever the guest writes: 1 MiB a call, and nobody reading', async ({ base }) => {
       const arrays = () => process.memoryUsage().arrayBuffers;
+      const full = watchPipe(), calls = counting();
       const before = arrays();
       const quiet = start(base, cat(), { stdin: new ReadableStream<Uint8Array>() });
-      await idle(500);
+      await calls.nextStep();
       const baseline = arrays() - before;
       await quiet[Symbol.asyncDispose]();
       const flooding = arrays();
       const flood = start(base, floodElf());
-      await idle(500);
+      await full();
       const held = arrays() - flooding;
       await flood.stdout.cancel(new Error('enough'));
       await Promise.allSettled([flood.outcome, quiet.outcome]);
@@ -385,8 +388,9 @@ describe('spawn', () => {
     });
 
     t('is held back at 64 KiB for each stream, as a pipe: reading what is held lets the guest write more, in pieces', async ({ base }) => {
+      const full = watchPipe();
       const child = start(base, floodElf());
-      await idle(200);
+      await full();
       const reader = child.stdout.getReader();
       const sizes: number[] = [];
       let total = 0;
@@ -411,7 +415,7 @@ describe('spawn', () => {
 
     t('leaves what the other holds when the command ended in the meantime', async ({ base }) => {
       const child = start(base, failing(), { stderr: 'pipe' });
-      await idle(50);
+      await child.outcome;
       await child.stderr.cancel();
       expect([text(await collect(child.stdout)), await child.outcome]).toEqual(['', { kind: 'exit', code: 3 }]);
     });
@@ -479,10 +483,11 @@ describe('spawn', () => {
   });
 
   describe('waiting', () => {
-    const stepsDuring = async (calls: { steps: number }, ms: number) => {
-      await idle(100);
+    const stepsDuring = async (calls: ReturnType<typeof counting>) => {
+      await calls.nextStep();
+      await turn();
       const before = calls.steps;
-      await idle(ms);
+      await turn();
       return [before > 0, calls.steps - before];
     };
 
@@ -491,7 +496,7 @@ describe('spawn', () => {
       let feed!: ReadableStreamDefaultController<Uint8Array>;
       const stdin = new ReadableStream<Uint8Array>({ start(c) { feed = c; } });
       const child = start(base, cat(), { stdin });
-      expect(await stepsDuring(calls, 200)).toEqual([true, 0]);
+      expect(await stepsDuring(calls)).toEqual([true, 0]);
       feed.enqueue(new TextEncoder().encode('late'));
       feed.close();
       expect([text(await collect(child.stdout)), await child.outcome]).toEqual(['late', { kind: 'exit', code: 0 }]);
@@ -500,7 +505,7 @@ describe('spawn', () => {
     t('a command that writes to a full pipe is not stepped, and goes on when the pipe is read', async ({ base }) => {
       const calls = counting();
       const child = start(base, writesMuch());
-      expect(await stepsDuring(calls, 200)).toEqual([true, 0]);
+      expect(await stepsDuring(calls)).toEqual([true, 0]);
       expect((await collect(child.stdout)).length).toBe(SIZE);
     });
 
@@ -508,7 +513,7 @@ describe('spawn', () => {
       const calls = counting();
       const reader = start(base, cat(), { stdin: new ReadableStream<Uint8Array>() });
       const writer = start(base, writesMuch());
-      expect(await stepsDuring(calls, 200)).toEqual([true, 0]);
+      expect(await stepsDuring(calls)).toEqual([true, 0]);
       await reader[Symbol.asyncDispose]();
       await writer[Symbol.asyncDispose]();
       await Promise.allSettled([reader.outcome, writer.outcome]);
@@ -521,7 +526,7 @@ describe('spawn', () => {
     t('ends a command that is running, frees the guest, and resolves when that is done', async ({ base }) => {
       const calls = counting();
       const child = spinning(base);
-      await idle(50);
+      await calls.nextStep();
       await child[Symbol.asyncDispose]();
       expect(calls).toMatchObject({ count: 1, instances: 1 });
       await expect(child.outcome).rejects.toBeDefined();
@@ -533,7 +538,7 @@ describe('spawn', () => {
       {
         await using child = spinning(base);
         outcome = child.outcome;
-        await idle(50);
+        await calls.nextStep();
       }
       expect(calls).toMatchObject({ count: 1, instances: 1 });
       await expect(outcome).rejects.toMatchObject({ name: 'AbortError' });
@@ -545,7 +550,7 @@ describe('spawn', () => {
       const leave = async () => {
         await using child = spinning(base);
         outcome = child.outcome;
-        await idle(50);
+        await calls.nextStep();
         throw new Error('left');
       };
       await expect(leave()).rejects.toThrow('left');
@@ -561,7 +566,7 @@ describe('spawn', () => {
       await child[Symbol.asyncDispose]();
       expect([calls.count, await child.outcome]).toEqual([1, { kind: 'exit', code: 3 }]);
       const running = spinning(base);
-      await idle(20);
+      await calls.nextStep();
       await Promise.all([running[Symbol.asyncDispose](), running[Symbol.asyncDispose]()]);
       await running[Symbol.asyncDispose]();
       expect(calls.count).toBe(2);

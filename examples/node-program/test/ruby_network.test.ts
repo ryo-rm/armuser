@@ -10,7 +10,7 @@ import { fetchGuest, MiB } from './ruby.ts';
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 
 describe('Ruby as a client of a peer outside the run', () => {
-  test('talks to the peer, is refused where nobody listens and finds the unlisted address out of reach, each at its own address', { timeout: 120000 }, async ({ capitalsPort, ruby: { root, script }, rubyCommand: { io, runRuby } }) => {
+  test('talks to the peer, is refused where nobody listens and finds the unlisted address out of reach, each at its own address', async ({ capitalsPort, ruby: { root, script }, rubyCommand: { io, runRuby } }) => {
     const refused = await refusedPort();
     const tcp = [{ address: PEER, port: 7004, to: { host: '127.0.0.1', port: capitalsPort } }, { address: PEER, port: 7001, to: { host: '127.0.0.1', port: refused } }];
     script('client.rb', `
@@ -60,7 +60,7 @@ const lineStore = (store: Map<string, string>) => (bytes: Uint8Array | null, con
 };
 
 describe.each(['Node', 'memory'])('Ruby as a client of a local socket that the embedder serves on the %s host', (kind) => {
-  test('reads and writes the keys of a store that the embedder holds, reads nothing after the end of its writing and finds no file where nobody serves', { timeout: 120000 }, async ({ ruby: { root, script }, rubyCommand: { io, runRuby } }) => {
+  test('reads and writes the keys of a store that the embedder holds, reads nothing after the end of its writing and finds no file where nobody serves', async ({ ruby: { root, script }, rubyCommand: { io, runRuby } }) => {
     const trips = 20;
     const store = new Map<string, string>();
     script('kv.rb', `
@@ -92,7 +92,7 @@ end
   });
 });
 
-describe('Ruby resolving names through a name server outside the run', { timeout: 120000 }, () => {
+describe('Ruby resolving names through a name server outside the run', () => {
   test('lists the addresses of both families of a name with Addrinfo', ({ rubyNames: text }) => {
     expect(text).toMatch(new RegExp(`^\\["${PEER.replaceAll('.', '\\.')}", "2001:db8::1"\\]\\n`));
   });
@@ -107,7 +107,7 @@ describe('Ruby resolving names through a name server outside the run', { timeout
   });
 });
 
-describe('Ruby as a server of the guest', { timeout: 120000 }, () => {
+describe('Ruby as a server of the guest', () => {
   test('answers a request with its verb, its path, the address it came from and its body reversed', ({ rubyServer: { first } }) => {
     expect(first).toEqual({ status: 200, type: 'text/plain', body: 'POST /hello from 127.0.0.1 for 203.0.113.9: cba' });
   });
@@ -136,7 +136,7 @@ const MEASUREMENTS: [keyof typeof BOUNDS, string][] = [['peakAtStart', 'peak at 
   ['atRestore', 'memory at restore'], ['pagesTouched', 'pages the first request brings in'], ['wasmAtEnd', 'WebAssembly memory at the end'], ['limit', 'resident limit'],
   ['residentPeak', 'resident peak under the limit'], ['wasmAtEndLimited', 'WebAssembly memory at the end under the limit']];
 
-describe('the Ruby server restored from a compact snapshot', { timeout: 600000 }, () => {
+describe('the Ruby server restored from a compact snapshot', () => {
   const answersOf = ['POST /hello from 127.0.0.1 for 203.0.113.9: cba', ...Array.from({ length: 50 }, (_, i) => `POST /n/${i} from 127.0.0.1 for 203.0.113.9: ba`)];
   test('answers 51 requests with the pages it touches', ({ rubyMeasurement: { free } }) => {
     expect(free.answers).toEqual(answersOf);

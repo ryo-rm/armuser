@@ -4,7 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
-#include <chrono>
 #include <string>
 #include <thread>
 #include "thread_wait.h"
@@ -1045,12 +1044,23 @@ TEST_CASE("test_monitor_survives_yield_and_hostcall") {
   fx_free(&h);
 }
 
+static const uint64_t kP = 4096;
+
+static void signal_run_start(armu_engine *engine, armu_cpu_state *state, uint64_t address) {
+  const uint32_t code[] = {0xc89ffcc6, 0x17ffffbf};
+  REQUIRE_EQ(armu_mem_write(engine, kBase + 0x100, code, sizeof code), ARMU_OK);
+  state->pc = kBase + 0x100;
+  state->x[6] = address;
+}
+
 TEST_CASE("test_stop_request_from_another_thread_interrupts_a_run" * doctest::skip(kNoHostThreads)) {
   Fx f; fx_new(&f);
   put(&f, kBase, 0x14000000);  // b .
   int32_t run_rc;
-  std::thread t([&] { run_rc = armu_cpu_run(f.c, 1ULL << 31, 0, &f.ev); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  signal_run_start(f.e, f.st, kBase + 8 * kP + 8);
+  auto *started = (uint64_t *) ((char *) f.mem + 8 * kP) + 1;
+  std::thread t([&] { run_rc = armu_cpu_run(f.c, 0, 0, &f.ev); });
+  wait_while([&] { return __atomic_load_n(started, __ATOMIC_ACQUIRE) == 0; });
   armu_cpu_request_stop(f.c);
   t.join();
   CHECK_EQ(run_rc, ARMU_OK);
@@ -1571,8 +1581,10 @@ TEST_CASE("test_unmap_waits_until_the_running_cpu_cannot_touch_the_memory" * doc
   f.st->x[1] = kPg;
   int32_t unmap_rc = -99;
   int32_t run_rc;
-  std::thread t([&] { run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  signal_run_start(f.e, f.st, kBase + 8 * kP + 8);
+  auto *started = (uint64_t *) ((char *) f.mem + 8 * kP) + 1;
+  std::thread t([&] { run_rc = armu_cpu_run(f.c, 0, 0, &f.ev); });
+  wait_while([&] { return __atomic_load_n(started, __ATOMIC_ACQUIRE) == 0; });
   unmap_rc = armu_mem_unmap(f.e, kPg, 4096);
   memset(host, 0xff, 4096);
   t.join();
@@ -1595,8 +1607,10 @@ TEST_CASE("test_protect_that_removes_write_waits_for_the_running_cpu" * doctest:
   f.st->x[1] = kPg; f.st->x[5] = ~0ULL;
   int32_t protect_rc = -99;
   int32_t run_rc;
-  std::thread t([&] { run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  signal_run_start(f.e, f.st, kBase + 8 * kP + 8);
+  auto *started = (uint64_t *) ((char *) f.mem + 8 * kP) + 1;
+  std::thread t([&] { run_rc = armu_cpu_run(f.c, 0, 0, &f.ev); });
+  wait_while([&] { return __atomic_load_n(started, __ATOMIC_ACQUIRE) == 0; });
   protect_rc = armu_mem_protect(f.e, kPg, 4096, ARMU_PROT_R);
   memset(host, 0, 4096);
   t.join();
@@ -3230,8 +3244,6 @@ TEST_CASE("test_the_hook_is_told_of_a_page_that_an_earlier_run_reached") {
 
 // ---- armu_mem_region_set_exec: executable ranges of a direct region made without ARMU_PROT_X ----
 
-static const uint64_t kP = 4096;
-
 // The fixture with a region that is readable and writable only.
 static void fx_new_data(Fx *f) {
   armu_config cfg = ARMU_CONFIG_INIT; cfg.code_chunk_insns = g_code_chunk;
@@ -3420,12 +3432,11 @@ TEST_CASE("test_region_set_exec_off_waits_until_no_cpu_runs_in_the_range" * doct
   uint64_t at_return = 0, later = 1;
   int32_t run_rc;
   std::thread t([&] { run_rc = armu_cpu_run(f.c, 1ULL << 40, 0, &f.ev); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_while([&] { return count->load() == 0; });
   rc = armu_mem_region_set_exec(f.e, kBase, kP, 0);
   at_return = count->load();
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  later = count->load();
   t.join();
+  later = count->load();
   CHECK_EQ(rc, ARMU_OK);
   CHECK_EQ(run_rc, ARMU_OK);
   CHECK_EQ(f.ev.kind, ARMU_EV_FAULT);
@@ -3452,8 +3463,10 @@ TEST_CASE("test_region_set_exec_on_reaches_a_running_cpu" * doctest::skip(kNoHos
   os->pc = kBase;
   os->x[1] = kBase + 8 * kP;
   armu_event oev;
+  signal_run_start(f.e, os, kBase + 8 * kP + 8);
+  auto *started = (uint64_t *) ((char *) f.mem + 8 * kP) + 1;
   std::thread t([&] { armu_cpu_run(other, 0, 0, &oev); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_while([&] { return __atomic_load_n(started, __ATOMIC_ACQUIRE) == 0; });
   CHECK_EQ(armu_mem_region_set_exec(f.e, kBase + kP, kP, 1), ARMU_OK);
   flag->store(1);                        // the running cpu now leaves the page for the new range
   t.join();
@@ -4361,8 +4374,10 @@ TEST_CASE("test_a_frame_given_while_a_cpu_runs_is_found_at_the_next_access" * do
   fr_put(&f, kBase + 16, kSvc0);
   f.st->x[1] = fr_page(1); f.st->x[3] = fr_page(5) + 0x100;
   int32_t run_rc;
+  signal_run_start(f.e, f.st, fr_page(1) + 8);
+  auto *started = (uint64_t *) (f.table[1]) + 1;
   std::thread t([&] { run_rc = armu_cpu_run(f.c, 0, 0, &f.ev); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  wait_while([&] { return __atomic_load_n(started, __ATOMIC_ACQUIRE) == 0; });
   uint64_t *frame = (uint64_t *) aligned_alloc(4096, 4096);
   memset(frame, 0, 4096);
   frame[0x100 / 8] = 0x5005;
@@ -5015,18 +5030,18 @@ TEST_CASE("test_1000_separate_maps_under_a_running_cpu_keep_the_memory_bounded" 
   armu_event ev;
   armu_cpu *c = f.c;
   std::thread t([c, &ev] { armu_cpu_run(c, 0, 0, &ev); });
-  wait_while([&] { return mem64(&f, kBase + 0x800) == 0; });
+  auto *iterations = (uint64_t *) ((char *) f.mem + 0x800);
+  wait_while([&] { return __atomic_load_n(iterations, __ATOMIC_RELAXED) == 0; });
   size_t warm = 0;
   for (uint64_t k = 0; k < n; k++) {
     REQUIRE_EQ(armu_mem_map(f.e, kPg + k * 8192, 4096, ARMU_PROT_R, mem + k * 512), ARMU_OK);
     if (k == 9) warm = allocated();
   }
-  // The layout of the last map, the one the cpu is on, and what was published since its last check point: a few more maps, each after
-  // the cpu had the time to pass one, leave three at most. The tries are bounded, so that an engine that frees nothing fails here.
   const size_t limit = warm + 3 * (n + more) * 64;   // an extent is 48 bytes
   uint64_t k = n;
   while (k < n + more && allocated() > limit) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const auto previous = __atomic_load_n(iterations, __ATOMIC_RELAXED);
+    wait_while([&] { return __atomic_load_n(iterations, __ATOMIC_RELAXED) == previous; });
     REQUIRE_EQ(armu_mem_map(f.e, kPg + k * 8192, 4096, ARMU_PROT_R, mem + k * 512), ARMU_OK);
     k++;
   }

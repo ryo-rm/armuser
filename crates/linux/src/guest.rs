@@ -73,13 +73,17 @@ pub enum Touch {
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[allow(unsafe_code)]
 pub(crate) mod blocks {
-    use super::{zero_page, PAGE};
+    use super::{zero_page, PAGE, PIECE_BYTES};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use std::collections::BTreeMap;
-    struct Spares(core::cell::UnsafeCell<BTreeMap<usize, Vec<usize>>>);
+    struct Blocks {
+        recycled: BTreeMap<usize, Vec<usize>>,
+        fresh: core::ops::Range<usize>,
+    }
+    struct Spares(core::cell::UnsafeCell<Blocks>);
     unsafe impl Sync for Spares {} // only the stepping thread makes and frees blocks
-    static SPARE: Spares = Spares(core::cell::UnsafeCell::new(BTreeMap::new()));
+    static SPARE: Spares = Spares(core::cell::UnsafeCell::new(Blocks { recycled: BTreeMap::new(), fresh: 0..0 }));
     struct Dirty(core::cell::UnsafeCell<Vec<(usize, usize)>>);
     unsafe impl Sync for Dirty {} // same ownership as SPARE
     static DIRTY: Dirty = Dirty(core::cell::UnsafeCell::new(Vec::new()));
@@ -94,7 +98,7 @@ pub(crate) mod blocks {
             unsafe {
                 for (addr, size) in (*DIRTY.0.get()).drain(..) {
                     clear(addr as *mut u8, size);
-                    (*SPARE.0.get()).entry(size).or_default().push(addr);
+                    (*SPARE.0.get()).recycled.entry(size).or_default().push(addr);
                 }
             }
             Run
@@ -116,18 +120,33 @@ pub(crate) mod blocks {
         }
     }
 
+    fn grow(pages: usize) -> usize {
+        #[cfg(target_arch = "wasm32")]
+        use core::arch::wasm32::memory_grow;
+        #[cfg(target_arch = "wasm64")]
+        use core::arch::wasm64::memory_grow;
+        memory_grow(0, pages)
+    }
+
     pub unsafe fn get(size: usize) -> *mut u8 {
+        const STEP: usize = 8;
         let spare = &mut *SPARE.0.get();
-        if let Some(at) = spare.get_mut(&size).and_then(Vec::pop) {
+        if let Some(at) = spare.recycled.get_mut(&size).and_then(Vec::pop) {
             return at as *mut u8;
         }
-        #[cfg(target_arch = "wasm32")]
-        let grown = core::arch::wasm32::memory_grow(0, size.div_ceil(65536));
-        #[cfg(target_arch = "wasm64")]
-        let grown = core::arch::wasm64::memory_grow(0, size.div_ceil(65536));
-        match grown {
+        if size == PIECE_BYTES {
+            if let Some(page) = spare.fresh.next() {
+                return (page * PIECE_BYTES) as *mut u8;
+            }
+            let page = grow(STEP);
+            if page != usize::MAX {
+                spare.fresh = page + 1..page + STEP;
+                return (page * PIECE_BYTES) as *mut u8;
+            }
+        }
+        match grow(size.div_ceil(PIECE_BYTES)) {
             usize::MAX => core::ptr::null_mut(),
-            page => (page * 65536) as *mut u8,
+            page => (page * PIECE_BYTES) as *mut u8,
         }
     }
     pub unsafe fn put(host: *mut u8, size: usize) {
@@ -135,12 +154,14 @@ pub(crate) mod blocks {
             (*DIRTY.0.get()).push((host as usize, size));
         } else {
             clear(host, size);
-            (*SPARE.0.get()).entry(size).or_default().push(host as usize);
+            (*SPARE.0.get()).recycled.entry(size).or_default().push(host as usize);
         }
     }
     // The spare blocks are forgotten: a compact snapshot does not hold their memory, so the instance that restores it must not be told of them.
     pub unsafe fn forget() {
-        (*SPARE.0.get()).clear();
+        let spare = &mut *SPARE.0.get();
+        spare.recycled.clear();
+        spare.fresh = 0..0;
     }
 }
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]

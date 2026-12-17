@@ -6,6 +6,7 @@ import { describe, expect } from 'vitest';
 import { drive, start } from '@armuser/linux';
 import * as diagnostics from '@armuser/linux/diagnostics';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
+import { built } from '../../../tests/support/built.ts';
 import { SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { linuxTest as base } from './fixtures.ts';
 
@@ -28,7 +29,6 @@ function label(profile: Profile, sample: Sample, key: string) {
   return sample.label.find((l) => profile.stringTable.strings[Number(l.key)] === key);
 }
 
-const COMPUTE_MS = 60000;
 async function threadsProfile(module: WebAssembly.Module, threads: Uint8Array, raw: boolean): Promise<Uint8Array> {
   using session = await start({ module, elf: threads, argv: ['threads', 'compute'], host: memoryHost(), profilePeriod: 10007 });
   expect(await drive(session)).toEqual({ kind: 'exit', code: 0 });
@@ -50,7 +50,7 @@ function byFunction(profile: Profile) {
 }
 
 describe('the names of a profile', () => {
-  test('come from the symbol table of the program: the threads guest spends its instructions in compute', { timeout: COMPUTE_MS }, async ({ module, threads }) => {
+  test('come from the symbol table of the program: the threads guest spends its instructions in compute', async ({ module, threads }) => {
     const profile = Profile.decode(await threadsProfile(module, threads, false));
     expect(profile.stringTable.strings[0]).toBe('');
     const idsOf = (records: { id: number | bigint }[]) => {
@@ -74,14 +74,13 @@ describe('the names of a profile', () => {
     expect(mapped.get('threads'), 'has_functions of the program').toBe(true);
   });
 
-  test('are absent with raw', { timeout: COMPUTE_MS }, async ({ module, threads }) => {
+  test('are absent with raw', async ({ module, threads }) => {
     expect(Profile.decode(await threadsProfile(module, threads, true)).function).toEqual([]);
   });
 
-  test('of a stripped file are the file and the offset', { timeout: COMPUTE_MS }, async ({ module, threads, tempDir, runChild, llvmBin, threadsPath }) => {
-    const stripped = path.join(tempDir, 'threads');
-    await runChild(path.join(llvmBin, 'llvm-strip'), ['--strip-all', threadsPath, '-o', stripped]);
-    const named = diagnostics.symbolizeProfile(await threadsProfile(module, threads, true), (p) => (p === 'threads' ? new Uint8Array(fs.readFileSync(stripped)) : null));
+  test('of a stripped file are the file and the offset', async ({ module, threads }) => {
+    const stripped = fs.readFileSync(built('threads-stripped'));
+    const named = diagnostics.symbolizeProfile(await threadsProfile(module, threads, true), (p) => (p === 'threads' ? stripped : null));
     const { names, mapped } = byFunction(Profile.decode(named));
     expect([...names.keys()].every((n) => /^threads\+0x[0-9a-f]+$/.test(n)), [...names.keys()].join(' ')).toBe(true);
     expect(mapped.get('threads'), 'has_functions of the program').toBe(false);

@@ -29,14 +29,14 @@ describe.each(PACKAGES)('@armuser/%s as installed from its tarball', (name) => {
 });
 
 describe('the project of the consumer', () => {
-  test.for([['node16', 'node16'], ['esnext', 'bundler']])('compiles under module %s and moduleResolution %s', { timeout: 120000 }, async ([module, moduleResolution], { consumer, run }) => {
+  test.for([['node16', 'node16'], ['esnext', 'bundler']])('compiles under module %s and moduleResolution %s', async ([module, moduleResolution], { consumer, run }) => {
     const config = path.join(consumer, `tsconfig.${moduleResolution}.json`);
     fs.writeFileSync(config, JSON.stringify({ compilerOptions: { target: 'es2022', module, moduleResolution, lib: ['es2022', 'dom'], types: [], strict: true, noEmit: true, skipLibCheck: false }, files: ['consumer.ts'] }));
     const { stdout: output } = await run(path.join(repo, 'node_modules/.bin/tsc'), ['-p', config]);
     expect(output).toBe('');
   });
 
-  test('runs a static guest with the installed armuser command', { timeout: 120000 }, async ({ run }) => {
+  test('runs a static guest with the installed armuser command', async ({ run }) => {
     expect((await run('npx', ['--no-install', '@armuser/linux', '--root', 'DIR', './program'])).stdout.split('\n')[0]).toBe('counter 80000 ids 1 2 3 4');
   });
 });
@@ -44,7 +44,7 @@ describe('the project of the consumer', () => {
 // The modules with compiled code, by the specifiers a consumer writes, against the interpreter of the default module of the same package.
 describe.skipIf(!inject('compiled'))('the modules with compiled code as installed', () => {
   type Stats = { pagesCompiled: number; aotMatches: number; aotMismatches: number };
-  test('@armuser/core: the compiler gives the interpreter\'s state, and its pages, packed by packAot, run on the installer alone', { timeout: 120000 }, async ({ run }) => {
+  test('@armuser/core: the compiler gives the interpreter\'s state, and its pages, packed by packAot, run on the installer alone', async ({ run }) => {
     const r = JSON.parse((await run(process.execPath, ['compiled_core.ts'])).stdout.trimEnd().split('\n').at(-1) as string) as Record<'interp' | 'jit' | 'aot', { event: unknown; x0: string; state: string; stats: Stats | null }> & { pages: number; bundles: number };
     expect(r.interp.event).toEqual({ kind: 'syscall', imm: 0 });
     expect(r.interp.x0).toBe('500500');
@@ -79,7 +79,7 @@ describe.skipIf(!inject('compiled'))('the modules with compiled code as installe
   });
 
   // The command with --module FILE, the file of the export, as a consumer finds it with import.meta.resolve.
-  test('@armuser/linux: the command runs the program on the compiler and on the installer alone, with the output of the interpreter', { timeout: 240000 }, async ({ run, consumer }) => {
+  test('@armuser/linux: the command runs the program on the compiler and on the installer alone, with the output of the interpreter', async ({ run, consumer }) => {
     const resolved = async (specifier: string) => fileURLToPath((await run(process.execPath,
       ['--input-type=module', '-e', `console.log(import.meta.resolve(${JSON.stringify(specifier)}))`])).stdout.trim());
     const command = async (args: string[]) => {

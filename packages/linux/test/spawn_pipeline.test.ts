@@ -2,7 +2,7 @@ import { afterEach, describe, expect, vi } from 'vitest';
 import { linuxTest as test } from './fixtures.ts';
 import { spawn } from '@armuser/linux/host-memory';
 import { B_SELF, tinyElf } from '../../../tests/support/guest.ts';
-import { cat, catStrict, collect, computes, counted, counting, failing, handlesSigpipe, headByte, idle, ignoresSigpipe, launch, pattern, rootWith, text, writesName, writesThenComputes, yes } from './spawn_guests.ts';
+import { cat, catStrict, collect, computes, counted, counting, failing, handlesSigpipe, headByte, turn, ignoresSigpipe, launch, pattern, rootWith, text, writesName, writesThenComputes, yes } from './spawn_guests.ts';
 
 const exit0 = { kind: 'exit', code: 0 };
 // The streams of the web platform take any BufferSource, and give Uint8Array.
@@ -49,9 +49,8 @@ describe('commands connected on the host', () => {
       return { input, a, b, c };
     };
     const stopped = async (input: { pulls: number }) => {
-      await idle();
       const before = input.pulls;
-      await idle();
+      await turn();
       return input.pulls === before;
     };
 
@@ -127,7 +126,7 @@ describe('commands connected on the host', () => {
       expect([await collect(b.stdout).then(text), await b.outcome]).toEqual(['a', exit0]);
       let ended = false;
       void a.outcome.then(() => { ended = true; }, () => { ended = true; });
-      await idle(300);
+      await frees.nextStep();
       expect([ended, frees.count]).toEqual([false, 1]);
       stop.abort(new Error('enough'));
       await expect(a.outcome).rejects.toThrow('enough');
@@ -138,10 +137,9 @@ describe('commands connected on the host', () => {
       const frees = calls();
       const a = launch(base, computes());
       await a.stdout.cancel();
-      await idle(200);
       let ended = false;
       void a.outcome.then(() => { ended = true; }, () => { ended = true; });
-      await idle(50);
+      await frees.nextStep();
       expect(ended).toBe(false);
       await a[Symbol.asyncDispose]();
       expect([await rejected(a.outcome), frees.count]).toEqual(['rejected', 1]);
@@ -154,9 +152,8 @@ describe('commands connected on the host', () => {
       const { input, stream } = counted(1_000_000_000);
       const a = launch(base, cat(), { stdin: stream }), b = launch(base, failing(), { stdin: a.stdout, stderr: 'ignore' }), c = launch(base, cat(), { stdin: b.stdout });
       expect([await b.outcome, text(await collect(c.stdout)), await c.outcome, await a.outcome]).toMatchObject([{ kind: 'exit', code: 3 }, '', exit0, sigpipe]);
-      await idle(50);
       const pulls = input.pulls;
-      await idle(100);
+      await turn();
       expect([calls.count, input.pulls === pulls]).toEqual([3, true]);
     });
 
@@ -167,9 +164,8 @@ describe('commands connected on the host', () => {
       const b = spawn({ ...base, fs: rootWith(cat()), argv: ['/bin/none'], stdin: a.stdout });
       const c = launch(base, catStrict(), { stdin: b.stdout });
       expect([await rejected(b.outcome), await c.outcome, await a.outcome]).toMatchObject(['rejected', { kind: 'exit', code: 251 }, sigpipe]);
-      await idle(50);
       const pulls = input.pulls;
-      await idle(100);
+      await turn();
       expect([calls.count, input.pulls === pulls]).toEqual([2, true]);
     });
   });
@@ -187,7 +183,7 @@ describe('commands connected on the host', () => {
     }
     expect([read, sum === made.sum, await a.outcome, await b.outcome, await c.outcome]).toEqual([TOTAL, true, exit0, exit0, exit0]);
     expect(worst).toBeLessThan(1 << 20);
-  }, 120_000);
+  });
 
   describe('with a web-standard TransformStream between two commands', () => {
     t('CompressionStream and DecompressionStream: the second command gets what the first wrote, compressed, and the result is the same bytes', async ({ base }) => {
@@ -215,9 +211,8 @@ describe('commands connected on the host', () => {
       const a = launch(base, cat(), { stdin: stream });
       const b = launch(base, failing(), { stdin: a.stdout.pipeThrough(bytesTransform(new CompressionStream('gzip'))), stderr: 'ignore' });
       expect([await b.outcome, await a.outcome]).toMatchObject([{ kind: 'exit', code: 3 }, sigpipe]);
-      await idle(50);
       const pulls = input.pulls;
-      await idle(100);
+      await turn();
       expect([calls.count, input.pulls === pulls]).toEqual([2, true]);
     });
   });
@@ -227,23 +222,24 @@ describe('commands connected on the host', () => {
     const pipeline = async (base: { module: Parameters<typeof launch>[0]['module'] }) => {
       const { made, stream } = pattern(PIPE_BYTES);
       const a = launch(base, cat(), { stdin: stream }), b = launch(base, cat(), { stdin: a.stdout });
-      const started = performance.now(), bytes = await collect(b.stdout);
-      return { ms: performance.now() - started, ok: bytes.length === PIPE_BYTES && made.bytes === PIPE_BYTES };
+      const bytes = await collect(b.stdout);
+      expect([bytes.length, made.bytes, await a.outcome, await b.outcome]).toEqual([PIPE_BYTES, PIPE_BYTES, exit0, exit0]);
     };
 
-    t('a pipeline of two commands completes while another command computes, in a bounded multiple of the time it takes alone', async ({ base }) => {
-      const alone = await pipeline(base);
+    t('a pipeline of two commands completes while another command computes', async ({ base }) => {
+      const calls = counting();
       let spinning = true;
       const stop = new AbortController();
       const spinner = launch(base, tinyElf([B_SELF]), { signal: stop.signal });
       void spinner.outcome.then(() => { spinning = false; }, () => { spinning = false; });
-      await idle(50);
-      const shared = await pipeline(base);
-      const stillSpinning = spinning;
-      stop.abort(new Error('done'));
-      await spinner.outcome.catch(() => {});
-      expect([alone.ok, shared.ok, stillSpinning]).toEqual([true, true, true]);
-      expect(shared.ms).toBeLessThan(10 * alone.ms + 1000);
-    }, 120_000);
+      try {
+        await calls.nextStep();
+        await pipeline(base);
+        expect(spinning).toBe(true);
+      } finally {
+        stop.abort(new Error('done'));
+        await spinner.outcome.catch(() => {});
+      }
+    });
   });
 });

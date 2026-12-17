@@ -8,7 +8,7 @@ const salt = Uint8Array.from({ length: 16 }, (_, i) => i);
 const options = { memoryCost: 1024, timeCost: 2, parallelism: 1, salt };
 const HASH = '$argon2id$v=19$m=1024,t=2,p=1$AAECAwQFBgcICQoLDA0ODw$dyN7iiF9/XdplhfjiTgX+fohW/+IGEnzwAcVTaC0eI0';
 
-describe('@node-rs/argon2 of the musl arm64 binary', { timeout: 30000 }, () => {
+describe('@node-rs/argon2 of the musl arm64 binary', () => {
   test('hashSync makes the argon2id hash that the worker of examples/worker-addon answers', ({ argon2 }) => {
     expect(argon2.hashSync('correct horse', options)).toBe(HASH);
   });

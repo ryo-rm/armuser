@@ -39,8 +39,6 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
       expect(seen).toEqual([[100, 100, CALL]]);
     });
 
-    // A guest that maps 64 MiB, which get memory at their first touch, and passes the address to the host. The host writes them all: the module gives
-    // them memory, which grows the memory of the module, and the registers of the event are still the thread's afterwards.
     test('leaves the registers of a host call usable after a copy that grows the memory of the module', async ({ options }) => {
       const mapping = [movz(0, 0), 0xd2a08001, movz(2, 3), movz(3, 0x22), 0x92800004, movz(5, 0), movz(8, 222), SVC];   // mmap(0, 64 MiB, RW, private anonymous, -1, 0)
       let grew: boolean | null = null;

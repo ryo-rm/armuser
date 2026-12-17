@@ -11,14 +11,22 @@ const text = async (response: Response) => new TextDecoder().decode(await respon
 const idle = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const counting = () => {
   const original = WebAssembly.instantiate.bind(WebAssembly) as (m: WebAssembly.Module, i: WebAssembly.Imports) => Promise<WebAssembly.Instance>;
-  const calls = { made: 0, freed: 0, steps: 0 };
+  const freed = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
+  const calls = { started: started.promise, released: freed.promise, made: 0, freed: 0, steps: 0, running: 0 };
   vi.spyOn(WebAssembly, 'instantiate').mockImplementation((async (module: WebAssembly.Module, imports: WebAssembly.Imports) => {
     const instance = await original(module, imports);
     calls.made++;
     const exports = { ...instance.exports } as Record<string, (...a: unknown[]) => unknown>;
     const { armu_wasm_linux_free: free, armu_wasm_linux_step: step } = exports;
-    exports.armu_wasm_linux_free = (...args) => { calls.freed++; return free(...args); };
-    exports.armu_wasm_linux_step = (...args) => { calls.steps++; return step(...args); };
+    exports.armu_wasm_linux_free = (...args) => { const result = free(...args); if (++calls.freed === 2) freed.resolve(); return result; };
+    let stepped = false;
+    exports.armu_wasm_linux_step = (...args) => {
+      const result = step(...args);
+      calls.steps++;
+      if (!stepped && ++calls.running === 2) started.resolve();
+      stepped = true;
+      return result;
+    };
     return { exports };
   }) as never);
   return calls;
@@ -36,7 +44,7 @@ describe('a POST', () => {
     const body = Array.from({ length: 20_000 }, (_, i) => `line ${i % 500}\n`).join('');
     const counted = (await text(await post(body).response)).trimEnd().split('\n');
     expect([counted.length, counted[0], counted.every((l) => l.startsWith('     40 line '))]).toEqual([500, '     40 line 0', true]);
-  }, 30_000);
+  });
 
   test('of no bytes answers 200 with nothing', async () => {
     const response = await post('').response;
@@ -68,9 +76,9 @@ describe('a POST', () => {
     }, { highWaterMark: 0 });
     const response = await post(body).response;
     await response.body!.cancel();
-    for (let waited = 0; calls.freed < 2 && waited < 10_000; waited += 20) await idle(20);
+    await calls.released;
     expect([calls.made, calls.freed, sent]).toEqual([2, 2, 2_000]);
-  }, 30_000);
+  });
 
   test('that exhausts the budget reports failure and cancels the upload before EOF', async () => {
     const calls = counting();
@@ -87,7 +95,7 @@ describe('a POST', () => {
     expect([response.status, await text(response)]).toEqual([503, 'Command budget exhausted']);
     expect(pulls).toBeGreaterThan(1);
     expect([calls.made, calls.freed, cancelled]).toEqual([2, 2, true]);
-  }, 30_000);
+  });
 });
 
 describe('a request whose body does not come', () => {
@@ -96,9 +104,10 @@ describe('a request whose body does not come', () => {
     let end!: () => void;
     const body = new ReadableStream<Uint8Array>({ start(c) { end = () => { c.enqueue(new TextEncoder().encode('b\na\nb\n')); c.close(); }; } });
     const response = post(body).response;
-    await idle(100);
+    await calls.started;
+    await idle(0);
     const before = calls.steps;
-    await idle(200);
+    await idle(0);
     expect([before > 0, calls.steps - before]).toEqual([true, 0]);
     end();
     expect(await text(await response)).toBe('      1 a\n      2 b\n');

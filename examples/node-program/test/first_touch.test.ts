@@ -3,7 +3,7 @@
 import { describe, expect } from 'vitest';
 import { programTest as test } from './fixtures.ts';
 
-describe('busybox with the record of first touches', { timeout: 120000 }, () => {
+describe('busybox with the record of first touches', () => {
   test('prints and exits as it does without the record, across a fork', ({ firstTouch: { outcome, stdout } }) => {
     expect(outcome).toMatchObject({ kind: 'exit', code: 0 });
     expect(stdout).toBe('hello\nsub\n42\n');

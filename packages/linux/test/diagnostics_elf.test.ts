@@ -99,7 +99,7 @@ describe('the symbol reader on a crafted file', () => {
     expect(profileAt(file, [BASE + 0x104])).toEqual(['f']);
   });
 
-  test('names the functions of a file of a million and a half symbols, unsorted as a linker leaves them', { timeout: 20000 }, () => {
+  test('names the functions of a file of a million and a half symbols, unsorted as a linker leaves them', () => {
     const strtab = text(`\0${Array.from({ length: 1000 }, (_, i) => `_ZN6Engine4Tick${String(i).padStart(4, '0')}Ev`).join('\0')}\0`);
     const symbols = Array.from({ length: 3 << 19 }, (_, i) => ({ value: BASE + 0x100 + 16 * ((i * 7919) % (3 << 19)), size: 16, name: 1 + 22 * (i % 1000) }));
     const file = elf(symbols, strtab);
