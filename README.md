@@ -30,8 +30,18 @@ const app = new Hono<{ Bindings: { ASSETS: Fetcher } }>();
 
 // sort | uniq -c
 app.post('/', async (c) => {
-  const sort = spawn({ ...await readRoot(c.env.ASSETS), module, argv: ['/bin/busybox', 'sort'], stdin: c.req.raw.body ?? undefined });
-  const uniq = spawn({ ...await readRoot(c.env.ASSETS), module, argv: ['/bin/busybox', 'uniq', '-c'], stdin: sort.stdout });
+  const sort = spawn({
+    ...await readRoot(c.env.ASSETS),
+    module,
+    argv: ['/bin/busybox', 'sort'],
+    stdin: c.req.raw.body ?? undefined,
+  });
+  const uniq = spawn({
+    ...await readRoot(c.env.ASSETS),
+    module,
+    argv: ['/bin/busybox', 'uniq', '-c'],
+    stdin: sort.stdout,
+  });
   return new Response(uniq.stdout);
 });
 
