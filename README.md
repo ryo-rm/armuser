@@ -11,6 +11,13 @@ armuser emulates the user mode of an Arm processor (AArch64) in WebAssembly and 
 
 Linux commands built for arm64, the architecture of the Raspberry Pi and Apple silicon, run unmodified wherever WebAssembly runs: Cloudflare Workers, Node and browsers.
 
+```console
+$ printf 'b\na\nb\nc\nb\na\n' | curl --data-binary @- http://localhost:8787/
+      2 a
+      3 b
+      1 c
+```
+
 The commands' files are the Worker's static assets.
 
 ```ts
