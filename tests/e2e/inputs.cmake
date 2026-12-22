@@ -25,8 +25,8 @@ armu_fetch(e2e_fetched alpine-libcrypto3-3.5.10-r0.apk ${alpine}/main/aarch64/li
   98038bb712e8e3e9c89e892760c509c4ae2f48a8052d5a5d10973b69c0379ee2)  # Apache-2.0
 armu_fetch(e2e_fetched alpine-libexpat-2.11.0-r0.apk ${alpine}/main/aarch64/libexpat-2.11.0-r0.apk
   cf19455af9c5c9dcd3915294d299f743553855519431bba38577b8c4a23c4373)
-armu_fetch(e2e_fetched alpine-libffi-3.8.2-r0.apk ${alpine}/main/aarch64/libffi-3.8.2-r0.apk
-  231d78957b26072bee17deab6cfc26c6ad3336ab52435f479ad63a2af1e6d1d4)
+armu_fetch(e2e_fetched alpine-libffi-3.8.3-r0.apk ${alpine}/main/aarch64/libffi-3.8.3-r0.apk
+  14553e261afcc113fef929b8bc18daa00b6e3291feec774e8503843068ebe3fd)
 armu_fetch(e2e_fetched alpine-mpdecimal-4.0.1-r0.apk ${alpine}/main/aarch64/mpdecimal-4.0.1-r0.apk
   358959600f99f58deee30ca9089c7f6f0f1bd73cc0021e321a7dbf6f735935c6)
 armu_fetch(e2e_fetched alpine-libncursesw-6.6_p20260516-r0.apk ${alpine}/main/aarch64/libncursesw-6.6_p20260516-r0.apk
@@ -37,8 +37,8 @@ armu_fetch(e2e_fetched alpine-libpanelw-6.6_p20260516-r0.apk ${alpine}/main/aarc
   a6912c654c821db4f8a801321709205bd482b0e515b862f2d02045e21b73d97d)  # X11
 armu_fetch(e2e_fetched alpine-readline-8.3.3-r1.apk ${alpine}/main/aarch64/readline-8.3.3-r1.apk
   9f0ae0923c02b0d6aba62e9173542b65396ba3f0efefcbf087ea32f1120e7b34)  # GPL-3.0-or-later
-armu_fetch(e2e_fetched alpine-sqlite-libs-3.53.4-r0.apk ${alpine}/main/aarch64/sqlite-libs-3.53.4-r0.apk
-  b39d8d73c1208838a436f2d481ba605b52a095f8d6ff781556eafc81cd1a13e9)  # blessing
+armu_fetch(e2e_fetched alpine-sqlite-libs-3.54.1-r1.apk ${alpine}/main/aarch64/sqlite-libs-3.54.1-r1.apk
+  16c0b81b2fc1ef923a95cdc483d938c6a0450c650b03f8c4d8ac313f2bf348d7)  # blessing
 armu_fetch(e2e_fetched alpine-ruby-3.4.13-r0.apk ${alpine}/main/aarch64/ruby-3.4.13-r0.apk
   7c14b09a4464924c70094099f9b537deba87f3dbd2fcb3557ee991462be4fd1b)  # Ruby AND BSD-2-Clause AND MIT
 armu_fetch(e2e_fetched alpine-busybox-binsh-1.37.0-r32.apk ${alpine}/main/aarch64/busybox-binsh-1.37.0-r32.apk
@@ -55,8 +55,8 @@ armu_fetch(e2e_fetched alpine-lua5.4-5.4.8-r0.apk ${alpine}/main/aarch64/lua5.4-
   d7111b38a7b67c32c57cc47018b2628b1957df311a35c4c9e0bdbc7510051143)
 armu_fetch(e2e_fetched alpine-lua5.4-libs-5.4.8-r0.apk ${alpine}/main/aarch64/lua5.4-libs-5.4.8-r0.apk
   8c8c3a0bcf83a14068f6c6fe5cd6f05304ba194b561fd93353cf3ba7255024fa)
-armu_fetch(e2e_fetched alpine-nodejs-24.22.3-r0.apk ${alpine}/main/aarch64/nodejs-24.22.3-r0.apk
-  e5d0dc9749acedadb08ddd48fab57c1c842e0361dc49e7206269bdd2751e29fc)
+armu_fetch(e2e_fetched alpine-nodejs-24.24.0-r0.apk ${alpine}/main/aarch64/nodejs-24.24.0-r0.apk
+  dc989867a4d24600338e787f528768e63e8ea0fce2fe22c7635c261b7f20f417)
 armu_fetch(e2e_fetched alpine-ada-libs-4.0.0-r0.apk ${alpine}/main/aarch64/ada-libs-4.0.0-r0.apk
   2abf46b79346803a9dbc5dd6de97ddaab907c662805547bff6c6adc76ebb7362)  # ( Apache-2.0 OR MIT ) AND MPL-2.0
 armu_fetch(e2e_fetched alpine-brotli-libs-1.2.1-r0.apk ${alpine}/main/aarch64/brotli-libs-1.2.1-r0.apk
@@ -87,8 +87,8 @@ armu_fetch(e2e_fetched alpine-pcre2-10.49-r0.apk ${alpine}/main/aarch64/pcre2-10
   03efd0b29f7f38deb10a9ccb54f56e19683eb7ac27eb1f347e6dbd2e59ea000d)
 armu_fetch(e2e_fetched alpine-libxml2-2.13.9-r5.apk ${alpine}/main/aarch64/libxml2-2.13.9-r5.apk
   1b955e97abfb07f24a1d6d4b7699be8f4f55fc180fd1f8191408335c36bf603c)
-armu_fetch(e2e_fetched alpine-sqlite-3.53.4-r0.apk ${alpine}/main/aarch64/sqlite-3.53.4-r0.apk
-  753f39e446fa0208a58323147e568326c8426454dc4f7ccc4b375d7e6dd19b3b)  # blessing
+armu_fetch(e2e_fetched alpine-sqlite-3.54.1-r1.apk ${alpine}/main/aarch64/sqlite-3.54.1-r1.apk
+  5ebb88018bed6a1c6c7d176f0f968108cb8d79e3102f86c4b950fdca291c8489)  # blessing
 armu_fetch(e2e_fetched alpine-git-2.54.1-r0.apk ${alpine}/main/aarch64/git-2.54.1-r0.apk
   6a9dc5e00013a8daecedd1c2951ec16fc69f0e5ade6847db81e86a9e658323b7)  # GPL-2.0-only
 armu_fetch(e2e_fetched alpine-libcurl-8.23.0-r0.apk ${alpine}/main/aarch64/libcurl-8.23.0-r0.apk
