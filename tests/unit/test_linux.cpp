@@ -1568,12 +1568,14 @@ TEST_CASE("test_kill_ends_a_waiting_child_and_checks_its_arguments") {
       .sys(NR_kill, {101, 15}, 22)                         // gone
       .sys(NR_kill, {100, 65}, 23)
       .sys(NR_kill, {100, 28}, 24)                         // SIGWINCH to itself: ignored by default
-      .sys(NR_kill, {0, 15}, 25)
+      .sys(NR_kill, {0, 0}, 25)                            // the group of the caller exists
+      .sys(NR_kill, {~5000ull, 0}, 26)                     // -5001: no such group
       .finish();
   g.start(c, kSmallMem);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented kill of a process group");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(25), 0);
+  CHECK_EQ(g.x(26), -kEsrch);
   CHECK_EQ(g.x(19), 0);
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.x(21), 101);

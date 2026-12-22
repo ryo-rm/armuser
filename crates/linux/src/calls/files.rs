@@ -9,6 +9,23 @@ use crate::syscall::*;
 #[path = "files_io.rs"]
 mod files_io;
 
+const TIOCOUTQ: u64 = 0x5411;
+
+// Whether no kind of file of the layer implements the ioctl request, which a kernel then answers with ENOTTY: a request of a device (a tape drive, a disk, a
+// terminal, a sound card) sent to a file, a pipe or a socket. The requests that a kernel's own layers answer for every file or socket, and so a program may
+// rely on, are not those: the generic file requests (FIBMAP, FIGETBSZ, FIOASYNC, FIOQSIZE, the owner of the signal of an asynchronous file), the file system
+// requests (the flags, the extended attributes, the clone and the deduplication of ranges, the identity of the file system) and the requests of sockets (0x89xx and the size of the send queue), which stop the run by name.
+fn ioctl_has_no_owner(request: u64, socket: bool) -> bool {
+    const GENERIC: [u64; 10] = [1, 2, 0x5452, 0x5460, 0x8901, 0x8902, 0x8903, 0x8904, 0x8905, 0x8906];
+    let request = request & 0xffff_ffff;
+    let kind = (request >> 8) & 0xff;
+    let known = [FICLONE, FIONREAD, FIONBIO, FIONCLEX, FIOCLEX, TCGETS, TIOCGWINSZ];
+    !(GENERIC.contains(&request)
+        || known.contains(&request)
+        || matches!(kind, 0x66 | 0x58 | 0x94 | 0x15)
+        || ((kind == 0x89 || request == TIOCOUTQ) && socket))
+}
+
 pub(crate) const ROWS: &[Call] = &[
     call("getcwd", "", &[], &[], |p, a| p.getcwd(a[0], a[1])),
     call("dup", "", &[], &[], |p, a| match p.file(a[0]).cloned() {
@@ -88,11 +105,14 @@ pub(crate) const ROWS: &[Call] = &[
                 ("SIOCGIFTXQLEN", SIOCGIFTXQLEN),
                 ("SIOCGIFMAP", SIOCGIFMAP),
             ],
-            &[("TCSETS", 0x5402), ("TIOCGPGRP", 0x540f), ("TIOCSPGRP", 0x5410)],
+            &[],
         )],
         &["FIONREAD of a standard stream", "FIONREAD of a connection outside the run"],
         |p, a| {
             let Some(f) = p.data_file(a[0]) else { return err(ARMU_ERRNO_EBADF) };
+            if ioctl_has_no_owner(a[1], f.socket().is_some()) {
+                return err(if f.chr && (f.rdev == RDEV_RANDOM || f.rdev == RDEV_URANDOM) { ARMU_ERRNO_EINVAL } else { ARMU_ERRNO_ENOTTY });
+            }
             if !p.takes("ioctl", "request", a[1]) {
                 return 0;
             }

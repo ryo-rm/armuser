@@ -142,6 +142,11 @@ pub unsafe extern "C" fn armu_linux_core_write(p: *mut ArmuLinux, pid: i64, sink
     }
     let run = &*p;
     let Some(q) = run.procs.iter().find(|q| q.pid == pid) else { return ARMU_ERR_ARG };
+    #[cfg(feature = "aarch32")]
+    if q.mem.is_arm() {
+        (*p).set_message("core export of ARM EABI thread state is unsupported");
+        return crate::ARMU_ERR_UNIMPL;
+    }
     // The page source may be called: a function of it that calls the layer on this run finds the run taken, as inside a step.
     shared_of(p).running.set(true);
     let r = write(run, q, &mut Sink { f, user });

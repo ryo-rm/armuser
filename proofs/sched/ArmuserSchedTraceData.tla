@@ -9,7 +9,7 @@ Lines == 1..Len(Order)
 Positions == [i \in Lines |-> i]
 Args(i) == Raw(i).args
 EventNames == <<"STEP", "STEP_END", "BEGIN", "END", "POST", "ENDED", "DISPATCH", "TURN",
-                "DELIVER", "QUIESCE", "QUIESCE_END", "NEW", "REFUND">>
+                "DELIVER", "QUIESCE", "QUIESCE_END", "NEW", "REFUND", "SEND">>
 Kind(i) == EventNames[Raw(i).kind]
 Positive(n) == IF n > 0 THEN n ELSE 0
 EndName(n) == IF n \in 1..5 THEN <<"svc","yield","stop","fault","error">>[n] ELSE "other"
@@ -110,6 +110,7 @@ Advance(s, i) ==
                [] k = "DELIVER" -> [s EXCEPT !.iter.deliver = TRUE]
                [] k = "QUIESCE" -> [s EXCEPT !.stopping = TRUE]
                [] k = "QUIESCE_END" -> [s EXCEPT !.stopping = FALSE]
+               [] k = "SEND" -> Push(s, [raw |-> i, kind |-> "send", g |-> Rank(s.ids, v[1]), t |-> IF v[2] = 0 THEN 0 ELSE Rank(s.ids, v[2]), sig |-> v[3]])
                [] k = "NEW" -> [s EXCEPT !.ids = Append(@, v[1])]
                [] k = "REFUND" -> IF Assert(s.back = v[1], <<"refund differs from posts at raw event", i>>) THEN [s EXCEPT !.back = 0] ELSE s
     IN IF k = "END" THEN IF Assert(it.tid # 0, <<"END outside iteration at raw event", i>>) THEN FinishIter(s, i, v) ELSE Pair(s, <<>>)

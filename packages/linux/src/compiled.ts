@@ -11,6 +11,7 @@ export interface CompiledCodeOptions {
    * `threshold` counts entries into a page at block boundaries before compilation (30000 by default, 0 to compile on the first entry), `maxCodeBytes` the emitted bytes of the live compiled pages of an
    * engine past which no page is compiled (0, the default, no limit). Throws an ArmuserError (ERR_ARMUSER_NO_COMPILE) where `compile` cannot compile.
    * `groupPages` shares a module among nearby compiled pages on a worker. It defaults to false.
+   * ARM and Thumb share a compiled page. Grouped compilation is unavailable on 32-bit Arm.
    */
   jit?: { threshold?: number; maxCodeBytes?: number; groupPages?: boolean };
   /**
@@ -54,7 +55,7 @@ const PAGE_BYTES = 4096;
 // The counters of armu_jit_counters after its size, in its order.
 const STATS_NAMES: (keyof JitStats)[] = ['pagesCompiled', 'pagesRefused', 'pagesOverBudget', 'pagesReleased', 'livePages', 'codeBytes', 'entries', 'insns', 'links',
   'misses', 'aotLookups', 'aotMatches', 'aotLoads', 'aotMismatches', 'pagesNoSlot', 'workerRefusals', 'loadFailures', 'lastFailure', 'failureSerial'];
-const ERR_NAMES: Record<string, string> = { '-4097': 'ARMU_ERR_ARG', '-4099': 'ARMU_ERR_NOMEM', '-4100': 'ARMU_ERR_BUSY', '-4098': 'ARMU_ERR_SIZE', '-4105': 'ARMU_ERR_STATE' };
+const ERR_NAMES: Record<string, string> = { '-4097': 'ARMU_ERR_ARG', '-4099': 'ARMU_ERR_NOMEM', '-4100': 'ARMU_ERR_BUSY', '-4098': 'ARMU_ERR_SIZE', '-4105': 'ARMU_ERR_STATE', '-4101': 'ARMU_ERR_UNIMPL' };
 const hex = (v: bigint): string => BigInt.asUintN(64, v).toString(16).padStart(16, '0');
 const address = (v: Pointer): number => (typeof v === 'bigint' ? Number(v) : v >>> 0);
 
@@ -155,7 +156,7 @@ export class Compiled {
     if (r === 0) return;
     const name = ERR_NAMES[r] ?? String(r);
     if (r === -4097) throw new RangeError(`${entry}: a bad argument (${name})`);
-    throw new ArmuserError(r === -4099 ? 'ERR_ARMUSER_NOMEM' : r === -4100 ? 'ERR_ARMUSER_BUSY' : r === -4105 ? 'ERR_ARMUSER_STATE' : 'ERR_ARMUSER_INTERNAL', `${entry} refused (${name})`);
+    throw new ArmuserError(r === -4101 ? 'ERR_ARMUSER_UNIMPL' : r === -4099 ? 'ERR_ARMUSER_NOMEM' : r === -4100 ? 'ERR_ARMUSER_BUSY' : r === -4105 ? 'ERR_ARMUSER_STATE' : 'ERR_ARMUSER_INTERNAL', `${entry} refused (${name})`);
   }
 
   /** The host functions of jit.h, imported from env by the module. */
@@ -250,8 +251,8 @@ export class Compiled {
     };
   }
 
-  /** The options (checkCompiledOptions has checked their values) given to the run p: before it runs, and again after a restore. */
-  apply(p: Pointer, options: CompiledCodeOptions): void {
+  /** What the options need of the build and of the runtime, which no program or snapshot changes: refused before anything is loaded. */
+  prepare(options: CompiledCodeOptions): void {
     const { jit, aot, aotRecord, compile } = options;
     if (aot !== undefined && !this.has.aot) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module runs no code compiled ahead of time (jit.h, the feature aot)');
     if ((jit !== undefined || aotRecord !== undefined) && !this.has.jit) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module has no compiler (jit.h, the feature jit)');
@@ -260,6 +261,12 @@ export class Compiled {
       try { this.compile(EMPTY_MODULE); }
       catch (error) { throw new ArmuserError('ERR_ARMUSER_NO_COMPILE', 'the runtime does not let the loader compile WebAssembly, which jit needs: use aot', { cause: error }); }
     }
+  }
+
+  /** The options (checkCompiledOptions has checked their values) given to the run p: before it runs, and again after a restore. */
+  apply(p: Pointer, options: CompiledCodeOptions): void {
+    this.prepare(options);
+    const { jit, aot, aotRecord } = options;
     const x = this.x as Exports;
     if (aot !== undefined) this.install(p, aot);
     if (jit !== undefined) {
@@ -268,7 +275,7 @@ export class Compiled {
       try {
         const v = new DataView(x.memory.buffer);
         v.setUint32(cfg, size, true);
-        if (jit.groupPages) v.setBigUint64(cfg + 16, 1n, true);
+        if (size === 24) v.setBigUint64(cfg + 16, 1n, true);
         v.setUint32(cfg + 4, jit.threshold ?? DEFAULT_JIT_THRESHOLD, true);
         v.setBigUint64(cfg + 8, BigInt(jit.maxCodeBytes ?? 0), true);
         this.check('armu_linux_jit_enable', (x.armu_linux_jit_enable as NonNullable<Exports['armu_linux_jit_enable']>)(p, this.big(cfg)));

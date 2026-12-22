@@ -8,7 +8,7 @@ pub(crate) const ROWS: &[Call] = &[
     // The layer has no io_uring. It answers as a kernel with kernel.io_uring_disabled = 2 does (what the oracle machine is set to), EPERM before it looks at
     // the arguments, so a program that probes for io_uring falls back to the calls it can use.
     call("io_uring_setup", "", &[], &[], |_, _| err(ARMU_ERRNO_EPERM)),
-    call("ppoll", "clock poll", &[], &["with a signal mask that differs from the process's"], |p, a| p.ppoll(a[0], a[1], a[2], a[3], a[4])),
+    call("ppoll", "clock poll", &[], &[], |p, a| p.ppoll(a[0], a[1], a[2], a[3], a[4])),
     call("times", "clock", &[], &[], |p, a| p.times(a[0])),
     call("getitimer", "clock", &[value("which", 10, &[("ITIMER_REAL", 0), ("ITIMER_VIRTUAL", 1), ("ITIMER_PROF", 2)], &[])], &[], |p, a| {
         p.getitimer(a[0], a[1])
@@ -50,9 +50,7 @@ pub(crate) const ROWS: &[Call] = &[
         &[],
         |p, a| p.epoll_ctl(a[0], a[1], a[2], a[3]),
     ),
-    call("epoll_pwait", "clock poll", &[], &["with a signal mask that differs from the process's"], |p, a| {
-        p.epoll_pwait(a[0], a[1], a[2], a[3], a[4], a[5])
-    }),
+    call("epoll_pwait", "clock poll", &[], &[], |p, a| p.epoll_pwait(a[0], a[1], a[2], a[3], a[4], a[5])),
     call(
         "clock_getres",
         "",
@@ -60,9 +58,7 @@ pub(crate) const ROWS: &[Call] = &[
         &[],
         |p, a| p.clock_getres(a[0], a[1]),
     ),
-    call("pselect6", "clock poll", &[], &["with a signal mask that differs from the process's"], |p, a| {
-        p.pselect6(a[0], [a[1], a[2], a[3]], a[4], a[5])
-    }),
+    call("pselect6", "clock poll", &[], &[], |p, a| p.pselect6(a[0], [a[1], a[2], a[3]], a[4], a[5])),
     call("gettimeofday", "clock", &[], &[], |p, a| p.gettimeofday(a[0], a[1])),
     call(
         "clock_gettime",

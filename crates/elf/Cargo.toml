@@ -9,12 +9,20 @@ repository.workspace = true
 keywords.workspace = true
 publish = false
 categories = ["emulators", "parser-implementations"]
-description = "Static ELF loader and loader and linker of shared objects for the armuser AArch64 core, independent of the guest operating system"
+description = "Static ELF loader and loader and linker of shared objects for the armuser core, independent of the guest operating system"
 # Only the sources: the tests, the C inputs of the repository and anything in a build directory stay out of the package.
 include = ["src/**/*.rs", "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES"]
 
 [lib]
 name = "armuser_elf"
+
+[[test]]
+name = "a32_hello"
+required-features = ["aarch32"]
+
+[features]
+default = ["aarch32"]
+aarch32 = ["armuser-core/aarch32"]
 
 [dependencies]
 armuser-core.workspace = true

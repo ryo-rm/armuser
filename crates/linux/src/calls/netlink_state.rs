@@ -680,7 +680,17 @@ impl Proc {
         if matches!(request, SIOCGIFADDR | SIOCGIFDSTADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK) && !inet {
             return err(ENOTTY);
         }
-        let Some(ifr) = self.mem.read_array::<IFREQ>(arg) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(ifr) = crate::abi!(
+            self,
+            self.mem.read_array::<32>(arg).map(|v| {
+                let mut out = [0; IFREQ];
+                out[..32].copy_from_slice(&v);
+                out
+            }),
+            self.mem.read_array::<IFREQ>(arg)
+        ) else {
+            return err(ARMU_ERRNO_EFAULT);
+        };
         let union_at = arg.wrapping_add(IFNAMSIZ as u64);
         if request == SIOCGIFNAME {
             // The kernel copies the name with its terminator and leaves the rest of the field as the caller had it.
@@ -707,7 +717,7 @@ impl Proc {
             SIOCGIFHWADDR => [&ARPHRD_LOOPBACK.to_le_bytes()[..], &[0u8; 6]].concat(),
             SIOCGIFTXQLEN => LOOPBACK_TXQLEN.to_le_bytes().to_vec(),
             // struct ifmap: mem_start and mem_end (8 bytes each), base_addr (2), irq, dma and port (1 each): all zero.
-            SIOCGIFMAP => vec![0u8; 21],
+            SIOCGIFMAP => vec![0u8; crate::abi!(self, 13, 21)],
             _ => return err(ENOTTY),
         };
         if self.put(union_at, &answer).is_some() {
@@ -720,17 +730,24 @@ impl Proc {
     // SIOCGIFCONF: the struct ifconf (an int ifc_len, then at 8 the buffer) gets one struct ifreq for the interface that has an IPv4 address, and ifc_len
     // becomes the bytes written. With no buffer ifc_len becomes the bytes it would take. A buffer that is too small for the entry gets none.
     fn interface_list(&mut self, arg: u64) -> i64 {
-        let (Some(len), Some(buf)) = (self.mem.read_u32(arg), self.mem.read_u64(arg.wrapping_add(8))) else { return err(ARMU_ERRNO_EFAULT) };
+        let (Some(len), Some(buf)) = (
+            self.mem.read_u32(arg),
+            crate::abi!(self, self.mem.read_u32(arg.wrapping_add(4)).map(u64::from), self.mem.read_u64(arg.wrapping_add(8))),
+        ) else {
+            return err(ARMU_ERRNO_EFAULT);
+        };
+        #[cfg(feature = "aarch32")]
+        let size = crate::abi!(self, 32, IFREQ);
         let written = if buf == 0 {
-            IFREQ as u32
-        } else if (len as i32) >= IFREQ as i32 {
+            crate::arm_only!(size, IFREQ) as u32
+        } else if (len as i32) >= crate::arm_only!(size, IFREQ) as i32 {
             let mut entry = [0u8; IFREQ];
             entry[..LOOPBACK_NAME.len()].copy_from_slice(LOOPBACK_NAME);
             entry[IFNAMSIZ..IFNAMSIZ + 16].copy_from_slice(&sockaddr_in(LOOPBACK_ADDRESS));
-            if self.put(buf, &entry).is_none() {
+            if self.put(buf, crate::arm_only!(&entry[..size], &entry)).is_none() {
                 return err(ARMU_ERRNO_EFAULT);
             }
-            IFREQ as u32
+            crate::arm_only!(size, IFREQ) as u32
         } else {
             0
         };

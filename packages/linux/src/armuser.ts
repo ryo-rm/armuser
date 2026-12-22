@@ -1,4 +1,4 @@
-// The loader of the Linux layer: runs an AArch64 Linux program, static or dynamically linked, on the WebAssembly build of crates/wasm, with any host that implements the host table
+// The loader of the Linux layer: runs an AArch64 or ARM EABI5 Linux program, static or dynamically linked, on the WebAssembly build of crates/wasm, with any host that implements the host table
 // (include/armuser/host.h). It uses no Node API and no DOM API: only WebAssembly, TextEncoder, TextDecoder, setTimeout, setImmediate or MessageChannel where there is one, performance.now, AbortController, the
 // ReadableStream and WritableStream of a connection from outside and, to fingerprint a build, crypto.subtle. The contract of the snapshot is in include/armuser/linux.h.
 
@@ -31,7 +31,7 @@ export interface LoadOptions {
 type Starting<T extends LoadOptions> = Omit<T, 'module'> & ({ module: ModuleSource; glue?: never } | { glue: URL; module?: never });
 
 export interface StartOptions extends LoadOptions, CompiledCodeOptions {
-  /** An AArch64 Linux ELF file, static or dynamically linked (its interpreter and libraries are read through the host). */
+  /** An AArch64 or little-endian ARM EABI5 (hard-float or soft-float) Linux ELF file, static or dynamically linked (its interpreter and libraries are read through the host). */
   elf: Uint8Array;
   /** The argument strings, argv[0] included. A string that holds a NUL is a TypeError, in `env` too. */
   argv: string[];
@@ -76,6 +76,9 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
    * reach the block after munmap, and rewriting code there requires instruction-cache maintenance. Ignored with first-touch recording
    * or a page source. Default false. */
   directMmap?: boolean;
+  /** A run in which every thread waits for what nothing in the run and no host event can end waits for `Session.sendSignal`: a step returns `wait` with a
+   * null timeout where it would stop as a deadlock (linux.h, armu_linux_set_wait_for_signal). Default false. */
+  waitForSignal?: boolean;
   /**
    * For a run that `Session.compactSnapshot` will be asked of: the address space, in bytes, that the plain module sets aside, before it allocates
    * anything, for what a compact snapshot keeps (the state of the layer; not the guest pages and not the decoded code). The start fails by name
@@ -84,8 +87,9 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
    */
   compactReserveBytes?: number;
   /**
-   * armu_linux_config.hostcall_region_size (linux.h, "Host calls"): the bytes of the hostcall region that every process of the run has, from
-   * `HOSTCALL_REGION_LO`, at most 2^47. A thread that branches to an address of it ends the step with a hostcall outcome. Default 0: no region.
+   * Size in bytes of the hostcall region of every process. For ELF64 it starts at `HOSTCALL_REGION_LO` and holds at most 2^47 bytes.
+   * For ARM EABI it starts at 0xffff1000 and holds at most 0xf000 bytes. A branch into the region ends the step with a hostcall outcome.
+   * The default of zero disables host calls.
    */
   hostcallRegionSize?: number;
   /**
@@ -124,7 +128,7 @@ export interface HostcallEvent {
   /** The process and the thread that entered the hostcall region. */
   pid: number;
   tid: number;
-  /** The address entered, at or above `HOSTCALL_REGION_LO`. */
+  /** The address entered. For ARM EABI, bit zero is clear even on a Thumb call. */
   addr: number;
   /** The registers of that thread, as `Session.hostcallState(tid)` gives them; null if the thread is not parked any more. */
   state: HostcallState | null;
@@ -141,7 +145,7 @@ export interface DriveOptions {
   signal?: AbortSignal;
   /**
    * Answers the host calls of the guest: called for each outcome of kind 'hostcall' with the event and the session. It reads the arguments and writes the result in
-   * `event.state` (x0 to x7 in, x0 out), and the thread goes on when it has returned, or when the promise it returned has resolved. A run whose guest calls
+   * `event.state` (see `Session.hostcallState`), and the thread goes on when it has returned, or when the promise it returned has resolved. A run whose guest calls
    * the host without this function stops by name. A host call is charged 1024, as a system call is.
    */
   hostcall?: (event: HostcallEvent, session: Session) => void | Promise<void>;
@@ -466,6 +470,19 @@ export interface Session extends Disposable {
    */
   notify(): void;
   /**
+   * Sends a signal to the run, as a process outside the pid namespace of the guest does (linux.h, armu_linux_send_signal): a handler sees si_pid 0 and
+   * si_uid 0. `signal` is a whole number from 0 to 64 or a name as `Outcome` gives it ('SIGTERM', 'SIGRTMIN+3', 'SIG32'); 0 sends nothing and tells whether the
+   * target exists. `target.pid` names a process of the run (0 or absent: the initial one) and `target.tid` one of its threads (0 or absent: the process).
+   * Returns true when the signal was sent, or, for 0, when the target exists: a real-time signal dropped at a full queue and a signal to a process that
+   * exited and was not waited for also return true, as kill(2) succeeds. Returns false when the run has ended or the target does not exist.
+   * The guest acts on it in the next step, before the target's next instruction; a drive that waits for the host steps again. It ends no wait that blocks
+   * inside a step (a host whose sleep blocks, and a `hostcall` function of `drive` whose promise has not settled).
+   * Between two steps. Throws a RangeError for a signal that is no whole number from 0 to 64, a pid or tid that is no whole
+   * number from 0 to 2147483647, a TypeError for a name that is none or a value of another type, and an ArmuserError: ERR_ARMUSER_STATE when the session is not running, ERR_ARMUSER_UNIMPL for a signal that would stop
+   * the process (SIGSTOP, and SIGTSTP, SIGTTIN and SIGTTOU while their action is the default) and for a module without the entry.
+   */
+  sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number }): boolean;
+  /**
    * Connects to the socket the guest listens at, at the wildcard address or a loopback address, as a client on the guest's own machine: the guest
    * accepts a connection from 127.0.0.1 (or ::1) and a port the layer chooses. Resolves once the connection is in the queue of the listener, waiting
    * while that queue is full; rejects with an ArmuserError whose `code` is "ECONNREFUSED" when no socket listens at the port (a server that has not
@@ -493,7 +510,9 @@ export interface Session extends Disposable {
   hostcall(): HostcallEvent | null;
   /**
    * armu_linux_hostcall_state_ptr: the registers of the thread `tid`, which is parked in a host call, read and written in place; null for any other
-   * thread. For a call made as a function call they are those of AAPCS64: the arguments in x0 to x7, the result to x0, pc already the return address.
+   * thread. For ARM EABI the low 32 bits of x0 to x3 hold the first four integer argument words. Read further words at sp.
+   * Write an integer result with `setX(0, value)`. Resume copies back r0 to r12, sp, LR (x14) and Q0 to Q15. The other fields are read-only.
+   * For AArch64 the arguments are in x0 to x7, the result goes to x0 and pc already holds the return address.
    * To call a function of the guest on the thread first, keep pc and x30, write the arguments, the function to pc and an address of the region to x30,
    * and step: its return is one more outcome of kind 'hostcall', at that address (linux.h has the rules). The object is good until the next `step`; ask again after each.
    */
@@ -628,6 +647,8 @@ interface Exports {
   armu_wasm_linux_charged(p: Pointer): bigint;
   armu_wasm_linux_host_failed?(p: Pointer): void;
   armu_wasm_linux_notify(p: Pointer): void;
+  armu_wasm_linux_send_signal?(p: Pointer, pid: number, tid: number, sig: number): number;
+  armu_wasm_linux_set_wait_for_signal?(p: Pointer, enabled: number): number;
   armu_wasm_linux_free(p: Pointer): void;
   armu_wasm_linux_after_restore(p: Pointer): number;
   armu_wasm_linux_drop_code_cache(p: Pointer): number;
@@ -719,11 +740,11 @@ const REASONS: (StopReason | undefined)[] = [undefined, 'unimplemented', 'deadlo
 const ARMU_LINUX_CORE_DUMPED = 1;
 // What armu_wasm_linux_exec returns for a refusal (crates/wasm/src/lib.rs): small ids of the module, in the order of the codes of armu_linux_exec.
 const EXEC_CODES: (ArmuserErrorCode | undefined)[] = [undefined, 'ERR_ARMUSER_FORMAT', 'ERR_ARMUSER_UNIMPL', 'ERR_ARMUSER_NOMEM', 'ERR_ARMUSER_HOST', 'ERR_ARMUSER_STATE'];
-// The signals of Linux on AArch64 by number. 32 and 33 belong to the C library, and the real-time signals run from 34 (SIGRTMIN) to 64 (SIGRTMAX).
-const SIGNALS: (string | undefined)[] = [undefined, 'SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGILL', 'SIGTRAP', 'SIGABRT', 'SIGBUS', 'SIGFPE', 'SIGKILL', 'SIGUSR1', 'SIGSEGV', 'SIGUSR2', 'SIGPIPE',
-  'SIGALRM', 'SIGTERM', 'SIGSTKFLT', 'SIGCHLD', 'SIGCONT', 'SIGSTOP', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU', 'SIGURG', 'SIGXCPU', 'SIGXFSZ', 'SIGVTALRM', 'SIGPROF',
-  'SIGWINCH', 'SIGIO', 'SIGPWR', 'SIGSYS'];
-const signalName = (n: number): SignalName => SIGNALS[n] ?? (n === 34 ? 'SIGRTMIN' : n === 64 ? 'SIGRTMAX' : n > 34 && n < 64 ? `SIGRTMIN+${n - 34}` : `SIG${n}`);
+const idNumber = (id: unknown, what: string): number => {
+  if (id === undefined) return 0;
+  if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > 0x7fffffff) throw new RangeError(`${what} is a whole number from 0 to 2147483647`);
+  return id;
+};
 /** ARMU_LINUX_HOSTCALL_REGION_LO, 2^47: the first address of the hostcall region of a run started with `hostcallRegionSize`. */
 // ARMU_LINUX_HOSTCALL_REGION_LO: the first address of the hostcall region of a run started with hostcallRegionSize (linux.h, "Host calls"). 2 ** 47, written out for the literal type.
 export const HOSTCALL_REGION_LO = 140737488355328 as const;
@@ -751,6 +772,7 @@ import { moduleRefusal } from '@armuser/core/module_version';
 import { PACKAGE_VERSION } from './version.js';
 import { copyingImports, decodeText, importsMemory, instantiateShared, keepSharedRun, type SharedExports } from './shared.js';
 import { attachWorkers, checkStacks, detachWorkers, releaseWorkers, workersPending } from './workers.js';
+import { signalName, signalNumberFrom } from './signals.js';
 import { nameProfile } from './profile_symbols.js';
 import { buildId, SYMBOL_FILE_BYTES_MAX as MAPPED_FILE_MAX } from './elf_symbols.js';
 export { ArmuserError, HostError };
@@ -951,7 +973,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       return decodeText(heap, ptr, end);
     },
   } as PlainMod;
-  for (const name of ['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of ['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of [...INBOUND, ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of PAGE_SOURCE) (m as PlainMod & Dyn)[`_armu_wasm_${name}`] = x[`armu_wasm_${name}`];
   for (const name of FETCH) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
@@ -987,7 +1009,7 @@ const FETCH = ['fetch_requests', 'fetch_path'];
 const FETCH_REQUESTS_MAX = 16, FETCH_REQUEST_BYTES = 48, FETCH_PAGES = 1;
 const PAGE_SOURCE = ['compact_reserve', 'kept_end', 'linux_block_read', 'linux_set_page_source', 'linux_set_resident_limit', 'linux_set_swap_out', 'linux_page_source_totals'];
 // The errors of cpu.h that the entry points of the compact snapshot return, by name; what an entry refuses with is an ArmuserError that says which entry and why.
-const ARMU_ERR_UNIMPL = -4101, ARMU_ERR_STATE = -4105, ARMU_ERR_HOST = -4106;
+const ARMU_ERR_ARG = -4097, ARMU_ERR_UNIMPL = -4101, ARMU_ERR_STATE = -4105, ARMU_ERR_HOST = -4106;
 const ERR_NAMES: Record<string, string> = { '-4097': 'ARMU_ERR_ARG', '-4099': 'ARMU_ERR_NOMEM', '-4100': 'ARMU_ERR_BUSY', '-4101': 'ARMU_ERR_UNIMPL', '-4105': 'ARMU_ERR_STATE', '-4106': 'ARMU_ERR_HOST' };
 const ERR_WORDS: Record<string, string> = { '-4097': 'bad argument', '-4099': 'no memory', '-4100': 'busy', '-4101': 'not implemented', '-4105': 'not now', '-4106': 'a host function failed' };
 // The loader checks every value before these entries, so ARMU_ERR_ARG from one is the state of the run (linux.h: no reserve, a page source already, a run that ended).
@@ -1550,6 +1572,20 @@ class SessionImpl implements Session {
   notify(): void {
     if (this.state === 'running') this.m._armu_wasm_linux_notify(this.p);
   }
+  sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number }): boolean {
+    const sig = signalNumberFrom(signal), pid = idNumber(target?.pid, 'pid'), tid = idNumber(target?.tid, 'tid');
+    this.idle('sendSignal');
+    if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: it takes no signal`);
+    if (!this.m._armu_wasm_linux_send_signal) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module cannot send a signal from outside');
+    const r = this.m._armu_wasm_linux_send_signal(this.p, pid, tid, sig);
+    if (r === 0) {
+      this.poke();
+      return true;
+    }
+    if (r === ARMU_ERR_ARG || r === ARMU_ERR_STATE) return false;
+    if (r === ARMU_ERR_UNIMPL) throw new ArmuserError('ERR_ARMUSER_UNIMPL', `${signalName(sig)} would stop the process, which the layer does not do`);
+    throw new ArmuserError('ERR_ARMUSER_INTERNAL', `armu_wasm_linux_send_signal failed (${r})`);
+  }
   // The memory report of the run (linux.h, "Memory report"): the totals of the run, and for each live process its totals and its mappings in address order,
   // with the fields of smaps. Sizes are in bytes (the name says so); privateDirtyBytes is null where the layer does not know it. Between two steps.
   memoryReport(): MemoryReport {
@@ -1947,6 +1983,7 @@ export function start(options: Starting<StartOptions> | Starting<CoreStartOption
 export async function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session> {
   const { module, glue, fingerprint: given, host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, profilePeriod = 0, profileLimitBytes = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, processors = 1, jit, aot, aotRecord, compile } = options;
   if (options.directMmap !== undefined && typeof options.directMmap !== 'boolean') throw new TypeError('directMmap is a boolean');
+  if (options.waitForSignal !== undefined && typeof options.waitForSignal !== 'boolean') throw new TypeError('waitForSignal is a boolean');
   const core = 'core' in options ? options.core : undefined;
   const { elf = new Uint8Array(0), argv = [], env = [] } = 'core' in options ? {} : options;
   if (core !== undefined && (typeof core?.read !== 'function' || !(typeof core.size === 'bigint' ? core.size >= 0n : Number.isSafeInteger(core.size) && core.size >= 0))) throw new TypeError('core is { size, read } with a size of whole bytes');
@@ -1988,8 +2025,18 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
       throw refused('armu_wasm_linux_set_direct_mmap', status);
     }
   }
-  applyCompiled(s, code);
-  if (core !== undefined) return startCore(s, core, refuse);
+  if (options.waitForSignal) {
+    const status = m._armu_wasm_linux_set_wait_for_signal?.(p, 1) ?? ARMU_ERR_UNIMPL;
+    if (status < 0) {
+      s.free();
+      throw refused('armu_wasm_linux_set_wait_for_signal', status);
+    }
+  }
+  if (core !== undefined) {
+    applyCompiled(s, code);
+    return startCore(s, core, refuse);
+  }
+  applyCompiled(s, code, true);
   const strings = new TextEncoder().encode([...argv, ...env].map((x) => x + '\0').join(''));
   const elfPtr = m._malloc(elf.length), stringsPtr = m._malloc(strings.length);
   // malloc answers 0 when the module has no memory for the program: address 0 is the module's own data, so nothing is written there.
@@ -2015,6 +2062,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   // Id 6 is a bad argument, which the checks above rule out: a TypeError names it should one get through.
   if (loaded === 6) throw new TypeError(messageOf(s));
   if (loaded !== 0) throw refuse(EXEC_CODES[loaded] ?? 'ERR_ARMUSER_HOST', messageOf(s));
+  applyCompiled(s, code);
   return s;
 }
 
@@ -2074,8 +2122,11 @@ export async function restore(options: {
   residentLimitBytes?: number;
   /** `Session.setSwapOut` of the restored run, set before the limit. A run that had swap at its snapshot needs it to write pages out again. Needs `pageSource`. */
   swapOut?: SwapOut;
+  /** `StartOptions.waitForSignal` of the restored run. Default: the setting of the snapshot. */
+  waitForSignal?: boolean;
 } & CompiledCodeOptions): Promise<Session> {
-  const { module, fingerprint: given, host, snapshot, pageSource, fetchPages, residentLimitBytes, swapOut, jit, aot, aotRecord, compile } = options;
+  const { module, fingerprint: given, host, snapshot, pageSource, fetchPages, residentLimitBytes, swapOut, waitForSignal, jit, aot, aotRecord, compile } = options;
+  if (waitForSignal !== undefined && typeof waitForSignal !== 'boolean') throw new TypeError('waitForSignal is a boolean');
   // A snapshot holds no settings of compiled code: the restored run has those given here (linux.h, "Compiled code").
   const code = { jit, aot, aotRecord, compile };
   checkCompiledOptions(code);
@@ -2091,7 +2142,7 @@ export async function restore(options: {
   const { m, fingerprint: print, why } = await load({ module, fingerprint: given }, host);
   m.fetchPages = fetchPages ?? null;
   if (print === null) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', why ?? 'the build of this module is not known: give the fingerprint option with the module');
-  if (compact) return restoreCompact({ m, print, why, host, parsed, head: (snapshot as Pick<CompactSnapshot, 'format' | 'head'>).head, pageSource, residentLimitBytes, swapOut, code });
+  if (compact) return restoreCompact({ m, print, why, host, parsed, head: (snapshot as Pick<CompactSnapshot, 'format' | 'head'>).head, pageSource, residentLimitBytes, swapOut, waitForSignal, code });
   if (snapshot?.format !== SNAPSHOT_FORMAT || typeof snapshot.fingerprint !== 'string') throw new ArmuserError('ERR_ARMUSER_FORMAT', 'the snapshot has no build fingerprint of this format');
   if (snapshot.fingerprint !== print) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', `the snapshot is of another build of the module (snapshot ${snapshot.fingerprint}, module ${print})`);
   const sparse = (snapshot as SparseSnapshot | ArrivingSnapshot).pages !== undefined, arriving = sparse && typeof (snapshot as ArrivingSnapshot).pages?.[Symbol.asyncIterator] === 'function';
@@ -2149,16 +2200,17 @@ export async function restore(options: {
   if (m._armu_wasm_linux_after_restore(snapshot.handle) !== 0) throw new ArmuserError('ERR_ARMUSER_INTERNAL', 'armu_wasm_linux_after_restore failed');
   // The memory holds the range of slots of compiled code of the instance that wrote it: the core gets this instance's (compiled.ts).
   m.compiled?.giveSlots();
-  return finishRestore(new SessionImpl(m, snapshot.handle, print, why, host), residentLimitBytes, swapOut, code);
+  return finishRestore(new SessionImpl(m, snapshot.handle, print, why, host), residentLimitBytes, swapOut, waitForSignal, code);
 }
 
 // The options of compiled code given to a run before it runs (compiled.ts). A module without compiled code takes none: the Emscripten module has none.
 // A refusal frees the session and is the start's or the restore's.
-function applyCompiled(session: SessionImpl, code: CompiledCodeOptions): void {
+function applyCompiled(session: SessionImpl, code: CompiledCodeOptions, prepareOnly = false): void {
   if (code.jit === undefined && code.aot === undefined && code.aotRecord === undefined && code.compile === undefined) return;
   try {
     if (!session.m.compiled) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module has no compiled code (jit.h)');
-    session.m.compiled.apply(session.p, code);
+    if (prepareOnly) session.m.compiled.prepare(code);
+    else session.m.compiled.apply(session.p, code);
   } catch (e) {
     if (session.state === 'running') session.free();
     throw e;
@@ -2167,8 +2219,12 @@ function applyCompiled(session: SessionImpl, code: CompiledCodeOptions): void {
 
 // The place to write pages to and the limit the embedder asked for, set on the restored run in that order, so that the first eviction can write;
 // a refusal frees the run and is the restore's.
-function finishRestore(session: SessionImpl, residentLimitBytes: number | undefined, swapOut: SwapOut | undefined, code: CompiledCodeOptions): SessionImpl {
+function finishRestore(session: SessionImpl, residentLimitBytes: number | undefined, swapOut: SwapOut | undefined, waitForSignal: boolean | undefined, code: CompiledCodeOptions): SessionImpl {
   try {
+    if (waitForSignal !== undefined) {
+      const status = session.m._armu_wasm_linux_set_wait_for_signal?.(session.p, waitForSignal ? 1 : 0) ?? ARMU_ERR_UNIMPL;
+      if (status < 0) throw refused('armu_wasm_linux_set_wait_for_signal', status);
+    }
     applyCompiled(session, code);
     if (swapOut !== undefined) session.setSwapOut(swapOut);
     if (residentLimitBytes !== undefined) session.setResidentLimit(residentLimitBytes);
@@ -2180,7 +2236,7 @@ function finishRestore(session: SessionImpl, residentLimitBytes: number | undefi
 }
 
 // The restore of a compact snapshot: the instance begins with the kept memory alone, grown to keptBytes, and the guest pages come from pageSource.
-function restoreCompact({ m, print, why, host, parsed, head, pageSource, residentLimitBytes, swapOut, code }: { m: PlainMod; print: string; why: string | undefined; host: Host & DriveHooks; parsed: Head | null; head: Uint8Array; pageSource: PageSource | undefined; residentLimitBytes: number | undefined; swapOut: SwapOut | undefined; code: CompiledCodeOptions }): SessionImpl {
+function restoreCompact({ m, print, why, host, parsed, head, pageSource, residentLimitBytes, swapOut, waitForSignal, code }: { m: PlainMod; print: string; why: string | undefined; host: Host & DriveHooks; parsed: Head | null; head: Uint8Array; pageSource: PageSource | undefined; residentLimitBytes: number | undefined; swapOut: SwapOut | undefined; waitForSignal: boolean | undefined; code: CompiledCodeOptions }): SessionImpl {
   if (parsed!.fingerprint !== print) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', `the snapshot is of another build of the module (snapshot ${parsed!.fingerprint}, module ${print})`);
   const have = m.memory.buffer.byteLength, want = parsed!.keptBytes;
   if (want < have) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', 'the snapshot is smaller than the memory of the module');
@@ -2198,7 +2254,7 @@ function restoreCompact({ m, print, why, host, parsed, head, pageSource, residen
   const handle = m.wide ? BigInt(parsed!.handle) : parsed!.handle;
   if (m._armu_wasm_linux_after_restore(handle) !== 0) throw new ArmuserError('ERR_ARMUSER_INTERNAL', 'armu_wasm_linux_after_restore failed');
   m.compiled?.giveSlots();
-  return finishRestore(new SessionImpl(m, handle, print, why, host), residentLimitBytes, swapOut, code);
+  return finishRestore(new SessionImpl(m, handle, print, why, host), residentLimitBytes, swapOut, waitForSignal, code);
 }
 
 

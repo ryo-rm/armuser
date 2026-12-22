@@ -334,7 +334,10 @@ fn publish(op: &Change, l: NewLayout, host: Option<HostAlloc>, raise: bool, drop
 // TableSound of proofs/core/CoreMap.tla: every decoded page of the page map lies in an extent of the current layout.
 fn table_sound(g: &MuGuard) -> bool {
     let (l, t) = (g.current(), g.table());
-    t.code.iter().take(t.ncode as usize).all(|c| find_extent(l, c.page << 12).is_some())
+    t.code.iter().take(t.ncode as usize).all(|c| {
+        let addr = c.page << 12;
+        find_extent(l, addr).is_some()
+    })
 }
 
 // Block until every cpu that runs has reloaded a layout of generation >= gen (or stopped).
@@ -568,6 +571,10 @@ fn build(old: &Layout, m: Mode, addr: u64, size: u64, prot: u32, host: Option<Sp
 // The one body of map, unmap and protect (armu_mem_map, armu_mem_unmap, armu_mem_protect): take op, build the new layout from the current one, publish it,
 // and wait when the change takes something away. A change that only adds frees the older layouts that no running cpu holds.
 pub(crate) fn edit(e: &RawEngine, m: Mode, addr: u64, size: u64, prot: u32, host: Option<Span>) -> i32 {
+    #[cfg(feature = "aarch32")]
+    if e.aarch32 && addr.saturating_add(size) > 1 << 32 {
+        return ARMU_ERR_SIZE;
+    }
     let Some(mut op) = e.change() else { return ARMU_ERR_BUSY };
     let b = match build(op.current(), m, addr, size, prot, host) {
         Ok(Some(b)) => b,
@@ -775,7 +782,7 @@ fn ends_fill(op: Op) -> bool {
 // A word of the hostcall region [hlo, hlo + hsize) of the current layout is never an instruction: the line ends before it and its
 // record stays empty, so a cpu that gets there, by whatever way, misses its cursor and finds the region (run.rs, fetch_near and
 // fetch_page). The callers do not ask for a `from` inside the region.
-fn fill(pages: &Pages, pg: Page<'_>, host: Vol<'_>, base: u64, from: usize, off: u64, (hlo, hsize): (u64, u64)) -> bool {
+fn fill(pages: &Pages, pg: Page<'_, Insn>, host: Vol<'_>, base: u64, from: usize, off: u64, (hlo, hsize): (u64, u64)) -> bool {
     for k in from..PAGE_WORDS {
         let at = 4 * k as u64;
         if base.wrapping_add(at).wrapping_sub(hlo) < hsize {
@@ -800,6 +807,46 @@ fn fill(pages: &Pages, pg: Page<'_>, host: Vol<'_>, base: u64, from: usize, off:
     true
 }
 
+// Publish an empty page under mu, before reading the guest bytes.
+macro_rules! add_code_page {
+    ($pg:ident, $e:ident, $t:ident, $pages:ident, $base:ident, $at:ident, $fail:expr) => {
+        if $t.ncode as usize >= $t.code.len() {
+            let cap = if $t.code.is_empty() { 16 } else { $t.code.len().saturating_mul(2) };
+            let Some(mut grown) = crate::engine::Block::<CodeEntry>::zeroed(cap) else { return $fail };
+            for (to, from) in grown.iter_mut().zip($t.code.iter()) {
+                *to = *from;
+            }
+            $t.code = grown;
+        }
+        let Some(pg) = $pages.new_page() else { return $fail };
+        // And the filter of compiled stores (jit/mod.rs, FILTER).
+        #[cfg(feature = "aot")]
+        crate::jit::code_map_add($t, $base >> 12);
+        // Writers must see the page before its bytes are read (invalidate_pages).
+        $e.nlive.store($t.ncode + 1, SeqCst);
+        fence(SeqCst);
+        let code = pg.seal();
+        let mut k = $t.ncode as usize;
+        while k > $at as usize {
+            if let Some(c) = $t.code.get(k - 1).copied() {
+                if let Some(slot) = $t.code.get_mut(k) {
+                    *slot = c;
+                }
+            }
+            k -= 1;
+        }
+        if let Some(slot) = $t.code.get_mut($at as usize) {
+            *slot = CodeEntry { page: $base >> 12, code };
+        }
+        $t.ncode += 1;
+        let Some($pg) = $e.page(code) else { return $fail }; // never: the page was sealed above
+        #[cfg(armuser_jit_trace)]
+        crate::engine::trace::put(crate::engine::trace::DECODE, &[crate::engine::trace::id($e), $pg.addr() as u32, ($base >> 12) as u32]);
+        #[cfg(feature = "aot")]
+        $pg.set_map_page($base >> 12);
+    };
+}
+
 // Why fetch_slow has no page.
 pub(crate) enum NoPage {
     Fault,    // cx.fault and cx.text are set
@@ -811,7 +858,7 @@ pub(crate) enum NoPage {
 // has counted the page since before the bytes are read (invalidate_pages).
 #[cold]
 #[inline(never)]
-pub(crate) fn fetch_slow<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64) -> Result<(Page<'e>, u64), NoPage> {
+pub(crate) fn fetch_slow<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64) -> Result<(Page<'e, Insn>, u64), NoPage> {
     // FAULT_NOMEM is the host's failure, not a fault of the guest: the text of the last fault stays (cpu.h).
     let mut fail = |code: u32, why: &str| {
         cx.fault = Fault { code, addr: pc, size: 4 };
@@ -838,47 +885,15 @@ pub(crate) fn fetch_slow<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64) -> Result<
     let at = code_lower(t, base >> 12);
     if let Some(c) = t.code.get(at as usize) {
         if at < t.ncode && c.page == base >> 12 {
-            let Some(pg) = e.page(c.code) else { return fail(FAULT_NOMEM, "") }; // never: the table holds pages
+            let Some(pg) = e.page_of(c.code) else { return fail(FAULT_NOMEM, "") }; // never: the table holds pages
             if !fill(&pages, pg, host, base, from, e.features_off(), region) {
                 return fail(FAULT_NOMEM, "");
             }
             return Ok((pg, base));
         }
     }
-    if t.ncode as usize >= t.code.len() {
-        let cap = if t.code.is_empty() { 16 } else { t.code.len().saturating_mul(2) };
-        let Some(mut grown) = crate::engine::Block::<CodeEntry>::zeroed(cap) else { return fail(FAULT_NOMEM, "") };
-        for (to, from) in grown.iter_mut().zip(t.code.iter()) {
-            *to = *from;
-        }
-        t.code = grown;
-    }
-    let Some(pg) = pages.new_page() else { return fail(FAULT_NOMEM, "") };
-    // And the filter of compiled stores (jit/mod.rs, FILTER).
-    #[cfg(feature = "aot")]
-    crate::jit::code_map_add(t, base >> 12);
-    // Writers must see the page before its bytes are read (invalidate_pages).
-    e.nlive.store(t.ncode + 1, SeqCst);
-    fence(SeqCst);
-    let code = pg.seal();
-    let mut k = t.ncode as usize;
-    while k > at as usize {
-        if let Some(c) = t.code.get(k - 1).copied() {
-            if let Some(slot) = t.code.get_mut(k) {
-                *slot = c;
-            }
-        }
-        k -= 1;
-    }
-    if let Some(slot) = t.code.get_mut(at as usize) {
-        *slot = CodeEntry { page: base >> 12, code };
-    }
-    t.ncode += 1;
-    let Some(pg) = e.page(code) else { return fail(FAULT_NOMEM, "") }; // never: the page was sealed above
-    #[cfg(armuser_jit_trace)]
-    crate::engine::trace::put(crate::engine::trace::DECODE, &[crate::engine::trace::id(e), pg.addr() as u32, (base >> 12) as u32]);
-    #[cfg(feature = "aot")]
-    pg.set_map_page(base >> 12);
+    add_code_page!(pg, e, t, pages, base, at, fail(FAULT_NOMEM, ""));
+    let Some(pg) = pg.view() else { return fail(FAULT_NOMEM, "") };
     if !fill(&pages, pg, host, base, from, e.features_off(), region) {
         return fail(FAULT_NOMEM, "");
     }
@@ -891,7 +906,7 @@ pub(crate) fn fetch_slow<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64) -> Result<
 // proofs/core/CoreMap.tla, SlotSound).
 #[cold]
 #[inline(never)]
-pub(crate) fn page_install<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64, idx: u64) -> Option<Page<'e>> {
+pub(crate) fn page_install<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64, idx: u64) -> Option<Page<'e, Insn>> {
     let mut g = e.lock();
     let (l, _, pages) = g.parts(); // l may be newer than the caller's
     if idx < l.dsize / PAGE && !exec_at(l, l.dlo + idx * PAGE) {
@@ -919,7 +934,7 @@ pub(crate) fn page_install<'e>(e: &'e RawEngine, cx: &mut Ctx, pc: u64, idx: u64
 // The decoded page of the executable page idx of the direct region or the frame region of l, the current layout, from its slot or made
 // now, with the records from index `from` filled (fill) from host, the bytes of the page (region_page). None if idx is outside the region
 // or the allocator has no memory for the page or for the chunk of `from`.
-fn direct_page<'e>(e: &'e RawEngine, l: &Layout, pages: &Pages, idx: u64, host: Span, from: usize) -> Option<Page<'e>> {
+fn direct_page<'e>(e: &'e RawEngine, l: &Layout, pages: &Pages, idx: u64, host: Span, from: usize) -> Option<Page<'e, Insn>> {
     if idx >= l.dsize / PAGE {
         return None;
     }
@@ -934,6 +949,7 @@ fn direct_page<'e>(e: &'e RawEngine, l: &Layout, pages: &Pages, idx: u64, host: 
             pg
         }
     };
+    let pg = pg.view()?;
     // The hostcall region and the direct region never meet (set_hostcall_region, direct_layout): no word here is in it.
     fill(pages, pg, host, l.dlo + idx * PAGE, from, e.features_off(), (l.hlo, l.hsize)).then_some(pg)
 }
@@ -945,14 +961,14 @@ pub(crate) fn hostcall_words(l: &Layout, base: u64) -> core::ops::Range<usize> {
 }
 
 #[cfg(feature = "aot")]
-pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_>, base: u64, words: Option<&mut [u32; PAGE_WORDS]>) -> Option<(Option<u32>, bool)> {
+pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_, Insn>, base: u64, words: Option<&mut [u32; PAGE_WORDS]>) -> Option<(Option<u32>, bool)> {
     let mut g = e.lock();
     let (l, t, pages) = g.parts();
     let off = base.wrapping_sub(l.dlo);
     let host = if off >= l.dsize {
         let at = code_lower(t, base >> 12);
         let held = t.code.get(at as usize).filter(|c| at < t.ncode && c.page == base >> 12).and_then(|c| e.page(c.code));
-        if held.map(|p| p.addr()) != Some(pg.addr()) {
+        if held.map(|p| p.addr()) != Some(pg.head.addr()) {
             return None;
         }
         let x = find_extent(l, base)?;
@@ -963,7 +979,7 @@ pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_>, base: u64, words: Option<&
     } else {
         let idx = off >> 12;
         let slot = usize::try_from(idx).ok().and_then(|k| l.slots().get(k))?;
-        if e.page(slot.get()).map(|p| p.addr()) != Some(pg.addr()) {
+        if e.page(slot.get()).map(|p| p.addr()) != Some(pg.head.addr()) {
             return None;
         }
         region_page(l, idx, false).ok()?.held(l)
@@ -981,23 +997,27 @@ pub(crate) fn fill_whole(e: &RawEngine, pg: Page<'_>, base: u64, words: Option<&
     Some((complete.then_some(hostcalls.len() as u32), keyed))
 }
 #[cfg(feature = "jit")]
-pub(crate) fn decoded_neighbor<'r>(m: &crate::vmem::Mem<'r>, base: u64) -> Option<Page<'r>> {
+pub(crate) fn decoded_neighbor<'r>(m: &crate::vmem::Mem<'r>, base: u64) -> Option<Page<'r, Insn>> {
     let e = m.engine();
     let mut g = e.lock();
     let (l, t, _) = g.parts();
     let off = base.wrapping_sub(l.dlo);
     if off < l.dsize {
-        return e.page(l.slots().get(usize::try_from(off >> 12).ok()?)?.get());
+        return e.page_of(l.slots().get(usize::try_from(off >> 12).ok()?)?.get());
     }
     let at = code_lower(t, base >> 12);
     let c = t.code.get(at as usize).filter(|c| at < t.ncode && c.page == base >> 12)?;
-    e.page(c.code)
+    e.page_of(c.code)
 }
 
 // Whether the slot of the direct region or the code table holds pg at base still, as fill_whole asks first. A store or a
 // change on another thread may retire the page while a worker compiles it (jit/container.rs, compile_page).
 #[cfg(feature = "jit")]
-pub(crate) fn holds(e: &RawEngine, pg: Page<'_>, base: u64) -> bool {
+pub(crate) fn holds(e: &RawEngine, pg: crate::engine::PageHead<'_>, base: u64) -> bool {
+    #[cfg(feature = "aarch32")]
+    if e.aarch32 {
+        return e.arm_page(base, None).is_some_and(|p| p.addr() == pg.addr());
+    }
     let mut g = e.lock();
     let (l, t, _) = g.parts();
     let off = base.wrapping_sub(l.dlo);
@@ -1011,7 +1031,7 @@ pub(crate) fn holds(e: &RawEngine, pg: Page<'_>, base: u64) -> bool {
 }
 // Every decoded word of the page is what fill decodes from words now.
 #[cfg(feature = "aot")]
-fn decoded_from(pg: Page<'_>, base: u64, words: &[u32; PAGE_WORDS], off: u64) -> bool {
+fn decoded_from(pg: Page<'_, Insn>, base: u64, words: &[u32; PAGE_WORDS], off: u64) -> bool {
     words.iter().enumerate().all(|(k, &w)| {
         pg.load(k)
             .insn()
@@ -1055,7 +1075,8 @@ fn code_drop(e: &RawEngine, addr: u64, size: u64) -> MuGuard<'_> {
                 went |= pages.clear(l, from / PAGE, to / PAGE);
             }
         }
-        went |= drop_code_pages(t, &pages, addr >> 12, end >> 12);
+        let first = addr >> 12;
+        went |= drop_code_pages(t, &pages, first, end >> 12);
     }
     if went {
         raise_attn(&g);
@@ -1149,6 +1170,10 @@ fn frames_layout(old: &Layout, lo: u64, size: u64, table: Frames, prot: u32) -> 
 
 // armu_mem_map_direct. host is size bytes of the caller's, or of keep, which the engine then owns until it is freed.
 pub(crate) fn direct(e: &RawEngine, lo: u64, size: u64, host: Span, prot: u32, keep: Option<HostAlloc>) -> i32 {
+    #[cfg(feature = "aarch32")]
+    if e.aarch32 && lo.saturating_add(size) > 1 << 32 {
+        return ARMU_ERR_SIZE;
+    }
     let Some(op) = e.change() else { return ARMU_ERR_BUSY };
     let l = direct_layout(op.current(), lo, size, host, prot);
     install_region(e, op, l, keep)
@@ -1156,6 +1181,10 @@ pub(crate) fn direct(e: &RawEngine, lo: u64, size: u64, host: Span, prot: u32, k
 
 // armu_mem_map_frames. table is the caller's, with its frames, until the engine is freed.
 pub(crate) fn frames(e: &RawEngine, lo: u64, size: u64, table: Frames, prot: u32) -> i32 {
+    #[cfg(feature = "aarch32")]
+    if e.aarch32 && lo.saturating_add(size) > 1 << 32 {
+        return ARMU_ERR_SIZE;
+    }
     let Some(op) = e.change() else { return ARMU_ERR_BUSY };
     let l = frames_layout(op.current(), lo, size, table, prot);
     install_region(e, op, l, None)
@@ -1253,6 +1282,10 @@ pub fn region_set_exec(e: &RawEngine, addr: u64, size: u64, on: bool) -> i32 {
 // Each call allocates new memory, so a second call names another host and the region cannot grow. Arguments the C function refuses are refused
 // before the allocation, which could otherwise fail first and give ARMU_ERR_NOMEM.
 pub fn map_direct(e: &RawEngine, lo: u64, size: u64, prot: u32) -> i32 {
+    #[cfg(feature = "aarch32")]
+    if e.aarch32 && lo.saturating_add(size) > 1 << 32 {
+        return ARMU_ERR_SIZE;
+    }
     if !direct_args(lo, size, prot) {
         return ARMU_ERR_ARG;
     }
@@ -1263,6 +1296,10 @@ pub fn map_direct(e: &RawEngine, lo: u64, size: u64, prot: u32) -> i32 {
 // armu_engine_set_hostcall_region. The decoded pages of the page map that the new region meets go in the hold of mu that publishes it, and
 // every cpu is told: a word of the region that ran as code before is not found decoded again (fill leaves it out from here on).
 pub fn set_hostcall_region(e: &RawEngine, lo: u64, size: u64) -> i32 {
+    #[cfg(feature = "aarch32")]
+    if e.aarch32 && size != 0 && lo.saturating_add(size) > 1 << 32 {
+        return ARMU_ERR_ARG;
+    }
     if lo.checked_add(size).is_none() {
         return ARMU_ERR_ARG;
     }
@@ -1399,3 +1436,7 @@ pub fn write(e: &RawEngine, addr: u64, buf: Vol<'_>) -> i32 {
     code_invalidate(e, addr, buf.len());
     ARMU_OK
 }
+
+#[cfg(feature = "aarch32")]
+#[path = "memory/a32.rs"]
+mod a32;

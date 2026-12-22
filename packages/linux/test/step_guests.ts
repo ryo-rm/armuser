@@ -70,6 +70,8 @@ export const sleeper = (seconds: number, milliseconds = 0): Buffer =>
   tinyElf(assemble([SUB_SP_16, movz(9, seconds), ...nanoseconds(10, milliseconds * 1000000), 0xa9002be9, movSp(0), movz(1, 0), ...sys(101), ...EXIT]));
 /** Copies standard input to standard output until its end, 16 bytes at a time. */
 export const CAT = tinyElf(assemble([SUB_SP_16, movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT]));
+/** Waits on a futex word that nobody writes, without a timeout: nothing in the run and no host event can end the wait. */
+export const FUTEX_FOR_EVER = tinyElf(assemble([SUB_SP_16, movSp(0), movz(1, 0), movz(2, 0), movz(3, 0), ...sys(98), ...EXIT]));
 /** Writes "ready" and a newline, then copies standard input to standard output. */
 export const READY_THEN_CAT = tinyElf(assemble([SUB_SP_16, movz(0, 1), ['adr', 1, 0], movz(2, 6), ...sys(64), movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT]), 'ready\n');
 /** Opens "/later" and writes the 6 bytes it reads from it. */

@@ -245,7 +245,7 @@ impl ArmuLinux {
         let beside = ended.result == ARMU_OK && ev.kind == ARMU_EV_SYSCALL && alongside(core, &p.mem);
         #[cfg(armuser_sched_trace)]
         {
-            let w = crate::trace::call_words(crate::trace::end_code(ended.result, &ev), core);
+            let w = crate::trace::call_words(crate::trace::end_code(ended.result, &ev), crate::arm_only!(Some(p.decode_entry()), core));
             self.trace(crate::trace::ENDED, &[w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], u32::from(beside)]);
         }
         let Some(p) = self.procs.get_mut(self.cur) else { return };

@@ -254,7 +254,7 @@ pub(crate) fn encode(k: &ArmuLinux, q: &Proc) -> Vec<u8> {
     let img = image_bytes(&q.image);
     for (i, t) in q.each_thread().enumerate() {
         let mut r = Out(Vec::new());
-        for v in [t.tid as u64, t.sigmask, t.pending, t.alt.0, t.alt.1, t.clear_tid, t.robust] {
+        for v in [t.tid as u64, t.sigevents.mask_outside_wait(t.sigmask), t.pending, t.alt.0, t.alt.1, t.clear_tid, t.robust] {
             r.u64(v);
         }
         let carried = matches!(t.wait, crate::thread::Wait::None | crate::thread::Wait::Retry | crate::thread::Wait::Poll)

@@ -5,9 +5,9 @@ use super::stats::*;
 use super::{release, PerWorker, Worker, CODE_MAP_SIZE};
 #[cfg(armuser_jit_trace)]
 use crate::engine::trace;
-use crate::engine::{slots_forget, slots_ready, slots_set, Block, MuGuard, RawEngine, Table};
+use crate::engine::{slots_forget, slots_ready, slots_set, Block, MuGuard, RawEngine};
 #[cfg(armuser_shared_memory)]
-use crate::engine::{Held, Page};
+use crate::engine::{Held, PageHead};
 use crate::state::*;
 use core::sync::atomic::Ordering::Relaxed;
 // cfg(armuser_jit_trace): the calls as the events name them (engine/trace.rs, CALL_BEGIN and QEND).
@@ -159,17 +159,16 @@ fn quiet(e: &RawEngine) -> Result<Held<'_>, i32> {
     Ok(h)
 }
 
-// The filter of the code table (FILTER of mod.rs), made the first time the engine may enter compiled code, from the pages the table holds.
-fn filter(e: &RawEngine, t: &mut Table) -> Result<(), i32> {
-    if t.filter.is_empty() {
+fn filter(e: &RawEngine, g: &mut MuGuard) -> Result<(), i32> {
+    if g.table().filter.is_empty() {
         let mut f = Block::<u32>::zeroed(CODE_MAP_SIZE).ok_or(ARMU_ERR_NOMEM)?;
-        for c in t.code.iter().take(t.ncode as usize) {
-            if let Some(n) = f.get_mut(c.page as usize & (CODE_MAP_SIZE - 1)) {
+        g.each_page(|p, _| {
+            if let Some(n) = p.map_page().and_then(|k| f.get_mut(k as usize & (CODE_MAP_SIZE - 1))) {
                 *n += 1;
             }
-        }
+        });
         e.jit.filter.store(f.as_ptr() as usize, Relaxed);
-        t.filter = f;
+        g.jit_parts().0.filter = f;
     }
     Ok(())
 }
@@ -219,7 +218,7 @@ fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
 
 // With shared memory: the page p forgets the compiled code of the worker w, as sweep does without.
 #[cfg(armuser_shared_memory)]
-fn forget(p: Page<'_>, w: Worker, e: &RawEngine, tell: bool, charges: &mut super::Charges) {
+fn forget(p: PageHead<'_>, w: Worker, e: &RawEngine, tell: bool, charges: &mut super::Charges) {
     let (slot, heat, want) = p.jit(w);
     let idx = slot.swap(0, Relaxed);
     heat.store(0, Relaxed);
@@ -343,6 +342,10 @@ pub fn enable(e: &RawEngine, threshold: u32, max_code_bytes: u64) -> i32 {
 
 #[cfg(feature = "jit")]
 pub(crate) fn enable_groups(e: &RawEngine, threshold: u32, max_code_bytes: u64, groups: bool) -> i32 {
+    #[cfg(feature = "aarch32")]
+    if e.aarch32 && groups {
+        return ARMU_ERR_UNIMPL;
+    }
     if !slots_ready() {
         return ARMU_ERR_STATE;
     }
@@ -352,7 +355,7 @@ pub(crate) fn enable_groups(e: &RawEngine, threshold: u32, max_code_bytes: u64, 
         Ok(g) => g,
         Err(code) => return code,
     };
-    if let Err(code) = filter(e, g.jit_parts().0) {
+    if let Err(code) = filter(e, &mut g) {
         return code;
     }
     sweep(&mut g, e, true);
@@ -444,7 +447,7 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
         Ok(g) => g,
         Err(code) => return code,
     };
-    if let Err(code) = filter(e, g.jit_parts().0) {
+    if let Err(code) = filter(e, &mut g) {
         return code;
     }
     sweep(&mut g, e, true);
@@ -465,7 +468,7 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
 // With shared memory: the worker w, which runs no cpu now, looks the page up again at its next entry. It may have run a cpu of the engine before
 // it installed the modules, without them (mod.rs, installed). No other thread writes w's slot of a page.
 #[cfg(armuser_shared_memory)]
-fn look_again(p: Page<'_>, w: Worker) {
+fn look_again(p: PageHead<'_>, w: Worker) {
     p.jit_looked().fetch_and(!(1u64 << w.number()), Relaxed);
     let _ = p.jit(w).0.compare_exchange(u32::MAX, 0, Relaxed, Relaxed);
 }

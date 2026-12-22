@@ -353,8 +353,8 @@ jobs:
           cargo kani setup --use-local-bundle "build/ext/$bundle"
           for crate in core linux elf; do
             # The two guest-memory solvers together exceed the memory of a standard runner.
-            cargo kani -p "armuser-$crate" -Z stubbing -j 1 --output-format terse | tee kani.log
-            cargo kani --package="armuser-$crate" list -Z stubbing --format json
+            cargo kani -p "armuser-$crate" --features aarch32 -Z stubbing -j 1 --output-format terse | tee kani.log
+            cargo kani --package="armuser-$crate" --features aarch32 list -Z stubbing --format json
             listed=$(jq -e '.totals | ."standard-harnesses" + ."contract-harnesses"' kani-list.json)
             n=$(awk '/^Complete - [1-9][0-9]* successfully verified harnesses, 0 failures, [0-9]+ total[.]$/ && $3 == $9 { print $3 }' kani.log)
             test "$n" -gt 0
@@ -377,6 +377,8 @@ jobs:
           rustup component add miri --toolchain "$RUST_NIGHTLY"
           cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-core --test safe_api
           cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-linux --test notify
+          cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-linux --features aarch32 --lib miri_arm_ | tee arm-miri.log
+          grep -q "^test result: ok. 2 passed" arm-miri.log
 
       # crates/core/src/decode_exhaustive.rs, with overflow checks and debug assertions in the release build.
       - name: Every instruction word through the decoder
@@ -388,9 +390,9 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install --profile minimal
-          cargo test --release -j 2 -p armuser-core -- --ignored --nocapture exhaustive | tee decoder.log
+          cargo test --release -j 2 -p armuser-core --features aarch32 --lib -- --ignored --nocapture exhaustive | tee decoder.log
           # A filter that matches no test passes too.
-          grep -q '^test result: ok. 1 passed' decoder.log
+          grep -q '^test result: ok. 3 passed' decoder.log
 
   # The generated tables are what their generators derive from the pinned inputs (cmake/generated.cmake): regenerate them in the tree, then nothing may differ.
   generated:

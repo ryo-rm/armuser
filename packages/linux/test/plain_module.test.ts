@@ -79,7 +79,7 @@ describe('the shape of the module', () => {
   test('it exports the stepped entry, the connections from outside, the host calls, the compact snapshot, its memory and its allocator, and no global', ({ module }) => {
     const names = WebAssembly.Module.exports(module).map((e) => `${e.name}:${e.kind}`).sort();
     expect(names).toEqual(['memory:memory', 'calloc:function', 'armu_version:function', 'free:function', 'armu_wasm_compact_reserve:function', 'armu_wasm_kept_end:function',
-      ...['set_direct_mmap', 'block_read', 'set_page_source', 'set_resident_limit', 'set_swap_out', 'page_source_totals'].map((f) => `armu_wasm_linux_${f}:function`), ...['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'host_failed', 'drop_code_cache', 'memory_run', 'memory_process', 'memory_mappings', 'memory_mapping_name', 'first_touch_totals', 'first_touch_chain', 'fetch_requests', 'fetch_path',
+      ...['set_direct_mmap', 'block_read', 'set_page_source', 'set_resident_limit', 'set_swap_out', 'page_source_totals'].map((f) => `armu_wasm_linux_${f}:function`), ...['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'memory_run', 'memory_process', 'memory_mappings', 'memory_mapping_name', 'first_touch_totals', 'first_touch_chain', 'fetch_requests', 'fetch_path',
         'conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close',
         'hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write', 'exec_core', 'profile_write', 'profile_clear'].map((f) => `armu_wasm_linux_${f}:function`)].sort());
   });

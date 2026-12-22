@@ -7,9 +7,9 @@
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
 ![WebAssembly](https://img.shields.io/badge/WebAssembly-654ff0)
 
-armuser emulates the user mode of an Arm processor (AArch64) in WebAssembly and answers Linux system calls itself, so there is no kernel and no machine to boot.
+armuser emulates the user mode of an Arm processor (AArch64 and AArch32) in WebAssembly and answers Linux system calls itself, so there is no kernel and no machine to boot.
 
-Linux commands built for arm64, the architecture of the Raspberry Pi and Apple silicon, run unmodified wherever WebAssembly runs: Cloudflare Workers, Node and browsers.
+Linux commands built for arm64, the architecture of the Raspberry Pi and Apple silicon, or for 32-bit Arm run unmodified wherever WebAssembly runs: Cloudflare Workers, Node and browsers.
 
 ```console
 $ printf 'b\na\nb\nc\nb\na\n' | curl --data-binary @- http://localhost:8787/
@@ -17,8 +17,6 @@ $ printf 'b\na\nb\nc\nb\na\n' | curl --data-binary @- http://localhost:8787/
       3 b
       1 c
 ```
-
-The commands' files are the Worker's static assets.
 
 ```ts
 import { Hono } from 'hono';
@@ -47,6 +45,8 @@ app.post('/', async (c) => {
 
 export default app;
 ```
+
+`readRoot` reads the directory that the commands see as `/`, with `/bin/busybox` in it, from the Worker's static assets.
 
 - [Run commands in a pipeline](examples/worker-command/README.md)
 - [Serve HTTP from a snapshot](examples/worker-server/README.md)
@@ -83,7 +83,7 @@ In Node and browsers, the [shared-memory interpreter](packages/linux/README.md#t
 
 ## The core alone
 
-To run AArch64 instructions without an operating system, map guest memory and set the CPU registers.
+To run AArch64 or AArch32 instructions without an operating system, map guest memory and set the CPU registers.
 
 - JavaScript with [`@armuser/core`](packages/core/README.md#code)
 - C with [`libarmuser_core.a`](examples/core-c/README.md)
@@ -94,7 +94,7 @@ To run AArch64 instructions without an operating system, map guest memory and se
 
 The shipped Rust crates use no third-party crates.
 The npm packages have no runtime dependencies outside armuser.
-The [default wasm32 modules](packages/linux/README.md#compiled-code) are 341.1 KiB for the core and 1311.8 KiB with the Linux layer.
+The [default wasm32 modules](packages/linux/README.md#compiled-code) are 459.4 KiB for the core and 1519.9 KiB with the Linux layer.
 
 ## Limits and what is supported
 

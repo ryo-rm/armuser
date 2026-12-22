@@ -11,22 +11,28 @@
 // an endpoint of a host that is gone, and the next send or receive makes one on the host of the restored run. Nothing the socket owns is lost
 // by that. The datagrams that were on their way are lost, as any datagram may be, and the guest asks again as it does on a network.
 //
-// What is not here stops the run by name: a datagram to an address of the run (the loopback addresses: no process of the run receives
-// datagrams), a bind to a loopback address, and a receive that waits on a socket that has sent nothing outside, since nothing can arrive at it.
+// A datagram to an address of the run (the loopback addresses) goes to the socket of the run bound there (datagrams_run_state.rs). What is not
+// here stops the run by name: a receive that waits on a socket that has no name and has sent nothing outside, since nothing can arrive at it.
 use super::netlink_state::Netlink;
-use super::sockets_state::{Addr, Cred, Sock, AF_INET, AF_INET6, AF_UNIX, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, ENOBUFS, ENOTCONN, SOCKET_COST};
+#[path = "datagrams_run_state.rs"]
+mod run;
+use super::sockets_state::{
+    is_v4, overlap, Addr, Cred, Sock, AF_INET, AF_INET6, AF_UNIX, ANY4, ANY6, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, ENOBUFS, ENOTCONN, LOOPBACK4,
+    LOOPBACK6, SOCKET_COST,
+};
 use crate::syscall::*;
 use crate::thread::Wait;
 use crate::{File, Proc};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-const IPPROTO_UDP: u64 = 17;
+pub(crate) const IPPROTO_UDP: u64 = 17;
 const EACCES: i32 = 13;
 const EDESTADDRREQ: i32 = 89;
 const EPROTOTYPE: i32 = 91;
 const ENETUNREACH: i32 = 101;
 const MSG_TRUNC: u32 = 0x20;
+const MSG_PEEK: u64 = 2;
 // The longest datagram each family carries: 65535 bytes less the headers of UDP and of IPv4, or of UDP alone.
 const LONGEST4: u64 = 65507;
 const LONGEST6: u64 = 65527;
@@ -36,12 +42,10 @@ const PORT_LAST: u16 = 60999;
 // The datagrams one receive drops (from another source than the one a connected socket has) before it answers that none has arrived, so that
 // a host cannot keep a call of the guest in the layer.
 const DROPS: usize = 64;
-pub(crate) const TO_THE_RUN: &str = "of a datagram to an address of the run";
 pub(crate) const TO_OUTSIDE: &str = "of a datagram to an address outside the run";
-pub(crate) const NOTHING_SENT: &str = "that waits on a datagram socket that has sent nothing outside the run";
+pub(crate) const NOTHING_SENT: &str = "that waits on a datagram socket that has no name and has sent nothing outside the run";
 pub(crate) const BIND_LOCAL: &str = "of a datagram socket of the local family";
 pub(crate) const TO_HOST_SOCKET: &str = "to a socket of the host";
-pub(crate) const BIND_LOOPBACK: &str = "of a datagram socket to a loopback address";
 pub(crate) const RECVERR_STREAM: &str = "of IP_RECVERR on a stream socket";
 pub(crate) const IP_RECVERR: u64 = 11;
 pub(crate) const IPV6_RECVERR: u64 = 25;
@@ -61,6 +65,11 @@ pub(crate) struct Datagram {
     errors: Cell<bool>,
     // The datagram that FIONREAD took from the host to tell its length, until a receive takes it: its source, its bytes and its whole length.
     held: RefCell<Option<(Addr, Vec<u8>, usize)>>,
+    // The datagrams that arrived from sockets of the run and wait for a receive (datagrams_run_state.rs), and whether the socket closed.
+    inbox: RefCell<run::Inbox>,
+    closed: Cell<bool>,
+    // The socket was given its name by a bind, which a disconnect keeps; the name a send or a connect gave goes with the disconnect.
+    named: Cell<bool>,
     // A netlink socket answers from the layer's own facts and has no endpoint at the host (netlink_state.rs).
     pub(crate) netlink: Option<Netlink>,
 }
@@ -89,25 +98,30 @@ pub(crate) struct Global {
     last_port: u16,
 }
 
-fn port_of(s: &Sock) -> u16 {
-    s.with(|st| if let Addr::Inet(_, port) = st.local { port } else { 0 })
-}
-
 impl Global {
+    // The sockets that have a name, in the order they were bound.
+    fn bound(&self) -> impl Iterator<Item = Rc<Sock>> + '_ {
+        self.ports.iter().filter_map(|p| p.upgrade())
+    }
     // Gives the socket the address with the port, or with one the layer chooses when it is 0: the next free one after the one chosen last.
     fn bind(&mut self, s: &Rc<Sock>, ip: [u8; 16], port: u16) -> Result<(), i32> {
         self.ports.retain(|p| p.strong_count() != 0);
-        let used: Vec<(u16, bool)> = self.ports.iter().filter_map(|p| p.upgrade()).map(|p| (port_of(&p), p.with(|st| st.reuseaddr))).collect();
+        // The address, the port, SO_REUSEADDR and IPV6_V6ONLY of each socket that has a name.
+        let used: Vec<([u8; 16], u16, bool, bool)> = self
+            .bound()
+            .filter_map(|p| p.with(|st| if let Addr::Inet(ip, port) = st.local { Some((ip, port, st.reuseaddr, st.v6only)) } else { None }))
+            .collect();
+        let (reuse, only) = s.with(|st| (st.reuseaddr, st.v6only));
         let port = match port {
             0 => {
                 let span = (PORT_LAST - PORT_FIRST) as u32 + 1;
                 let start = if (PORT_FIRST..=PORT_LAST).contains(&self.last_port) { (self.last_port - PORT_FIRST) as u32 + 1 } else { 0 };
-                let free = (0..span).map(|i| PORT_FIRST + ((start + i) % span) as u16).find(|p| !used.iter().any(|u| u.0 == *p));
+                let free = (0..span).map(|i| PORT_FIRST + ((start + i) % span) as u16).find(|p| !used.iter().any(|u| u.1 == *p));
                 self.last_port = free.ok_or(EADDRINUSE)?;
                 self.last_port
             }
-            // Two sockets share a port when both have SO_REUSEADDR.
-            port if used.iter().any(|u| u.0 == port && !(u.1 && s.with(|st| st.reuseaddr))) => return Err(EADDRINUSE),
+            // Two sockets share a port when both have SO_REUSEADDR, and sockets bound to addresses that no datagram reaches both of share it too.
+            port if used.iter().any(|u| u.1 == port && overlap(&u.0, u.3, &ip, only) && !(u.2 && reuse)) => return Err(EADDRINUSE),
             port => port,
         };
         s.with(|st| st.local = Addr::Inet(ip, port));
@@ -138,6 +152,7 @@ impl Sock {
     // The socket closes: its endpoint closes with it, unless it is one of a host that is gone, whose numbers are not this host's to close.
     pub(crate) fn drop_endpoint(&self, h: &Host) {
         self.drop_netlink(h.state());
+        self.empty_queue(h.state());
         if let Some(fd) = self.endpoint(h.state()) {
             h.close(fd);
         }
@@ -154,7 +169,8 @@ impl Sock {
         const POLLIN: u16 = 1;
         const POLLOUT: u16 = 4;
         const POLLERR: u16 = 8;
-        let held = self.datagram.as_ref().is_some_and(|d| d.held.try_borrow().is_ok_and(|h| h.is_some())) || self.netlink_unread();
+        let held =
+            self.datagram.as_ref().is_some_and(|d| d.held.try_borrow().is_ok_and(|h| h.is_some())) || self.netlink_unread() || self.has_queued();
         let pending = (if self.with(|st| st.err != 0) { POLLERR } else { 0 }) | (if held { events & POLLIN } else { 0 });
         match self.endpoint(h.state()) {
             Some(fd) => {
@@ -172,6 +188,16 @@ impl Sock {
             return self.netlink_name(true);
         }
         self.datagram.as_ref().and_then(|d| d.from.try_borrow().ok().map(|from| from.encode(self.family))).unwrap_or_default()
+    }
+    // The name of the socket as getsockname tells it: a socket bound to the wildcard address that is connected to an address of the run has the loopback
+    // address it leaves from.
+    pub(crate) fn datagram_local(&self) -> Vec<u8> {
+        self.with(|st| match (&st.local, &st.remote) {
+            (Addr::Inet(ip, port), Addr::Inet(to, _)) if (*ip == ANY4 || *ip == ANY6) && !st.remote.outside() => {
+                Addr::Inet(if is_v4(to) || *ip == ANY4 { LOOPBACK4 } else { LOOPBACK6 }, *port).encode(self.family)
+            }
+            (local, _) => local.encode(self.family),
+        })
     }
     pub(crate) fn datagram_flags(&self) -> u32 {
         if self.datagram.as_ref().is_some_and(|d| d.cut.get()) {
@@ -248,7 +274,7 @@ impl Proc {
         if s.netlink().is_some() {
             return self.netlink_bind(s, addr, len);
         }
-        // A name would make the socket one that a peer can send to: the layer delivers no datagram between the sockets of the run.
+        // A datagram socket of the local family names no peer: nobody in the run holds one with a name.
         if s.local() {
             return self.limit("bind", BIND_LOCAL, "");
         }
@@ -267,9 +293,6 @@ impl Proc {
         if Addr::Inet(ip, port).outside() {
             return self.limit("bind", "to an address outside the run", "");
         }
-        if Addr::Inet(ip, port).is_loopback() {
-            return self.limit("bind", BIND_LOOPBACK, "");
-        }
         if s.with(|st| st.local != Addr::None) {
             return err(ARMU_ERRNO_EINVAL);
         }
@@ -279,7 +302,12 @@ impl Proc {
         }
         let Ok(mut global) = self.h.state().datagrams.try_borrow_mut() else { return err(ARMU_ERRNO_EIO) };
         match global.bind(s, ip, port) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some(d) = &s.datagram {
+                    d.named.set(true);
+                }
+                0
+            }
             Err(e) => err(e),
         }
     }
@@ -299,7 +327,14 @@ impl Proc {
             return self.netlink_connect(s, &raw);
         }
         if raw.get(..2) == Some(&[0, 0][..]) {
-            s.with(|st| st.remote = Addr::None);
+            // A name the kernel gave the socket goes with the destination; one a bind gave stays.
+            let named = s.datagram.as_ref().is_some_and(|d| d.named.get());
+            s.with(|st| {
+                st.remote = Addr::None;
+                if !named {
+                    st.local = Addr::None;
+                }
+            });
             return 0;
         }
         if s.local() {
@@ -388,8 +423,10 @@ impl Proc {
         if total > if to.is_v4() { LONGEST4 } else { LONGEST6 } {
             return err(ARMU_ERRNO_EMSGSIZE);
         }
-        if !to.outside() {
-            return self.limit(call, TO_THE_RUN, "");
+        // An error that an earlier datagram left (the kernel's ICMP error) is the answer of the next send, which sends nothing.
+        let pending = s.with(|st| std::mem::take(&mut st.err));
+        if pending != 0 {
+            return err(pending);
         }
         let mut bytes = Vec::with_capacity(total as usize);
         for &(base, len) in parts {
@@ -398,6 +435,13 @@ impl Proc {
             }
             let Some(part) = self.mem.read_vec(base, len) else { return err(ARMU_ERRNO_EFAULT) };
             bytes.extend_from_slice(&part);
+        }
+        if !to.outside() {
+            // A socket that is connected to the address learns that no socket is bound there from the next call it makes.
+            if !self.deliver(s, &to, bytes) && s.with(|st| st.remote == to) {
+                s.with(|st| st.err = ECONNREFUSED);
+            }
+            return total as i64;
         }
         // The three functions come together; a table with only some of them would let a query go and its answer never come.
         if !self.h.has_datagrams() {
@@ -438,11 +482,20 @@ impl Proc {
 
     // The datagram that arrived first, of which the caller takes at most want bytes: the one the socket holds, or the next the host has for it.
     // call names the call for a stop.
-    fn datagram_next(&mut self, s: &Rc<Sock>, want: usize, call: &str) -> Next {
+    // With peek the datagram stays for the receive that follows.
+    fn datagram_next(&mut self, s: &Rc<Sock>, want: usize, call: &str, peek: bool) -> Next {
         let Some(d) = &s.datagram else { return Next::Answer(err(ARMU_ERRNO_EINVAL)) };
-        if let Some(held) = d.held.try_borrow_mut().ok().and_then(|mut h| h.take()) {
+        if peek {
+            if let Some(held) = d.held.try_borrow().ok().and_then(|h| h.clone()) {
+                return Next::Got(held.0, held.1, held.2);
+            }
+        } else if let Some(held) = d.held.try_borrow_mut().ok().and_then(|mut h| h.take()) {
             self.h.state().release(held.1.len() as u64);
             return Next::Got(held.0, held.1, held.2);
+        }
+        if let Some((from, bytes)) = s.dequeue(self.h.state(), peek) {
+            let whole = bytes.len();
+            return Next::Got(from, bytes, whole);
         }
         if s.netlink().is_some() {
             return match self.netlink_take(s) {
@@ -455,7 +508,8 @@ impl Proc {
         }
         let fd = match s.endpoint(self.h.state()) {
             Some(fd) => fd,
-            // Nothing arrives at a socket that sent nothing: no process of the run sends datagrams, and nobody outside knows the socket.
+            // A socket that sent nothing outside is reached by the sockets of the run, when it has a name; with none nobody knows it.
+            None if !d.sent.get() && s.with(|st| st.local != Addr::None) => return Next::None,
             None if !d.sent.get() => return Next::Never,
             // The endpoint was one of a host that is gone (a restore): the socket goes on with one of this host.
             None => {
@@ -492,6 +546,12 @@ impl Proc {
                 continue;
             }
             buf.truncate(r as usize);
+            // The host has no call that leaves a datagram where it is, so a peek takes it and the layer keeps it for the receive.
+            if peek && self.charge(buf.len() as u64) {
+                if let Ok(mut held) = d.held.try_borrow_mut() {
+                    *held = Some((from.clone(), buf.clone(), r as usize));
+                }
+            }
             return Next::Got(from, buf, r as usize);
         }
         self.h.state().host_wait.set(true);
@@ -500,8 +560,10 @@ impl Proc {
 
     // read, recvfrom, recvmsg, recvmmsg: the datagram that arrived first, into the guest ranges parts; what does not fit them is dropped with
     // it. None yet is a wait unless nonblock. The socket keeps the source and whether the datagram was cut, for the call to tell.
-    pub(crate) fn datagram_receive(&mut self, s: &Rc<Sock>, parts: &[(u64, u64)], nonblock: bool) -> i64 {
+    // flags are MSG_PEEK, which leaves the datagram, and MSG_TRUNC, which makes the result the whole length of a datagram that did not fit.
+    pub(crate) fn datagram_receive(&mut self, s: &Rc<Sock>, parts: &[(u64, u64)], nonblock: bool, flags: u64) -> i64 {
         let Some(d) = &s.datagram else { return err(ARMU_ERRNO_EINVAL) };
+        let peek = flags & MSG_PEEK != 0;
         // Each range must begin in guest memory before the host is asked, so that no datagram leaves it for a buffer that has no byte. A range
         // that runs out of memory takes what lies before the end, as a kernel's copy does: a datagram that is longer is lost with EFAULT.
         let mut want = 0u64;
@@ -511,12 +573,17 @@ impl Proc {
             }
             want = want.saturating_add(len).min(65535);
         }
-        let (from, bytes, whole) = match self.datagram_next(s, want as usize, "recvfrom") {
+        // An error that an earlier send left comes before the datagrams that are waiting.
+        let pending = s.with(|st| std::mem::take(&mut st.err));
+        if pending != 0 {
+            return err(pending);
+        }
+        let (from, bytes, whole) = match self.datagram_next(s, want as usize, "recvfrom", peek) {
             Next::Got(from, bytes, whole) => (from, bytes, whole),
             Next::Answer(answer) => return answer,
             Next::Never if !nonblock => return self.limit("recvfrom", NOTHING_SENT, ""),
             Next::Never | Next::None if nonblock => return err(ARMU_ERRNO_EAGAIN),
-            Next::Never | Next::None => return self.wait_for(Wait::Retry, None),
+            Next::Never | Next::None => return self.socket_wait(s, "recvfrom"),
         };
         let got = bytes.len().min(want as usize);
         let mut at = 0usize;
@@ -531,7 +598,11 @@ impl Proc {
             *source = from;
         }
         d.cut.set(whole > got);
-        got as i64
+        if flags & MSG_TRUNC as u64 != 0 {
+            whole as i64
+        } else {
+            got as i64
+        }
     }
 
     // ioctl FIONREAD: the length of the datagram a receive would take, 0 when none has arrived. The table has no call that tells a length
@@ -539,7 +610,10 @@ impl Proc {
     // budget while it waits. One the budget has no room for is lost, as it is when the buffer of a socket is full.
     pub(crate) fn datagram_pending(&mut self, s: &Rc<Sock>) -> Result<i64, i64> {
         let Some(d) = &s.datagram else { return Err(err(ARMU_ERRNO_EINVAL)) };
-        match self.datagram_next(s, 65535, "recvfrom") {
+        if let Some(n) = s.queued_length() {
+            return Ok(n as i64);
+        }
+        match self.datagram_next(s, 65535, "recvfrom", false) {
             Next::Got(from, bytes, whole) => {
                 let n = bytes.len();
                 if !self.charge(n as u64) {
@@ -557,7 +631,7 @@ impl Proc {
 
     // The message of sendmsg and sendmmsg at msg, whose vector is parts: its name is the destination, when it has one.
     pub(crate) fn datagram_sendmsg(&mut self, f: &File, s: &Rc<Sock>, msg: u64, parts: &[(u64, u64)], flags: u64, nonblock: bool, call: &str) -> i64 {
-        let Some(head) = self.mem.read_array::<16>(msg) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(head) = crate::abi!(self, self.arm_message_name(msg), self.mem.read_array::<16>(msg)) else { return err(ARMU_ERRNO_EFAULT) };
         let word = |at: usize| u64::from_le_bytes(head.get(at..at + 8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]));
         let (name, len) = (word(0), word(8) as u32 as u64);
         let nonblock = nonblock || f.status.get() as u64 & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0;
@@ -590,11 +664,11 @@ impl Proc {
 
     // setsockopt and getsockopt of a datagram socket ask for the levels a datagram socket has: the options of a stream are another protocol's.
     // Some is the answer of the call.
-    pub(crate) fn datagram_level(&mut self, call: &str, level: u64) -> Option<i64> {
+    pub(crate) fn datagram_level(&mut self, call: &str, level: u64, option: u64) -> Option<i64> {
         const IPPROTO_TCP: u64 = 6;
         match level {
             IPPROTO_TCP => Some(err(if call == "setsockopt" { ARMU_ERRNO_ENOPROTOOPT } else { ARMU_ERRNO_EOPNOTSUPP })),
-            IPPROTO_UDP => Some(self.limit(call, "of an option of IPPROTO_UDP", "")),
+            IPPROTO_UDP if !super::options_state::has_rule(level, option) => Some(self.limit(call, "of an option of IPPROTO_UDP", "")),
             _ => None,
         }
     }

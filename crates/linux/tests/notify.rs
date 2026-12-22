@@ -1,18 +1,20 @@
 //! `armu_linux_notify` called by a host function, that is while `armu_linux_step` is in progress and holds the run: the one call of the C API
-//! that enters the layer from inside it. The `rust-proofs` job of `.github/workflows/ci.yml` runs this test under Miri, which checks that the call reaches nothing the run holds
+//! that enters the layer from inside it and is accepted. `armu_linux_send_signal` called from there is refused. The `rust-proofs` job of `.github/workflows/ci.yml` runs this test under Miri, which checks that the call reaches nothing the run holds
 //! exclusively; the C++ unit tests check what the call does.
+use armuser_core::ffi::ARMU_ERR_BUSY;
 use armuser_linux::host::ArmuHost;
 use armuser_linux::{
-    armu_linux_exec, armu_linux_free, armu_linux_new, armu_linux_notify, armu_linux_step, ArmuLinux, ArmuLinuxConfig, ArmuLinuxOutcome,
-    ARMU_LINUX_EXIT, ARMU_LINUX_MEMORY_BYTES_MIN,
+    armu_linux_exec, armu_linux_free, armu_linux_new, armu_linux_notify, armu_linux_send_signal, armu_linux_step, ArmuLinux, ArmuLinuxConfig,
+    ArmuLinuxOutcome, ARMU_LINUX_EXIT, ARMU_LINUX_MEMORY_BYTES_MIN,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
 
-// What the host functions get as `user`: the run to notify, and how often they did.
+// What the host functions get as `user`: the run to notify, how often they did, and what a signal sent from inside the read answered.
 struct Embedder {
     run: Cell<*mut ArmuLinux>,
     notified: Cell<u32>,
+    signal_sent: Cell<i32>,
 }
 
 // Standard input has one byte, and the host tells the run so from inside the read, as a host does whose bytes arrive during one of its functions.
@@ -22,67 +24,14 @@ unsafe extern "C" fn read(user: *mut c_void, fd: i32, buf: *mut c_void, n: usize
         return 0;
     }
     armu_linux_notify(embedder.run.get());
+    embedder.signal_sent.set(armu_linux_send_signal(embedder.run.get(), 0, 0, 15));
     embedder.notified.set(embedder.notified.get() + 1);
     *(buf as *mut u8) = b'x';
     1
 }
-unsafe extern "C" fn clock(_: *mut c_void, _: i32) -> i64 {
-    1_000_000_000
-}
-unsafe extern "C" fn random(_: *mut c_void, buf: *mut c_void, n: usize) -> i32 {
-    core::ptr::write_bytes(buf as *mut u8, 7, n);
-    0
-}
-// The functions this guest never reaches: a table must have them (host.h).
-unsafe extern "C" fn write(_: *mut c_void, _: i32, _: *const c_void, _: usize) -> i32 {
-    -38
-}
-unsafe extern "C" fn seek(_: *mut c_void, _: i32, _: i64, _: i32) -> i64 {
-    -38
-}
-unsafe extern "C" fn close(_: *mut c_void, _: i32) -> i32 {
-    0
-}
-unsafe extern "C" fn by_path(_: *mut c_void, _: *const u8, _: usize, _: u32, _: u32) -> i32 {
-    -38
-}
-unsafe extern "C" fn stat(_: *mut c_void, _: *const u8, _: usize, _: u32, _: *mut armuser_linux::host::ArmuHostStat) -> i32 {
-    -38
-}
-unsafe extern "C" fn fstat(_: *mut c_void, _: i32, _: *mut armuser_linux::host::ArmuHostStat) -> i32 {
-    -38
-}
-unsafe extern "C" fn readdir(_: *mut c_void, _: i32, _: *mut c_void, _: usize) -> i32 {
-    -38
-}
-unsafe extern "C" fn mkdir(_: *mut c_void, _: *const u8, _: usize, _: u32) -> i32 {
-    -38
-}
-unsafe extern "C" fn two_paths(_: *mut c_void, _: *const u8, _: usize, _: *const u8, _: usize) -> i32 {
-    -38
-}
-unsafe extern "C" fn utimens(_: *mut c_void, _: *const u8, _: usize, _: u32, _: i64, _: i64) -> i32 {
-    -38
-}
-unsafe extern "C" fn readlink(_: *mut c_void, _: *const u8, _: usize, _: *mut c_void, _: usize) -> i32 {
-    -38
-}
-unsafe extern "C" fn fchmod(_: *mut c_void, _: i32, _: u32) -> i32 {
-    -38
-}
-unsafe extern "C" fn chown(_: *mut c_void, _: *const u8, _: usize, _: u32, _: u32, _: u32) -> i32 {
-    -38
-}
-unsafe extern "C" fn fchown(_: *mut c_void, _: i32, _: u32, _: u32) -> i32 {
-    -38
-}
-unsafe extern "C" fn ftruncate(_: *mut c_void, _: i32, _: i64) -> i32 {
-    -38
-}
-unsafe extern "C" fn statfs(_: *mut c_void, _: *const u8, _: usize, _: *mut armuser_linux::host::ArmuHostStatfs) -> i32 {
-    -38
-}
-
+#[path = "support/host.rs"]
+mod host;
+use armuser_linux::host::{ArmuHostStat, ArmuHostStatfs};
 // A static program of one segment at 0x20000: read(0, sp - 16, 1), then exit_group(0).
 fn program() -> Vec<u8> {
     let code: [u32; 8] = [
@@ -121,33 +70,8 @@ fn program() -> Vec<u8> {
 
 #[test]
 fn a_host_function_notifies_the_run_it_is_called_from() {
-    let embedder = Embedder { run: Cell::new(std::ptr::null_mut()), notified: Cell::new(0) };
-    let table = ArmuHost {
-        user: &embedder as *const Embedder as *mut c_void,
-        read: Some(read),
-        write: Some(write),
-        seek: Some(seek),
-        close: Some(close),
-        open: Some(by_path),
-        stat: Some(stat),
-        fstat: Some(fstat),
-        readdir: Some(readdir),
-        clock: Some(clock),
-        random: Some(random),
-        mkdir: Some(mkdir),
-        unlink: Some(mkdir),
-        rename: Some(two_paths),
-        utimens: Some(utimens),
-        readlink: Some(readlink),
-        chmod: Some(by_path),
-        fchmod: Some(fchmod),
-        chown: Some(chown),
-        fchown: Some(fchown),
-        symlink: Some(two_paths),
-        ftruncate: Some(ftruncate),
-        statfs: Some(statfs),
-        ..ArmuHost::EMPTY
-    };
+    let embedder = Embedder { run: Cell::new(std::ptr::null_mut()), notified: Cell::new(0), signal_sent: Cell::new(0) };
+    let table = ArmuHost { user: &embedder as *const Embedder as *mut c_void, read: Some(read), ..host::table() };
     let config = ArmuLinuxConfig { host: &table, memory_bytes: ARMU_LINUX_MEMORY_BYTES_MIN, ..ArmuLinuxConfig::default() };
     let file = program();
     let argv = [c"guest".as_ptr(), std::ptr::null()];
@@ -163,4 +87,5 @@ fn a_host_function_notifies_the_run_it_is_called_from() {
         armu_linux_free(run);
     }
     assert_eq!((outcome.code, embedder.notified.get()), (0, 1));
+    assert_eq!(embedder.signal_sent.get(), ARMU_ERR_BUSY);
 }

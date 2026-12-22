@@ -60,10 +60,10 @@ pub(crate) const SOMAXCONN: u64 = 4096;
 // takes the next free one, so that two runs name the same ports.
 const PORT_FIRST: u16 = 32768;
 const PORT_LAST: u16 = 60999;
-const LOOPBACK4: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
-const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-const ANY4: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
-const ANY6: [u8; 16] = [0; 16];
+pub(crate) const LOOPBACK4: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+pub(crate) const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub(crate) const ANY4: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
+pub(crate) const ANY6: [u8; 16] = [0; 16];
 
 // The name of a socket. An address of the internet families is kept as 16 bytes, one of 4 bytes in the form ::ffff:a.b.c.d, so that a socket of either
 // family can show the address of the other.
@@ -78,7 +78,7 @@ pub(crate) enum Addr {
     Inet([u8; 16], u16),
 }
 
-fn is_v4(ip: &[u8; 16]) -> bool {
+pub(crate) fn is_v4(ip: &[u8; 16]) -> bool {
     ip.get(..12) == ANY4.get(..12)
 }
 
@@ -157,7 +157,7 @@ impl Addr {
 }
 
 // Whether a socket bound to a (with IPV6_V6ONLY as a_only) and one bound to b would take the same connection.
-fn overlap(a: &[u8; 16], a_only: bool, b: &[u8; 16], b_only: bool) -> bool {
+pub(crate) fn overlap(a: &[u8; 16], a_only: bool, b: &[u8; 16], b_only: bool) -> bool {
     let covers = |wild: &[u8; 16], only: bool, other: &[u8; 16]| match *wild {
         ANY4 => is_v4(other),
         ANY6 => !is_v4(other) || !only,
@@ -230,6 +230,12 @@ pub(crate) struct State {
     pub bufs: [i32; 2], // SO_SNDBUF and SO_RCVBUF, as the kernel reports them
     // TCP_FASTOPEN_CONNECT: the first send opens the connection (Proc::fast_open in sockets.rs).
     pub fastopen: bool,
+    // The options that are only kept (options_state.rs): the level, the option and the value as the guest set it, and the other values of options that have more
+    // than an int: the timeouts of a receive and a send as the guest gave them, the device the socket is bound to, and the congestion control of a stream.
+    pub kept: Vec<(u16, u16, i32)>,
+    pub timeouts: [Vec<u8>; 2],
+    pub device: Vec<u8>,
+    pub congestion: Vec<u8>,
 }
 
 // The size of struct tcp_info of the pinned kernel (include/uapi/linux/tcp.h): what getsockopt TCP_INFO returns at most, a longer buffer included.
@@ -357,6 +363,10 @@ impl Sock {
                 v6only: false,
                 bufs,
                 fastopen: false,
+                kept: Vec::new(),
+                timeouts: [Vec::new(), Vec::new()],
+                device: Vec::new(),
+                congestion: Vec::new(),
             }),
             datagram: None,
             woke: Cell::new((0, 0, 0)),
@@ -389,6 +399,11 @@ impl Sock {
             }
             Err(_) => R::default(),
         }
+    }
+    // A datagram arrived in the queue of the socket (datagrams_run_state.rs): its readers wake.
+    pub(crate) fn wake_readers(&self) {
+        let (reads, writes, drains) = self.woke.get();
+        self.woke.set((reads.wrapping_add(1), writes, drains));
     }
     // The wake-ups of the readers and of the writers of the socket (Kind::wakes). Room for a writer is bytes that left the queue of the peer.
     fn wakes(&self) -> (u64, u64) {
@@ -969,10 +984,11 @@ impl Proc {
 
     // read, recvfrom, recvmsg: the bytes the peer sent, into the guest ranges parts. An empty queue is a wait unless nonblock, and the end once the
     // peer sends no more.
-    pub(crate) fn socket_receive(&mut self, s: &Rc<Sock>, parts: &[(u64, u64)], nonblock: bool) -> i64 {
+    // flags are those of the call: only a datagram socket acts on MSG_PEEK and MSG_TRUNC.
+    pub(crate) fn socket_receive(&mut self, s: &Rc<Sock>, parts: &[(u64, u64)], nonblock: bool, flags: u64) -> i64 {
         inbound_state::watch(s, self.h.state());
         if s.datagram.is_some() {
-            return self.datagram_receive(s, parts, nonblock);
+            return self.datagram_receive(s, parts, nonblock, flags);
         }
         if let Some(fd) = s.live(&self.h) {
             return self.stream_receive(s, fd, parts, nonblock);
@@ -982,7 +998,7 @@ impl Proc {
                 Some(answer) => answer,
                 None if parts.iter().all(|p| p.1 == 0) => 0,
                 None if nonblock => err(ARMU_ERRNO_EAGAIN),
-                None => self.wait_for(Wait::Retry, None),
+                None => self.socket_wait(s, "recvfrom"),
             };
         }
         let mut total = 0usize;
@@ -1199,7 +1215,7 @@ impl Proc {
 
 impl Kind for Socket {
     fn read(&self, p: &mut Proc, f: &File, addr: u64, n: u64) -> i64 {
-        p.socket_receive(&self.0, &[(addr, n)], f.status.get() & 0o4000 != 0)
+        p.socket_receive(&self.0, &[(addr, n)], f.status.get() & 0o4000 != 0, 0)
     }
     fn write(&self, p: &mut Proc, f: &File, addr: u64, n: u64) -> i64 {
         p.socket_send(&self.0, &[(addr, n)], f.status.get() & 0o4000 != 0, false)

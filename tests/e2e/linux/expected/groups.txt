@@ -1,0 +1,16 @@
+kill of the group with signal 0 = 0
+kill of a group nobody holds = ESRCH
+kill of the group of the caller with signal 0 = 0
+kill of a group with a signal above 64 = EINVAL
+kill of the group with SIGTERM = 0
+the first member ends = yes
+the status of the first = 0xf
+the second member ends = yes
+the status of the second = 0xf
+kill of the group after both ended = ESRCH
+a tape request of a pipe = ENOTTY
+a tape request of a file = ENOTTY
+SO_BROADCAST set = 0
+SO_BROADCAST get = 0
+the value = 1
+exit 0

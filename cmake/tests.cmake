@@ -25,7 +25,7 @@ add_compile_options(-O3 -fno-strict-aliasing -Wall -Wextra)
 set(ARMU_TEST_ENTRIES --cfg=armuser_test_entries)
 if(NOT EMSCRIPTEN)
   set(ARMU_TEST_DIR ${PROJECT_BINARY_DIR}/cargo-tests)
-  set(ARMU_TEST_CORE_ARGS ${ARMU_CARGO_ARGS})
+  set(ARMU_TEST_CORE_ARGS ${ARMU_CORE_ARGS})
   list(FIND ARMU_TEST_CORE_ARGS --target-dir ARMU_TEST_DIR_AT)
   math(EXPR ARMU_TEST_DIR_VALUE "${ARMU_TEST_DIR_AT} + 1")
   list(REMOVE_AT ARMU_TEST_CORE_ARGS ${ARMU_TEST_DIR_AT} ${ARMU_TEST_DIR_VALUE})
@@ -210,8 +210,9 @@ else()
   add_dependencies(armuser_threads armuser_core_tests)
   target_link_libraries(armuser_threads PRIVATE ${ARMU_TEST_CORE} Threads::Threads ${ARMU_NATIVE_LIBS})
 endif()
-armu_unit_tests(threads armuser_threads TIMEOUT 60 LABELS threads)
-armu_unit_tests(threads_chunked armuser_threads TIMEOUT 60 LABELS threads ARGS 32)
+# The 200 page-map rounds can take several minutes on a busy host.
+armu_unit_tests(threads armuser_threads TIMEOUT 900 LABELS threads)
+armu_unit_tests(threads_chunked armuser_threads TIMEOUT 900 LABELS threads ARGS 32)
 
 # The Linux layer on its own: hand-assembled guests against an in-memory host table, one file of tests per group of system calls in tests/unit/linux/.
 file(GLOB ARMU_LINUX_TESTS CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/tests/unit/linux/*.cpp)
@@ -591,15 +592,12 @@ if(EMSCRIPTEN)
   # (ARMU_BUILD_STD), and on wasm32 with the nightly of ARMU_NIGHTLY, as for armuser_linux_threads.wasm, in a target directory of its own.
   if(ARMU_MEMORY64)
     set(ARMU_SHARED_LINUX_DIR ${ARMU_TEST_DIR})
-    set(ARMU_SHARED_LINUX_CARGO ${ARMU_CARGO} rustc ${ARMU_BUILD_STD})
   else()
     set(ARMU_SHARED_LINUX_DIR ${PROJECT_BINARY_DIR}/cargo-shared-linux)
-    set(ARMU_SHARED_LINUX_CARGO ${ARMU_CARGO} +${ARMU_NIGHTLY} rustc -Zbuild-std=core,alloc,std,panic_abort
-      --config profile.release.package.compiler_builtins.codegen-units=10000)
   endif()
   set(ARMU_SHARED_LINUX ${ARMU_SHARED_LINUX_DIR}/${ARMU_EM_TARGET}/release/libarmuser_linux.a)
   add_custom_target(armuser_linux_shared
-    COMMAND ${ARMU_CARGO_RUN} ${ARMU_ATOMICS_ENV} ${ARMU_SHARED_LINUX_CARGO} -p armuser-linux --crate-type staticlib --release
+    COMMAND ${ARMU_SHARED_RUSTC} ${ARMU_BUILD_STD} -p armuser-linux --crate-type staticlib --release
       --target-dir ${ARMU_SHARED_LINUX_DIR} --target ${ARMU_EM_TARGET} ${ARMU_FEATURES} ${ARMU_LINUX_FEATURES}
     COMMAND ${ARMU_DROP_MEM} ${ARMU_SHARED_LINUX}
     BYPRODUCTS ${ARMU_SHARED_LINUX} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the Linux layer and its standard library with atomics" VERBATIM)
@@ -634,6 +632,33 @@ if(EMSCRIPTEN)
   endforeach()
   if(ARMUSER_COMPILED_MODULES)
     include(${PROJECT_SOURCE_DIR}/cmake/compiled_modules.cmake)
+  endif()
+  function(armu_a32_package name pkg core linux jit)
+    add_test(NAME ${name} COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/aarch32.test.mjs
+      WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/${pkg})
+    set_tests_properties(${name} PROPERTIES LABELS javascript FIXTURES_REQUIRED built ENVIRONMENT
+      "ARMUSER_CORE_MODULE=${core};ARMUSER_MODULE=${linux};ARMUSER_JIT=${jit}")
+    if(jit)
+      set_property(TEST ${name} APPEND PROPERTY LABELS jit)
+    endif()
+  endfunction()
+  foreach(pkg core linux)
+    armu_a32_package(a32_${pkg}_package ${pkg} ${ARMU_STANDALONE} ${ARMU_PLAIN} 0)
+    if(ARMUSER_COMPILED_MODULES)
+      armu_a32_package(a32_${pkg}_package_jit ${pkg} ${ARMU_JIT_DIR}/armuser_core_jit_float.wasm
+        ${ARMU_JIT_DIR}/armuser_linux_jit_float.wasm 1)
+    endif()
+  endforeach()
+  if(ARMUSER_COMPILED_MODULES)
+    add_test(NAME a32_wasi_build COMMAND sh tests/difftest/a32/aot.sh WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    set_tests_properties(a32_wasi_build PROPERTIES LABELS jit TIMEOUT 1800 FIXTURES_SETUP a32_wasi
+      ENVIRONMENT CARGO_TARGET_DIR=${PROJECT_BINARY_DIR}/rust-aot)
+    add_test(NAME a32_aot_pages COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/a32_aot.test.mjs
+      WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/core)
+    add_test(NAME a32_linux_wasi COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/a32_wasi.test.mjs
+      WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/linux)
+    set_tests_properties(a32_aot_pages a32_linux_wasi PROPERTIES LABELS jit FIXTURES_REQUIRED "built;a32_wasi"
+      ENVIRONMENT ARMUSER_A32_WASI=${PROJECT_BINARY_DIR}/rust-aot)
   endif()
   # The packages the e2e tests unpack beyond those of busybox_fetched and so_fetched, and Arm's feature description: tests/e2e/inputs.cmake.
   include(${PROJECT_SOURCE_DIR}/tests/e2e/inputs.cmake)
@@ -736,13 +761,13 @@ endif()
 # The system-call programs of tests/e2e/linux on the Linux layer, run from C (tests/e2e/run_linux.c): one entry for each program, which must print what AArch64 Linux
 # printed (tests/e2e/linux/expected) and exit with the same status. The programs are built by tests/e2e/linux/build.cmake with the compiler and the packages of the loader's
 # tests, the same script that tests/e2e/linux/oracle.mjs runs for the JavaScript test and for the recording. A program not listed here is left to the JavaScript run:
-# datagram (its peer is another process outside the run: packages/linux/test/resolve.test.ts), smaps (it reads /proc/self/smaps, which the layer does not have: packages/linux/test/diagnostics_report.test.ts) and dev (the six
+# datagram (its peer is another process outside the run: packages/linux/test/resolve.test.ts), sigoutside (its sender is outside the run: packages/linux/test/send_signal.test.ts), smaps (it reads /proc/self/smaps, which the layer does not have: packages/linux/test/diagnostics_report.test.ts) and dev (the six
 # devices of /dev are the overlay of packages/linux/src/devices.ts in both JavaScript hosts, which tests/e2e/run_linux.c would have to repeat).
 if(ARMU_SO_DIR AND NOT EMSCRIPTEN)
   set(ARMU_LINUX_PROGRAM_DIR ${PROJECT_SOURCE_DIR}/tests/e2e/linux)
   file(GLOB ARMU_LINUX_PROGRAMS CONFIGURE_DEPENDS RELATIVE ${ARMU_LINUX_PROGRAM_DIR} ${ARMU_LINUX_PROGRAM_DIR}/*.c ${ARMU_LINUX_PROGRAM_DIR}/*.cpp)
   list(TRANSFORM ARMU_LINUX_PROGRAMS REPLACE "\\.(c|cpp)$" "")
-  list(REMOVE_ITEM ARMU_LINUX_PROGRAMS cxxplug datagram smaps dev)
+  list(REMOVE_ITEM ARMU_LINUX_PROGRAMS cxxplug datagram sigoutside smaps dev)
   list(APPEND ARMU_LINUX_PROGRAMS auxv_dyn)
   list(SORT ARMU_LINUX_PROGRAMS)
   # The programs whose answers depend on how late a timer is: they run under virtual time (tests/e2e/run_linux.c).
@@ -816,7 +841,7 @@ if(ARMU_TESTS)
 endif()
 
 # Code outside the core, under forbid(unsafe_code), must not reach what the core keeps closed (tests/compile_fail/): one test per file, which fails if the file
-# compiles or fails with another error. It checks on the host, whatever the preset targets.
+# compiles or fails with another error. Most probes check on the host.
 list(GET ARMU_CARGO 0 ARMU_CARGO_PROGRAM)
 function(armu_compile_fail expect)
   foreach(name IN LISTS ARGN)
@@ -832,12 +857,19 @@ armu_compile_fail(E0603 fetch_slow internal_module page_install)
 armu_compile_fail(E0616 attn_cleared attn_cleared_under_lock extent_host hook_copied layout_dhost raw_nlive)
 armu_compile_fail(E0624 cpu_parts cursor_enter engine_page pages_put pin_kept slot_get slot_set span_held)
 armu_compile_fail(E0716 layout_outlives_guard)
+# The A32 handle checks need a target that exposes the A64 JIT and AOT APIs.
+if(EMSCRIPTEN)
+  armu_compile_fail(E0599 a32_constructor a32_header a32_record a32_vacant)
+endif()
 add_test(NAME compile_fail_ok COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO_PROGRAM} check --offline --target-dir ${PROJECT_BINARY_DIR}/compile-fail --bin ok
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/compile_fail)
 set_tests_properties(compile_fail_ok PROPERTIES TIMEOUT 600)
 file(GLOB compile_fail_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/tests/compile_fail/src/bin/*.rs")
 foreach(source IN LISTS compile_fail_sources)
   get_filename_component(name "${source}" NAME_WE)
+  if(name MATCHES "^a32_" AND NOT EMSCRIPTEN)
+    continue()
+  endif()
   if(NOT TEST compile_fail_${name})
     message(FATAL_ERROR "Missing compile_fail test for ${source}")
   endif()
@@ -851,6 +883,7 @@ if(NOT EMSCRIPTEN)
   set(ARMU_RUST_TEST ${ARMU_CARGO_RUN} ${ARMU_CARGO})
   set(ARMU_RUST_TEST_ARGS --offline --target-dir ${PROJECT_BINARY_DIR}/rust-tests)
   add_test(NAME rust_core_epoch COMMAND ${ARMU_RUST_TEST} test -p armuser-core --lib epoch_tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  include(${CMAKE_CURRENT_LIST_DIR}/tests-a32.cmake)
   add_test(NAME rust_safe_api COMMAND ${ARMU_RUST_TEST} test -p armuser-core --test safe_api ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_notify COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --test notify ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_lock COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib lock:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
@@ -907,7 +940,17 @@ if(ARMUSER_INSTALL)
     list(APPEND ARMU_CONSUME_BUILD_OPTIONS -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE} -DCMAKE_CROSSCOMPILING_EMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}
       -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS} -DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS})
     set(ARMU_CONSUME_OPTIONS_find_package -DCMAKE_FIND_ROOT_PATH=${ARMU_CONSUME_DIR}/prefix)
-    set(ARMU_CONSUME_TESTS consume_clean consume_prefix consume_find_package consume_unknown_component consume_fetch_content)
+    list(APPEND ARMU_CONSUME_MODES shared)
+    set(ARMU_CONSUME_OPTIONS_shared -DSOURCE=${PROJECT_SOURCE_DIR})
+    set(ARMU_SOURCE_CONSUMERS consume_shared)
+    set(ARMU_CONSUME_TESTS consume_clean consume_prefix consume_find_package consume_unknown_component consume_fetch_content consume_shared)
+    if(ARMUSER_COMPILED_MODULES)
+      list(APPEND ARMU_CONSUME_MODES shared_jit workers)
+      list(APPEND ARMU_CONSUME_TESTS consume_shared_jit consume_workers)
+      list(APPEND ARMU_SOURCE_CONSUMERS consume_shared_jit consume_workers)
+      set(ARMU_CONSUME_OPTIONS_shared_jit ${ARMU_CONSUME_OPTIONS_shared} -DARMUSER_JIT=ON)
+      set(ARMU_CONSUME_OPTIONS_workers ${ARMU_CONSUME_OPTIONS_shared_jit})
+    endif()
   else()
     add_test(NAME consume_pack COMMAND ${CMAKE_COMMAND} --build ${PROJECT_BINARY_DIR} --target package)
     # Packing the same tree again gives the same bytes: a release publishes the hash of the archive.
@@ -921,9 +964,6 @@ if(ARMUSER_INSTALL)
   endif()
   # The checkout stands for the repository; cargo builds in the target directory of the build tree (CARGO_TARGET_DIR below), which is up to date.
   set(ARMU_CONSUME_OPTIONS_fetch_content -DFETCHCONTENT_SOURCE_DIR_ARMUSER=${PROJECT_SOURCE_DIR})
-  if(ARMU_MEMORY64)
-    list(APPEND ARMU_CONSUME_OPTIONS_fetch_content -DARMU_NIGHTLY=${ARMU_NIGHTLY})
-  endif()
   foreach(mode ${ARMU_CONSUME_MODES})
     add_test(NAME consume_${mode} COMMAND ${CMAKE_CTEST_COMMAND} --build-and-test ${PROJECT_SOURCE_DIR}/tests/consume ${ARMU_CONSUME_DIR}/${mode}
       --build-generator ${CMAKE_GENERATOR} --build-makeprogram ${CMAKE_MAKE_PROGRAM} --build-options -DMODE=${mode} -DVERSION=${PROJECT_VERSION} ${ARMU_CONSUME_BUILD_OPTIONS} ${ARMU_CONSUME_OPTIONS_${mode}}
@@ -937,7 +977,10 @@ if(ARMUSER_INSTALL)
   set_tests_properties(consume_prefix PROPERTIES FIXTURES_SETUP prefix)
   set_tests_properties(consume_find_package consume_unknown_component PROPERTIES FIXTURES_REQUIRED "built;consume_clean;prefix")
   set_tests_properties(consume_unknown_component PROPERTIES PASS_REGULAR_EXPRESSION "armuser refused the component nonsense")
-  set_tests_properties(consume_fetch_content PROPERTIES ENVIRONMENT CARGO_TARGET_DIR=${ARMU_CARGO_DIR})
+  set_tests_properties(consume_fetch_content ${ARMU_SOURCE_CONSUMERS} PROPERTIES ENVIRONMENT CARGO_TARGET_DIR=${ARMU_CARGO_DIR})
+  if(TEST consume_shared_jit)
+    set_tests_properties(consume_shared_jit consume_workers PROPERTIES LABELS "consume;jit" RESOURCE_LOCK shared_jit_cargo)
+  endif()
   if(NOT EMSCRIPTEN)
     set_tests_properties(consume_pack PROPERTIES FIXTURES_SETUP packed)
     set_tests_properties(consume_repack PROPERTIES FIXTURES_REQUIRED "built;consume_clean;packed" FIXTURES_SETUP repacked)

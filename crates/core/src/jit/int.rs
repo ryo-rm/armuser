@@ -1,17 +1,12 @@
 // Integer instruction forms: arithmetic, logic, bit fields, conditions, branches and the integer vector forms.
 
-use super::emit::{A, B, BS, CTX, E, F, K, LEAVE, R, ST, START, V, V_OFF};
+use super::emit::{Word, A, B, BS, CTX, E, F, K, LEAVE, R, ST, START, V, V_OFF};
 use super::JitCtx;
 use crate::classes::sha512_sha3 as sha;
 use crate::decode::{Insn, Op};
 use crate::engine::Page;
 use crate::state::*;
 use crate::{classes, sys};
-
-#[derive(Clone, Copy)]
-struct Word {
-    wide: bool,
-}
 
 impl Word {
     fn constant(self, e: &mut E, n: i64) {
@@ -20,10 +15,6 @@ impl Word {
         } else {
             e.i32c(n);
         }
-    }
-    // i32.clz through i32.rotr have corresponding i64 operators in the same order.
-    fn op(self, e: &mut E, op32: u8) {
-        e.op(if self.wide { op32 + (0x79 - 0x67) } else { op32 });
     }
     fn reg(self, e: &mut E, n: u8, sp: bool) {
         if n == 31 && !sp {
@@ -48,15 +39,6 @@ impl Word {
         } else {
             self.reg(e, m, false);
         }
-    }
-    fn extend(self, e: &mut E) {
-        if !self.wide {
-            e.op(0xad); // i64.extend_i32_u
-        }
-    }
-    fn result(self, e: &mut E) {
-        self.extend(e);
-        e.set(R);
     }
     fn local(self, e: &mut E, index: u32) {
         e.get(index);
@@ -196,52 +178,6 @@ impl E<'_> {
             self.op(0x45);
         }
     }
-    fn packed_cond(&mut self, pair: u8, local: bool) {
-        let p = |e: &mut E| {
-            if local {
-                e.get(F);
-            } else {
-                e.get(ST);
-                e.mem(0x28, 280);
-            }
-        };
-        let bit = |e: &mut E, n: i64| {
-            p(e);
-            e.i32c(n);
-            e.op(0x76);
-            e.i32c(1);
-            e.op(0x71);
-        };
-        match pair {
-            0 => bit(self, 30),
-            1 => bit(self, 29),
-            2 => bit(self, 31),
-            3 => bit(self, 28),
-            4 => {
-                p(self);
-                self.i32c(29);
-                self.op(0x76);
-                self.i32c(3);
-                self.op(0x71);
-                self.i32c(1);
-                self.op(0x46);
-            }
-            5 | 6 => {
-                // n == v (and !z)
-                p(self);
-                self.i32c(31);
-                self.op(0x76);
-                bit(self, 28);
-                self.op(0x73);
-                if pair == 6 {
-                    bit(self, 30);
-                    self.op(0x72);
-                }
-                self.op(0x45);
-            }
-            _ => self.i32c(1),
-        }
-    }
     fn result_cond(&mut self, pair: u8, x: &Insn) {
         let word = Word { wide: x.sf != 0 };
         let logic = matches!(x.op, Op::LOGI | Op::LOGR);
@@ -311,64 +247,6 @@ impl E<'_> {
         self.op(0x72);
         self.mem(0x36, 280);
     }
-    fn nz(&mut self, sf: bool) {
-        self.get(R);
-        if sf {
-            self.i64c(32);
-            self.op(0x88);
-        }
-        self.op(0xa7);
-        self.i32c(i64::from(i32::MIN));
-        self.op(0x71);
-        self.get(R);
-        self.op(0x50);
-        self.i32c(30);
-        self.op(0x74);
-        self.op(0x72);
-    }
-    fn addsub(&mut self, sub: bool, sf: bool, flags: bool) {
-        let word = Word { wide: sf };
-        if !flags {
-            word.op(self, if sub { 0x6b } else { 0x6a });
-            word.result(self);
-            return;
-        }
-        word.extend(self);
-        self.set(B);
-        word.extend(self);
-        self.tee(A);
-        self.get(B);
-        self.op(if sub { 0x7d } else { 0x7c });
-        if !sf {
-            self.op(0xa7);
-            self.op(0xad);
-        }
-        self.set(R);
-        self.nz(sf);
-        self.get(if sub { A } else { R });
-        self.get(if sub { B } else { A });
-        self.op(if sub { 0x5a } else { 0x54 });
-        self.i32c(29);
-        self.op(0x74);
-        self.op(0x72);
-        self.overflow(sub, sf);
-        self.i32c(28);
-        self.op(0x74);
-        self.op(0x72);
-        self.set(F);
-    }
-    fn overflow(&mut self, sub: bool, sf: bool) {
-        self.get(A);
-        self.get(R);
-        self.op(0x85);
-        self.get(B);
-        self.get(if sub { A } else { R });
-        self.op(0x85);
-        self.op(0x83);
-        self.i64c(if sf { 63 } else { 31 });
-        self.op(0x88);
-        self.op(0xa7);
-    }
     // extend_val of the value on the stack
     pub(super) fn extend(&mut self, opt: u8, sh: u32) {
         match opt {
@@ -401,7 +279,7 @@ fn sets_flags(x: &Insn) -> bool {
     }
 }
 
-fn flags_overwritten(e: &E, page: Page<'_>, i: u32) -> bool {
+fn flags_overwritten(e: &E, page: Page<'_, Insn>, i: u32) -> bool {
     for k in i as usize + 1..PAGE_WORDS {
         if e.lvl.get(k) != Some(&0) {
             break;
@@ -490,7 +368,7 @@ fn widen(e: &mut E, x: &Insn) {
 }
 
 // One instruction of this kind. False: not compiled here.
-pub(super) fn insn(e: &mut E, x: &Insn, i: u32, pc: u64, page: Page<'_>, previous: Option<&Insn>) -> bool {
+pub(super) fn insn(e: &mut E, x: &Insn, i: u32, pc: u64, page: Page<'_, Insn>, previous: Option<&Insn>) -> bool {
     let sf = x.sf != 0;
     let word = Word { wide: sf };
     let base = e.base;

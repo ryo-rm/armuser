@@ -121,6 +121,10 @@ impl Proc {
             self.mem.give(new, old - new);
             self.forget(new, old);
         }
+        #[cfg(feature = "aarch32")]
+        if new > old {
+            self.mem.protect(old, new, 3);
+        }
         self.brk = addr;
         self.brk as i64
     }
@@ -254,19 +258,19 @@ impl Proc {
                 Err(r) => return r,
             }
         };
-        // The pages of a lazy area that went took their decoded code with them (mem.h); the direct region keeps it until it is told.
         if at < self.mem.lazy_lo() {
             self.core.invalidate(at, len);
         }
         if let Some(first) = first {
+            #[cfg(feature = "aarch32")]
+            self.mem.protect(at, at + len, 2);
             let r = match first {
                 Ok(first) => self.read_into(first, at, len, offset),
                 Err(r) => r,
             };
             if r < 0 {
                 self.sys_munmap(at, len);
-                // A later part of the file is not at hand. The mapping is gone again, and so is what it replaced: the call cannot be
-                // made again as if it had not been made.
+                // A fetch after replacing a mapping cannot restart the call. The old mapping is already gone.
                 if r == crate::fetch::AGAIN as i64 && replaces {
                     return self.stop(ARMU_STOP_HOST, "mmap: the host answered ARMU_HOST_FETCH_FIRST for a part of the file after its first bytes, when the mapping had replaced another (linux.h, \"Fetch\")");
                 }
@@ -280,8 +284,8 @@ impl Proc {
                 self.h.state().shared_maps.borrow_mut().add(&path, self.pid, at, at + len);
             }
         }
-        // The pages of /dev/zero are not copied from a file: they are zeros as in an anonymous mapping, so nothing here is "of a file" for madvise or
-        // for a growth by mremap.
+        #[cfg(feature = "aarch32")]
+        self.mem.protect(at, at + len, prot as u8 & 7);
         if fd_is_file && !file_is_zero {
             self.filed.push((at, at + len));
         }
@@ -320,12 +324,12 @@ impl Proc {
     // Finds or claims [at, at + len) for an area of the direct region and takes its pages, zeroed, unless it is a reservation. With fixed the area goes at addr: over pages of
     // the brk heap, or over any part of the mmap range, replacing what was there. Otherwise first fit from the top: the gap below the stack, then
     // the gaps between the areas, then the gap above the break. ENOMEM when no gap or not enough free pages are left, or the process has MAX_AREAS areas.
-    fn place(&mut self, addr: u64, len: u64, fixed: bool, reserve: bool) -> Result<u64, i64> {
+    pub(crate) fn place(&mut self, addr: u64, len: u64, fixed: bool, reserve: bool) -> Result<u64, i64> {
         if fixed {
             if !addr.is_multiple_of(PAGE) {
                 return Err(-(ARMU_ERRNO_EINVAL as i64));
             }
-            if addr < GUEST_LO {
+            if addr < self.lo() {
                 return Err(-(ARMU_ERRNO_EPERM as i64)); // Linux: below mmap_min_addr
             }
             // Wraps past 2^64, or ends above every user address.
@@ -341,7 +345,9 @@ impl Proc {
             }
             let brk_end = page_up(self.brk);
             let in_heap = addr >= self.brk_lo && end <= brk_end;
-            if !in_heap && (addr < brk_end || end > self.stack_lo) {
+            // The pages below the image are free until it starts: a kernel maps them above mmap_min_addr.
+            let below_image = end <= self.image.lo;
+            if !in_heap && !below_image && (addr < brk_end || end > self.stack_lo) {
                 return Err(self.limit("mmap", "over the image or the stack", &format!("MAP_FIXED at [0x{:x}, 0x{:x})", addr, end)));
             }
             if in_heap {
@@ -383,7 +389,7 @@ impl Proc {
         let mut hi = self.stack_lo;
         let mut at = self.maps.len();
         loop {
-            let floor = if at > 0 { self.maps.get(at - 1).map_or(0, |m| m.1) } else { page_up(self.brk) };
+            let floor = if at > 0 { self.maps.get(at - 1).map_or(0, |m| m.1).max(page_up(self.brk)) } else { page_up(self.brk) };
             if hi >= floor && hi - floor >= len {
                 return Some(hi);
             }
@@ -457,16 +463,16 @@ impl Proc {
         reach
     }
 
-    // Forgets what the layer knows of the mappings in [addr, end), which are gone: the lists of this file and the mappings of the report.
+    // Forget both mapping metadata and execution permissions.
     fn forget(&mut self, addr: u64, end: u64) {
         for list in [&mut self.shared, &mut self.shared_ro, &mut self.filed, &mut self.dontfork, &mut self.wipefork] {
             list.cut(addr, end);
         }
         self.h.state().shared_maps.borrow_mut().cut(self.pid, addr, end);
+        #[cfg(feature = "aarch32")]
+        self.mem.protect(addr, end, 0);
         self.vm.cut(addr, end);
     }
-
-    // What the layer knows of the mapping that ends at `end` holds for the pages [end, grown) it grew by (mremap).
     fn grown(&mut self, end: u64, grown: u64) {
         for list in [&mut self.shared, &mut self.shared_ro, &mut self.filed, &mut self.dontfork, &mut self.wipefork] {
             // One range with the one it grows, which push joins: a range per growth would let a guest that grows a page at a time fill the list.
@@ -554,12 +560,12 @@ impl Proc {
     // Whether every page of [addr, end) belongs to the image, the heap, an mmap area or the stack, or to the lazy areas.
     pub(crate) fn mapped(&self, addr: u64, end: u64) -> bool {
         if addr >= self.mem.lazy_lo() {
-            return self.mem.lazy_covers(addr, end);
+            return crate::arm_only!(self.mem.lazy_range(addr, end), true) && self.mem.lazy_covers(addr, end);
         }
         // In address order: the image with the heap, the areas, the stack. One pass, so the cost does not grow with the number of areas.
         let (heap_end, top) = (page_up(self.brk), GUEST_LO + self.size);
-        let mut reach = addr;
-        if self.image.lo <= reach && reach < heap_end {
+        let mut reach = crate::abi!(self, self.image_reach(addr), addr);
+        if crate::abi!(self, page_up(self.brk_lo), self.image.lo) <= reach && reach < heap_end {
             reach = heap_end;
         }
         reach = self.area_reach(reach);
@@ -575,12 +581,12 @@ impl Proc {
             return self.mem.lazy_range(addr, end) && !self.mem.lazy_vacant(addr, end);
         }
         let top = GUEST_LO + self.size;
-        [(self.image.lo, page_up(self.brk)), (self.stack_lo, top)].iter().any(|r| r.0 < end && addr < r.1)
+        let ranges = [(self.image.lo, page_up(self.brk)), (self.stack_lo, top)];
+        crate::abi!(self, self.arm_overlaps(addr, end, top), ranges.iter().any(|r| r.0 < end && addr < r.1))
             || self.maps.get(self.maps.partition_point(|m| m.1 <= addr)).is_some_and(|m| m.0 < end)
     }
 
-    // mprotect enforces nothing (see sys_mmap) and checks what a kernel checks: the range is aligned and every page of it is mapped. It takes the
-    // pages of a reservation that it opens.
+    // Both ABIs check coverage and open reservations. A32 also enforces the resulting access rights.
     pub(crate) fn sys_mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
         if !self.takes("mprotect", "protection", prot) {
             return 0;
@@ -603,14 +609,14 @@ impl Proc {
         if splits > 0 && self.vm.len() + splits > MAPPINGS_MOST {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
-        // What the guest can use is handed out whole, so a reservation that is opened takes its pages from the run now, as a kernel that cannot back
-        // them would fail the call.
+        // Keep permissions unchanged until the whole range has backing.
+        // Opening a reservation claims its pages now and may fail for lack of backing.
         if prot & 7 != 0 && !self.mem.lazy_range(addr, end) && !self.mem.take_open(addr, end - addr) {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
+        #[cfg(feature = "aarch32")]
+        self.mem.protect(addr, end, prot as u8 & 7);
         self.vm.protect(addr, end, (prot & 7) as u8);
-        // A shared mapping that could not be written and now can is one the child of a fork would have to share, and one of a file would have to reach
-        // the file.
         if prot & 2 != 0 {
             if self.holds_shared_file(addr, end) {
                 return self.limit("mprotect", "PROT_WRITE over a shared mapping of a file", "");
@@ -655,7 +661,7 @@ impl Proc {
             self.forget(addr, end);
             return 0;
         }
-        if addr < page_up(self.brk) || end > self.stack_lo {
+        if (addr < page_up(self.brk) && (addr < self.lo() || end > self.image.lo)) || end > self.stack_lo {
             return self.limit("munmap", "outside the mmap areas", &format!("of [0x{:x}, 0x{:x})", addr, end));
         }
         // The areas that hold a page of the range: they are sorted and disjoint, so the two ends are found by binary search.

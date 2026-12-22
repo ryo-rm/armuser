@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--direct-mmap] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--profile FILE [--profile-period N] [--profile-raw]] [--module FILE] [--jit THRESHOLD|default] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)
-// Runs an AArch64 Linux program, static or dynamically linked (its libraries are files of DIR). ELF is a file of this machine. DIR is the directory the guest sees as "/". Without --root the guest sees no files.
+// Runs an AArch64 or ARM EABI5 Linux program, static or dynamically linked (its libraries are files of DIR). ELF is a file of this machine. DIR is the directory the guest sees as "/". Without --root the guest sees no files.
 // The exit status is the guest's. A guest that a signal killed exits with 128 plus the signal, as a shell reports it (a fault that the guest does not handle
 // is the kill by SIGSEGV and the like: 139). The statuses of docker run, env and timeout otherwise: 125 for a failure of armuser itself (a usage error, a root
 // that is not there, a stop such as something not implemented or a failure of the host: it prints "armuser: " and the reason to stderr), 126 for a program that

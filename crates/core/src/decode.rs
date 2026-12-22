@@ -132,7 +132,7 @@ fn decode_bitmasks(n: u32, imms: u32, immr: u32, immediate: bool, m: u32) -> Opt
     Some((repeat(ror_w(ones(run), rot, esize)), repeat(ones(tail + 1))))
 }
 
-fn vfp_expand(ftype: u32, imm8: u32) -> u64 {
+pub(crate) fn vfp_expand(ftype: u32, imm8: u32) -> u64 {
     let (sign, b6, b54, frac) = (((imm8 >> 7) & 1) as u64, ((imm8 >> 6) & 1) as u64, ((imm8 >> 4) & 3) as u64, (imm8 & 15) as u64);
     if ftype == 1 {
         let exp = ((b6 ^ 1) << 10) | ((if b6 != 0 { 0xff } else { 0 }) << 2) | b54;

@@ -72,6 +72,10 @@ pub(crate) enum Wait {
 
 pub(crate) struct Thread {
     pub tid: i64,
+    #[cfg(feature = "aarch32")]
+    pub call: Option<crate::entry::Decoded>,
+    #[cfg(feature = "aarch32")]
+    pub arm_hostcall: Option<Box<armuser_core::CpuState>>,
     pub core: Core,
     pub sigmask: u64,
     pub pending: u64,                  // the signals sent to this thread and not acted on yet, bit sig - 1
@@ -89,7 +93,6 @@ pub(crate) struct Thread {
     pub cpu_ns: u64,           // the host time the thread has run, which CLOCK_THREAD_CPUTIME_ID reads
     pub wall: Option<i64>, // the deadline of a wait for an absolute time of real time, on that clock (a restore moves the deadline: lib.rs, after_restore)
     pub comm: [u8; 16],    // the name of the thread (PR_SET_NAME), NUL padded: a new thread and a forked process start with their creator's
-    // What the signal calls keep per thread (calls/hooks.rs).
     pub sigevents: crate::syscall::calls::sigevents_state::PerThread,
     pub worker: Worker, // the thread's cpu is with a host thread of armu_linux_worker_run, or back from it with an event (lib.rs)
     pub prof_left: u64,
@@ -110,6 +113,10 @@ impl Thread {
         Box::new(Thread {
             tid,
             core,
+            #[cfg(feature = "aarch32")]
+            call: None,
+            #[cfg(feature = "aarch32")]
+            arm_hostcall: None,
             sigmask: 0,
             pending: 0,
             info: [[0; 3]; 65],
@@ -227,8 +234,12 @@ impl Proc {
         (self.th.alt, self.th.clear_tid, self.th.robust) = ((0, 0), 0, 0);
     }
 
-    // The struct timespec at addr in nanoseconds. Err is the negated errno.
     pub(crate) fn timespec(&self, addr: u64) -> Result<i64, i64> {
+        #[cfg(feature = "aarch32")]
+        let (Some(sec), Some(nsec)) = self.time_values(addr) else {
+            return Err(err(ARMU_ERRNO_EFAULT));
+        };
+        #[cfg(not(feature = "aarch32"))]
         let (Some(sec), Some(nsec)) =
             (self.mem.read_u64(addr).map(|v| v as i64), addr.checked_add(8).and_then(|a| self.mem.read_u64(a)).map(|v| v as i64))
         else {
@@ -240,9 +251,7 @@ impl Proc {
         Ok(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
     }
 
-    // futex. A process never shares memory with another one (fork copies it), so an address names the same futex with and without FUTEX_PRIVATE_FLAG:
-    // the waiters are the parked threads of this process. The flag keeps one difference of Linux: a wake of a shared futex looks the address up and
-    // fails with EFAULT outside guest memory, a private one does not.
+    // A futex address identifies a word within one process because fork copies memory.
     pub(crate) fn futex(&mut self, a: [u64; 6]) -> i64 {
         let (uaddr, op, val, uaddr2, val3) = (a[0], a[1] as u32, a[2] as u32, a[4], a[5] as u32);
         // The operation is the word without the flags of the row. A number past the last operation is unknown to Linux, which answers ENOSYS.
@@ -331,9 +340,7 @@ impl Proc {
         }
     }
 
-    // Wakes the first `wake` threads parked on addr whose bitset meets `bitset`, in the order they began to wait, and moves the next `to.1` of them to
-    // wait on to.0, where they queue behind the threads that wait there already, in the order they had (a kernel appends them to the queue of the
-    // target). Returns how many it woke or moved. The current thread runs, so it is never among them.
+    // Wake up to wake matching waiters in order, then requeue the requested number at the target.
     pub(crate) fn futex_wake(&mut self, addr: u64, bitset: u32, wake: u64, to: Option<(u64, u64)>) -> i64 {
         let mut waiters: Vec<(u64, usize)> = Vec::new();
         for (i, t) in self.rest.iter().enumerate() {
@@ -362,21 +369,21 @@ impl Proc {
         count as i64
     }
 
-    // What the exit of the current thread leaves in the memory the others share: the locks of its robust list are marked as held by a dead owner, and
-    // the word of set_tid_address or CLONE_CHILD_CLEARTID is zeroed and one waiter on it is woken, which is how pthread_join learns of the exit. When the
-    // word cannot be stored because its page was unmapped, nothing is woken and nothing else changes: a kernel's wake finds no page to wake on.
+    // Mark robust locks and clear the TID, waking a joiner only if the word was still mapped.
     pub(crate) fn thread_leaves(&mut self) {
         self.robust_walk();
         let addr = self.th.clear_tid;
         // The zero is filled in, not written: a page of a lazy area that has no memory reads as zero already, and takes none for it.
-        if addr != 0 && self.mapped(addr, addr.saturating_add(4)) && self.mem.fill(addr, 4, 0).is_some() {
+        if addr != 0
+            && self.mapped(addr, addr.saturating_add(4))
+            && crate::abi!(self, self.mem.user_write(addr, &[0; 4]), self.mem.fill(addr, 4, 0)).is_some()
+        {
             self.core.invalidate(addr, 4);
             self.futex_wake(addr, !0, 1, None);
         }
     }
 
-    // What thread_leaves reads and writes, named before the exit of a thread begins (fetch.rs): the head of the robust list, its entries
-    // and their lock words, and the word of set_tid_address. The last thread of a process leaves nothing: its memory goes with it.
+    // Name the robust list and clear-tid word before thread exit.
     pub(crate) fn name_thread_leaves(&self) {
         if self.rest.is_empty() {
             return;
@@ -384,7 +391,7 @@ impl Proc {
         let m = &self.mem;
         m.name(self.th.clear_tid, 4);
         let head = self.th.robust;
-        m.name(head, 24);
+        m.name(head, crate::abi!(self, 3 * self.pointer_size(), 24));
         let Some([first, distance, pending]) = self.robust_head(head) else { return };
         let mut at = first;
         for _ in 0..ROBUST_LIST_LIMIT {
@@ -392,9 +399,9 @@ impl Proc {
             if entry == head || self.h.state().source.fetch.full() {
                 break;
             }
-            m.name(entry, 8);
+            m.name(entry, crate::abi!(self, self.pointer_size(), 8));
             m.name(entry.wrapping_add(distance), 4);
-            let Some(next) = m.read_u64(entry) else { break };
+            let Some(next) = crate::abi!(self, self.user_word(entry), m.read_u64(entry)) else { break };
             at = next;
         }
         m.name((pending & !1).wrapping_add(distance), 4);
@@ -420,7 +427,7 @@ impl Proc {
             if entry != pending & !1 {
                 locks.push((entry.wrapping_add(distance), at & 1 != 0));
             }
-            let Some(next) = self.mem.read_u64(entry) else { break };
+            let Some(next) = crate::abi!(self, self.user_word(entry), self.mem.read_u64(entry)) else { break };
             at = next;
         }
         for (word, inherits) in locks {
@@ -435,8 +442,8 @@ impl Proc {
         if head == 0 {
             return None;
         }
-        let word = |at: u64| head.checked_add(at).and_then(|a| self.mem.read_u64(a));
-        Some([word(0)?, word(8)?, word(16)?])
+        let word = |at: u64| head.checked_add(at).and_then(|a| crate::abi!(self, self.mem.read_u32(a).map(u64::from), self.mem.read_u64(a)));
+        Some(crate::abi!(self, crate::a32::thread::head(word(0)?, word(4)?, word(8)?), [word(0)?, word(8)?, word(16)?]))
     }
 
     // The lock word of a robust lock, or None when the exiting thread has no say over it: the address must be aligned and readable.
@@ -472,7 +479,7 @@ impl Proc {
 
     // Sets the alternate signal stack from the stack_t fields, as sigaltstack and rt_sigreturn do. Err is the negated errno.
     pub(crate) fn set_altstack(&mut self, sp: u64, flags: u32, size: u64) -> Result<(), i64> {
-        if self.th.on_alt(self.core.x(31)) {
+        if self.th.on_alt(crate::abi!(self, self.stack_pointer(), self.core.x(31))) {
             return Err(err(ARMU_ERRNO_EPERM));
         }
         if flags & SS_AUTODISARM != 0 {
@@ -482,7 +489,7 @@ impl Proc {
         match flags {
             SS_DISABLE => self.th.alt = (0, 0),
             0 | SS_ONSTACK => {
-                if size < MINSIGSTKSZ {
+                if size < crate::abi!(self, 2048, MINSIGSTKSZ) {
                     return Err(err(ARMU_ERRNO_ENOMEM));
                 }
                 self.th.alt = (sp, size);
@@ -496,7 +503,7 @@ impl Proc {
     pub(crate) fn altstack(&self) -> [u8; 24] {
         let flags = if self.th.alt.1 == 0 {
             SS_DISABLE
-        } else if self.th.on_alt(self.core.x(31)) {
+        } else if self.th.on_alt(crate::abi!(self, self.stack_pointer(), self.core.x(31))) {
             SS_ONSTACK
         } else {
             0
@@ -513,7 +520,7 @@ impl Proc {
     pub(crate) fn sigaltstack(&mut self, new: u64, old: u64) -> i64 {
         let mut next = None;
         if new != 0 {
-            let Some(b) = self.mem.read_array::<24>(new) else { return err(ARMU_ERRNO_EFAULT) };
+            let Some(b) = crate::abi!(self, self.arm_stack(new), self.mem.read_array::<24>(new)) else { return err(ARMU_ERRNO_EFAULT) };
             let word = |at: usize| b.get(at..at + 8).and_then(|w| <[u8; 8]>::try_from(w).ok()).map_or(0, u64::from_le_bytes);
             next = Some((word(0), word(8) as u32, word(16)));
         }
@@ -523,7 +530,7 @@ impl Proc {
                 return e;
             }
         }
-        if old != 0 && self.put(old, &before).is_none() {
+        if old != 0 && crate::abi!(self, self.put(old, &crate::a32::layout::stack(&before)), self.put(old, &before)).is_none() {
             return err(ARMU_ERRNO_EFAULT);
         }
         0
@@ -535,11 +542,9 @@ impl ArmuLinux {
         self.procs.iter().map(|p| p.threads()).sum()
     }
 
-    // clone with CLONE_THREAD: a second cpu on the engine of the calling process, with a copy of the caller's registers. a is flags, stack, parent tid
-    // pointer, tls, child tid pointer (the order of AArch64).
+    // CLONE_THREAD receives normalized flags, stack, parent tid pointer, TLS and child tid pointer.
     pub(crate) fn clone_thread(&mut self, a: [u64; 6]) -> (i64, After) {
         let flags = a[0];
-        // Linux: a thread shares the signal handlers, and shared handlers need shared memory.
         if flags & CLONE_SIGHAND == 0 || flags & CLONE_VM == 0 {
             return (err(ARMU_ERRNO_EINVAL), After::Return);
         }
@@ -571,19 +576,21 @@ impl ArmuLinux {
             return (err(ARMU_ERRNO_EFAULT), After::Return);
         }
         let Ok(core) = p.machine.new_cpu() else { return (err(ARMU_ERRNO_ENOMEM), After::Return) };
-        core.copy_registers(&p.core);
-        core.set_x(0, 0);
-        if a[1] != 0 {
-            core.set_sp(a[1]);
-        }
-        if flags & CLONE_SETTLS != 0 {
-            core.set_tpidr(a[3]);
+        // Only ARM passes TLS with the bank copy.
+        if !crate::arm_only!(core.inherit_arm(&p.core, a[1], (flags & CLONE_SETTLS != 0).then_some(a[3])), false) {
+            core.copy_registers(&p.core);
+            core.set_x(0, 0);
+            if a[1] != 0 {
+                core.set_sp(a[1]);
+            }
+            if flags & CLONE_SETTLS != 0 {
+                core.set_tpidr(a[3]);
+            }
         }
         let mut t = Thread::new(tid, core);
         t.sigmask = p.th.sigmask;
         t.comm = p.th.comm;
         if flags & CLONE_CHILD_SETTID != 0 {
-            // Linux writes it as the child starts and ignores a failure.
             let _ = p.put(a[4], &(tid as u32).to_le_bytes());
         }
         if flags & CLONE_CHILD_CLEARTID != 0 {

@@ -11,6 +11,7 @@ pub(crate) mod identity_state;
 pub(crate) mod ipc;
 mod memory;
 pub(crate) mod netlink_state;
+pub(crate) mod options_state;
 mod processes;
 pub(crate) mod queues_state;
 pub(crate) mod sigevents_state;

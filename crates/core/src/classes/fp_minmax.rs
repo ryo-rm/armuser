@@ -83,7 +83,7 @@ pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
 
 // FPMax, FPMin, FPMaxNum, FPMinNum on the bits of one lane.
 #[inline(always)]
-fn pick<const D: bool>(kind: u8, a: u64, b: u64, fl: &mut u32) -> u64 {
+pub(crate) fn pick<const D: bool>(kind: u8, a: u64, b: u64, fl: &mut u32) -> u64 {
     let min = kind & 1 != 0;
     let (a, b) = (fz::<D>(a, fl), fz::<D>(b, fl));
     let (mut x, mut y) = (a, b);

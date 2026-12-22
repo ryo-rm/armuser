@@ -22,7 +22,7 @@ pub struct ArmuLinuxHostcallEvent {
 }
 
 impl ArmuLinux {
-    // ARMU_EV_HOSTCALL of the current thread. The core has moved pc to x30 and kept the other registers. The thread is parked and the step returns
+    // ARMU_EV_HOSTCALL of the current thread. The core has returned through the link register and kept the other registers. The thread is parked and the step returns
     // the event at once, so no second entry can come before this one is reported. A host call counts as a system call does for the turn: a thread
     // that calls the host in a loop gives way to the others.
     pub(crate) fn enter_hostcall(&mut self, addr: u64) {
@@ -124,7 +124,7 @@ impl Proc {
             let mut byte = [0u8; 1];
             let mut done = 0u64;
             while let Some(at) = addr.checked_add(done).filter(|_| done < data.len() as u64) {
-                if self.mem.read(at, &mut byte).is_none() {
+                if crate::abi!(self, self.mem.probe_write(at), self.mem.read(at, &mut byte)).is_none() {
                     break;
                 }
                 done = done.saturating_add(PAGE - at % PAGE);
@@ -141,6 +141,9 @@ impl Proc {
         n as i64
     }
 }
+
+#[cfg(feature = "aarch32")]
+pub use crate::a32::HOSTCALL_LO as ARMU_LINUX_HOSTCALL_REGION_LO32;
 
 // Every entry point below is for between two calls of armu_linux_step: from a function of the host table or of the page source the run is taken.
 #[allow(unsafe_code)]
@@ -179,7 +182,13 @@ pub unsafe extern "C" fn armu_linux_hostcall(p: *const ArmuLinux, out: *mut Armu
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn armu_linux_hostcall_state_ptr(p: *mut ArmuLinux, tid: i64) -> *mut CpuState {
-    idle_run(p).ok().and_then(|run| run.parked(tid)).map_or(core::ptr::null_mut(), |t| t.core.state_ptr())
+    idle_run(p).ok().and_then(|run| run.parked(tid)).map_or(core::ptr::null_mut(), |t| {
+        #[cfg(feature = "aarch32")]
+        if !t.core.native() {
+            return t.arm_hostcall_view();
+        }
+        t.core.state_ptr()
+    })
 }
 
 /// `armu_linux_hostcall_hold`: keeps a thread parked in its host call over the steps that follow.
@@ -212,6 +221,8 @@ pub unsafe extern "C" fn armu_linux_hostcall_resume(p: *mut ArmuLinux, tid: i64)
         Err(r) => return r,
     };
     let Some(t) = run.parked(tid) else { return ARMU_ERR_ARG };
+    #[cfg(feature = "aarch32")]
+    t.finish_arm_hostcall();
     t.wait = Wait::None;
     // A thread can run again: the turns that ended waiting count again from none, as after armu_linux_notify.
     run.waiting = 0;

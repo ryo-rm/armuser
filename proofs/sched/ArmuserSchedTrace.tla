@@ -16,6 +16,7 @@
                a take while an iteration stops the workers, or while the end of a step does, comes before that iteration (the last of the
                step), which the model makes with that stop (Quiesce); a take while an iteration waits for a post comes after it, which took its
                branch before. The end of a stop request the stepping thread made takes no step of its own: it is part of that stop.
+     "send"    the host sends signal sig to the process g, or to its thread t when t is not 0 (SignalSent), between two steps.
      "resume"  the host calls armu_linux_step again (HostResume); "start" its first call, which the model's initial state already is.
      "stop"    armu_linux_step returns r.
    What the code does not record is left to TLC: before any event the user code a worker runs may store to a futex word (SilentStore), the top
@@ -58,6 +59,7 @@ Match(x) ==
     [] x.kind = "post" -> Post(x)
     [] x.kind = "start" -> result = "run" /\ UNCHANGED vars
     [] x.kind = "resume" -> HostResume
+    [] x.kind = "send" -> SignalSent(x.g, x.t, x.sig)
     [] x.kind = "stop" -> result = x.r /\ UNCHANGED vars
     [] OTHER -> FALSE
 

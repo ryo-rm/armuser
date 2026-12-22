@@ -29,16 +29,16 @@ pub struct GuestMem {
     lo: u64,
     size: u64,
     owned: bool,
-    // The frames of a run that has a page source, and then host is null and nothing reads it. None in every other run.
-    frames: Option<Box<Frames>>,
+    // Backing for direct or page-source memory. With a page source, host is null and nothing reads it.
+    frames: Backing,
     // Who holds each page of the block, and the lazy areas. None for a region alone (GuestMem::new): nothing outside it is memory.
     book: Option<Box<Book>>,
 }
 
-// The pages of the block. A page is free, taken (in use at its own address in the direct region: the image, the heap, an area of mmap, the stack) or
-// lent (the memory of one page of a lazy area, which the page map of the core shows at the address of that page). The pages that are not free are
-// what the process holds of its budget.
+// Taken and lent pages both count against the block budget.
 struct Book {
+    #[cfg(feature = "aarch32")]
+    rights: Vec<std::sync::atomic::AtomicU8>,
     pages: usize,
     eng: *mut RawEngine, // the engine whose page map shows the lent pages; null until Machine::new
     used: Bits,
@@ -414,11 +414,11 @@ impl Bits {
         })
     }
 }
-
 impl Book {
-    // The books of a block of `pages` pages, every one of them free.
     fn new(pages: usize) -> Book {
         Book {
+            #[cfg(feature = "aarch32")]
+            rights: Vec::new(),
             pages,
             eng: core::ptr::null_mut(),
             used: Bits::default(),
@@ -573,7 +573,7 @@ impl GuestMem {
             lo,
             size,
             owned: true,
-            frames: None,
+            frames: Default::default(),
             book: Some(Box::new(Book::new(pages))),
         })
     }
@@ -700,7 +700,7 @@ impl GuestMem {
     #[allow(unsafe_code)]
     #[cfg_attr(not(kani), allow(dead_code))] // the proof harnesses below make their regions with it
     pub unsafe fn new(host: *mut u8, lo: u64, size: u64) -> GuestMem {
-        GuestMem { pieces: BTreeMap::new(), piece_frames: None, host, lo, size, owned: false, frames: None, book: None }
+        GuestMem { pieces: BTreeMap::new(), piece_frames: None, host, lo, size, owned: false, frames: Default::default(), book: None }
     }
     pub fn lo(&self) -> u64 {
         self.lo
@@ -771,9 +771,7 @@ impl GuestMem {
         }
     }
 
-    // No function below returns a slice or a reference into guest memory: a slice promises that nobody else writes the bytes while it lives, and the
-    // guest does, whenever its code runs on another host thread. Bytes are copied out and in instead, and a value is read once and then checked, so
-    // that the value checked is the value used. A range in the lazy areas is copied page by page, from and to the pages of the block that hold it.
+    // Copy guest bytes instead of borrowing them across concurrent guest writes.
 
     // Copies out.len() bytes at addr into out. An empty read succeeds at any address.
     #[allow(unsafe_code)]
@@ -781,7 +779,9 @@ impl GuestMem {
         if out.is_empty() {
             return Some(());
         }
-        if self.frames.is_some() {
+        // The backing selects either the direct copy or a checked access.
+        // Empty reads need no backing.
+        if crate::arm_only!(self.use_frames(addr, out.len() as u64, 1)?, self.frames.is_some()) {
             return self.fr_read(addr, out);
         }
         let Some(off) = self.direct(addr, u64::try_from(out.len()).ok()?)? else { return self.far_read(addr, out) };
@@ -876,12 +876,13 @@ impl GuestMem {
     pub fn read_u32(&self, addr: u64) -> Option<u32> {
         Some(u32::from_le_bytes(self.read_array(addr)?))
     }
-    // The aligned word at addr in the direct region, read with a host atomic load (acquire), as another cpu's atomic or release store of it is
-    // made (mem.h): a word that guest code on a worker may store to meanwhile. None outside the direct region, for a misaligned addr or a page no
-    // mapping has taken.
+    // Read an aligned word of the direct region with a host atomic load (acquire).
+    // A worker can write this word concurrently. Require a taken, aligned direct address.
     #[allow(unsafe_code)]
     pub fn load_u32(&self, addr: u64) -> Option<u32> {
-        if self.frames.is_some() || !addr.is_multiple_of(4) {
+        // The frame source cannot supply a stable atomic word.
+        let framed = crate::arm_only!(self.use_frames(addr, 4, 1)?, self.frames.is_some());
+        if framed || !addr.is_multiple_of(4) {
             return None;
         }
         let off = self.direct(addr, 4)??;
@@ -910,8 +911,7 @@ impl GuestMem {
         let mut i = 0u64;
         while i < max {
             let at = addr.checked_add(i).ok_or(CStrError::Fault)?;
-            // A piece is what the memory holds from at to the end of its page: one check of the range, and the NUL is looked for in the copy. A byte the
-            // memory does not hold is a piece of one, so that the read says whether it can be read.
+            // Check one page at a time. Try one byte when room returns zero so that read reports the fault.
             let n = self.room(at, (max - i).min(PAGE - at % PAGE)).max(1) as usize;
             let piece = scratch.get_mut(..n).ok_or(CStrError::Fault)?;
             self.read(at, piece).ok_or(CStrError::Fault)?;
@@ -937,11 +937,11 @@ impl GuestMem {
         result
     }
 
-    // For a large buffer that goes to the host: calls f with the n bytes at addr, which f hands to the host without a copy. None if the range is not
-    // inside. The span is valid only inside f: it borrows this memory for the call, and f cannot return it. A range in the lazy areas goes to the
-    // host without a copy when its pages are neighbours in the block, and as a copy otherwise.
+    // A host span cannot escape f. Noncontiguous pages are copied.
     pub fn with_span<R>(&self, addr: u64, n: u64, f: impl for<'a> FnOnce(GuestSpan<'a>) -> R) -> Option<R> {
-        if self.frames.is_some() {
+        // Check the complete span before exposing a pointer to the host.
+        let framed = crate::arm_only!(self.use_frames(addr, n, 1)?, self.frames.is_some());
+        if framed {
             let (ptr, copy) = self.fr_span(addr, n)?;
             let mut copy = copy;
             let ptr = copy.as_mut().map_or(ptr, |c| c.as_mut_ptr());
@@ -967,12 +967,12 @@ impl GuestMem {
             f(GuestSpan { ptr: bytes.as_mut_ptr(), len, _mem: core::marker::PhantomData })
         }))
     }
-    // The same for a large buffer that the host fills: f returns its result and how many bytes from the start of the span it filled. Of the copy
-    // of a range in the lazy areas only those bytes are written back, without the pages that are still zeros and have no memory: a buffer larger
-    // than what the host put into it takes memory for what the host put, and keeps the rest as it is, which guest code on another cpu may store
-    // to meanwhile (armu_linux_worker_run).
+    // Commit only the prefix that f filled. Other bytes may have changed concurrently.
+    // Reserve backing before passing a writable direct span to the host.
     pub fn with_span_mut<R>(&mut self, addr: u64, n: u64, f: impl for<'a> FnOnce(GuestSpanMut<'a>) -> (R, u64)) -> Option<R> {
-        if self.frames.is_some() {
+        // A writable span needs write permission even when the host fills only a prefix.
+        let framed = crate::arm_only!(self.use_frames(addr, n, 2)?, self.frames.is_some());
+        if framed {
             let len = usize::try_from(n).ok()?;
             // Inside one page the host writes the frame itself, which the page gets now. A longer range is filled in a copy that is written
             // back without the pages that are still zeros and have no frame, as for a lazy range below.
@@ -1025,7 +1025,7 @@ impl GuestMem {
     }
     // The first address a lazy area can have: far above the direct region, so that no access runs from one into the other.
     pub fn lazy_lo(&self) -> u64 {
-        (self.lo.saturating_add(self.size).saturating_add((1 << 30) - 1) & !((1 << 30) - 1)).max(1 << 40)
+        crate::arm_only!(self.arm_lazy_lo(), (self.lo.saturating_add(self.size).saturating_add((1 << 30) - 1) & !((1 << 30) - 1)).max(1 << 40))
     }
     // The bytes of the block that no page holds, the bytes that are held, and the most that were held at a time.
     pub fn free_bytes(&self) -> u64 {
@@ -1561,7 +1561,7 @@ impl GuestMem {
         if len == 0 || !len.is_multiple_of(PAGE) || b.areas.len() >= MAX_AREAS {
             return None;
         }
-        let mut hi = LAZY_HI;
+        let mut hi = crate::arm_only!(b.lazy_hi(), LAZY_HI);
         for i in (0..=b.areas.len()).rev() {
             let below = if i > 0 { b.areas.get(i - 1)?.1 } else { floor };
             if hi >= below && hi - below >= len {
@@ -1574,7 +1574,7 @@ impl GuestMem {
     }
     // Whether [addr, end) lies where lazy areas can be.
     pub fn lazy_range(&self, addr: u64, end: u64) -> bool {
-        self.book.is_some() && addr >= self.lazy_lo() && addr < end && end <= LAZY_HI
+        self.book.is_some() && addr >= self.lazy_lo() && addr < end && end <= crate::arm_only!(self.lazy_hi(), LAZY_HI)
     }
     // Whether [addr, end) lies wholly inside the lazy areas.
     pub fn lazy_covers(&self, addr: u64, end: u64) -> bool {
@@ -2040,7 +2040,7 @@ impl GuestMem {
             lo,
             size,
             owned: false,
-            frames: Some(frames),
+            frames: crate::arm_only!(a32::Backing::Frames(frames), Some(frames)),
             book: Some(Box::new(book)),
         })
     }
@@ -2105,7 +2105,7 @@ impl GuestMem {
             lo: self.lo,
             size: self.size,
             owned: false,
-            frames: Some(frames),
+            frames: crate::arm_only!(a32::Backing::Frames(frames), Some(frames)),
             book: None,
         })
     }
@@ -3359,7 +3359,7 @@ mod proofs {
             lo: 0,
             size: SIZE,
             owned: false,
-            frames: None,
+            frames: Default::default(),
             book: Some(Box::new(book)),
         })
     }
@@ -3638,6 +3638,10 @@ impl Core {
         }
     }
     pub fn pc(&self) -> u64 {
+        #[cfg(feature = "aarch32")]
+        if let Some(s) = self.arm() {
+            return s.r[15].into();
+        }
         unsafe { (*self.st).pc }
     }
     pub fn set_pc(&self, v: u64) {
@@ -3692,6 +3696,11 @@ impl Core {
     }
     // The register file as a new program finds it: every register zero, and no exclusive monitor.
     pub fn reset(&self) {
+        #[cfg(feature = "aarch32")]
+        if self.st.is_null() {
+            self.restore_arm(Default::default());
+            return;
+        }
         unsafe {
             core::ptr::write_bytes(self.st, 0, 1);
             armuser_core::ffi::armu_cpu_clear_exclusive(self.cpu);
@@ -3736,6 +3745,11 @@ impl Core {
     }
     // Copies the whole register file of from. The exclusive monitor is not part of it and stays clear.
     pub fn copy_registers(&self, from: &Core) {
+        #[cfg(feature = "aarch32")]
+        if let Some(s) = from.arm() {
+            self.restore_arm(s);
+            return;
+        }
         unsafe {
             if self.st != from.st {
                 core::ptr::copy_nonoverlapping(from.st, self.st, 1);
@@ -3765,7 +3779,12 @@ pub struct Machine {
 impl Machine {
     // hostcall_region_size is armu_linux_config.hostcall_region_size: the region lies where the lazy areas end, so no page of the memory is in it.
     // Err is the ARMU_ERR_* code.
-    pub fn new(mem: &mut GuestMem, code_chunk_insns: u32, hostcall_region_size: u64) -> Result<Machine, i32> {
+    pub fn new(
+        mem: &mut GuestMem,
+        code_chunk_insns: u32,
+        hostcall_region_size: u64,
+        #[cfg(feature = "aarch32")] original: Option<&GuestMem>,
+    ) -> Result<Machine, i32> {
         use armuser_core::ffi::RawConfig as Config;
         use armuser_core::ffi::{ARMU_FRAMES_CLEAN_BIT, ARMU_OK, ARMU_PROT_R, ARMU_PROT_W, ARMU_PROT_X};
         let mut eng: *mut armuser_core::ffi::RawEngine = core::ptr::null_mut();
@@ -3773,7 +3792,7 @@ impl Machine {
         let mut cc = Config::default();
         cc.code_chunk_insns = code_chunk_insns;
         unsafe {
-            let mut r = armuser_core::ffi::armu_engine_new(&cc, &mut eng);
+            let mut r = crate::arm_only!(original.unwrap_or(mem).create_engine(&cc, &mut eng), armuser_core::ffi::armu_engine_new(&cc, &mut eng));
             // With first touches recorded the pages go on the page map one by one when they are touched (GuestMem::expose), so there is no direct region.
             // A memory of frames has a frame region in its place: the table is the memory's and lives longer than the engine.
             if let Some(fr) = mem.frames.as_ref().filter(|_| r == ARMU_OK) {
@@ -3806,7 +3825,8 @@ impl Machine {
                 );
             }
             if r == ARMU_OK && hostcall_region_size != 0 {
-                r = armuser_core::ffi::armu_engine_set_hostcall_region(eng, LAZY_HI, hostcall_region_size);
+                let lo = crate::arm_only!(if original.unwrap_or(mem).is_arm() { crate::a32::HOSTCALL_LO } else { LAZY_HI }, LAZY_HI);
+                r = armuser_core::ffi::armu_engine_set_hostcall_region(eng, lo, hostcall_region_size);
             }
             if r == ARMU_OK {
                 r = armuser_core::ffi::armu_cpu_new(eng, &mut cpu);
@@ -3870,6 +3890,13 @@ pub fn strerror(code: i32) -> String {
         std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_string_lossy().into_owned()
     }
 }
+
+#[cfg(feature = "aarch32")]
+mod a32;
+#[cfg(feature = "aarch32")]
+use a32::Backing;
+#[cfg(not(feature = "aarch32"))]
+type Backing = Option<Box<Frames>>;
 
 #[cfg(test)]
 mod book_tests {

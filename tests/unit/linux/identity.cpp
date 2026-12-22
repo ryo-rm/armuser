@@ -154,6 +154,30 @@ TEST_CASE("test_a_signal_to_a_process_of_another_user_is_refused_without_the_pri
   for (int i = 1; i < 5; i++) CHECK_EQ(answers[i], -1);   // EPERM
 }
 
+// A kill of every process (pid -1) counts a process it may not signal as found: it answers 0 whenever there is one, where a kill of a group answers EPERM when
+// none could be signaled. A group nobody holds is ESRCH before the signal number is looked at, and a group with a member is EINVAL for a signal above 64.
+TEST_CASE("test_a_kill_of_every_process_answers_zero_when_every_target_refuses_and_looks_for_the_targets_first") {
+  Proc g;
+  Guest c;
+  c.fork();
+  c.sys(NR_setresuid, {1000, 1000, 1000});
+  c.sys(NR_kill, {~0ull, 0}, 19).sys(NR_kill, {100, 0}, 20).sys(NR_kill, {~0ull - 99998, 65}, 21).sys(NR_kill, {0, 65}, 22);
+  c.mov(9, kBuf + 0x400);
+  c.raw({str(19, 9, 0), str(20, 9, 8), str(21, 9, 16), str(22, 9, 24)});
+  c.sys(NR_write, {1, kBuf + 0x400, 32}).finish();
+  c.parent().sys(NR_wait4, {~0ull, 0, 0, 0}).finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out.size(), 32);
+  int64_t answers[4];
+  memcpy(answers, g.host.out.data(), 32);
+  CHECK_EQ(answers[0], 0);     // pid -1: the parent is a target that refuses
+  CHECK_EQ(answers[1], -1);    // pid 100: EPERM
+  CHECK_EQ(answers[2], -3);    // the group -99999: ESRCH
+  CHECK_EQ(answers[3], -22);   // the caller's group: EINVAL
+}
+
 // What a process creates is owned by its file-system ids, and in a directory with the set-group-id bit the group is the directory's and a new directory has the
 // bit too (the kernel's rule; the host table gives a new file the owner 0:0 and the layer chowns it). A file that exists keeps its owner.
 TEST_CASE("test_what_a_process_creates_belongs_to_its_file_system_ids_and_to_the_group_of_a_set_group_id_directory") {

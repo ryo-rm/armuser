@@ -3,6 +3,7 @@ import { commands, server } from 'vitest/browser';
 import { loadCore, packAot, type AotPage } from '@armuser/core';
 import { drive, start, type CompiledCodeOptions } from '@armuser/linux';
 import { memoryHost } from '@armuser/linux/host-memory';
+import { elf } from '../../../../tests/support/arm_guest.ts';
 import { inWorker } from './client.ts';
 import { features } from './features.ts';
 import { guest, guestWorker, threadSession } from './threads.ts';
@@ -48,6 +49,14 @@ beforeAll(() => {
 describe(build.width, () => {
   test('Linux interpreter runs threads count', async ({ moduleDir, count }) => {
     await count(`${moduleDir}/armuser_linux.wasm`);
+  });
+
+  test('Linux interpreter runs an ELF32 guest', async ({ moduleDir }) => {
+    const out: number[] = [];
+    const host = memoryHost({ stdout: (bytes) => out.push(...bytes) });
+    using session = await start({ module: `${moduleDir}/armuser_linux.wasm`, elf, argv: ['guest'], host });
+    expect(await drive(session)).toEqual({ kind: 'exit', code: 3 });
+    expect(out).toEqual([65, 0, 10]);
   });
 
   test.skipIf(!build.compiled)('Linux JIT executes guest code and Linux AOT replays its pages', async ({ compiledDir, count }) => {

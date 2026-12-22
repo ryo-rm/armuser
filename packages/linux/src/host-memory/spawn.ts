@@ -1,6 +1,7 @@
-import { drive, start, type ModuleSource, type RunOutcome } from '../armuser.js';
+import { drive, start, type ModuleSource, type RunOutcome, type Session, type SignalName } from '../armuser.js';
 import { interpreterPath } from '../elf_symbols.js';
 import { ArmuserError, HostError } from '../error.js';
+import { IGNORED_BY_DEFAULT, STOPPING_BY_DEFAULT, signalName, signalNumberFrom } from '../signals.js';
 import { MemoryFs, pipedHost, type MemoryHostOptions } from './host.js';
 
 /** What `spawn` takes: the module of the Linux layer, the root the program lives in, the command, and what it is given. */
@@ -25,7 +26,7 @@ export interface SpawnOptions extends Pick<MemoryHostOptions, 'fs' | 'fetchFile'
   env?: string[];
   /**
    * What the command reads from its standard input: bytes, or a stream that the command reads as it runs (`MemoryHostOptions.stdin`). Default: empty.
-   * The command takes the stream's reader when it starts and cancels the stream when it ends or is freed, whatever the reason, with the reason of an abort or a failure.
+   * The command takes the stream's reader when it starts and cancels the stream when it ends or is freed, whatever the reason, with the reason of a failure.
    * That is the close of the read end of a pipe: the command that writes to the stream (when it is the `stdout` of another command) gets EPIPE and SIGPIPE at its next write, and
    * is not otherwise ended. So `stdout` of one command is the `stdin` of the next, with no shell: when the first ends the second reads the end of file, and when the second
    * ends the first dies of SIGPIPE at its next write, as `yes | head` does. A stream that is locked is a TypeError.
@@ -36,7 +37,7 @@ export interface SpawnOptions extends Pick<MemoryHostOptions, 'fs' | 'fetchFile'
    * 'inherit': what it writes goes to the console of the host (`console.error`), as the standard error of a parent does for a child process, and never makes the command
    * wait; `stderr` of the result is an empty stream.
    * 'pipe': `stderr` of the result carries it, through a pipe like that of `stdout`: a command whose unread standard error has 65536 bytes waits until it is read, so read
-   * `stderr`, or the command stalls there until `stderr` is cancelled or `signal` aborts. A stalled command keeps no timer.
+   * `stderr`, or the command stalls there until `stderr` is cancelled or the command is killed. A stalled command keeps no timer.
    * 'ignore': what it writes there is dropped, and `stderr` is an empty stream.
    * Default 'inherit'.
    */
@@ -47,7 +48,7 @@ export interface SpawnOptions extends Pick<MemoryHostOptions, 'fs' | 'fetchFile'
    * up to 1024 charges per slice. Separately, the core can execute up to 1024 extra instructions per entry (linux.h, armu_linux_step).
    */
   budget?: number;
-  /** Ends the command with `signal.reason`: `outcome` rejects with it and the guest is freed. Whatever has not been read is dropped. */
+  /** Aborting it sends SIGTERM to the command, as `Child.kill()` does: `outcome` resolves when the command ends. A command that is not ended by SIGTERM goes on. `signal.reason` is not used. */
   signal?: AbortSignal;
 }
 
@@ -70,16 +71,25 @@ export interface Child {
    */
   stderr: ReadableStream<Uint8Array>;
   /**
-   * How the run ended, as `run` resolves it: an exit with its status, a signal (SIGPIPE for a command whose reader went away and that did not ignore it), a stop by name, or a yield
-   * when `budget` ended it. Aborting `signal` rejects the outcome with the signal's reason. Disposing of a running command rejects it with an `AbortError`.
-   * It also rejects with the ArmuserError of `start` for a program that cannot be loaded, or with the error from `fetchFile` for the program or its interpreter. The streams then error with the same reason, after which nothing more is read from them.
+   * How the run ended, as `run` resolves it: an exit with its status, a signal (SIGTERM after an abort, SIGKILL after a disposal, SIGPIPE for a command whose reader went away and
+   * that did not ignore it), a stop by name, or a yield when `budget` ended it. A command that handles SIGTERM may exit instead.
+   * A kill or an abort before the program is loaded resolves it with the signal, `pid` 0 and a `message`, and nothing is started.
+   * It rejects with the ArmuserError of `start` for a program that cannot be loaded, or with the error from `fetchFile` for the program or its interpreter. The streams then error with the same reason, after which nothing more is read from them.
    * A cancelled stream does not end the command by itself (see `stdout`).
    * A rejection that nobody awaits is not reported as unhandled.
    */
   outcome: Promise<RunOutcome>;
   /**
-   * Ends the command if it is still running (as an abort does: `outcome` rejects), frees the guest, and resolves when that is done. It is safe to call again, and after
-   * the command ended on its own, which it leaves as it was.
+   * Sends `signal` (a whole number from 0 to 64, or a name such as 'SIGTERM'; default 'SIGTERM') to the command, as `Session.sendSignal` does to its initial process. Returns true when it was
+   * sent, and false once the command has ended or its guest is gone. Signal 0 only tells whether the command can still be signalled. Before the program is loaded, the command is a process
+   * before exec with the default actions: a signal that ends a process ends it there, one that is ignored by default is ignored, and a stop signal throws.
+   * A command that is not ended by the signal goes on. A RangeError or a TypeError for a signal that is none of these; an ArmuserError with the code ERR_ARMUSER_UNIMPL for SIGSTOP,
+   * and for SIGTSTP, SIGTTIN and SIGTTOU while they have their default action.
+   */
+  kill(signal?: number | SignalName): boolean;
+  /**
+   * Sends SIGKILL to the command if it is still running, frees the guest, and resolves when that is done; what the command wrote before stays readable and the streams then close.
+   * It is safe to call again, and after the command ended on its own, which it leaves as it was. A `fetchFile` the guest waits for is let go of.
    */
   [Symbol.asyncDispose](): Promise<void>;
 }
@@ -116,6 +126,40 @@ const joined = (chunks: Uint8Array[], size: number): Uint8Array => {
   return bytes;
 };
 
+function raced<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const giveUp = (): void => reject(signal.reason);
+    if (signal.aborted) { work.catch(() => {}); giveUp(); return; }
+    signal.addEventListener('abort', giveUp, { once: true });
+    work.then(
+      (value) => { signal.removeEventListener('abort', giveUp); resolve(value); },
+      (error: unknown) => { signal.removeEventListener('abort', giveUp); reject(error); },
+    );
+  });
+}
+
+async function* iterated(source: AsyncIterable<Uint8Array>, gone: AbortSignal): AsyncGenerator<Uint8Array> {
+  const iterator = source[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      const next = await raced(iterator.next(), gone);
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    void Promise.resolve(iterator.return?.()).catch(() => {});
+  }
+}
+
+// The caller's fetchFile may ignore its signal; disposal must not wait for it.
+function letGo(fetchFile: SpawnOptions['fetchFile'], gone: AbortSignal): SpawnOptions['fetchFile'] {
+  if (fetchFile === undefined) return undefined;
+  return async (path, signal) => {
+    const got = await raced(Promise.resolve(fetchFile(path, AbortSignal.any([signal, gone]))), gone);
+    return got instanceof Uint8Array ? got : iterated(got, gone);
+  };
+}
+
 async function programBytes(fs: MemoryFs, fetchFile: SpawnOptions['fetchFile'], path: string, signal: AbortSignal): Promise<Uint8Array> {
   let node;
   try { node = fs.walk(path.split('/'), true).node; } catch { node = undefined; }
@@ -141,11 +185,11 @@ async function programBytes(fs: MemoryFs, fetchFile: SpawnOptions['fetchFile'], 
  * promise. It is what `child_process.spawn` is to a program of this machine, for a program of an arm64 Linux root that lives in a memory file system, and it
  * runs in a worker or a browser as in Node.
  *
- * The guest runs in short slices of its budget (`start` and `drive`), so that aborting `signal` or disposing the child ends it within a few milliseconds even when it computes on, and the
- * event loop runs meanwhile, a turn every 4 ms of run time. Each standard stream is a pipe of 65536 bytes (the standard output of the memory host as a `WritableStream`): when that
+ * The guest runs in short slices of its budget (`start` and `drive`), so that a signal sent with `kill`, by aborting `signal` or by disposing the child acts within a few milliseconds even when it computes on, and the
+ * event loop runs meanwhile, a turn every 4 ms of run time. A command that waits for nothing but a signal waits for one: it is not named a deadlock. Each standard stream is a pipe of 65536 bytes (the standard output of the memory host as a `WritableStream`): when that
  * much is unread the command's next write waits, and then the whole write is taken, so the memory the output takes is bounded by 65536 bytes plus one write for each stream, whatever the
  * command does. A command that waits (for a standard input with nothing in it, or for room in a full pipe) is not run until the stream moves: nothing polls. A command that nobody reads from
- * runs until a stream is full, which for a small output is to its end. Aborting `signal` or disposing the child ends the command and frees the guest; cancelling a stream closes the read end of its pipe (see `Child.stdout`). Whenever the command ends, its guest is freed.
+ * runs until a stream is full, which for a small output is to its end. Aborting `signal` sends SIGTERM and disposing the child sends SIGKILL; cancelling a stream closes the read end of its pipe (see `Child.stdout`). Whenever the command ends, its guest is freed.
  *
  * The standard output of one command can be the `stdin` of another (`SpawnOptions.stdin`), with a `TransformStream` between them if wanted. Whatever else `start` and `drive` offer (a snapshot,
  * a connection, the other options of the host) is not here: use them with `memoryHost`.
@@ -165,11 +209,23 @@ export function spawn(options: SpawnOptions): Child {
     },
   }, { highWaterMark: 0 });
   const inheriting = standardError === 'inherit' ? inherited() : undefined;
-  let ended = false, failure: { reason: unknown } | undefined;
-  const control = new AbortController();
+  let state: 'starting' | 'running' | 'gone' | 'ended' = 'starting', failure: { reason: unknown } | undefined;
+  let live: Session | undefined, remembered: number | undefined, fetching = true;
+  const gone = new AbortController();
   const waiting = new Set<() => void>();
   const wake = (): void => { for (const waiter of [...waiting]) waiter(); waiting.clear(); };
-  const kill = (reason?: unknown): void => { if (!ended) control.abort(reason); };
+  const kill = (signal: number | SignalName = 'SIGTERM'): boolean => {
+    const signo = signalNumberFrom(signal);
+    if (state === 'gone' || state === 'ended') return false;
+    if (live !== undefined) {
+      return live.sendSignal(signo);
+    }
+    if (signo === 0 || IGNORED_BY_DEFAULT.has(signo)) return true;
+    if (STOPPING_BY_DEFAULT.has(signo)) throw new ArmuserError('ERR_ARMUSER_UNIMPL', `${signalName(signo)} would stop the process, which the layer does not do`);
+    remembered ??= signo;
+    if (fetching) gone.abort();
+    return true;
+  };
 
   const lane = () => {
     const pieces: { bytes: Uint8Array; done: () => void }[] = [];
@@ -197,7 +253,7 @@ export function spawn(options: SpawnOptions): Child {
             return;
           }
           if (cancelled) return;
-          if (ended) {
+          if (state === 'ended') {
             if (failure) controller.error(failure.reason);
             else if (delivered === accepted) controller.close();
             else { await new Promise<void>((resolve) => waiting.add(resolve)); continue; }
@@ -217,21 +273,41 @@ export function spawn(options: SpawnOptions): Child {
   };
   const out = lane(), err = lane();
 
+  const unloaded = (signo: number): RunOutcome => {
+    state = 'gone';
+    return { kind: 'signal', signal: signalName(signo), signo, coreDumped: false, pid: 0, message: `the command received ${signalName(signo)} before its program was loaded` };
+  };
+
   async function run(): Promise<RunOutcome> {
-    const host = pipedHost({ fs, fetchFile, stdin, stdout: out.sink, stderr: standardError === 'pipe' ? err.sink : inheriting?.write ?? (() => {}) });
-    const elf = await programBytes(fs, fetchFile, path, control.signal);
-    control.signal.throwIfAborted();
-    const interpreter = fetchFile && interpreterPath(elf);
-    if (interpreter) {
-      await programBytes(fs, fetchFile, interpreter, control.signal);
-      control.signal.throwIfAborted();
-    }
-    const session = await start({ module, fingerprint, elf, argv, env, host });
+    const fetchProgram = letGo(fetchFile, gone.signal);
+    const host = pipedHost({ fs, fetchFile: fetchProgram, stdin, stdout: out.sink, stderr: standardError === 'pipe' ? err.sink : inheriting?.write ?? (() => {}) });
+    let session: Session;
     try {
+      if (remembered !== undefined) return unloaded(remembered);
+      const elf = await programBytes(fs, fetchProgram, path, gone.signal);
+      if (remembered !== undefined) return unloaded(remembered);
+      const interpreter = fetchProgram && interpreterPath(elf);
+      if (interpreter) {
+        await programBytes(fs, fetchProgram, interpreter, gone.signal);
+        if (remembered !== undefined) return unloaded(remembered);
+      }
+      fetching = false;
+      session = await start({ module, fingerprint, elf, argv, env, host, waitForSignal: true });
+    } catch (e) {
+      if (remembered !== undefined) return unloaded(remembered);
+      state = 'gone';
+      throw e;
+    } finally {
+      fetching = false;
+    }
+    live = session;
+    state = 'running';
+    try {
+      if (remembered !== undefined) session.sendSignal(remembered);
       let left = budget;
       for (;;) {
         const slice = left === undefined ? SLICE_BUDGET : Math.min(SLICE_BUDGET, left);
-        const outcome = await drive(session, { budget: slice, signal: control.signal });
+        const outcome = await drive(session, { budget: slice });
         if (outcome.kind !== 'yield') return outcome;
         if (left !== undefined && (left -= slice) <= 0) return outcome;
       }
@@ -239,26 +315,29 @@ export function spawn(options: SpawnOptions): Child {
       if (e instanceof HostError || (e as { name?: unknown } | null)?.name === 'HostError') return { kind: 'stop', reason: 'host', message: (e as Error).message, pid: 0 };
       throw e;
     } finally {
+      live = undefined;
+      state = 'gone';
       session.free();
     }
   }
 
-  if (signal?.aborted) kill(signal.reason);
-  const onAbort = (): void => kill(signal?.reason);
+  const onAbort = (): void => { kill('SIGTERM'); };
+  if (signal?.aborted) kill('SIGTERM');
   signal?.addEventListener('abort', onAbort, { once: true });
   const finish = (): void => {
     signal?.removeEventListener('abort', onAbort);
     inheriting?.end();
-    ended = true;
+    state = 'ended';
   };
-  const outcome = (signal?.aborted ? Promise.reject(signal.reason) : run()).then(
+  const outcome = run().then(
     (result) => { finish(); upstream?.cancel().catch(() => {}); wake(); return result; },
     (reason: unknown) => { finish(); failure = { reason }; upstream?.cancel(reason).catch(() => {}); out.drop(); err.drop(); wake(); throw reason; },
   );
   outcome.catch(() => {});
   const dispose = async (): Promise<void> => {
-    kill();
+    kill('SIGKILL');
+    gone.abort();
     await outcome.then(() => {}, () => {});
   };
-  return { stdout: out.readable, stderr: err.readable, outcome, [Symbol.asyncDispose]: dispose };
+  return { stdout: out.readable, stderr: err.readable, outcome, kill, [Symbol.asyncDispose]: dispose };
 }

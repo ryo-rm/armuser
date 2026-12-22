@@ -1,8 +1,11 @@
 # The errors are read from cargo's JSON messages, not from the compiler's wording. rustdoc's compile_fail blocks would do this if they checked the
 # error code, but a stable rustdoc passes such a block on any error, a typo included.
 cmake_minimum_required(VERSION 3.20)
+if(BIN MATCHES "^a32_")
+  set(extra --target wasm32-unknown-unknown --features armuser-core/jit)
+endif()
 execute_process(COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${CARGO} check --offline --message-format=json --target-dir ${TARGET_DIR}
-  --bin ${BIN} WORKING_DIRECTORY ${DIR} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  --bin ${BIN} ${extra} WORKING_DIRECTORY ${DIR} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
 if(rc EQUAL 0)
   message(FATAL_ERROR "${BIN} compiles, and must fail with ${expect}")
 endif()

@@ -1,0 +1,6 @@
+set(pin "${CMAKE_CURRENT_LIST_DIR}/arm-eabi-syscalls.sha256")
+if(NOT EXISTS "${pin}")
+  message(FATAL_ERROR "ARM EABI syscall recordings have not been reviewed and pinned")
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/verify-arm-recordings.cmake")
+verify_arm_recordings("${pin}")

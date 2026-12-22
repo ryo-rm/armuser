@@ -17,7 +17,7 @@ const ESRCH: i32 = 3;
 const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
 // The first real-time signal of the kernel: the numbers below it are queued once.
 const SIGRTMIN: u64 = 32;
-const SI_TKILL: i32 = -6;
+pub(crate) const SI_TKILL: i32 = -6;
 const SI_TIMER: i32 = -2;
 const SI_SIGIO: i32 = -5;
 const SIGCHLD: u64 = 17;
@@ -99,8 +99,15 @@ pub(crate) fn posted(p: &Proc) -> u64 {
 // The same for one thread: Thread::sigevents (p.th.sigevents is the calling thread's). A new thread starts with an empty one.
 #[derive(Default)]
 pub(crate) struct PerThread {
-    // The mask the thread had when rt_sigsuspend replaced it, until the handler that ends the call saves it in its frame (frame_mask).
+    // The mask a call that waits under a mask of its own (rt_sigsuspend, ppoll, pselect6, epoll_pwait) replaced, until a handler's frame or the end of the call takes it back.
     suspended: Option<u64>,
+}
+
+impl PerThread {
+    // The mask the thread has outside the call that waits: what a core file records, since a run from it makes the call again and replaces the mask again.
+    pub(crate) fn mask_outside_wait(&self, sigmask: u64) -> u64 {
+        self.suspended.unwrap_or(sigmask)
+    }
 }
 
 // A signalfd: the state of the open file (Special::Signal). Kind::poll is given the signals pending for the caller. The mask is the signals it reports.
@@ -223,25 +230,49 @@ pub(crate) fn signalfd4(p: &mut Proc, fd: u64, set: u64, size: u64, flags: u64) 
     fd as i64
 }
 
+impl Proc {
+    // The mask of ppoll, pselect6 and epoll_pwait: a null set keeps the thread's mask. A call that runs again does not take it again.
+    pub(crate) fn wait_sigmask(&mut self, set: u64, size: u64) -> Result<(), i64> {
+        if set == 0 {
+            return Ok(());
+        }
+        self.replace_sigmask(set, size)
+    }
+
+    fn replace_sigmask(&mut self, set: u64, size: u64) -> Result<(), i64> {
+        if self.th.resumed {
+            return Ok(());
+        }
+        if size != 8 {
+            return Err(err(ARMU_ERRNO_EINVAL));
+        }
+        let Some(mask) = self.mem.read_u64(set) else { return Err(err(ARMU_ERRNO_EFAULT)) };
+        self.th.sigevents.suspended = Some(self.th.sigmask);
+        self.th.sigmask = mask & !UNBLOCKABLE;
+        Ok(())
+    }
+}
+
 // rt_sigsuspend: replaces the signal mask of the thread with the set and waits for a signal that is acted on (a handler or the end of the process; one that
 // is ignored does not end the wait). The call fails with EINTR after the handler, and the mask the thread had comes back with rt_sigreturn, because the frame
 // of the handler saves it (frame_mask). A signal that is pending and not blocked by the new mask ends the call at once.
 pub(crate) fn suspend(p: &mut Proc, set: u64, size: u64) -> i64 {
-    if !p.th.resumed {
-        if size != 8 {
-            return err(ARMU_ERRNO_EINVAL);
-        }
-        let Some(mask) = p.mem.read_u64(set) else { return err(ARMU_ERRNO_EFAULT) };
-        p.th.sigevents.suspended = Some(p.th.sigmask);
-        p.th.sigmask = mask & !UNBLOCKABLE;
+    if let Err(e) = p.replace_sigmask(set, size) {
+        return e;
     }
     p.wait_for(Wait::Poll, None)
 }
 
 // The signal mask the frame of a handler saves, and rt_sigreturn puts back, when it is not the mask the thread has now: a call that waits under a
-// mask of its own (rt_sigsuspend) sets the thread's mask and answers here with the one it replaced, once.
+// mask of its own sets the thread's mask and answers here with the one it replaced, once.
 pub(crate) fn frame_mask(p: &mut Proc) -> Option<u64> {
     p.th.sigevents.suspended.take()
+}
+
+// Whether a signal is pending that the mask of a call that waits under a mask of its own lets through: a call whose time has passed fails with EINTR
+// then, as do_poll and core_sys_select look for a signal before they answer 0.
+pub(crate) fn unblocked_by_wait_mask(p: &Proc) -> bool {
+    p.th.sigevents.suspended.is_some() && (p.th.pending | p.pending) & !p.th.sigmask != 0
 }
 
 // The pending set, the siginfo words and the siginfo tails of the process (tid 0) or of its thread tid.
@@ -448,6 +479,7 @@ fn queue_info(k: &mut ArmuLinux, pid: i64, tid: Option<i64>, sig: u64, uinfo: u6
     let reply = |r: i64| (r, After::Return);
     let Some(me) = k.procs.get(k.cur) else { return reply(err(ESRCH)) };
     let Some(raw) = me.mem.read_vec(uinfo, SIGINFO_SIZE) else { return reply(err(ARMU_ERRNO_EFAULT)) };
+    let raw = crate::abi!(me, crate::a32::layout::widen_info(raw.as_slice()), raw.as_slice().to_vec());
     let raw = raw.as_slice();
     let (code, errno) = (i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]), [raw[4], raw[5], raw[6], raw[7]]);
     // The ids are those of threads: rt_sigqueueinfo names the thread of the caller by its pid argument, rt_tgsigqueueinfo by its tid argument.

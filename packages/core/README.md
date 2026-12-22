@@ -4,9 +4,15 @@
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](https://github.com/ryo-rm/armuser/blob/main/LICENSE)
 ![WebAssembly](https://img.shields.io/badge/WebAssembly-654ff0)
 
-The AArch64 CPU core of [armuser](https://github.com/ryo-rm/armuser) alone, as WebAssembly: decode and run arm64 instructions in guest memory you map, with no operating system. An engine holds the guest memory and its decoded code; a cpu runs in it until an event (a system call, a host call, a fault, a breakpoint, the end of its budget) returns control to you. To run Linux programs, use [@armuser/linux](https://www.npmjs.com/package/@armuser/linux).
+The Arm CPU core of [armuser](https://github.com/ryo-rm/armuser) alone, as WebAssembly: decode and run AArch64, ARM and Thumb instructions in guest memory you map, with no operating system. An engine holds the guest memory and its decoded code; a cpu runs in it until an event (a system call, a host call, a fault, a breakpoint, the end of its budget) returns control to you. To run Linux programs, use [@armuser/linux](https://www.npmjs.com/package/@armuser/linux).
 
 Install [@armuser/core from npm](https://www.npmjs.com/package/@armuser/core) with `npm install @armuser/core`. Tested in Node 24.19 and 26.
+
+## AArch32
+
+Every module runs ARM and Thumb. Select `core.newEngine({ architecture: "aarch32" })` and use `cpu.readAarch32()` and `cpu.writeAarch32(state)` for detached register copies. The same `jit` and `aot` options apply. A bundle for the other architecture gives `ERR_ARMUSER_MODULE`.
+
+Data is little-endian. `SETEND BE` and writes setting CPSR.E stop with `AArch32 unsupported instruction`. Block events, memory hooks, system register traps and grouped compilation are unavailable.
 
 ## Code
 

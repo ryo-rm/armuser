@@ -47,6 +47,20 @@ TEST_CASE("a_datagram_goes_to_the_host_with_its_destination_and_the_answer_comes
   CHECK_EQ(g.w.only().closed, true);   // the endpoint closes with the socket
 }
 
+// A kernel keeps the wait of a receive on a socket that another thread closes; the layer does not, so the run stops where the receive would go on.
+TEST_CASE("a_receive_that_waits_on_a_socket_another_thread_closes_stops_by_name") {
+  Udp g;
+  Guest c;
+  c.sys(kSocket, {kInet, kDatagram, 0}).sys(kBind, {3, kLoopback, 16});
+  thread(c, 0, kStacks);
+  c.sys(kRecvfrom, {3, kIn, 16, 0, 0, 0}).sys(NR_exit, {0});
+  c.parent();
+  c.sys(NR_sched_yield, {}).sys(NR_close, {3}).sys(NR_sched_yield, {}).sys(NR_sched_yield, {}).sys(NR_sched_yield, {}).finish();
+  g.go(c);
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented recvfrom of a socket that another thread closes while the receive waits on it");
+}
+
 TEST_CASE("datagrams_keep_their_boundaries_and_one_longer_than_the_buffer_is_cut") {
   Udp g;
   Guest c;
@@ -118,9 +132,8 @@ TEST_CASE("a_host_without_the_datagram_functions_stops_the_first_datagram_by_nam
   }
 }
 
-// No process of the run receives datagrams, so a datagram to a loopback address has nowhere to go, and nothing arrives at a socket nobody
-// outside knows of.
-TEST_CASE("the_datagrams_inside_the_run_stop_by_name") {
+// A receive that nothing can end stops by name: the socket has no name, so no socket of the run sends to it, and nobody outside knows of it.
+TEST_CASE("a_receive_on_a_socket_nobody_can_reach_and_a_shutdown_stop_by_name") {
   const auto stops = [](Guest &c, const char *message) {
     Udp g;
     g.go(c);
@@ -128,15 +141,9 @@ TEST_CASE("the_datagrams_inside_the_run_stop_by_name") {
     CHECK_EQ(std::string(armu_linux_message(g.p)), message);
     CHECK_EQ(g.w.endpoints.size(), 0);
   };
-  Guest send, connected, bind, receive, shutdown;
-  send.sys(kSocket, {kInet, kDatagram, 0}).sys(kSendto, {3, kOut, 4, 0, kLoopback, 16}).finish();
-  stops(send, "unimplemented sendto of a datagram to an address of the run");
-  connected.sys(kSocket, {kInet, kDatagram, 0}).sys(kConnect, {3, kLoopback, 16}).sys(NR_write, {3, kOut, 4}).finish();
-  stops(connected, "unimplemented sendto of a datagram to an address of the run");
-  bind.sys(kSocket, {kInet, kDatagram, 0}).sys(kBind, {3, kLoopback, 16}).finish();
-  stops(bind, "unimplemented bind of a datagram socket to a loopback address");
+  Guest receive, shutdown;
   receive.sys(kSocket, {kInet, kDatagram, 0}).sys(kRecvfrom, {3, kIn, 16, 0, 0, 0}).finish();
-  stops(receive, "unimplemented recvfrom that waits on a datagram socket that has sent nothing outside the run");
+  stops(receive, "unimplemented recvfrom that waits on a datagram socket that has no name and has sent nothing outside the run");
   shutdown.sys(kSocket, {kInet, kDatagram, 0}).sys(kConnect, {3, kOutside, 16}).sys(kShutdown, {3, 2}).finish();
   stops(shutdown, "unimplemented shutdown of a datagram socket");
 }

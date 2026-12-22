@@ -306,7 +306,6 @@ impl Proc {
             }
         }
     }
-
     pub(crate) fn msgget(&mut self, a: [u64; 6]) -> i64 {
         let (key, flg) = (a[0] as i32, a[1] as u32 as u64);
         if !self.takes("msgget", "flags", flg) {
@@ -324,7 +323,6 @@ impl Proc {
             )
         })
     }
-
     pub(crate) fn msgsnd(&mut self, a: [u64; 6]) -> i64 {
         let (id, msgp, size, flg) = (a[0] as i32, a[1], a[2], a[3] as u32 as u64);
         if !self.takes("msgsnd", "flags", flg) {
@@ -333,11 +331,13 @@ impl Proc {
         if size > MSGMAX || id < 0 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let Some(ty) = self.mem.read_u64(msgp).map(|t| t as i64) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(ty) = crate::abi!(self, self.arm_msg_type(msgp), self.mem.read_u64(msgp).map(|t| t as i64)) else {
+            return err(ARMU_ERRNO_EFAULT);
+        };
         if ty < 1 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let Some(text) = msgp.checked_add(8).and_then(|at| self.mem.read_vec(at, size)) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(text) = msgp.checked_add(crate::abi!(self, 4, 8)).and_then(|at| self.mem.read_vec(at, size)) else { return err(ARMU_ERRNO_EFAULT) };
         let who = self.who();
         let cap = self.ipc_cap();
         let out = self.with_ipc(|ipc| {
@@ -403,7 +403,7 @@ impl Proc {
         };
         // The message is out of the queue before it is copied: a bad address loses it, as in Linux.
         text.truncate(size.min(text.len() as u64) as usize);
-        let mut buf = ty.to_le_bytes().to_vec();
+        let mut buf = ty.to_le_bytes()[..crate::abi!(self, 4, 8)].to_vec();
         buf.extend_from_slice(&text);
         if self.put(msgp, &buf).is_none() {
             return err(ARMU_ERRNO_EFAULT);
@@ -426,7 +426,7 @@ impl Proc {
         }
         let who = self.who();
         let incoming = if cmd == 1 {
-            match self.mem.read_vec(buf, 120) {
+            match crate::abi!(self, crate::a32::ipc::Control::Queue.input(self, buf), self.mem.read_vec(buf, 120)) {
                 Some(b) => b,
                 None => return err(ARMU_ERRNO_EFAULT),
             }
@@ -484,12 +484,12 @@ impl Proc {
         });
         match out {
             Err(e) => e,
-            Ok(Some(b)) => self.put_or_fault(buf, &b),
+            Ok(Some(b)) => crate::abi!(self, crate::a32::ipc::Control::Queue.output(self, buf, &b), self.put_or_fault(buf, &b)),
             Ok(None) => 0,
         }
     }
 
-    fn put_or_fault(&mut self, addr: u64, b: &[u8]) -> i64 {
+    pub(crate) fn put_or_fault(&mut self, addr: u64, b: &[u8]) -> i64 {
         if self.put(addr, b).is_some() {
             0
         } else {
@@ -552,7 +552,7 @@ impl Proc {
             None => return err(ARMU_ERRNO_EINVAL),
         };
         let incoming = match cmd {
-            1 => self.mem.read_vec(arg, 88),
+            1 => crate::abi!(self, crate::a32::ipc::Control::Semaphore.input(self, arg), self.mem.read_vec(arg, 88)),
             17 => self.mem.read_vec(arg, nsems as u64 * 2),
             _ => Some(Vec::new()),
         };
@@ -628,7 +628,7 @@ impl Proc {
             Err(i64::MIN) => self.limit("semctl", "GETNCNT or GETZCNT while a process waits", ""),
             Err(e) => e,
             Ok((r, None)) => r,
-            Ok((_, Some(b))) => self.put_or_fault(arg, &b),
+            Ok((_, Some(b))) => crate::abi!(self, self.arm_sem_output(cmd, arg, &b), self.put_or_fault(arg, &b)),
         }
     }
 
@@ -872,7 +872,7 @@ impl Proc {
         }
         let who = self.who();
         let incoming = if cmd == 1 {
-            match self.mem.read_vec(buf, 112) {
+            match crate::abi!(self, crate::a32::ipc::Control::Segment.input(self, buf), self.mem.read_vec(buf, 112)) {
                 Some(b) => b,
                 None => return err(ARMU_ERRNO_EFAULT),
             }
@@ -923,7 +923,7 @@ impl Proc {
         });
         match out {
             Err(e) => e,
-            Ok(Some(b)) => self.put_or_fault(buf, &b),
+            Ok(Some(b)) => crate::abi!(self, crate::a32::ipc::Control::Segment.output(self, buf, &b), self.put_or_fault(buf, &b)),
             Ok(None) => 0,
         }
     }

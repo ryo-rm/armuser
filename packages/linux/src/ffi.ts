@@ -7,6 +7,7 @@
 //
 // A call is synchronous JavaScript, so a call that is not `async` works only where the guest need not wait for the embedder: on a host that
 // reads its files at once and sleeps inside a step (the memory host does, in virtual time).
+import { isElf32 } from './elf32.js';
 import { start as startSession, restore as restoreSession, HOSTCALL_REGION_LO, ArmuserError } from './armuser.js';
 import { sparse } from './snapshot.js';
 import type { DriveHooks, Host, HostcallEvent, LoadOptions, MemoryReport, Outcome, Session, SnapshotOptions, SparseSnapshot } from './armuser.js';
@@ -931,6 +932,7 @@ class GuestProcessImpl implements GuestProcess {
  */
 export function start(options: StartOptions): Promise<GuestProcess>;
 export async function start({ elf, budget, argv = ['armuser-ffi'], ...options }: StartOptions & { argv?: string[] }): Promise<GuestProcess> {
+  if (isElf32(elf)) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'FFI and Node-API require AArch64, ELF32 is unsupported');
   let session: Session;
   try {
     session = await startSession({ ...options, elf, argv, hostcallRegionSize: REGION_SIZE });

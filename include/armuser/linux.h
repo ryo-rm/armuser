@@ -1,4 +1,4 @@
-/* armuser linux: runs an AArch64 Linux program, and the processes and threads it makes, in user mode.
+/* armuser linux: runs an AArch64 or ARM EABI5 Linux program, and the processes and threads it makes, in user mode.
 
    One armu_linux is one run: the initial process and its descendants. Each process owns a core engine, its guest memory, its stack,
    the brk and mmap bookkeeping, its fd table and its signal handlers; each of its threads is one cpu of that engine. The threads of all processes take
@@ -61,7 +61,10 @@
    ready after an epoll_pwait saw that it was not, and after the guest read from it or wrote to it, not when more arrives at a stream that was
    ready already. Sets nest five deep at most (ELOOP), and a call looks at each set once however many sets watch it.
    Pipes. A pipe holds 65536 bytes and a write of at most 4096 bytes goes in whole. O_NONBLOCK and O_CLOEXEC are honoured. ppoll answers for pipes,
-   reports a file of the host opened by its path as ready and a standard stream as the host says (armu_host.poll); it waits for the timeout it is given, without a limit or not at all, and a wait with a signal mask that differs from the process's stops the run.
+   reports a file of the host opened by its path as ready and a standard stream as the host says (armu_host.poll). It waits for the given timeout,
+   indefinitely or not at all. A signal mask supplied to ppoll, pselect6 or epoll_pwait replaces the calling thread's mask for the wait.
+   SIGKILL and SIGSTOP remain unblockable. A handler that interrupts the wait runs under the temporary mask with the usual handler additions.
+   Its frame saves the mask from before the call for rt_sigreturn, and a call that returns without a handler puts that mask back.
    Sockets. Stream sockets of the local family (a path name or an abstract name) and of the two internet families connect the processes of one run:
    one listens and the others connect. A connect of a local stream socket to a path where the run has no socket and the file system has no file, or has a socket
    file of the host, is a stream of the host (armu_host.connect with ARMU_HOST_STREAM_UNIX; host.h, "Streams"), like a connect outside to an internet address. The internet addresses of the run are the loopback addresses (127.0.0.0/8 and ::1) and the wildcard address,
@@ -89,10 +92,11 @@
    Datagram sockets of the two internet families send to addresses outside the run through the host (armu_host.open_datagram, sendto, recvfrom; host.h,
    "Datagrams"), which is how the resolver of a guest's C library reaches the name server of /etc/resolv.conf: a datagram goes whole with its
    destination, the answer comes whole with its source, and one longer than the buffer of the receive is cut (MSG_TRUNC). bind takes the
-   wildcard address, connect keeps a destination and asks the host nothing, and FIONREAD tells the length of the next datagram. A datagram
+   wildcard address and the loopback addresses, connect keeps a destination and asks the host nothing, and FIONREAD tells the length of the next datagram. A datagram
    socket is in the snapshot with its name and its destination, and goes on after a restore with an endpoint of the new host; the datagrams
-   that were on their way are lost. No process of the run receives datagrams: one sent to a loopback address, a bind to one, a receive that
-   waits on a socket that has sent nothing outside, and a bind of a datagram socket of the local family, which would give it a name, stop the run by name. A datagram
+   that were on their way are lost. A datagram to a loopback address goes to the socket of the run bound there, in any process of the run, and is
+   dropped when its receive queue is full, as a kernel drops it; the host is not asked. A receive that waits on a socket with no name that has sent nothing
+   outside, and a bind of a datagram socket of the local family, which would give it a name, stop the run by name. A datagram
    socket of the local family (the C library's syslog makes one and connects it to /dev/log) has no peer to find: a connect or a send to a path that does not
    exist answers ENOENT, to a file that is no socket or a socket nobody holds ECONNREFUSED, to the path of a stream socket of the run EPROTOTYPE, and a send
    with no destination ENOTCONN, as a kernel answers them. A stream that its first
@@ -236,7 +240,8 @@ typedef struct {
                            ARMU_CODE_CHUNK_INSNS_WHOLE_PAGE (1024). 0 = ARMU_LINUX_CODE_CHUNK_INSNS_DEFAULT (32), this layer's default and not the
                            core's: a program under the layer brings an interpreter and libraries of which little runs, and whole pages hold about
                            twice the memory for them. An embedder whose guest spends its time in calls between functions of the same pages passes
-                           ARMU_CODE_CHUNK_INSNS_WHOLE_PAGE. Any other number is ARMU_ERR_ARG. */
+                           ARMU_CODE_CHUNK_INSNS_WHOLE_PAGE. Any other number is ARMU_ERR_ARG.
+                           This field does not select the form of decoded pages on AArch32. */
   const armu_host *host;  /* armu_linux_new copies the table (host.h says how far it reads it): it need not stay valid, only what its user points to. NULL is ARMU_ERR_ARG. */
   uint64_t memory_bytes;    /* bytes of guest memory each process may hold: a multiple of 65536 from ARMU_LINUX_MEMORY_BYTES_MIN to ARMU_LINUX_MEMORY_BYTES_MAX that
                            fits the size_t of the build, or 0 for ARMU_LINUX_MEMORY_BYTES_DEFAULT. Any other value is ARMU_ERR_ARG; one the allocator cannot
@@ -248,7 +253,8 @@ typedef struct {
                            independent of the budgets the embedder passes to armu_linux_step (see "The turns" there for the guarantee and the cost). The
                            setting is state of the run: a snapshot restores it with the run. Any other value is ARMU_ERR_ARG. */
   uint64_t hostcall_region_size;  /* 0 = none, the default. Otherwise the bytes of the hostcall region of every process of the run, which begins at
-                           ARMU_LINUX_HOSTCALL_REGION_LO: at most 2^47 (ARMU_ERR_ARG above). See "Host calls" below. */
+                           ARMU_LINUX_HOSTCALL_REGION_LO for ELF64 (at most 2^47) or ARMU_LINUX_HOSTCALL_REGION_LO32 for ELF32 (at most 0xf000 at exec).
+                           A larger region gives ARMU_ERR_ARG. See "Host calls" below. */
   uint32_t processors;  /* the processors the guest is told of: sched_getaffinity answers a mask of this many, and /sys/devices/system/cpu/online, possible
                            and present the range 0 to processors - 1. 0 = 1, the default; above 64 is ARMU_ERR_ARG. It is not the number of host threads that run the
                            guest: see armu_linux_worker_run. */
@@ -341,6 +347,8 @@ int32_t armu_linux_new(const armu_linux_config *cfg, armu_linux **out);
    armu_linux_workers_attached is not 0 is ignored too, and the run stays as it was: stop the workers and call it again once they have left. */
 void armu_linux_free(armu_linux *p);
 /* Load the ELF file of n bytes, and its interpreter if it names one (read through the host), and build the initial stack: argc, argv, envp and the auxiliary vector. argv and envp are NULL-terminated arrays.
+   ELF32 selects little-endian ARM EABI, version 1 or later (hard-float or soft-float). EABI version 0 gives ARMU_ERR_FORMAT.
+   ARM EABI does not support attached workers, profiling, first-touch frames, core export or exec across ELF classes.
    argv[0] is also AT_EXECFN. Call it once, before armu_linux_step. On an error armu_linux_message names the reason. The codes: ARMU_ERR_FORMAT for a
    malformed ELF file (or interpreter), ARMU_ERR_UNIMPL for a well-formed one of a machine, class, byte order or type this build does not run,
    ARMU_ERR_NOMEM when the image, the arguments or the environment have no room, ARMU_ERR_HOST when the host failed or has not the interpreter (the message
@@ -367,7 +375,7 @@ int32_t armu_linux_exec(armu_linux *p, const void *elf, size_t n, const char *co
    the instructions each thread was given to run, and ARMU_LINUX_CALL_COST for each system call, fault, signal acted on and turn of a waiting
    thread. The core does not count the instructions before an event, so a thread is charged what it was given: 128 instructions after a system
    call, then twice as many each time it used them up; that is at most twice what it ran, plus 128. So one call runs at most budget instructions
-   (and the 1024 of armu_cpu_run more for each entry into the core, unless exact_budget is set) and handles at most budget / ARMU_LINUX_CALL_COST + 1
+   (and up to 1024 on AArch64 or 2048 on AArch32 more for each entry into the core, unless exact_budget is set) and handles at most budget / ARMU_LINUX_CALL_COST + 1
    system calls. It
    returns as soon as the host functions it calls return: armu_host.sleep is the one that may take long, and a host that wants the call back
    answers it with ARMU_ERRNO_EAGAIN. budget = 0 is no limit: the call returns when the run ends, waits (ARMU_LINUX_WAIT) or needs contents (ARMU_LINUX_FETCH). */
@@ -578,7 +586,11 @@ int32_t armu_linux_fetch_path(const armu_linux *p, size_t index, void *buf, size
    the Linux layer, with the same words: the guest calls a function of the embedder as it calls any function, and the embedder calls a function of
    the guest. With it a program of the guest reaches what the embedder has and the host table does not name, a library of the guest is called
    from outside, and the two call each other to any depth.
-   The region. With armu_linux_config.hostcall_region_size = N, [ARMU_LINUX_HOSTCALL_REGION_LO, + N) is the hostcall region of every process of
+   ARM EABI. An ELF32 process uses the same functions and events. The region starts at ARMU_LINUX_HOSTCALL_REGION_LO32,
+   just past the kuser page. Its size is checked when loading the image. The event address is the fetch address with bit zero clear.
+   The core has already returned through LR, including the change of instruction set. The parked register view described below replaces the
+   AArch64 register conventions for this process.
+   The AArch64 region. With armu_linux_config.hostcall_region_size = N, [ARMU_LINUX_HOSTCALL_REGION_LO, + N) is the hostcall region of every process of
    the run: the initial process, the child of a fork and the program of an execve alike, since it belongs to the run and not to a program. It begins
    at 2^47, where the lazy areas end (see "Memory"): no mapping of a process can lie there, whatever its mmap asks, and the guest loads the
    address with two instructions. The embedder gives the addresses of the region their meaning (a function per address, 4 or 16 bytes apart, is the
@@ -638,6 +650,7 @@ int32_t armu_linux_fetch_path(const armu_linux *p, size_t index, void *buf, size
    out with swap, as one the guest stored to.
    Call the functions below between two calls of armu_linux_step, as for a snapshot: from a function of the host table or of the page source they
    answer ARMU_ERR_BUSY (NULL for armu_linux_hostcall_state_ptr). */
+#define ARMU_LINUX_HOSTCALL_REGION_LO32 0xffff1000ull
 #define ARMU_LINUX_HOSTCALL_REGION_LO 0x800000000000ull   /* 2^47 */
 typedef struct {
   int64_t pid, tid;   /* the process and the thread that entered the region */
@@ -646,7 +659,11 @@ typedef struct {
 /* The event of the last ARMU_LINUX_HOSTCALL. ARMU_OK, or ARMU_ERR_ARG for NULL and for a run that has not returned one. */
 int32_t armu_linux_hostcall(const armu_linux *p, armu_linux_hostcall_event *out);
 /* The registers of the thread tid, which is parked in a host call, or NULL for any other tid. The pointer is valid until the next call of
-   armu_linux_step, armu_linux_hostcall_resume for the thread or armu_linux_set_page_source: ask again after each. */
+   armu_linux_step, armu_linux_hostcall_resume for the thread or armu_linux_set_page_source: ask again after each.
+   For ARM EABI this is a view. The low 32 bits of x[0..12], sp and x[14] hold r0-r12, r13 and LR. v[0..15] hold Q0-Q15.
+   These fields are copied back on explicit or automatic resume. All other fields are read-only, including pc, pstate (CPSR),
+   fpsr (FPSCR) and tpidrro_el0. Read integer arguments in r0-r3 and on the stack at sp with armu_linux_mem_read.
+   Write an integer result in x[0] before resuming. */
 armu_cpu_state *armu_linux_hostcall_state_ptr(armu_linux *p, int64_t tid);
 /* Keeps the thread tid parked until armu_linux_hostcall_resume. ARMU_OK, also for a thread that is held already, or ARMU_ERR_ARG for a thread that is
    not parked in a host call. */
@@ -726,6 +743,32 @@ int32_t armu_linux_conn_shutdown(armu_linux *p, int32_t conn, uint32_t how);
    after the close of a socket. ARMU_ERRNO_EBADF, as from the four functions above, for a connection that is not open. */
 int32_t armu_linux_conn_close(armu_linux *p, int32_t conn);
 
+/* Signals from outside.
+   Sends the signal sig to a process of the run, as a process outside the pid namespace of the guest does: the handler sees si_pid 0 and
+   si_uid 0 (pid_namespaces(7)). pid names a process of the run, 0 the initial one. tid 0 sends to the process, as kill(2) (si_code SI_USER; the
+   first of its threads that does not block the signal takes it); otherwise tid is a thread of that process and the signal is for it alone, as
+   tgkill(2) (si_code SI_TKILL).
+   The signal joins the pending set and nothing else happens in the call: the guest acts on it in the next armu_linux_step, when a thread that
+   may take it has its turn, before that thread's next instruction; a thread that waits in a system call is interrupted as by a signal of the
+   guest (EINTR, or the call again with SA_RESTART). After ARMU_LINUX_FETCH the thread that asked repeats its step first: a signal sent meanwhile
+   waits for the contents, and armu_linux_free is how a run whose contents never come is given up. The call ends no wait of the host: a host
+   whose sleep blocks inside armu_linux_step, and a host call the embedder has not answered, end on their own terms first.
+   sig 0 sends nothing and tells whether the target exists. A process that has exited and was not waited for takes any signal without effect,
+   as it does from kill(2). A signal below SIGRTMIN that is already pending is not sent again; a real-time signal that finds the queue full
+   is dropped, as kill drops it. No permission is checked. Call it between two calls of armu_linux_step.
+   Returns ARMU_OK; ARMU_ERR_ARG for NULL, sig above 64, a negative pid or tid, a pid that names no process of the run or a tid that is no
+   thread of it; ARMU_ERR_STATE for a run without a program or one that has ended; ARMU_ERR_BUSY from a function of the host table;
+   ARMU_ERR_UNIMPL for a signal whose action would stop the process (SIGSTOP always; SIGTSTP, SIGTTIN, SIGTTOU while their action is the
+   default): nothing is sent. */
+int32_t armu_linux_send_signal(armu_linux *p, int64_t pid, int64_t tid, uint32_t sig);
+
+/* enabled 1: a run in which every thread waits for what nothing in the run and no host event can end waits for a signal of the embedder:
+   armu_linux_step returns ARMU_LINUX_WAIT with timeout_ns -1 where it would stop as ARMU_STOP_DEADLOCK (a guest in pause(), and a guest that
+   is deadlocked, which is then no longer named). 0, the default: as before. Sending needs no setting; this one only changes that outcome.
+   The setting is state of the run (a snapshot restores it) and may be changed between two steps.
+   Returns ARMU_OK, ARMU_ERR_ARG for NULL or enabled > 1, ARMU_ERR_BUSY from a function of the host table. */
+int32_t armu_linux_set_wait_for_signal(armu_linux *p, uint32_t enabled);
+
 /* Compiled code (jit.h), for a build of the layer over a core with the feature jit or aot; a build without them has none of these functions.
    The settings belong to the run: each function below acts on the engine of every live process and the run keeps the settings for the engine of
    every process it makes later, by fork, exec or a compact snapshot. Two runs of one module instance have their own settings and counters.
@@ -747,7 +790,8 @@ int32_t armu_linux_aot_header(const armu_linux *p, armu_aot_build *out);
 int32_t armu_linux_jit_stats(const armu_linux *p, armu_jit_counters *out);
 /* armu_jit_enable for the engine of every process, including armu_jit_group_config. ARMU_JIT_CONFIG_INIT uses the default of 30000 page entries.
    The same size and flag checks apply (ARMU_ERR_ARG for NULL, ARMU_ERR_SIZE).
-   armu_jit_disable likewise disables every engine. */
+   armu_jit_disable likewise disables every engine.
+   Grouped compilation is unsupported for ARM EABI (ARMU_ERR_UNIMPL), including on exec with those settings. */
 int32_t armu_linux_jit_enable(armu_linux *p, const armu_jit_config *cfg);
 int32_t armu_linux_jit_disable(armu_linux *p);
 /* armu_jit_record for the engine of every process: on = 1 hands the program each page they compile (armu_jit_recorded), 0 stops; another value is ARMU_ERR_ARG. */

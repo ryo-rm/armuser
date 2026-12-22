@@ -21,6 +21,7 @@ loom = "=0.7.3"
 
 # The features of the core, so that its cfgs are known; the tests build with none.
 [features]
+aarch32 = []
 wasm-float = []
 wasm-relaxed-simd = ["wasm-float"]
 jit = ["aot"]

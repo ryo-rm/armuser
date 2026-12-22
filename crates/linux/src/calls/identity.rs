@@ -283,7 +283,7 @@ impl Proc {
             let mut k = [0u8; 16];
             put_u64(&mut k, 0, soft);
             put_u64(&mut k, 8, hard);
-            if self.put(old, &k).is_none() {
+            if crate::abi!(self, self.put_arm_rlimit(old, soft, hard, &k), self.put(old, &k)).is_none() {
                 return err(ARMU_ERRNO_EFAULT);
             }
         }

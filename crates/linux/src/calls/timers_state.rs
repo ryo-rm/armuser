@@ -78,7 +78,7 @@ struct Setting {
     zero: bool, // the value is 0 s 0 ns: the timer is disarmed
 }
 fn setting(p: &Proc, addr: u64) -> Result<[i64; 4], i64> {
-    let raw = p.mem.read_array::<32>(addr).ok_or(err(ARMU_ERRNO_EFAULT))?;
+    let raw = crate::abi!(p, return p.arm_timer_pair(addr), p.mem.read_array::<32>(addr)).ok_or(err(ARMU_ERRNO_EFAULT))?;
     let word = |i: usize| i64::from_le_bytes(raw[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
     Ok([word(0), word(1), word(2), word(3)])
 }
@@ -247,7 +247,7 @@ pub(crate) fn timerfd_settime(p: &mut Proc, fd: u64, flags: u64, new: u64, old: 
     t.cancel.set(flags & TFD_TIMER_CANCEL_ON_SET != 0 && alarm.wall.is_some());
     t.canceled.set(false);
     // The new time is set whether or not the old one can be written.
-    if old != 0 && p.put(old, &before).is_none() {
+    if old != 0 && crate::wire!(p, Time32, p.put_arm_timer_pair(old, &before), p.put(old, &before)).is_none() {
         return err(ARMU_ERRNO_EFAULT);
     }
     0
@@ -261,7 +261,7 @@ pub(crate) fn timerfd_gettime(p: &mut Proc, fd: u64, addr: u64) -> i64 {
     let Some(t) = timer_of(&f) else { return err(ARMU_ERRNO_EINVAL) };
     let now = p.h.clock(ARMU_HOST_CLOCK_MONOTONIC);
     t.settle(now);
-    if p.put(addr, &t.alarm.get().spec(now)).is_some() {
+    if crate::wire!(p, Time32, p.put_arm_timer_pair(addr, &t.alarm.get().spec(now)), p.put(addr, &t.alarm.get().spec(now))).is_some() {
         0
     } else {
         err(ARMU_ERRNO_EFAULT)

@@ -135,7 +135,7 @@ impl Slots {
 
     // armu_jit_slots: the range of slots of the instance, once.
     pub(crate) fn set(&self, first: u32, count: u32) -> i32 {
-        // Slot 0 and u32::MAX mean no slot to a page (Page::jit).
+        // Slot 0 and u32::MAX mean no slot to a page (PageHead::jit).
         if first == 0 || count == 0 || count > SLOTS_MAX || first.checked_add(count).is_none() {
             return ARMU_ERR_ARG;
         }

@@ -3,8 +3,8 @@
    and removes or changes nothing: a program built with these headers runs with a library of this version or of a later one of the same major version. */
 #ifndef ARMUSER_VERSION_H
 #define ARMUSER_VERSION_H
-#define ARMU_VERSION_MAJOR 1
-#define ARMU_VERSION_MINOR 5
+#define ARMU_VERSION_MAJOR 2
+#define ARMU_VERSION_MINOR 0
 #define ARMU_VERSION_PATCH 0
 #define ARMU_VERSION ((ARMU_VERSION_MAJOR << 16) | (ARMU_VERSION_MINOR << 8) | ARMU_VERSION_PATCH)
 #endif

@@ -15,7 +15,7 @@ pub(crate) const PID_LIMIT: i64 = 1 << 22;
 pub(crate) const NO_PARENT: i64 = 1; // the parent of the initial process and of an orphan
 const MAX_PROCS: usize = 64;
 // errno numbers only this file uses (the Linux values).
-const ENOEXEC: i32 = 8;
+pub(crate) const ENOEXEC: i32 = 8;
 pub(crate) const LIMIT_RELATIVE_INTERPRETER: &str = "of an interpreter path that is not absolute";
 pub(crate) const LIMIT_STATIC_INTERPRETER: &str = "of an interpreter that is not ET_DYN";
 pub(crate) const LIMIT_SETID: &str = "of a set-user-id or set-group-id file that gives other ids than the process has";
@@ -94,6 +94,10 @@ fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
 }
 
 impl Proc {
+    // The first guest address the process may map.
+    pub(crate) fn lo(&self) -> u64 {
+        crate::abi!(self, crate::A32_LO, GUEST_LO)
+    }
     // The handler, the flags, the restorer and the mask of the kernel sigaction of sig.
     pub(crate) fn sigaction(&self, sig: u64) -> [u64; 4] {
         let a = self.sigactions.get(sig as usize).copied().unwrap_or([0; 32]);
@@ -128,12 +132,8 @@ impl Proc {
         sigevents_state::post(self, 0, sig, sigevents_state::Instance::tail(code, tail));
     }
 
-    // Enters the handler of sig in the current thread: the interrupted registers go into a signal frame on its stack, or on its alternate stack with
-    // SA_ONSTACK, and the handler returns through its restorer to rt_sigreturn. A system call that waits fails with EINTR, or runs again after the
-    // handler with SA_RESTART. Err names what is not implemented; Ok(false) means the frame does not fit the stack, which ends the process as SIGSEGV does.
-    // Where the frame of a handler with these sigaction flags goes when the thread is interrupted at sp: below sp, or at the top of the
-    // alternate stack when the handler asks for it and the thread is not on it yet. The frame, the frame record above it, the top it
-    // was laid out from, and whether the stack is switched.
+    // Place the interrupted state on the regular or alternate stack. The handler returns through its restorer.
+    // A waiting call either fails with EINTR or restarts under SA_RESTART.
     fn frame_place(&self, flags: u64, sp: u64) -> (u64, u64, u64, bool) {
         let (alt_lo, alt_size) = self.th.alt;
         let switch = flags & SA_ONSTACK != 0 && alt_size != 0 && !self.th.on_alt(sp);
@@ -147,9 +147,9 @@ impl Proc {
     pub(crate) fn frame_at_hand(&self, sig: u64) -> bool {
         let fetch = &self.h.state().source.fetch;
         let [_, flags, ..] = self.sigaction(sig);
-        let (frame, ..) = self.frame_place(flags, self.core.frame_registers().xs[31]);
+        let (frame, ..) = crate::abi!(self, self.arm_frame_place(flags), self.frame_place(flags, self.core.frame_registers().xs[31]));
         fetch.naming(self.pid);
-        self.mem.name(frame, FRAME_SIZE + 16);
+        self.mem.name(frame, crate::abi!(self, crate::a32::signal::size(flags), FRAME_SIZE + 16));
         if let Wait::Sleep { rem } = self.th.wait {
             self.mem.name(rem, 16);
         }
@@ -158,7 +158,7 @@ impl Proc {
     }
     // rt_sigreturn reads the frame at sp.
     pub(crate) fn name_sigreturn(&self) {
-        self.mem.name(self.core.x(31), FRAME_SIZE);
+        crate::abi!(self, self.name_arm_sigreturn(), self.mem.name(self.core.x(31), FRAME_SIZE));
     }
     // execve reads its path, and the strings of its two arrays through their pointers, as the handler will.
     pub(crate) fn name_execve(&self, path: u64, argv: u64, envp: u64) {
@@ -175,17 +175,19 @@ impl Proc {
         if flags & !known != 0 {
             return Err(format!("unimplemented sigaction flags 0x{:x} of the handler of signal {}", flags, sig));
         }
-        let mut r = self.core.frame_registers();
+        let mut r = crate::arm_only!((!self.mem.is_arm()).then(|| self.core.frame_registers()), self.core.frame_registers());
         let wait = self.th.wait;
         // Linux runs a call again only when it can start over: a sleep and a wait with a timeout have used part of their time.
         let again = flags & SA_RESTART != 0
             && self.th.wrote == 0
             && (wait == Wait::Retry || (matches!(wait, Wait::Futex { .. }) && self.th.deadline.is_none()));
         if wait != Wait::None && !again {
-            // pc is at the svc. The call ends: a write that moved some bytes returns their count, with SA_RESTART too, as Linux does, so that the
-            // handler's own writes do not continue the interrupted one.
-            r.pc = r.pc.wrapping_add(4);
-            r.xs[0] = if self.th.wrote != 0 { self.th.wrote } else { err(EINTR) as u64 };
+            // Finish a non-restarted call after its SVC, preserving a partial write.
+            let value = if self.th.wrote != 0 { self.th.wrote } else { err(EINTR) as u64 };
+            crate::arm_only!(self.interrupt_svc(&mut r, value), {
+                r.pc = r.pc.wrapping_add(4);
+                r.xs[0] = value;
+            });
             self.th.wrote = 0;
             if let (Wait::Sleep { rem }, Some(deadline)) = (wait, self.th.deadline) {
                 let left = deadline.saturating_sub(self.h.clock(ARMU_HOST_CLOCK_MONOTONIC)).max(0);
@@ -197,89 +199,91 @@ impl Proc {
                 }
             }
         }
+        #[cfg(feature = "aarch32")]
+        {
+            self.th.call = None;
+        }
         (self.th.wait, self.th.deadline, self.th.done, self.th.host) = (Wait::None, None, None, false);
-        // A wait for a record lock ends here too, until the call runs again.
         if let Ok(mut locks) = self.h.state().locks.try_borrow_mut() {
             locks.wait_ends(self.th.tid);
         }
-        let (alt_lo, alt_size) = self.th.alt;
-        let on_alt = self.th.on_alt(r.xs[31]);
-        let (frame, record, top, switch) = self.frame_place(flags, r.xs[31]);
-        if (switch || on_alt) && (frame < alt_lo || frame > top) {
-            return Ok(false); // the alternate stack is too small for the frame
-        }
-        let mut f = vec![0u8; FRAME_SIZE as usize + 16];
-        put(&mut f, 0, &(sig as u32).to_le_bytes());
-        put(&mut f, 8, &info.code.to_le_bytes());
-        // A handler without SA_RESTORER returns through the trampoline the AArch64 kernel keeps in its vDSO, which the C library relies on. The layer has
-        // no vDSO: it writes the same two instructions (mov x8, #139; svc #0) into the tail of the siginfo, which no signal fills, and returns there. An
-        // unwinder that recognizes a signal frame by these instructions at the return address finds them.
-        let restorer = if flags & SA_RESTORER != 0 {
-            restorer
-        } else {
-            put(&mut f, SIGTRAMP, &0xd280_1168u32.to_le_bytes());
-            put(&mut f, SIGTRAMP + 4, &0xd400_0001u32.to_le_bytes());
-            frame.wrapping_add(SIGTRAMP as u64)
-        };
-        match info.fault {
-            Some((addr, fault_address, esr)) => {
-                // si_addr, the fault address of the sigcontext (zero when the fault has no data address), and the esr record after the fpsimd record.
-                put(&mut f, 16, &addr.to_le_bytes());
-                put(&mut f, UC_FAULT, &fault_address.to_le_bytes());
-                if esr != 0 {
-                    put(&mut f, UC_ESR, &ESR_MAGIC.to_le_bytes());
-                    put(&mut f, UC_ESR + 4, &16u32.to_le_bytes());
-                    put(&mut f, UC_ESR + 8, &esr.to_le_bytes());
+        signal_frame!(r, self.enter_arm_frame(sig, info, flags, handler, restorer), {
+            let (alt_lo, alt_size) = self.th.alt;
+            let on_alt = self.th.on_alt(r.xs[31]);
+            let (frame, record, top, switch) = self.frame_place(flags, r.xs[31]);
+            if (switch || on_alt) && (frame < alt_lo || frame > top) {
+                return Ok(false); // the alternate stack is too small for the frame
+            }
+            let mut f = vec![0u8; FRAME_SIZE as usize + 16];
+            put(&mut f, 0, &(sig as u32).to_le_bytes());
+            put(&mut f, 8, &info.code.to_le_bytes());
+            // Without a restorer, put the vDSO trampoline (mov x8, #139; svc #0) in the unused siginfo tail for unwinders.
+            let restorer = if flags & SA_RESTORER != 0 {
+                restorer
+            } else {
+                put(&mut f, SIGTRAMP, &0xd280_1168u32.to_le_bytes());
+                put(&mut f, SIGTRAMP + 4, &0xd400_0001u32.to_le_bytes());
+                frame.wrapping_add(SIGTRAMP as u64)
+            };
+            match info.fault {
+                Some((addr, fault_address, esr)) => {
+                    // si_addr, the fault address of the sigcontext (zero when the fault has no data address), and the esr record after the fpsimd record.
+                    put(&mut f, 16, &addr.to_le_bytes());
+                    put(&mut f, UC_FAULT, &fault_address.to_le_bytes());
+                    if esr != 0 {
+                        put(&mut f, UC_ESR, &ESR_MAGIC.to_le_bytes());
+                        put(&mut f, UC_ESR + 4, &16u32.to_le_bytes());
+                        put(&mut f, UC_ESR + 8, &esr.to_le_bytes());
+                    }
+                }
+                None => {
+                    put(&mut f, 16, &info.pid.to_le_bytes());
+                    put(&mut f, 20, &self.uid.to_le_bytes());
+                    put(&mut f, 24, &info.status.to_le_bytes());
+                    if let Some(tail) = info.tail {
+                        put(&mut f, 16, &tail);
+                    }
                 }
             }
-            None => {
-                put(&mut f, 16, &info.pid.to_le_bytes());
-                put(&mut f, 20, &self.uid.to_le_bytes());
-                put(&mut f, 24, &info.status.to_le_bytes());
-                if let Some(tail) = info.tail {
-                    put(&mut f, 16, &tail);
-                }
+            let ss_flags = if alt_size == 0 {
+                SS_DISABLE
+            } else if on_alt {
+                SS_ONSTACK
+            } else {
+                0
+            };
+            put(&mut f, UC_STACK, &alt_lo.to_le_bytes());
+            put(&mut f, UC_STACK + 8, &ss_flags.to_le_bytes());
+            put(&mut f, UC_STACK + 16, &alt_size.to_le_bytes());
+            // The mask rt_sigreturn puts back is the thread's, or the one that a call which waits under a mask of its own replaced.
+            let saved = sigevents_state::frame_mask(self).unwrap_or(self.th.sigmask);
+            put(&mut f, UC_MASK, &saved.to_le_bytes());
+            for (i, x) in r.xs.iter().enumerate() {
+                put(&mut f, UC_REGS + 8 * i, &x.to_le_bytes());
             }
-        }
-        // uc_stack: the alternate stack as sigaltstack reports it at the interrupted sp.
-        let ss_flags = if alt_size == 0 {
-            SS_DISABLE
-        } else if on_alt {
-            SS_ONSTACK
-        } else {
-            0
-        };
-        put(&mut f, UC_STACK, &alt_lo.to_le_bytes());
-        put(&mut f, UC_STACK + 8, &ss_flags.to_le_bytes());
-        put(&mut f, UC_STACK + 16, &alt_size.to_le_bytes());
-        // The mask rt_sigreturn puts back is the thread's, or the one that a call which waits under a mask of its own replaced.
-        let saved = sigevents_state::frame_mask(self).unwrap_or(self.th.sigmask);
-        put(&mut f, UC_MASK, &saved.to_le_bytes());
-        for (i, x) in r.xs.iter().enumerate() {
-            put(&mut f, UC_REGS + 8 * i, &x.to_le_bytes());
-        }
-        put(&mut f, UC_REGS + 256, &r.pc.to_le_bytes());
-        put(&mut f, UC_REGS + 264, &(r.pstate as u64).to_le_bytes());
-        put(&mut f, UC_FPSIMD, &FPSIMD_MAGIC.to_le_bytes());
-        put(&mut f, UC_FPSIMD + 4, &528u32.to_le_bytes());
-        put(&mut f, UC_FPSIMD + 8, &r.fpsr.to_le_bytes());
-        put(&mut f, UC_FPSIMD + 12, &r.fpcr.to_le_bytes());
-        for (i, v) in r.v.iter().enumerate() {
-            put(&mut f, UC_FPSIMD + 16 + 16 * i, v);
-        }
-        put(&mut f, FRAME_SIZE as usize, &r.xs[29].to_le_bytes());
-        put(&mut f, FRAME_SIZE as usize + 8, &r.xs[30].to_le_bytes());
-        if self.put(frame, &f).is_none() {
-            return Ok(false);
-        }
-        r.xs[0] = sig;
-        r.xs[1] = frame;
-        r.xs[2] = frame.wrapping_add(UC as u64);
-        r.xs[29] = record;
-        r.xs[30] = restorer;
-        r.xs[31] = frame;
-        r.pc = handler;
-        self.core.set_frame_registers(&r);
+            put(&mut f, UC_REGS + 256, &r.pc.to_le_bytes());
+            put(&mut f, UC_REGS + 264, &(r.pstate as u64).to_le_bytes());
+            put(&mut f, UC_FPSIMD, &FPSIMD_MAGIC.to_le_bytes());
+            put(&mut f, UC_FPSIMD + 4, &528u32.to_le_bytes());
+            put(&mut f, UC_FPSIMD + 8, &r.fpsr.to_le_bytes());
+            put(&mut f, UC_FPSIMD + 12, &r.fpcr.to_le_bytes());
+            for (i, v) in r.v.iter().enumerate() {
+                put(&mut f, UC_FPSIMD + 16 + 16 * i, v);
+            }
+            put(&mut f, FRAME_SIZE as usize, &r.xs[29].to_le_bytes());
+            put(&mut f, FRAME_SIZE as usize + 8, &r.xs[30].to_le_bytes());
+            if self.put(frame, &f).is_none() {
+                return Ok(false);
+            }
+            r.xs[0] = sig;
+            r.xs[1] = frame;
+            r.xs[2] = frame.wrapping_add(UC as u64);
+            r.xs[29] = record;
+            r.xs[30] = restorer;
+            r.xs[31] = frame;
+            r.pc = handler;
+            self.core.set_frame_registers(&r);
+        });
         let own = if flags & SA_NODEFER != 0 { 0 } else { 1 << (sig - 1).min(63) };
         self.th.sigmask = (self.th.sigmask | mask | own) & !UNBLOCKABLE;
         if flags & SA_RESETHAND != 0 {
@@ -291,14 +295,14 @@ impl Proc {
         Ok(true)
     }
 
-    // rt_sigreturn: takes the registers and the signal mask back from the signal frame at sp. The frame is guest memory: any value in it is taken as
-    // it is, except the bits the core does not hold.
+    // Restore one checked copy of the guest signal frame.
     pub(crate) fn rt_sigreturn(&mut self) -> i64 {
-        // One copy of the frame: the values checked below are the values used.
-        let Some(frame) = self.mem.read_vec(self.core.x(31), FRAME_SIZE) else {
+        let Some(frame) = crate::abi!(self, return self.arm_sigreturn(UNBLOCKABLE), self.mem.read_vec(self.core.x(31), FRAME_SIZE)) else {
             self.after = After::Exit(11); // SIGSEGV, as Linux ends a process whose frame is gone
             return 0;
         };
+        // The ARM codec validates its own frame before committing registers.
+        // A malformed A64 frame ends the process with SIGSEGV.
         let f = frame.as_slice();
         // A frame a kernel refuses ends the process as SIGSEGV too: an sp that is not a multiple of 16, and a reserved area that is not the
         // records the layer writes (the fpsimd record, which must be there once, an esr record, and the zero record that ends them).
@@ -374,11 +378,11 @@ impl Proc {
         std::mem::swap(&mut self.shared_ro, &mut other.shared_ro);
     }
 
-    // A copy of this process as fork makes it: the registers, the mapped guest memory, the break and the mmap areas, the working directory and the
-    // signal state. The fd table is copied and shares the open files. Without memory the copy has an empty one and none of what describes it: the
-    // caller of a vfork lends its own. Err is a negated errno.
+    // Fork copies registers and open file references. A vfork child borrows the address space.
     pub(crate) fn snapshot(&self, memory: bool) -> Result<Box<Proc>, i64> {
         let mut p = Proc::bare(self.h, self.size, self.uid, self.gid, self.code_chunk_insns).map_err(|_| err(ARMU_ERRNO_ENOMEM))?;
+        #[cfg(feature = "aarch32")]
+        self.inherit_abi(&mut p)?;
         // What holds memory: the pages of the image with the heap, of the mmap areas and of the stack, and the pages of the lazy areas that were
         // touched. The rest stays zero, and the pages of zeros are not written.
         if memory {
@@ -448,15 +452,15 @@ impl Proc {
         }
         loop {
             let at = (out.len() as u64)
-                .checked_mul(8)
+                .checked_mul(crate::abi!(self, 4, 8))
                 .and_then(|o| addr.checked_add(o))
-                .and_then(|a| self.mem.read_u64(a))
+                .and_then(|a| crate::abi!(self, self.mem.read_u32(a).map(u64::from), self.mem.read_u64(a)))
                 .ok_or(err(ARMU_ERRNO_EFAULT))?;
             if at == 0 {
                 return Ok(out);
             }
             let s = self.string_max(at, MAX_ARG_STRLEN, E2BIG)?;
-            *used = used.saturating_add(s.len() as u64 + 9);
+            *used = used.saturating_add(s.len() as u64 + crate::abi!(self, 5, 9));
             if *used > limit {
                 return Err(err(E2BIG));
             }
@@ -471,7 +475,7 @@ impl Proc {
         let top = GUEST_LO + self.size;
         let stack_lo = top - self.stack_size();
         let errno = |(code, _): (i32, &str)| err(if code == armuser_core::ffi::ARMU_ERR_UNMAPPED { ARMU_ERRNO_ENOMEM } else { ENOEXEC });
-        let mut low_end = stack_lo;
+        let mut low_end = crate::abi!(self, return self.arm_exec_refusal(elf, interp, stack_lo), stack_lo);
         if let Some(file) = interp {
             let image = crate::interpreter_base(file, self.size, stack_lo).and_then(|base| armuser_elf::check(file, base)).map_err(errno);
             match image {
@@ -542,10 +546,10 @@ impl Proc {
     // the text of the execve row: a path that is not absolute (a kernel resolves it against the working directory) and an interpreter that is not ET_DYN
     // (it would be loaded at its link addresses, which may lie in the stack).
     pub(crate) fn interpreter_of(&self, elf: &[u8]) -> Result<Option<Vec<u8>>, Refused> {
-        if !elf.starts_with(b"\x7fELF") {
+        if crate::arm_only!(self.skip_interpreter(elf)?, !elf.starts_with(b"\x7fELF")) {
             return Ok(None);
         }
-        let Some(path) = armuser_elf::interpreter(elf).map_err(|()| Refused::Errno(err(ENOEXEC)))? else { return Ok(None) };
+        let Some(path) = crate::interpreter(elf).map_err(|()| Refused::Errno(err(ENOEXEC)))? else { return Ok(None) };
         if path.first() != Some(&b'/') {
             return Err(Refused::Limit(LIMIT_RELATIVE_INTERPRETER));
         }
@@ -640,6 +644,15 @@ impl Proc {
         }
         let fresh = if self.vforked == Vforked::Borrows {
             let Ok(fresh) = Proc::bare(self.h, self.size, self.uid, self.gid, self.code_chunk_insns) else { return err(ARMU_ERRNO_ENOMEM) };
+            // The borrowed space is the parent's, in its architecture: the program that replaces it is checked against that.
+            #[cfg(feature = "aarch32")]
+            let fresh = {
+                let mut fresh = fresh;
+                if let Err(e) = self.inherit_abi(&mut fresh) {
+                    return e;
+                }
+                fresh
+            };
             Some(fresh)
         } else {
             None
@@ -679,7 +692,7 @@ impl Proc {
         hooks::exec(self);
         self.only_this_thread();
         self.core.reset();
-        self.core.invalidate(GUEST_LO, self.size);
+        self.core.invalidate(self.lo(), GUEST_LO + self.size - self.lo());
         if let Err((code, why)) = self.exec(&file, interp.as_deref(), &args, &env, Some(&given)) {
             // The code says whose failure it was: a page source that failed is the host's, no frames is memory, and what is left (a program
             // that does not fit) is a limit the layer has.
@@ -924,10 +937,15 @@ impl ArmuLinux {
                 if tid_flags & CLONE_CHILD_CLEARTID != 0 {
                     child.th.clear_tid = a[4];
                 }
-                if a[1] != 0 {
-                    child.core.set_sp(a[1]);
+                #[cfg(feature = "aarch32")]
+                child.finish_fork_registers(a[1]);
+                #[cfg(not(feature = "aarch32"))]
+                {
+                    if a[1] != 0 {
+                        child.core.set_sp(a[1]);
+                    }
+                    child.core.set_x(0, 0);
                 }
-                child.core.set_x(0, 0);
                 let pid = child.pid;
                 self.procs.push(child);
                 if vfork {
@@ -969,7 +987,7 @@ impl ArmuLinux {
                 }
                 self.kernel("clone_wide", [flags | exit_signal, stack.wrapping_add(stack_size), parent_tid, tls, child_tid, 0])
             }
-            // Process groups and sessions. A process group is named by the pid of its leader; kill and wait4 for a group stay limits of their rows.
+            // Process groups and sessions. A process group is named by the pid of its leader; wait4 for a group stays a limit of its row.
             "getpgid" | "getsid" => {
                 let pid = a[0] as i32 as i64;
                 let target = if pid == 0 { Some(me) } else { Some(pid) };
@@ -1061,7 +1079,7 @@ impl ArmuLinux {
                 if a[0] == 1 && pid <= 0 {
                     return (err(ARMU_ERRNO_EINVAL), After::Return);
                 }
-                let info = |z: &Zombie| {
+                let info = |_p: &Proc, z: &Zombie| {
                     // siginfo_t: si_signo, si_errno, si_code (CLD_EXITED 1, CLD_KILLED 2), then si_pid, si_uid and si_status at 16.
                     let mut k = [0u8; 128];
                     let killed = z.wstatus & 0x7f != 0;
@@ -1077,9 +1095,9 @@ impl ArmuLinux {
                     for (d, w) in k.as_chunks_mut::<4>().0.iter_mut().zip(words) {
                         d.copy_from_slice(&w.to_le_bytes());
                     }
-                    k
+                    crate::abi!(_p, crate::a32::layout::wait_info(k), k)
                 };
-                let (r, after) = self.wait(me, pid, None, a[3] & WNOHANG != 0, |p, z| a[2] == 0 || p.put(a[2], &info(z)).is_some());
+                let (r, after) = self.wait(me, pid, None, a[3] & WNOHANG != 0, |p, z| a[2] == 0 || p.put(a[2], &info(p, z)).is_some());
                 if r == 0 && matches!(after, After::Return) && a[2] != 0 {
                     // WNOHANG with no child to report: Linux zeroes si_signo and si_pid.
                     let cleared = self.procs.get_mut(self.cur).is_some_and(|p| p.put(a[2], &[0u8; 128]).is_some());
@@ -1102,10 +1120,7 @@ impl ArmuLinux {
             "kill" => {
                 let (pid, sig) = (a[0] as i32 as i64, a[1] as u32 as u64);
                 if pid <= 0 {
-                    if sig > 64 {
-                        return (err(ARMU_ERRNO_EINVAL), After::Return);
-                    }
-                    return stop(self, table::limit("kill", "of a process group", ""));
+                    return self.kill_many(me, pid, sig);
                 }
                 // The number of a thread that is not the leader names its process too: a kernel finds the thread and signals its thread group.
                 let Some(i) =
@@ -1146,6 +1161,41 @@ impl ArmuLinux {
                 None => stop(self, format!("unimplemented system call {}", name)),
             },
         }
+    }
+
+    // kill of pid 0 (the group of the caller), of a pid below -1 (the group of that number) or of -1 (every process but init and the caller's own). A kernel
+    // signals each process it may and answers 0 if there was one, else EPERM when none could be signaled (not for -1, which answers 0 whenever there is a target), ESRCH when there is none.
+    // An exited child that was not waited for takes the signal without effect, as it does for a pid.
+    fn kill_many(&mut self, me: i64, pid: i64, sig: u64) -> (i64, After) {
+        let Some(caller) = self.procs.get(self.cur) else { return (err(ESRCH), After::Return) };
+        let group = if pid == 0 { caller.pgid } else { -pid };
+        let wanted = |id: i64, pgid: i64| if pid == -1 { id > 1 && id != me } else { pgid == group };
+        let targets: Vec<usize> = (0..self.procs.len()).filter(|&i| self.procs.get(i).is_some_and(|p| wanted(p.pid, p.pgid))).collect();
+        let mut answer = if self.zombies.iter().any(|z| wanted(z.pid, z.pgid)) { 0 } else { err(ESRCH) };
+        if sig > 64 {
+            return (if targets.is_empty() && answer != 0 { answer } else { err(ARMU_ERRNO_EINVAL) }, After::Return);
+        }
+        let sender = identity_state::creds(caller)[0].real;
+        for &i in &targets {
+            let allowed = self.procs.get(self.cur).zip(self.procs.get(i)).is_some_and(|(s, t)| identity_state::may_signal(s, t));
+            if !allowed {
+                if answer != 0 {
+                    answer = if pid == -1 { 0 } else { err(ARMU_ERRNO_EPERM) };
+                }
+                continue;
+            }
+            answer = 0;
+            if sig != 0 {
+                if let Some(p) = self.procs.get_mut(i) {
+                    p.post_user(sig, 0, me as u32, sender); // SI_USER
+                }
+            }
+        }
+        // The turn of the sender ends, so that the others act on the signal first (as for a single process).
+        if sig != 0 && targets.iter().any(|&i| i != self.cur) {
+            self.calls = CALLS_PER_TURN;
+        }
+        (answer, After::Return)
     }
 
     // Takes an exited child of the process me: any child (pid -1) or the one with that pid. report writes its status into the caller's memory before
@@ -1199,4 +1249,46 @@ fn shebang(file: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let rest = line.get(split..)?;
     let argument = rest.iter().position(|c| !BLANK.contains(c)).and_then(|i| rest.get(i..)).map(|a| a.to_vec());
     Some((interpreter, argument))
+}
+
+// Keep the native frame's allocations in their original scope in single-ABI builds.
+#[cfg(feature = "aarch32")]
+macro_rules! signal_frame {
+    ($r:ident, $arm:expr, $native:block) => {
+        if let Some(mut $r) = $r $native else if !$arm { return Ok(false); }
+    };
+}
+#[cfg(not(feature = "aarch32"))]
+macro_rules! signal_frame {
+    ($r:ident, $arm:expr, { $($native:tt)* }) => { $($native)* };
+}
+use signal_frame;
+
+#[cfg(feature = "aarch32")]
+impl Proc {
+    fn interrupt_svc(&mut self, native: &mut Option<crate::guest::FrameRegisters>, value: u64) {
+        if let Some(r) = native {
+            r.pc = r.pc.wrapping_add(4);
+            r.xs[0] = value;
+        } else {
+            self.resume_svc();
+            self.arm_result(value as i64);
+        }
+    }
+
+    fn arm_frame_place(&self, flags: u64) -> (u64, u64, u64, bool) {
+        let (_, record, top, switch) = self.frame_place(flags, self.stack_pointer());
+        (crate::a32::signal::place(top, flags), record, top, switch)
+    }
+
+    fn enter_arm_frame(&mut self, sig: u64, info: &SigInfo, flags: u64, handler: u64, restorer: u64) -> bool {
+        let sp = self.stack_pointer();
+        let (frame, _, top, switch) = self.arm_frame_place(flags);
+        if (switch || self.th.on_alt(sp)) && (frame < self.th.alt.0 || frame > top) {
+            return false;
+        }
+        let saved = sigevents_state::frame_mask(self).unwrap_or(self.th.sigmask);
+        let lr = (flags & SA_RESTORER != 0).then_some(restorer as u32);
+        self.arm_frame(frame, sig as u32, info, handler as u32, lr, saved).is_some()
+    }
 }

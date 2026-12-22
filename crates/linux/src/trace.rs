@@ -24,6 +24,7 @@ pub(crate) const QUIESCE: u32 = 10; // the workers are stopped (ArmuLinux::quies
 pub(crate) const QUIESCE_END: u32 = 11;
 pub(crate) const NEW: u32 = 12; // tid: clone made a thread
 pub(crate) const REFUND: u32 = 13; // what the step was charged goes down by this (not 0, two's complement), the sum of the POST refunds since the last
+pub(crate) const SEND: u32 = 14; // pid (resolved), tid, signal: the embedder sent a signal (armu_linux_send_signal)
 
 // What ended a run of the core: 1 a system call, 2 the end of its budget, 3 another yield (a stop request), 4 a fault, 5 an error of the core, 6 any other.
 pub(crate) fn end_code(result: i32, ev: &armuser_core::ffi::RawEvent) -> u32 {
@@ -40,9 +41,16 @@ pub(crate) fn end_code(result: i32, ev: &armuser_core::ffi::RawEvent) -> u32 {
 
 // An end and the registers of the call it may be: x8, x1, x0 (the low and the high word), x2, x4 (the low and the high word). The futex calls of the
 // model are told apart by their word (x0) and count (x2), a clone by its clear-child-tid word (x4).
+#[cfg(not(feature = "aarch32"))]
 pub(crate) fn call_words(end: u32, core: crate::guest::Core) -> [u32; 8] {
     let (x0, x4) = (core.x(0), core.x(4));
     [end, core.x(8) as u32, core.x(1) as u32, x0 as u32, (x0 >> 32) as u32, core.x(2) as u32, x4 as u32, (x4 >> 32) as u32]
+}
+#[cfg(feature = "aarch32")]
+pub(crate) fn call_words(end: u32, call: Option<crate::entry::Decoded>) -> [u32; 8] {
+    let Some(call) = call.filter(|_| end == 1) else { return [end, 0, 0, 0, 0, 0, 0, 0] };
+    let [x0, x1, x2, _, x4, _] = call.args;
+    [end, call.original as u32, x1 as u32, x0 as u32, (x0 >> 32) as u32, x2 as u32, x4 as u32, (x4 >> 32) as u32]
 }
 
 // The wait of a thread: 0 none, 1 Retry, 2 Poll, 3 Futex, 4 Sleep, 5 a host call not held, 6 held, 7 Vfork; 9 for a thread that is gone.
