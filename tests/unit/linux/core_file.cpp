@@ -4,6 +4,8 @@
 #include "../linux_fixture.h"
 #include "../core_reader.h"
 #include "page_source.h"
+#include "core_start.h"
+#include "threads.h"
 
 namespace {
 
@@ -220,6 +222,82 @@ TEST_CASE("test_a_core_of_a_killed_process_holds_its_signal") {
   CHECK_EQ(core_reader::le(si.desc, 0, 4), 11u);
   CHECK_EQ(core_reader::le(si.desc, 8, 4), 1u);
   CHECK_EQ(core_reader::le(si.desc, 16, 8), 8u);   // si_addr
+}
+
+// A signal sent from outside and blocked by the guest is pending in the core, in the standard note and with its siginfo in the note ARMUSER: a run started
+// from the core takes it when the guest unblocks it, and the process it kills shows the same siginfo, no sender.
+TEST_CASE("test_a_core_written_with_a_signal_from_outside_pending_delivers_it_when_resumed") {
+  constexpr uint64_t kSigusr1 = 10, kSet = kBuf + 0x100;
+  Proc whole;
+  Guest c;
+  put64(c, kSet, 1ull << (kSigusr1 - 1));
+  c.sys(NR_rt_sigprocmask, {0, kSet, 0, 8});   // SIG_BLOCK
+  c.spin();
+  c.sys(NR_rt_sigprocmask, {1, kSet, 0, 8});   // SIG_UNBLOCK
+  c.sys(NR_exit_group, {0});
+  whole.start(c.finish());
+  to_pause(whole, c);
+  REQUIRE_EQ(armu_linux_send_signal(whole.p, 0, 0, kSigusr1), ARMU_OK);
+  const core_start::Bytes bytes = core_start::core_of(whole);
+
+  const Core core(bytes);
+  REQUIRE_MESSAGE(core.ok, core.why);
+  const Note &pr = only(core, core_reader::NT_PRSTATUS);
+  CHECK_EQ(core_reader::le(pr.desc, 16, 8), 1ull << (kSigusr1 - 1));   // pr_sigpend
+  CHECK_EQ(core_reader::le(pr.desc, 24, 8), 1ull << (kSigusr1 - 1));   // pr_sighold
+  const core_start::Bytes infos = core_start::payload_of(core_start::note_desc(bytes, "ARMUSER", core_start::kArmuserType), core_start::kTagSiginfo);
+  REQUIRE_EQ(infos.size(), 40u);
+  CHECK_EQ(core_reader::le(infos, 0, 4), 0u);          // for the process
+  CHECK_EQ(core_reader::le(infos, 4, 4), kSigusr1);
+  CHECK_EQ(core_reader::le(infos, 8, 4), 0u);          // SI_USER
+  CHECK_EQ(core_reader::le(infos, 20, 4), 1u);         // with the sender
+  CHECK_EQ(core_reader::le(infos, 24, 4), 0u);         // si_pid
+  CHECK_EQ(core_reader::le(infos, 28, 4), 0u);         // si_uid
+
+  core_start::Started s;
+  { const int32_t r = s.start(bytes); REQUIRE_MESSAGE(r == ARMU_OK, s.message()); }
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_SIGNAL);
+  CHECK_EQ(s.g.out.signal, (int32_t) kSigusr1);
+  const core_start::Bytes killed = core_start::core_of(s.g);
+  const Core after(killed);
+  REQUIRE_MESSAGE(after.ok, after.why);
+  const Note &si = only(after, core_reader::NT_SIGINFO);
+  CHECK_EQ(core_reader::le(si.desc, 0, 4), kSigusr1);
+  CHECK_EQ(core_reader::le(si.desc, 8, 4), 0u);    // si_code SI_USER
+  CHECK_EQ(core_reader::le(si.desc, 16, 4), 0u);   // si_pid
+  CHECK_EQ(core_reader::le(si.desc, 20, 4), 0u);   // si_uid
+}
+
+// A core written while a thread waits in ppoll under a mask of its own records the mask the thread had before the call: a run from the core makes the call
+// again, and the mask it gives back when the call ends is the one from before.
+TEST_CASE("test_a_core_written_while_ppoll_waits_under_a_mask_of_its_own_gives_back_the_mask_from_before_the_call_when_resumed") {
+  constexpr uint64_t kSigusr1 = 10, kSigusr2 = 12, kSet = kBuf + 0x100, kWait = kBuf + 0x108, kAfter = kBuf + 0x110, kAction = kBuf + 0x200;
+  constexpr uint64_t kBlocked = 1ull << (kSigusr1 - 1) | 1ull << (kSigusr2 - 1);
+  Proc whole;
+  Guest c;
+  c.sys(NR_rt_sigaction, {kSigusr2, kAction, 0, 8}).sys(NR_rt_sigprocmask, {0, kSet, 0, 8}).sys(NR_ppoll, {0, 0, 0, kWait, 8}, 19);
+  c.sys(NR_rt_sigprocmask, {0, 0, kAfter, 8}).finish();
+  const uint64_t handler = c.here();
+  c.raw({kRet});
+  const auto act = action(c, handler, 0);
+  whole.start(c);
+  whole.put(kAction, act.data(), 32);
+  put_u64(whole, kSet, kBlocked);
+  put_u64(whole, kWait, 0);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(whole.p, 1), ARMU_OK);
+  REQUIRE_EQ(whole.step(0), ARMU_LINUX_WAIT);
+  const core_start::Bytes bytes = core_start::core_of(whole);
+
+  core_start::Started s;
+  { const int32_t r = s.start(bytes); REQUIRE_MESSAGE(r == ARMU_OK, s.message()); }
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(s.g.p, 1), ARMU_OK);
+  REQUIRE_EQ(s.g.step(0), ARMU_LINUX_WAIT);
+  REQUIRE_EQ(armu_linux_send_signal(s.g.p, 0, 0, kSigusr2), ARMU_OK);
+  REQUIRE_EQ(s.g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.x(19), -kEintr);
+  CHECK_EQ(s.g.get64(kAfter), kBlocked);
 }
 
 // Thousands of mappings: each is a segment of its own.

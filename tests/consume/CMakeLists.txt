@@ -2,20 +2,60 @@
 #   find_package   the install tree (-DCMAKE_PREFIX_PATH=PREFIX): find_package(armuser CONFIG)
 #   pkg_config     the same tree through its pkg-config files (PKG_CONFIG_PATH=PREFIX/LIBDIR/pkgconfig)
 #   fetch_content  FetchContent with the checkout as the source of the declared repository (-DFETCHCONTENT_SOURCE_DIR_ARMUSER=SOURCE)
+#   shared         add_subdirectory of SOURCE with pthreads, also with compiled code in shared_jit
+#   workers        add_subdirectory with Wasm Workers, relaxed SIMD and a program allocator
 #   archive        FetchContent of the prebuilt archive (-DARCHIVE=FILE), which needs no Rust
 # COMPONENTS names the components that find_package asks of the package. REFUSED names one the package must refuse (the run then ends in an error that says so). Under Emscripten's toolchain (-DCMAKE_TOOLCHAIN_FILE=...) find_package looks for the
-# install tree in CMAKE_FIND_ROOT_PATH, and the modes find_package and fetch_content are the ones that run.
-# Its tests run a program per library, which checks that the library it links is version VERSION.
+# install tree in CMAKE_FIND_ROOT_PATH, and the tests skip pkg_config and archive.
+# The shared memory tests create an engine. The other tests check the version of each library against VERSION.
 cmake_minimum_required(VERSION 3.20)
 project(armuser_consume C)
 
-set(MODE "" CACHE STRING "find_package, pkg_config, fetch_content or archive")
+set(MODE "" CACHE STRING "find_package, pkg_config, fetch_content, shared, shared_jit, workers or archive")
 set(REPOSITORY "" CACHE STRING "the URL of the repository that FetchContent clones in the mode fetch_content")
 set(libraries core elf linux unicorn_compat)
 set(COMPONENTS ${libraries} CACHE STRING "the components asked of find_package")
 set(REFUSED "" CACHE STRING "a component that find_package asks of the package and the package must refuse")
 
-if(MODE STREQUAL find_package)
+if(MODE STREQUAL workers)
+  set(ARMUSER_SHARED_MEMORY ON)
+  set(ARMUSER_WASM_WORKERS ON)
+  set(ARMUSER_CODE_ALLOCATOR ON)
+  set(ARMUSER_WASM_RELAXED_SIMD ON)
+  set(ARMUSER_JIT_WORKERS 3)
+  add_subdirectory("${SOURCE}" armuser)
+  add_executable(consume_workers workers.c)
+  target_compile_definitions(consume_workers PRIVATE EXPECTED_WORKERS=${ARMUSER_JIT_WORKERS})
+  target_compile_options(consume_workers PRIVATE -sWASM_WORKERS)
+  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/workers.js" CONTENT [=[
+// Refuse the number so the run decodes its instruction with the program's allocator.
+addToLibrary({
+  armu_jit_worker: (first, count, numbers, workers, take) => {
+    if (take) Module["workerCount"] = workers;
+    return -1;
+  },
+});
+]=])
+  target_link_options(consume_workers PRIVATE -sWASM_WORKERS "SHELL:--js-library ${SOURCE}/crates/core/armuser_jit.js"
+    "SHELL:--js-library ${CMAKE_CURRENT_BINARY_DIR}/workers.js" -sALLOW_TABLE_GROWTH)
+  target_link_libraries(consume_workers PRIVATE armuser::core)
+  enable_testing()
+  add_test(NAME consume_workers COMMAND consume_workers)
+  return()
+elseif(MODE STREQUAL shared OR MODE STREQUAL shared_jit)
+  set(ARMUSER_SHARED_MEMORY ON)
+  add_subdirectory("${SOURCE}" armuser)
+  add_executable(consume_shared shared.c)
+  target_compile_options(consume_shared PRIVATE -pthread)
+  target_link_options(consume_shared PRIVATE -pthread)
+  target_link_libraries(consume_shared PRIVATE armuser::core)
+  if(MODE STREQUAL shared_jit)
+    target_link_options(consume_shared PRIVATE "SHELL:--js-library ${SOURCE}/crates/core/armuser_jit.js" -sALLOW_TABLE_GROWTH)
+  endif()
+  enable_testing()
+  add_test(NAME consume_shared COMMAND consume_shared)
+  return()
+elseif(MODE STREQUAL find_package)
   if(REFUSED)
     # The package sets the variable of each component it has before it answers: the refusal is of this component and of no other cause (a failed
     # find_dependency leaves the variables of the known components unset).
@@ -55,7 +95,7 @@ elseif(MODE STREQUAL fetch_content)
   get_property(cache_after DIRECTORY PROPERTY CACHE_VARIABLES)
   list(REMOVE_ITEM cache_after ${cache_before})
   list(FILTER cache_after INCLUDE REGEX "^ARMU")
-  set(cache_allowed ARMUSER_INSTALL ARMUSER_WASM_FLOAT ARMUSER_JIT ARMUSER_AOT ARMU_CARGO ARMU_CARGO_DIR ARMU_RUSTC)
+  set(cache_allowed ARMUSER_INSTALL ARMUSER_SHARED_MEMORY ARMUSER_WASM_FLOAT ARMUSER_WASM_RELAXED_SIMD ARMUSER_CODE_ALLOCATOR ARMUSER_WASM_WORKERS ARMUSER_JIT ARMUSER_AOT ARMU_CARGO ARMU_CARGO_DIR ARMU_RUSTC)
   list(REMOVE_ITEM cache_after ${cache_allowed})
   if(cache_after)
     message(FATAL_ERROR "a subproject defines the cache entries ${cache_after}")
@@ -79,7 +119,7 @@ elseif(MODE STREQUAL archive)
     message(FATAL_ERROR "${armuser_DIR} has no armuserTargets.cmake: the package is not an install(EXPORT)")
   endif()
 else()
-  message(FATAL_ERROR "MODE is ${MODE}: find_package, pkg_config, fetch_content or archive")
+  message(FATAL_ERROR "MODE is ${MODE}: find_package, pkg_config, fetch_content, shared, shared_jit, workers or archive")
 endif()
 
 enable_testing()

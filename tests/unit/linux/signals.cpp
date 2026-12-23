@@ -49,4 +49,35 @@ TEST_CASE("test_a_signal_acted_on_is_charged_to_the_budget_and_the_handler_has_n
   CHECK(at_entry);
 }
 
+TEST_CASE("test_a_signal_from_outside_ends_a_guest_that_waits_for_standard_input") {
+  Proc g;
+  Guest c;
+  c.sys(NR_read, {0, kBuf, 16}, 19).finish();
+  g.start(c);
+  g.host.in_open = true;
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(armu_linux_send_signal(g.p, 0, 0, 15), ARMU_OK);
+  CHECK_EQ(g.step(0), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 15);
+  CHECK_EQ(g.out.pid, 100);
+}
+
+TEST_CASE("test_a_stop_signal_from_outside_is_refused_and_the_run_goes_on") {
+  Proc g;
+  Guest c;
+  c.sys(NR_rt_sigaction, {20, kBuf + 0x100, 0, 8}).sys(NR_read, {0, kBuf, 16}, 19).finish();
+  const std::vector<uint64_t> act = add_handler(c, 0);
+  g.start(c);
+  g.put(kBuf + 0x100, act.data(), 32);
+  g.host.in_open = true;
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(armu_linux_send_signal(g.p, 0, 0, 19), ARMU_ERR_UNIMPL);
+  CHECK_EQ(armu_linux_send_signal(g.p, 0, 0, 21), ARMU_ERR_UNIMPL);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(armu_linux_send_signal(g.p, 0, 0, 20), ARMU_OK);
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEintr);
+  CHECK_EQ(g.get64(kBuf + 0x300), 20);
+}
+
 }  // namespace

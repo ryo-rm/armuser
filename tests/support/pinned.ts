@@ -28,4 +28,4 @@ export const LIBSTDCXX = 'alpine-libstdcxx-15.2.0-r5.apk';
 export const CXX_PACKAGES: string[] = [MUSL, MUSL_DEV, LIBGCC, LIBSTDCXX, 'alpine-libstdcxx-dev-15.2.0-r5.apk'];
 // What Ruby and its socket library load.
 export const RUBY_PACKAGES: string[] = [MUSL, 'alpine-ruby-3.4.13-r0.apk', 'alpine-ruby-libs-3.4.13-r0.apk', 'alpine-gmp-6.3.0-r4.apk', 'alpine-yaml-0.2.5-r2.apk',
-  'alpine-libucontext-1.5.1-r0.apk', 'alpine-zlib-1.4-r0.apk', 'alpine-libffi-3.8.2-r0.apk', LIBGCC];
+  'alpine-libucontext-1.5.1-r0.apk', 'alpine-zlib-1.4-r0.apk', 'alpine-libffi-3.8.3-r0.apk', LIBGCC];

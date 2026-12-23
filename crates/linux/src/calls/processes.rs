@@ -141,7 +141,7 @@ pub(crate) const ROWS: &[Call] = &[
     ),
     // The length is the size of struct robust_list_head.
     call("set_robust_list", "", &[], &[], |p, a| {
-        if a[1] != 24 {
+        if crate::arm_only!(a[1] != 3 * p.pointer_size(), a[1] != 24) {
             return err(ARMU_ERRNO_EINVAL);
         }
         p.th.robust = a[0];
@@ -552,10 +552,10 @@ fn get_robust_list(p: &mut Proc, pid: i32, head: u64, size: u64) -> i64 {
     if pid != 0 && pid as i64 != p.th.tid {
         return p.limit("get_robust_list", "of another thread", "");
     }
-    if p.put(size, &24u64.to_le_bytes()).is_none() {
+    if crate::arm_only!(p.put_word(size, 3 * p.pointer_size()).is_none(), p.put(size, &24u64.to_le_bytes()).is_none()) {
         return err(ARMU_ERRNO_EFAULT);
     }
-    if p.put(head, &p.th.robust.to_le_bytes()).is_some() {
+    if crate::arm_only!(p.put_word(head, p.th.robust).is_some(), p.put(head, &p.th.robust.to_le_bytes()).is_some()) {
         0
     } else {
         err(ARMU_ERRNO_EFAULT)

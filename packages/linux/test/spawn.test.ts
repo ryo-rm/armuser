@@ -3,7 +3,7 @@ import { linuxTest as test } from './fixtures.ts';
 import { MemoryFs, spawn, type SpawnOptions } from '@armuser/linux/host-memory';
 import { B_SELF, SVC, floodElf, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
 import {
-  BLOCK, SIZE, adr, SUB_X1_SP_4096, alternates, b, cat, cbz, collect, counted, counting, failing, turn, killsItself, readsData, rootWith, text, writesEnv, writesMuch, writesName, writesOnce,
+  BLOCK, SIZE, adr, exitsOnSigterm, ignoresSigterm, parks, writesThenComputes, SUB_X1_SP_4096, alternates, b, cat, cbz, collect, counted, counting, failing, turn, killsItself, readsData, rootWith, text, writesEnv, writesMuch, writesName, writesOnce,
 } from './spawn_guests.ts';
 
 describe('spawn', () => {
@@ -267,7 +267,7 @@ describe('spawn', () => {
       const reader = child.stdout.getReader();
       for (let i = 0; i < 20; i++) await reader.read();
       controller.abort(new Error('enough'));
-      await expect(child.outcome).rejects.toThrow('enough');
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM' });
       expect(frees.count).toBe(1);
     });
 
@@ -279,21 +279,21 @@ describe('spawn', () => {
       expect([await child.outcome, frees.count]).toMatchObject([{ kind: 'signal', signal: 'SIGPIPE' }, 1]);
     });
 
-    t('an abort rejects the outcome with its reason, errors the streams and frees the guest', async ({ base }) => {
+    t('an abort sends SIGTERM: the outcome resolves with the signal and the streams close', async ({ base }) => {
       const { input, stream } = counted(1_000_000);
       const controller = new AbortController();
       const child = start(base, alternates(), { stdin: stream, signal: controller.signal });
       await child.stdout.getReader().read();
       controller.abort(new Error('too slow'));
-      await expect(child.outcome).rejects.toThrow('too slow');
-      await expect(collect(child.stderr)).rejects.toThrow('too slow');
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM', signo: 15 });
+      expect(await collect(child.stderr)).toEqual(new Uint8Array());
       expect(await stopped(input)).toBe(true);
     });
 
     t('a signal that is aborted already starts nothing', async ({ base }) => {
       const { input, stream } = counted(10);
       const child = start(base, cat(), { stdin: stream, signal: AbortSignal.abort(new Error('before')) });
-      await expect(child.outcome).rejects.toThrow('before');
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM', signo: 15, pid: 0 });
       expect(input.pulls).toBe(0);
     });
 
@@ -303,7 +303,7 @@ describe('spawn', () => {
       const child = start(base, cat(), { stdin: new ReadableStream<Uint8Array>(), signal: controller.signal });
       await calls.nextStep();
       controller.abort(new Error('waited enough'));
-      await expect(child.outcome).rejects.toThrow('waited enough');
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM' });
     });
 
     t('a standard input that fails is EIO to the guest, which here exits with it', async ({ base }) => {
@@ -333,9 +333,9 @@ describe('spawn', () => {
       await loop.reach(50);
       const aborted = loop.seen.turns;
       controller.abort(new Error('enough'));
-      const settled = await child.outcome.then(() => 'resolved', (e: Error) => e.message);
+      const settled = await child.outcome;
       loop.stop();
-      expect([settled, loop.seen.turns - aborted <= 5]).toEqual(['enough', true]);
+      expect([settled, loop.seen.turns - aborted <= 5]).toEqual([expect.objectContaining({ kind: 'signal', signal: 'SIGTERM' }), true]);
     });
 
     t('gives the event loop turns while it reads an input that is always ready, which asks no turn of its own', async ({ base }) => {
@@ -363,9 +363,9 @@ describe('spawn', () => {
       await loop.reach(100);
       const stillRunning = !ended, aborted = loop.seen.turns;
       controller.abort(new Error('abort'));
-      const settled = await child.outcome.then(() => 'resolved', (e: Error) => e.message);
+      const settled = await child.outcome;
       loop.stop();
-      expect([stillRunning, settled, loop.seen.turns - aborted <= 5]).toEqual([true, 'abort', true]);
+      expect([stillRunning, settled, loop.seen.turns - aborted <= 5]).toEqual([true, expect.objectContaining({ kind: 'signal', signal: 'SIGTERM' }), true]);
     });
   });
 
@@ -439,7 +439,7 @@ describe('spawn', () => {
       const aborted = start(base, alternates(), { stdin: counted(1_000_000).stream, signal: controller.signal });
       await aborted.stdout.getReader().read();
       controller.abort(new Error('enough'));
-      await aborted.outcome.catch(() => {});
+      await aborted.outcome;
       expect(frees).toMatchObject({ count: 2, instances: 2 });
     });
   });
@@ -529,7 +529,7 @@ describe('spawn', () => {
       await calls.nextStep();
       await child[Symbol.asyncDispose]();
       expect(calls).toMatchObject({ count: 1, instances: 1 });
-      await expect(child.outcome).rejects.toBeDefined();
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGKILL', signo: 9 });
     });
 
     t('is what `await using` runs at the end of its scope', async ({ base }) => {
@@ -541,7 +541,7 @@ describe('spawn', () => {
         await calls.nextStep();
       }
       expect(calls).toMatchObject({ count: 1, instances: 1 });
-      await expect(outcome).rejects.toMatchObject({ name: 'AbortError' });
+      expect(await outcome).toMatchObject({ kind: 'signal', signal: 'SIGKILL' });
     });
 
     t('runs when the scope is left by an exception, which goes on', async ({ base }) => {
@@ -555,7 +555,7 @@ describe('spawn', () => {
       };
       await expect(leave()).rejects.toThrow('left');
       expect(calls).toMatchObject({ count: 1, instances: 1 });
-      await expect(outcome).rejects.toBeDefined();
+      expect(await outcome).toMatchObject({ kind: 'signal', signal: 'SIGKILL' });
     });
 
     t('is safe twice, and after a normal end, which it leaves as it was', async ({ base }) => {
@@ -570,6 +570,205 @@ describe('spawn', () => {
       await Promise.all([running[Symbol.asyncDispose](), running[Symbol.asyncDispose]()]);
       await running[Symbol.asyncDispose]();
       expect(calls.count).toBe(2);
+    });
+  });
+
+  describe('kill', () => {
+    const ready = async (child: ReturnType<typeof start>) => {
+      const reader = child.stdout.getReader();
+      expect(text((await reader.read()).value ?? new Uint8Array())).toBe('p');
+      reader.releaseLock();
+    };
+
+    t('ends a command that waits for a signal and nothing else, with SIGTERM by default, as a command in pause() is ended, not named a deadlock', async ({ base }) => {
+      const child = start(base, parks());
+      await ready(child);
+      expect(child.kill()).toBe(true);
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM', signo: 15, pid: 100 });
+    });
+
+    t('sends the signal by name or by number', async ({ base }) => {
+      const named = start(base, parks()), numbered = start(base, parks());
+      await Promise.all([ready(named), ready(numbered)]);
+      named.kill('SIGKILL');
+      numbered.kill(1);
+      expect([await named.outcome, await numbered.outcome]).toMatchObject([{ signal: 'SIGKILL', signo: 9 }, { signal: 'SIGHUP', signo: 1 }]);
+    });
+
+    t('leaves a command that ignores the signal running, and SIGKILL ends it', async ({ base }) => {
+      const child = start(base, ignoresSigterm());
+      await ready(child);
+      expect(child.kill('SIGTERM')).toBe(true);
+      child.kill('SIGKILL');
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGKILL' });
+    });
+
+    t('lets a handler choose: the command exits', async ({ base }) => {
+      const child = start(base, exitsOnSigterm());
+      await ready(child);
+      child.kill();
+      expect(await child.outcome).toEqual({ kind: 'exit', code: 0 });
+    });
+
+    t('answers false once the command has ended, and from the free of its guest, before the outcome settles', async ({ base }) => {
+      const calls = counting();
+      const child = start(base, failing(), { stderr: 'ignore' });
+      const during: boolean[] = [];
+      calls.onFree = () => { during.push(child.kill()); };
+      await child.outcome;
+      expect([during, child.kill(), child.kill(0)]).toEqual([[false], false, false]);
+    });
+
+    t('with 0 only tells that the command can be signalled', async ({ base }) => {
+      const child = start(base, parks());
+      await ready(child);
+      expect(child.kill(0)).toBe(true);
+      child.kill('SIGKILL');
+      expect(await child.outcome).toMatchObject({ signal: 'SIGKILL' });
+    });
+
+    t('refuses what is not a signal, and the signals that stop a process', async ({ base }) => {
+      const child = start(base, parks());
+      expect(() => child.kill(65)).toThrow(RangeError);
+      expect(() => child.kill(1.5)).toThrow(RangeError);
+      expect(() => child.kill('NOPE')).toThrow(TypeError);
+      expect(() => child.kill({} as never)).toThrow(TypeError);
+      expect(() => child.kill('SIGSTOP')).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_UNIMPL' }));
+      await ready(child);
+      expect(() => child.kill('SIGSTOP')).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_UNIMPL' }));
+      expect(() => child.kill('SIGTSTP')).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_UNIMPL' }));
+      child.kill('SIGKILL');
+      await child.outcome;
+    });
+
+    t('leaves what the command wrote before it was killed readable to its end, and then the streams close', async ({ base }) => {
+      const calls = counting();
+      const child = start(base, writesThenComputes(), { stderr: 'pipe' });
+      await calls.nextStep();
+      child.kill('SIGKILL');
+      expect([text(await collect(child.stdout)), text(await collect(child.stderr)), await child.outcome]).toMatchObject(['ab', '', { kind: 'signal', signal: 'SIGKILL' }]);
+    });
+
+    describe('before the program is loaded', () => {
+      const unloaded = { kind: 'signal', signal: 'SIGTERM', signo: 15, coreDumped: false, pid: 0, message: 'the command received SIGTERM before its program was loaded' };
+
+      t('is a process before exec: a signal that ends it resolves the outcome and no guest is made', async ({ base }) => {
+        const calls = counting();
+        const child = start(base, cat());
+        expect(child.kill()).toBe(true);
+        expect(await child.outcome).toEqual(unloaded);
+        expect([text(await collect(child.stdout)), calls.instances]).toEqual(['', 0]);
+      });
+
+      t('sends a signal that arrives while the program is being loaded into the new guest at its first instruction', async ({ base }) => {
+        const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+        const original = WebAssembly.instantiate.bind(WebAssembly) as (m: WebAssembly.Module, i: WebAssembly.Imports) => Promise<WebAssembly.Instance>;
+        vi.spyOn(WebAssembly, 'instantiate').mockImplementation((async (module: WebAssembly.Module, imports: WebAssembly.Imports) => {
+          entered.resolve();
+          await gate.promise;
+          return original(module, imports);
+        }) as never);
+        const child = start(base, parks());
+        await entered.promise;
+        expect(child.kill()).toBe(true);
+        gate.resolve();
+        expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM', pid: 100 });
+      });
+
+      t('takes the first of two signals', async ({ base }) => {
+        const child = start(base, cat());
+        child.kill('SIGTERM');
+        child.kill('SIGKILL');
+        expect(await child.outcome).toMatchObject({ signal: 'SIGTERM' });
+      });
+
+      t('ignores 0 and the signals that are ignored by default, and refuses the ones that stop', async ({ base }) => {
+        const child = start(base, cat(), { stdin: new TextEncoder().encode('go') });
+        expect([child.kill(0), child.kill('SIGCHLD'), child.kill('SIGCONT'), child.kill('SIGURG'), child.kill('SIGWINCH')]).toEqual([true, true, true, true, true]);
+        expect(() => child.kill('SIGTTIN')).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_UNIMPL' }));
+        expect([text(await collect(child.stdout)), await child.outcome]).toEqual(['go', { kind: 'exit', code: 0 }]);
+      });
+
+      t('is the outcome of an abort that is already aborted, with nothing fetched or started', async ({ base }) => {
+        const calls = counting();
+        const fs = rootWith(cat());
+        const asked: string[] = [];
+        fs.add('/later', 'file', { later: 1 });
+        const child = spawn({ ...base, fs, argv: ['/later'], fetchFile: async (path) => { asked.push(path); return new Uint8Array(1); }, signal: AbortSignal.abort() });
+        expect([await child.outcome, asked, calls.instances]).toEqual([unloaded, [], 0]);
+      });
+
+      t('lets go of the fetch of the program, whatever it does later', async ({ base }) => {
+        const fs = new MemoryFs();
+        fs.add('/bin', 'dir');
+        fs.add('/bin/prog', 'file', { later: 8 });
+        const fetched = Promise.withResolvers<Uint8Array>();
+        const signals: AbortSignal[] = [];
+        const child = spawn({ ...base, fs, argv: ['/bin/prog'], fetchFile: (_path, signal) => { signals.push(signal); return fetched.promise; } });
+        await turn();
+        expect(signals).toHaveLength(1);
+        child.kill();
+        expect([await child.outcome, signals[0]!.aborted]).toEqual([unloaded, true]);
+        fetched.reject(new Error('late'));
+        await turn();
+      });
+    });
+  });
+
+  describe('disposal and a fetch that does not end', () => {
+    const lazyData = (base: { module: SpawnOptions['module'] }, fetchFile: SpawnOptions['fetchFile']) => {
+      const fs = rootWith(readsData());
+      fs.add('/data', 'file', { later: 4 });
+      return spawn({ ...base, fs, fetchFile, argv: ['/bin/prog'] });
+    };
+
+    t('lets go of a fetchFile that ignores its signal and never settles, which the guest waits for', async ({ base }) => {
+      const asked = Promise.withResolvers<void>();
+      const child = lazyData(base, () => { asked.resolve(); return new Promise<Uint8Array>(() => {}); });
+      await asked.promise;
+      await child[Symbol.asyncDispose]();
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGKILL' });
+    });
+
+    t('lets go of a fetch that delivers its bytes in pieces and stalls', async ({ base }) => {
+      const asked = Promise.withResolvers<void>();
+      const stalled: AsyncIterable<Uint8Array> = { [Symbol.asyncIterator]: () => ({ next: () => { asked.resolve(); return new Promise<IteratorResult<Uint8Array>>(() => {}); } }) };
+      const child = lazyData(base, () => Promise.resolve(stalled));
+      await asked.promise;
+      await child[Symbol.asyncDispose]();
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGKILL' });
+    });
+
+    t('does not cancel the fetch of a running guest for an abort', async ({ base }) => {
+      const asked = Promise.withResolvers<AbortSignal>();
+      const bytes = Promise.withResolvers<Uint8Array>();
+      const controller = new AbortController();
+      const fs = rootWith(readsData());
+      fs.add('/data', 'file', { later: 4 });
+      const child = spawn({ ...base, fs, argv: ['/bin/prog'], signal: controller.signal, fetchFile: (_path, signal) => { asked.resolve(signal); return bytes.promise; } });
+      const fetchSignal = await asked.promise;
+      controller.abort();
+      expect(fetchSignal.aborted).toBe(false);
+      bytes.resolve(new TextEncoder().encode('abcd'));
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM' });
+    });
+
+    t('is a SIGKILL that follows an abort', async ({ base }) => {
+      const controller = new AbortController();
+      const child = start(base, ignoresSigterm(), { signal: controller.signal });
+      const reader = child.stdout.getReader();
+      await reader.read();
+      controller.abort();
+      await child[Symbol.asyncDispose]();
+      expect(await child.outcome).toMatchObject({ kind: 'signal', signal: 'SIGKILL' });
+    });
+
+    t('leaves what the command wrote readable to its end', async ({ base }) => {
+      const calls = counting();
+      const child = start(base, writesThenComputes());
+      await calls.nextStep();
+      await child[Symbol.asyncDispose]();
+      expect(text(await collect(child.stdout))).toBe('ab');
     });
   });
 

@@ -27,6 +27,10 @@
 #![no_std]
 #![deny(unsafe_code)]
 
+#[cfg(feature = "aarch32")]
+#[doc(hidden)]
+#[path = "a32/mod.rs"]
+pub mod __a32;
 mod core_file;
 mod core_read;
 mod profile;

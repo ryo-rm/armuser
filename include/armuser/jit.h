@@ -119,12 +119,14 @@ ARMU_STATIC_ASSERT(sizeof(armu_jit_group_config) == 24, "armu_jit_group_config l
    from requested entries, including the triggering word, through fallthrough, in-page direct branches and call continuations. Dispatch to a word without an
    entry resumes in the interpreter and requests that word for the next compilation. A later call replaces the settings. armu_jit_disable: it compiles
    no more pages (installed modules still run). Both forget the compiled code of every page (Forgetting, above). ARMU_ERR_ARG for a NULL engine or cfg,
-   ARMU_ERR_STATE before armu_jit_slots, ARMU_ERR_NOMEM when the allocator refuses what the engine keeps for compiled code (256 KiB, once). */
+   ARMU_ERR_STATE before armu_jit_slots, ARMU_ERR_NOMEM when the allocator refuses what the engine keeps for compiled code (256 KiB, once).
+   An AArch32 engine compiles a single page with separate ARM and Thumb entries. Entries with live IT state and instructions spanning two pages
+   run in the interpreter. Grouped compilation returns ARMU_ERR_UNIMPL on these engines. */
 int32_t armu_jit_enable(armu_engine *e, const armu_jit_config *cfg);
 int32_t armu_jit_disable(armu_engine *e);
 /* on = 1: the program gets each recordable page the engine compiles from now on, with its key (armu_jit_recorded). Recording includes
    requested entries, word zero, every in-page direct branch target, and the word after each unconditional branch, call, return, SVC, BRK,
-   IC IVAU or DC CVAU. These entries remain available when another run installs the module. 0 ends recording. Each compilation uses the setting at its start. Any other value is ARMU_ERR_ARG. */
+   IC IVAU or DC CVAU. On AArch32 engines a recorded page has the entries the run requested and those reachable from them by fallthrough and in-page direct branches. These entries remain available when another run installs the module. 0 ends recording. Each compilation uses the setting at its start. Any other value is ARMU_ERR_ARG. */
 int32_t armu_jit_record(armu_engine *e, uint32_t on);
 
 /* What the key of a page's code holds besides the page's words and whether the engine has a frame region (which a run maps and unmaps, so the key
@@ -216,8 +218,9 @@ int32_t armu_jit_stats(const armu_engine *e, armu_jit_counters *out);
 
 /* What compiled code calls for an instruction it leaves to the interpreter. The program imports it into every instance it makes for armu_jit_load
    as env.step, and never calls it. Bind the WebAssembly export directly. The core enters a compiled function through env.tab and compiled pages link through
-   the same table. Their signature is (state pointer, context pointer, i32 word index) -> i32. */
-uint32_t armu_jit_step(void *state, void *ctx, uint32_t word, uint64_t pc);
+   the same table. Their signature is (state pointer, context pointer, i32 entry) -> i32. For armu_jit_step the index within the page
+   counts words for A64 and halfwords for A32. */
+uint32_t armu_jit_step(void *state, void *ctx, uint32_t index, uint64_t pc);
 
 /* Failure codes for last_failure. Other nonzero returns from armu_jit_load refuse the load without reporting a failure. */
 #define ARMU_JIT_FAIL_OTHER 1 /* Unclassified host failure. */

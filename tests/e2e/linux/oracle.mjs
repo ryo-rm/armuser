@@ -17,11 +17,12 @@ const here = import.meta.dirname;
 // The kernel package (Debian linux-image, GPL-2.0-only: a test input), from the snapshot archive. Only this script needs it: it downloads it with the script of the CTest fixtures.
 const KERNEL_URL = 'https://snapshot.debian.org/archive/debian/20260228T083928Z/pool/main/l/linux/linux-image-6.18.15%2Bdeb14-cloud-arm64-unsigned_6.18.15-1_arm64.deb';
 const KERNEL_SHA256 = '806e768e74ea0331be28edbb4403c304af5a6ca9210cd1b8f838efa35595a36a';
-const KERNEL = 'debian-linux-image-6.18.15-cloud-arm64_6.18.15-1_arm64.deb', KERNEL_IMAGE = './boot/vmlinuz-6.18.15+deb14-cloud-arm64';
+const KERNEL = 'linux-image-6.18.15-cloud-arm64_6.18.15-1_arm64.deb', KERNEL_IMAGE = './boot/vmlinuz-6.18.15+deb14-cloud-arm64';
 // The programs whose peer the layer does not play itself (datagrams between the processes of a run): the kernel records them with their own child
 // as the peer, and packages/linux/test/resolve.test.ts runs them on the layer with a peer outside the run. packages/linux/test/integration/linux.test.mjs does not run them.
 // smaps reads /proc/self/smaps, which the layer does not have: packages/linux/test/diagnostics_report.test.ts runs it there and describes its mappings from the memory report.
-const outsidePrograms = ['datagram', 'smaps'];
+// sigoutside sends its subject signals from a process outside the pid namespace of the subject (it reads /proc of the machine for that): packages/linux/test/send_signal.test.ts runs the subject alone on the layer, with the embedder as the sender.
+const outsidePrograms = ['datagram', 'sigoutside', 'smaps'];
 // Built from the source of another program: build.cmake says how.
 const variants = ['auxv_dyn'];
 // Every C and C++ file of this directory is a program, but the outside ones and cxxplug, the library that cxx loads with dlopen.
@@ -100,8 +101,8 @@ for p in ${selected.join(' ')}; do
     $b mkdir -m 755 /r/dev
 ${DEVICES.map(([n, major, minor]) => `    $b mknod -m 666 /r/dev/${n} c ${major} ${minor}`).join('\n')}
   fi
-  # smaps and procfs read /proc, and procfs the cpu lists of /sys, which the root of the program has to hold.
-  if [ $p = smaps ] || [ $p = procfs ]; then
+  # smaps, procfs and sigoutside read /proc, and procfs the cpu lists of /sys, which the root of the program has to hold.
+  if [ $p = smaps ] || [ $p = procfs ] || [ $p = sigoutside ]; then
     $b mkdir -m 555 /r/proc
     $b mount -t proc proc /r/proc
   fi
@@ -111,7 +112,7 @@ ${DEVICES.map(([n, major, minor]) => `    $b mknod -m 666 /r/dev/${n} c ${major}
   fi
   $b env -i $b chroot /r /bin/$p > /out 2>&1
   echo "exit $?" >> /out
-  if [ $p = smaps ] || [ $p = procfs ]; then $b umount /r/proc; fi
+  if [ $p = smaps ] || [ $p = procfs ] || [ $p = sigoutside ]; then $b umount /r/proc; fi
   if [ $p = procfs ]; then $b umount /r/sys; fi
   $b rm -rf /r
   echo "BEGIN $p"

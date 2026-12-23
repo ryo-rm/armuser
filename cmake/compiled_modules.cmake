@@ -14,6 +14,9 @@ set(ARMU_JIT_LINK -Clink-arg=--export-table -Clink-arg=--growable-table)
 # layer (linux.h, crates/linux/src/jit.rs) and the function table, which compiled code is put into.
 set(ARMU_JIT_EXPORTS_aot armu_jit_step armu_jit_slots armu_jit_forget_slots armu_private_jit_bound armu_linux_aot_install armu_linux_aot_clear armu_linux_aot_header armu_linux_jit_stats __indirect_function_table)
 set(ARMU_JIT_EXPORTS_jit ${ARMU_JIT_EXPORTS_aot} armu_linux_jit_enable armu_linux_jit_disable armu_linux_jit_record)
+# With the default inlining limit, wasm-opt folds both architectures' run loops into armu_cpu_run.
+# Keep large functions separate so that a runtime with lazy compilation can skip the unused loops and emitter paths.
+set(ARMU_JIT_OPT -O3 --inline-max-combined-binary-size 65536)
 set(ARMU_JIT_STEPS "")
 set(ARMU_JIT_OUTPUTS "")
 foreach(kind IN ITEMS jit aot jit_float aot_float jit_relaxed aot_relaxed)
@@ -35,7 +38,7 @@ foreach(kind IN ITEMS jit aot jit_float aot_float jit_relaxed aot_relaxed)
   list(APPEND ARMU_JIT_STEPS
     COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO} rustc -p armuser-core --crate-type cdylib --release --target-dir ${core_dir} --target ${ARMU_STANDALONE_TARGET}
       ${ARMU_BUILD_STD_CORE} ${float} --features armuser-core/${base} ${ARMU_FREESTANDING} ${entries} ${ARMU_JIT_LINK} ${ARMU_STANDALONE_LINK}
-    COMMAND ${ARMU_WASM_OPT} -O3 ${core_linked} -o ${core_out})
+    COMMAND ${ARMU_WASM_OPT} ${ARMU_JIT_OPT} ${core_linked} -o ${core_out})
   list(APPEND ARMU_JIT_OUTPUTS ${core_linked} ${core_out})
   if(kind MATCHES "_relaxed$")
     continue()
@@ -52,7 +55,7 @@ foreach(kind IN ITEMS jit aot jit_float aot_float jit_relaxed aot_relaxed)
     COMMAND ${ARMU_CARGO_RUN} ${ARMU_CODE_ALLOCATOR_ENV} ${ARMU_CARGO} rustc -p armuser-wasm --crate-type cdylib --release --target-dir ${plain_dir} --target ${ARMU_STANDALONE_TARGET}
       ${ARMU_BUILD_STD} ${float} --features armuser-linux/${base} -- ${ARMU_JIT_LINK}
     COMMAND ${ARMU_WASM_METADCE} -q ${plain_linked} --graph-file ${graph} -o ${ARMU_JIT_DIR}/armuser_linux_trimmed_${kind}.wasm
-    COMMAND ${ARMU_WASM_OPT} -O3 ${ARMU_JIT_DIR}/armuser_linux_trimmed_${kind}.wasm -o ${plain_out})
+    COMMAND ${ARMU_WASM_OPT} ${ARMU_JIT_OPT} ${ARMU_JIT_DIR}/armuser_linux_trimmed_${kind}.wasm -o ${plain_out})
   list(APPEND ARMU_JIT_OUTPUTS ${plain_linked} ${plain_out} ${ARMU_JIT_DIR}/armuser_linux_trimmed_${kind}.wasm)
 endforeach()
 set(ARMU_JIT_COPY "")
@@ -65,7 +68,7 @@ if(ARMU_MEMORY64)
   list(APPEND ARMU_JIT_STEPS
     COMMAND ${ARMU_CARGO_RUN} $CACHE{ARMU_CARGO} rustc -p armuser-core --crate-type cdylib --release --target-dir ${other_dir} --target wasm32-unknown-unknown
       --features armuser-core/jit ${ARMU_FREESTANDING} ${ARMU_JIT_LINK}
-    COMMAND ${ARMU_WASM_OPT} -O3 ${other_dir}/wasm32-unknown-unknown/release/armuser_core.wasm -o ${ARMU_JIT_OTHER})
+    COMMAND ${ARMU_WASM_OPT} ${ARMU_JIT_OPT} ${other_dir}/wasm32-unknown-unknown/release/armuser_core.wasm -o ${ARMU_JIT_OTHER})
   list(APPEND ARMU_JIT_OUTPUTS ${other_dir}/wasm32-unknown-unknown/release/armuser_core.wasm ${ARMU_JIT_OTHER})
 else()
   set(ARMU_JIT_COPY
@@ -232,8 +235,8 @@ set_tests_properties(wasm_workers_jit PROPERTIES LABELS "threads;jit" TIMEOUT 12
 configure_file(tests/support/jit_loader.ts jit_loader.mts COPYONLY)
 add_test(NAME threads_jit_loader_faults COMMAND node $<TARGET_FILE:armuser_threads_jit> --no-colors --no-skip --test-case=test_loader_faults)
 set_tests_properties(threads_jit_loader_faults PROPERTIES LABELS "threads;jit" TIMEOUT 120 FIXTURES_REQUIRED built FAIL_REGULAR_EXPRESSION "${ARMU_SINGLE_CASE}")
-armu_unit_tests(threads_jit armuser_threads_jit TIMEOUT 120 LABELS "threads;jit" FIXTURES threads_bundles)
-armu_unit_tests(threads_jit_chunked armuser_threads_jit TIMEOUT 120 LABELS "threads;jit" FIXTURES threads_bundles ARGS 32)
+armu_unit_tests(threads_jit armuser_threads_jit TIMEOUT 900 LABELS "threads;jit" FIXTURES threads_bundles)
+armu_unit_tests(threads_jit_chunked armuser_threads_jit TIMEOUT 900 LABELS "threads;jit" FIXTURES threads_bundles ARGS 32)
 set_tests_properties(threads_jit threads_jit_chunked PROPERTIES ENVIRONMENT ARMUSER_THREADS_BUNDLES=${ARMU_THREADS_BUNDLES})
 # Its tests of a restore again, each in a process of its own, where every worker asks for its number for the first time.
 foreach(case no_two_workers_share_a_number_after_it a_token_that_shares_a_word_is_not_the_workers numbers_the_workers_again

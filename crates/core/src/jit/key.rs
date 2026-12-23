@@ -86,7 +86,11 @@ pub fn layout_of(workers: u32) -> u64 {
 }
 
 pub fn key(words: &[u32; PAGE_WORDS], off: u64, frames: bool) -> (u64, u64) {
-    let fixed = [VERSION, core::mem::size_of::<usize>() as u64, cfg!(feature = "wasm-float") as u64, off, mark(LAYOUT), frames as u64];
+    page_key(words, VERSION, off, mark(LAYOUT), frames)
+}
+
+fn page_key(words: &[u32; PAGE_WORDS], version: u64, off: u64, layout: u64, frames: bool) -> (u64, u64) {
+    let fixed = [version, core::mem::size_of::<usize>() as u64, cfg!(feature = "wasm-float") as u64, off, layout, frames as u64];
     let (mut a, mut b) = (P1, P2);
     let mut mix = |w: u64| {
         a = (a ^ w).wrapping_mul(P1);
@@ -115,4 +119,31 @@ use super::relaxed::fused as relaxed_madd;
 #[cfg(not(feature = "wasm-relaxed-simd"))]
 fn relaxed_madd() -> bool {
     false
+}
+
+#[cfg(feature = "aarch32")]
+#[path = "arm/key.rs"]
+mod arm;
+#[cfg(feature = "aarch32")]
+pub(crate) use arm::arm_header;
+#[cfg(feature = "aarch32")]
+pub(super) use arm::arm_key;
+
+#[cfg(all(test, feature = "aarch32"))]
+#[test]
+fn arm_feature_bits() {
+    use crate::features::arm;
+    assert_eq!(arm::all(), 1 | arm::TLS | arm::VFP | arm::NEON | arm::CRC32 | arm::AES | arm::PMULL | arm::SHA1 | arm::SHA256 | arm::DOT | arm::RDM);
+}
+
+#[cfg(all(test, target_arch = "wasm32", not(armuser_shared_memory), not(feature = "wasm-float")))]
+#[test]
+fn a64_page_key() {
+    assert_eq!(key(&[0xd503_201f; PAGE_WORDS], 0, false), (3_846_664_590_854_914_285, 1_370_863_007_770_786_276));
+}
+
+#[cfg(all(test, feature = "aarch32", target_arch = "wasm32", not(armuser_shared_memory), not(feature = "wasm-float")))]
+#[test]
+fn arm_page_key() {
+    assert_eq!(arm_key(&[0xe320_f000; PAGE_WORDS], crate::features::arm::all(), false), (11_066_578_784_275_560_542, 6_860_556_047_451_417_118));
 }

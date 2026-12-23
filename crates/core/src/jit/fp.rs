@@ -213,7 +213,7 @@ pub(super) struct Rows {
 }
 
 impl Rows {
-    pub(super) fn emit(&mut self, e: &mut E, first: &Insn, page: crate::engine::Page<'_>, k: usize, entry: impl Fn(usize) -> bool) -> usize {
+    pub(super) fn emit(&mut self, e: &mut E, first: &Insn, page: crate::engine::Page<'_, Insn>, k: usize, entry: impl Fn(usize) -> bool) -> usize {
         use classes::vec_fp_arith as va;
         if first.a != va::FMLA || first.imm2 != va::ELEM || first.b != 0 || first.c == 0 {
             return 0;

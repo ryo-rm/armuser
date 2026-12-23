@@ -129,6 +129,7 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           preset: native
+          emscripten: 'true'
 
       # The times in the archive are those of the tagged commit, so that the same tree gives the same bytes.
       - name: Build, test and pack the native libraries
@@ -137,6 +138,8 @@ jobs:
           set -euo pipefail
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
           export SOURCE_DATE_EPOCH
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
           cmake --preset native
           cmake --build --preset native
           ctest --preset native -L consume --no-tests=error

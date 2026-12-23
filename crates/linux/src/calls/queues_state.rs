@@ -233,7 +233,7 @@ fn abs_timeout(p: &Proc, addr: u64) -> Result<Option<(bool, i64)>, i64> {
     if addr == 0 {
         return Ok(None);
     }
-    let Some(b) = p.mem.read_array::<16>(addr) else { return Err(err(ARMU_ERRNO_EFAULT)) };
+    let Some(b) = crate::abi!(p, p.arm_time_bytes(addr), p.mem.read_array::<16>(addr)) else { return Err(err(ARMU_ERRNO_EFAULT)) };
     let (sec, nsec) = (i64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])), i64::from_le_bytes(b[8..].try_into().unwrap_or([0; 8])));
     Ok(Some((sec >= 0 && (0..1_000_000_000).contains(&nsec), sec.saturating_mul(1_000_000_000).saturating_add(nsec))))
 }
@@ -253,7 +253,7 @@ pub(crate) fn mq_open(p: &mut Proc, a: [u64; 6]) -> i64 {
     };
     let creating = oflag & O_CREAT != 0;
     let attr = if creating && a[3] != 0 {
-        match p.mem.read_array::<64>(a[3]) {
+        match crate::abi!(p, p.arm_mq_attr(a[3]), p.mem.read_array::<64>(a[3])) {
             Some(b) => Some((i64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8])), i64::from_le_bytes(b[16..24].try_into().unwrap_or([0; 8])))),
             None => return err(ARMU_ERRNO_EFAULT),
         }
@@ -474,7 +474,7 @@ pub(crate) fn mq_timedreceive(p: &mut Proc, a: [u64; 6]) -> i64 {
 pub(crate) fn mq_getsetattr(p: &mut Proc, a: [u64; 6]) -> i64 {
     let (fd, new, old) = (a[0], a[1], a[2]);
     let new_flags = if new != 0 {
-        match p.mem.read_array::<64>(new) {
+        match crate::abi!(p, p.arm_mq_attr(new), p.mem.read_array::<64>(new)) {
             Some(b) => Some(u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8]))),
             None => return err(ARMU_ERRNO_EFAULT),
         }
@@ -494,7 +494,7 @@ pub(crate) fn mq_getsetattr(p: &mut Proc, a: [u64; 6]) -> i64 {
         }
         f.status.set(if flags & O_NONBLOCK != 0 { before | O_NONBLOCK as u32 } else { before & !(O_NONBLOCK as u32) });
     }
-    if old != 0 && p.put(old, &report).is_none() {
+    if old != 0 && crate::abi!(p, p.put_arm_longs::<32>(old, &report), p.put(old, &report)).is_none() {
         return err(ARMU_ERRNO_EFAULT);
     }
     0
@@ -504,7 +504,7 @@ pub(crate) fn mq_notify(p: &mut Proc, a: [u64; 6]) -> i64 {
     let (fd, sev) = (a[0], a[1]);
     let mut notify = None;
     if sev != 0 {
-        let Some(b) = p.mem.read_array::<64>(sev) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(b) = crate::abi!(p, p.arm_sigevent(sev), p.mem.read_array::<64>(sev)) else { return err(ARMU_ERRNO_EFAULT) };
         let value = u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8]));
         let signo = i32::from_le_bytes(b[8..12].try_into().unwrap_or([0; 4]));
         let kind = i32::from_le_bytes(b[12..16].try_into().unwrap_or([0; 4]));

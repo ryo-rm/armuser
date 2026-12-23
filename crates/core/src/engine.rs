@@ -7,7 +7,7 @@
 //                             one, for which it waits (memory.rs, quiesce) or looks once (sweep_behind)
 //   &Layout from a MuGuard    while mu is held: sweep frees layouts under mu
 //   &Layout from a Change     while op is held and until the holder sweeps
-//   Page from RawEngine::page    while mu is held (for this crate only)
+//   PageHead from RawEngine::page    while mu is held (for this crate only)
 //   Page from a Cursor        while the cursor is borrowed: until that cpu's next call of Pin::checkpoint, which takes the cursor by
 //                             exclusive reference, or the end of its run ("Reclaiming decoded pages" below). The compiler refuses a
 //                             page or a chunk that is kept across either (tests/compile_fail/src/bin/page_past_checkpoint.rs)
@@ -170,21 +170,21 @@ impl<T: Zeroed> Drop for Block<T> {
 
 // ---- decoded pages, and slot tables ----
 
-// Decoded pages. A 4 KiB page of guest code has 1024 words, and a decoded page has a record of 32 bytes for a word that was decoded.
+// Decoded pages. Each decoded start has a 32-byte record. AArch32 needs 2048 positions because Thumb can start on either halfword.
 // An engine keeps the records of its pages in one of two forms, chosen when it is made (armu_config.code_chunk_insns, Geo):
 //   whole    the 1024 records in a row behind the header of the page, taken from the allocator with it. A record is found from the
 //            page with no load in between: the form for code that calls across its pages all the time.
 //   chunked  a table of pointers behind the header, one for each chunk of the page (the records of 32, 64, ... or 512 words in a
 //            row), null until a cpu first runs into a word of the chunk (memory.rs, fill). Most words of a page never run, so the
 //            page costs its table and the chunks code ran in; a cpu that leaves a chunk inside the page loads the table (run.rs).
-// A record is empty (Op::NONE, the zeros the allocator gave) until its word is decoded. The cpus share a page, also while it fills, so
+// A record is empty (zero tag, the zeros the allocator gave) until its word is decoded. The cpus share a page, also while it fills, so
 // it is written under this protocol:
 //   one writer at a time, the holder of mu (Pages::put), and only into an empty record and into an empty entry of the table;
 //   a new chunk enters the table with one atomic store (Release) when every record of it is empty, and stays until the page is freed:
 //   a reader that loads an entry (Acquire) sees no chunk or a chunk of records that are empty or whole;
 //   the writer stores every field of a record but the operation, then the operation with one atomic store (Release);
-//   a reader loads the operation atomically (Acquire) and looks at the rest only if it is not Op::NONE (Rec::load, Seen::insn).
-// So a reader sees an empty record or a whole instruction, and a record that holds an instruction never changes again: the `&Insn` a reader
+//   a reader loads the operation atomically (Acquire) and looks at the rest only for a nonzero tag (Rec::load, Seen::insn).
+// So a reader sees an empty record or a whole instruction, and a record that holds an instruction never changes again: the reference a reader
 // gets is to memory nobody writes. Which lock or order protects what:
 //   a record                 written under mu by Pages::put, read without a lock: the two stores above
 //   an entry of the table    written under mu by Pages::chunk, once, null to a chunk; read without a lock (Page::chunk, Acquire)
@@ -201,55 +201,147 @@ impl<T: Zeroed> Drop for Block<T> {
 //   Pin::checkpoint taking the cursor                        CA2: th[c].cur becomes NoDec, before the pass of the epoch
 //   free_page giving the chunks back to their slabs          the collection that frees the page (ColTake; PageLive is what it must keep)
 #[repr(transparent)]
-pub struct Rec(UnsafeCell<Insn>);
+pub struct Rec<I = Insn>(UnsafeCell<core::mem::MaybeUninit<I>>);
 // The protocol above.
-unsafe impl Sync for Rec {}
-const _: () = assert!(core::mem::offset_of!(Insn, op) == 0 && core::mem::size_of::<Op>() == 2 && core::mem::align_of::<Insn>() >= 2);
+unsafe impl<I: Record> Sync for Rec<I> {}
+const _: () = assert!(
+    core::mem::offset_of!(Insn, op) == 0
+        && core::mem::size_of::<Op>() == 2
+        && core::mem::align_of::<Insn>() >= 2
+        && core::mem::align_of::<Insn>() <= 8
+        && core::mem::size_of::<Insn>() == 32
+        && Op::NONE as u16 == 0
+);
 const REC: usize = core::mem::size_of::<Rec>();
 // The empty record a cursor without a chunk reads. Nothing writes it.
-pub static NO_REC: Rec = Rec(UnsafeCell::new(EMPTY));
-impl Rec {
+pub static NO_REC: Rec = Rec(UnsafeCell::new(core::mem::MaybeUninit::new(EMPTY)));
+mod sealed {
+    pub trait Sealed: Sized {
+        fn publish(self, r: super::Open<'_, Self>)
+        where
+            Self: super::Record;
+    }
+}
+pub trait Record: sealed::Sealed + Copy + Sync + 'static {
+    const TAG_OFFSET: usize;
+    type Tag: Copy + Eq;
+    const EMPTY_TAG: Self::Tag;
+    const EMPTY_REC: &'static Rec<Self>;
+    const POSITION_SHIFT: u32;
+    fn read(rec: &Rec<Self>) -> Self::Tag;
+}
+impl Record for Insn {
+    const TAG_OFFSET: usize = core::mem::offset_of!(Insn, op);
+    type Tag = Op;
+    const EMPTY_TAG: Op = Op::NONE;
+    const EMPTY_REC: &'static Rec<Self> = &NO_REC;
+    const POSITION_SHIFT: u32 = 2;
+    #[inline(always)]
+    fn read(rec: &Rec<Self>) -> Op {
+        // The value of an Op: Pages::put stores nothing else, and the allocator gave zeros, which are Op::NONE.
+        unsafe { core::mem::transmute::<u16, Op>(rec.op().load(Acquire)) }
+    }
+}
+impl sealed::Sealed for Insn {
+    #[inline(always)]
+    fn publish(self, r: Open<'_, Self>) {
+        // Every field is named, with no `..`: a field added to Insn is a compile error here, not a zero in a lazily filled record.
+        let Insn { op, rd, rn, rm, ra, sf, a, b, c, imm, imm2 } = self;
+        let rec = r.0;
+        if op == Op::NONE || rec.op().load(Relaxed) != Op::NONE as u16 {
+            return;
+        }
+        let p = rec.0.get().cast::<Insn>();
+        // No reader looks behind an operation that is Op::NONE, and mu keeps other writers out: these fields are this thread's alone.
+        unsafe {
+            (&raw mut (*p).rd).write(rd);
+            (&raw mut (*p).rn).write(rn);
+            (&raw mut (*p).rm).write(rm);
+            (&raw mut (*p).ra).write(ra);
+            (&raw mut (*p).sf).write(sf);
+            (&raw mut (*p).a).write(a);
+            (&raw mut (*p).b).write(b);
+            (&raw mut (*p).c).write(c);
+            (&raw mut (*p).imm).write(imm);
+            (&raw mut (*p).imm2).write(imm2);
+        }
+        rec.op().store(op as u16, Release);
+    }
+}
+
+impl<I: Record> Rec<I> {
+    // What the slabs and Rec::op assume of every record type: the size of the slab's records, and an alignment that holds the u16 tag.
+    const LAYOUT: () = assert!(
+        I::TAG_OFFSET == 0
+            && core::mem::size_of::<I::Tag>() == 2
+            && core::mem::size_of::<I>() == REC
+            && core::mem::align_of::<I>() >= 2
+            && core::mem::align_of::<I>() <= 8
+    );
     // The operation of the record, as an atomic: no reference to the record is made, a writer may be storing its other fields.
     #[inline(always)]
     fn op(&self) -> &AtomicU16 {
+        const { Self::LAYOUT };
         unsafe { AtomicU16::from_ptr(self.0.get() as *mut u16) }
     }
     // The operation of the record as it is now: Op::NONE while the record is empty. The run loop reads every instruction through this,
     // with one load.
     #[inline(always)]
-    pub fn load(&self) -> Seen<'_> {
-        // The value of an Op: Pages::put stores nothing else, and the allocator gave zeros, which are Op::NONE.
-        Seen { op: unsafe { core::mem::transmute::<u16, Op>(self.op().load(Acquire)) }, rec: self }
+    pub fn load(&self) -> Seen<'_, I> {
+        Seen { op: I::read(self), rec: self }
     }
 }
 
 // What one load of a record's operation saw.
 #[derive(Clone, Copy)]
-pub struct Seen<'a> {
-    pub op: Op,
-    rec: &'a Rec,
+pub struct Seen<'a, I: Record = Insn> {
+    pub op: I::Tag,
+    rec: &'a Rec<I>,
 }
-impl<'a> Seen<'a> {
+impl<'a, I: Record> Seen<'a, I> {
     // The instruction of the record, or None if the record was empty.
     #[inline(always)]
-    pub fn insn(self) -> Option<&'a Insn> {
-        if self.op == Op::NONE {
+    pub fn insn(self) -> Option<&'a I> {
+        if self.op == I::EMPTY_TAG {
             return None;
         }
         // The store that made the operation visible came after the stores of the other fields, and nothing writes the record again.
-        Some(unsafe { &*self.rec.0.get() })
+        Some(unsafe { &*self.rec.0.get().cast::<I>() })
     }
     #[inline(always)]
     pub fn is_empty(self) -> bool {
-        self.op == Op::NONE
+        self.op == I::EMPTY_TAG
     }
 }
 
-// The form of the decoded pages of an engine: the binary logarithm of the words of a chunk, from 5 (32 words) to 9 (512 words), or 10
-// for whole pages. Every size below follows from it; the Kani harnesses at the end of this file check that they fit each other.
+// Geo fixes the record unit and chunk size for the lifetime of an engine. For either record type the page body holds
+// all records or one pointer per chunk. Kani checks the table and slab bounds in the_sizes_of_a_form_of_decoded_pages_fit_each_other.
+// HALFWORD shares the exponent byte to keep the header size unchanged for 2048-position pages.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Geo(u8);
 impl Geo {
+    #[cfg(feature = "aarch32")]
+    const HALFWORDS: Geo = Geo(Self::HALFWORD | 5);
+    const HALFWORD: u8 = 128;
+    fn shift(self) -> u8 {
+        self.0 & !Self::HALFWORD
+    }
+    fn unit(self) -> u32 {
+        if self.0 & Self::HALFWORD != 0 {
+            1
+        } else {
+            2
+        }
+    }
+    fn positions(self) -> usize {
+        4096 >> self.unit()
+    }
+    fn entries(self) -> usize {
+        self.positions() >> self.shift()
+    }
+    fn accepts<I: Record>(self) -> bool {
+        self.unit() == I::POSITION_SHIFT
+    }
     const WHOLE: u8 = 10;
     // A page of the core's default form holds its records whole: a call into another function of the page, and the return, cost what
     // any other instruction costs, and that is what an embedder of the core alone runs (the Linux layer has its own default, linux.h).
@@ -264,41 +356,38 @@ impl Geo {
     }
     #[inline(always)]
     fn whole(self) -> bool {
-        self.0 >= Geo::WHOLE
+        self.shift() >= Geo::WHOLE
     }
-    const WHOLE_NMASK: u64 = !((4u64 << Geo::WHOLE) - 4);
-    // The chunk that holds the word k of pg, a page of the engine whose form this is (every page of an engine has the engine's form,
-    // Pages::new_page): Page::chunk without the load of the form from the header of the page. A run takes the form from its engine,
-    // so that what it finds in a page waits for the load that found the page and for no other.
     #[inline(always)]
-    pub(crate) fn chunk<'a>(self, pg: Page<'a>, k: usize) -> Option<Chunk<'a>> {
-        debug_assert!(pg.geo() == self);
+    pub(crate) fn chunk<'a, I: Record>(self, pg: Page<'a, I>, k: usize) -> Option<Chunk<'a, I>> {
+        if pg.head.geo() != self {
+            return None;
+        }
         pg.chunk_as(self, k)
     }
     // That chunk, if the word k is decoded: what the cursor of the run loop moves to.
     #[inline(always)]
-    pub(crate) fn decoded<'a>(self, pg: Page<'a>, k: usize) -> Option<Chunk<'a>> {
+    pub(crate) fn decoded<'a, I: Record>(self, pg: Page<'a, I>, k: usize) -> Option<Chunk<'a, I>> {
         let c = self.chunk(pg, k)?;
         (!c.rec(k).load().is_empty()).then_some(c)
     }
     // The words of a chunk (of the page, when whole).
     #[inline(always)]
     fn words(self) -> usize {
-        1 << self.0
+        1 << self.shift()
     }
-    // The chunks of a page: the entries of its table, and the chunks of a slab.
     #[inline(always)]
-    fn chunks(self) -> usize {
-        PAGE_WORDS >> self.0
+    fn slab_chunks(self) -> usize {
+        PAGE_WORDS >> self.shift()
     }
     // The bits of pc minus the address of the first word of a chunk that are clear for the pcs of the chunk's words, and for no other pc.
     #[inline(always)]
-    fn nmask(self) -> u64 {
-        !((4u64 << self.0) - 4)
+    fn nmask<I: Record>(self) -> u64 {
+        !(((1u64 << self.shift()) - 1) << I::POSITION_SHIFT)
     }
     // What a page takes from the allocator: its header, and the records or the table.
     fn page_bytes(self) -> usize {
-        core::mem::size_of::<PageBox>() + if self.whole() { PAGE_WORDS * REC } else { self.chunks() * core::mem::size_of::<AtomicPtr<Rec>>() }
+        core::mem::size_of::<PageBox>() + if self.whole() { PAGE_WORDS * REC } else { self.entries() * core::mem::size_of::<AtomicPtr<Rec>>() }
     }
     // From a chunk of a slab to the next: its records and its trailer, a pointer to the slab.
     fn stride(self) -> usize {
@@ -306,85 +395,76 @@ impl Geo {
     }
     // What a slab takes from the allocator.
     fn slab_bytes(self) -> usize {
-        core::mem::size_of::<Slab>() + self.chunks() * self.stride()
+        core::mem::size_of::<Slab>() + self.slab_chunks() * self.stride()
     }
     // Slab::used of a slab without a free chunk.
     fn full(self) -> u32 {
-        u32::MAX >> (32 - self.chunks() as u32)
+        u32::MAX >> (32 - self.slab_chunks() as u32)
     }
 }
 
 // A run of records in a row that a cursor reads: a chunk of a chunked page, the records of a whole page, or the one empty record. The run
-// loop finds a record at the address of the first plus a shift of pc's offset, with one test that the pc is aligned and inside.
+// loop finds a record at the address of the first plus a shift of pc's offset, with one test that the pc is aligned and inside, or walks
+// the records that remain behind that one.
 #[derive(Clone, Copy)]
-pub struct Chunk<'a> {
-    recs: *const Rec, // (!nmask >> 2) + 1 records, kept for 'a
-    nmask: u64,       // Geo::nmask of the page, or all ones: only the offset 0 is inside
-    _p: PhantomData<&'a Rec>,
+pub struct Chunk<'a, I: Record = Insn> {
+    recs: *const Rec<I>, // (!nmask >> I::POSITION_SHIFT) + 1 records, kept for 'a
+    nmask: u64,          // Geo::nmask of the page, or all ones: only the offset 0 is inside
+    _p: PhantomData<&'a Rec<I>>,
 }
-impl<'a> Chunk<'a> {
+impl<'a, I: Record> Chunk<'a, I> {
     // What a cursor without a chunk reads: every pc finds an empty record.
-    pub const NONE: Chunk<'static> = Chunk { recs: &NO_REC, nmask: u64::MAX, _p: PhantomData };
+    pub const NONE: Chunk<'static, I> = Chunk { recs: I::EMPTY_REC, nmask: u64::MAX, _p: PhantomData };
     // The record of the pc that is `off` bytes behind the first word of the chunk; the empty record for a pc that is not aligned or
     // not in the chunk.
     #[inline(always)]
-    pub fn at(self, off: u64) -> &'a Rec {
+    pub fn at(self, off: u64) -> &'a Rec<I> {
         if off & self.nmask == 0 {
-            // off is a multiple of 4 below 4 times the records of the chunk.
-            unsafe { &*self.recs.add((off >> 2) as usize) }
+            // The mask admits only aligned offsets below the byte length of the chunk.
+            unsafe { &*self.recs.add((off >> I::POSITION_SHIFT) as usize) }
         } else {
-            &NO_REC
+            I::EMPTY_REC
         }
+    }
+    #[inline(always)]
+    pub(crate) fn remaining(self, off: u64) -> &'a [Rec<I>] {
+        if off & self.nmask != 0 {
+            return &[];
+        }
+        let start = (off >> I::POSITION_SHIFT) as usize;
+        let len = (!self.nmask >> I::POSITION_SHIFT) as usize + 1;
+        // The mask admits only aligned offsets below the byte length of the chunk, so start < len, and the chunk keeps its len records for 'a.
+        unsafe { core::slice::from_raw_parts(self.recs.add(start), len - start) }
     }
     // The address of the first word of the chunk, when pc is the address of one of its words.
     #[inline(always)]
     pub fn base(self, pc: u64) -> u64 {
-        pc & self.nmask & !3
+        pc & self.nmask & (u64::MAX << I::POSITION_SHIFT)
     }
     // The record of the word k of the page. The index is masked to the chunk, so that it needs no check.
     #[inline(always)]
-    fn rec(self, k: usize) -> &'a Rec {
-        unsafe { &*self.recs.add(k & (!self.nmask >> 2) as usize) }
+    fn rec(self, k: usize) -> &'a Rec<I> {
+        unsafe { &*self.recs.add(k & (!self.nmask >> I::POSITION_SHIFT) as usize) }
     }
 }
 
 // A decoded page of an engine that is kept for 'a (the head of this file): a handle, not a reference, because what lies behind the
 // header depends on the form and the header is written when the page is retired.
 #[derive(Clone, Copy)]
-pub struct Page<'a>(NonNull<PageBox>, PhantomData<&'a Rec>);
-impl<'a> Page<'a> {
+pub struct PageHead<'a>(NonNull<PageBox>, PhantomData<&'a PageBox>);
+impl<'a> PageHead<'a> {
     #[inline(always)]
     fn geo(self) -> Geo {
         unsafe { (&raw const (*self.0.as_ptr()).geo).read() }
     }
-    // What lies behind the header: the records of a whole page, the table of a chunked one.
+    // Only records with the page's position shift may be read from its body.
     #[inline(always)]
-    fn body(self) -> *mut u8 {
-        unsafe { (self.0.as_ptr() as *mut u8).add(core::mem::size_of::<PageBox>()) }
-    }
-    // The entry of the table of a chunked page for the word k. The index is masked to the page, so that it needs no check.
-    #[inline(always)]
-    fn entry(self, g: Geo, k: usize) -> &'a AtomicPtr<Rec> {
-        unsafe { &*(self.body() as *const AtomicPtr<Rec>).add((k & (PAGE_WORDS - 1)) >> g.0) }
-    }
-    // The chunk that holds the word k of the page: of a whole page its records, of a chunked page the chunk if a word of it was decoded.
-    #[inline(always)]
-    pub fn chunk(self, k: usize) -> Option<Chunk<'a>> {
-        self.chunk_as(self.geo(), k)
-    }
-    // The same for a caller that knows the form g of the page.
-    #[inline(always)]
-    fn chunk_as(self, g: Geo, k: usize) -> Option<Chunk<'a>> {
-        if g.whole() {
-            // The mask of a whole page is a constant here: nothing a reader of the records waits for depends on g.
-            return Some(Chunk { recs: self.body() as *const Rec, nmask: Geo::WHOLE_NMASK, _p: PhantomData });
+    pub(crate) fn view<I: Record>(self) -> Option<Page<'a, I>> {
+        if self.geo().accepts::<I>() {
+            Some(Page { head: self, _records: PhantomData })
+        } else {
+            None
         }
-        // A chunk in the table is freed with the page (free_page), which is kept for 'a.
-        let c = self.entry(g, k).load(Acquire);
-        if c.is_null() {
-            return None;
-        }
-        Some(Chunk { recs: c, nmask: g.nmask(), _p: PhantomData })
     }
     // The slot of the page's compiled code, its hotness counter and the words the run loop asked to enter at (jit/mod.rs).
     // With shared memory, the slot is that of the worker w (jit/mod.rs, Worker).
@@ -460,34 +540,77 @@ impl<'a> Page<'a> {
     pub fn addr(self) -> usize {
         self.0.as_ptr() as usize
     }
-    // jit/: the page enters the code table as the page with the number page (memory.rs, fetch_slow).
+    #[cfg(feature = "aot")]
+    pub(crate) fn map_page(self) -> Option<u64> {
+        unsafe { (*self.0.as_ptr()).mpage.load(Relaxed).checked_sub(1) }
+    }
     #[cfg(feature = "aot")]
     pub(crate) fn set_map_page(self, page: u64) {
         unsafe { (*self.0.as_ptr()).mpage.store(page + 1, Relaxed) }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct Page<'a, I: Record> {
+    pub(crate) head: PageHead<'a>,
+    _records: PhantomData<&'a Rec<I>>,
+}
+impl<'a, I: Record> Page<'a, I> {
+    // What lies behind the header: the records of a whole page, the table of a chunked one.
+    #[inline(always)]
+    fn body(self) -> *mut u8 {
+        unsafe { (self.head.0.as_ptr() as *mut u8).add(core::mem::size_of::<PageBox>()) }
+    }
+    // The entry of the table of a chunked page for the word k. The index is masked to the page, so that it needs no check.
+    #[inline(always)]
+    fn entry(self, g: Geo, k: usize) -> &'a AtomicPtr<Rec<I>> {
+        unsafe { &*(self.body() as *const AtomicPtr<Rec<I>>).add((k & (g.positions() - 1)) >> g.shift()) }
+    }
+    // The chunk that holds the word k of the page: of a whole page its records, of a chunked page the chunk if a word of it was decoded.
+    #[inline(always)]
+    pub fn chunk(self, k: usize) -> Option<Chunk<'a, I>> {
+        self.chunk_as(self.head.geo(), k)
+    }
+    // The same for a caller that knows the form g of the page.
+    #[inline(always)]
+    fn chunk_as(self, g: Geo, k: usize) -> Option<Chunk<'a, I>> {
+        if !g.accepts::<I>() {
+            return None;
+        }
+        if g.whole() {
+            // The mask of a whole page is a constant here: nothing a reader of the records waits for depends on g.
+            return Some(Chunk { recs: self.body() as *const Rec<I>, nmask: Geo::DEFAULT.nmask::<I>(), _p: PhantomData });
+        }
+        // A chunk in the table is freed with the page (free_page), which is kept for 'a.
+        let c = self.entry(g, k).load(Acquire);
+        if c.is_null() {
+            return None;
+        }
+        Some(Chunk { recs: c, nmask: g.nmask::<I>(), _p: PhantomData })
+    }
     // jit/: the page at the address that addr gave, which the caller holds as it held that page (jit/: the page of the running
     // compiled code, or one of the table of vmem.rs, JitCode).
     #[cfg(feature = "aot")]
-    pub(crate) fn at_addr(p: usize) -> Option<Page<'a>> {
-        NonNull::new(p as *mut PageBox).map(|p| Page(p, PhantomData))
+    pub(crate) fn at_addr(p: usize) -> Option<Page<'a, I>> {
+        NonNull::new(p as *mut PageBox).map(|p| PageHead(p, PhantomData)).and_then(PageHead::view)
     }
     // The record of the word k of the page as it is now: empty also where the page has no chunk.
     #[inline(always)]
-    pub fn load(self, k: usize) -> Seen<'a> {
+    pub fn load(self, k: usize) -> Seen<'a, I> {
         match self.chunk(k) {
             Some(c) => c.rec(k).load(),
-            None => NO_REC.load(),
+            None => I::EMPTY_REC.load(),
         }
     }
 }
 
-// Where chunks come from. The engine takes the memory of chunks from the allocator in slabs of the chunks of one page, not chunk by
+// Where chunks come from. The engine takes the memory of chunks from the allocator in slabs of 1024 records, not chunk by
 // chunk: a general allocator keeps its own words beside every block it frees, so that a thousand small blocks freed leave a thousand
 // pages that are not zero, where an embedder that drops the decoded code before a snapshot (linux.h, armu_linux_drop_code_cache) wants pages
 // it can leave out. A slab goes back to the allocator when its last chunk does, and a chunk that goes back to its slab is zero again:
 // what is held and not in use is zero. The slabs that have a free chunk are on the list Shared::slabs; a full one is found again
 // through the trailers of its chunks. All of it under mu, or with the engine to oneself (engine_free).
-// Behind the header lie Geo::chunks chunks, Geo::stride bytes apart: the records of a chunk, then its trailer, a pointer to the slab.
+// Behind the header lie Geo::slab_chunks chunks, Geo::stride bytes apart: the records of a chunk, then its trailer, a pointer to the slab.
 #[repr(C, align(8))]
 struct Slab {
     next: *mut Slab, // Shared::slabs, while a chunk of the slab is free
@@ -499,7 +622,7 @@ struct Slab {
 // The chunk a slab with the bits `used` hands out, and its bits after: None if it has no free chunk.
 fn slab_pick(g: Geo, used: u32) -> Option<(usize, u32)> {
     let k = (!used).trailing_zeros() as usize;
-    if k >= g.chunks() {
+    if k >= g.slab_chunks() {
         return None;
     }
     Some((k, used | 1 << k))
@@ -510,7 +633,7 @@ fn slab_at(g: Geo, k: usize) -> usize {
 }
 // The chunk that lies `at` bytes behind the start of its slab.
 fn slab_index(g: Geo, at: usize) -> usize {
-    (at.wrapping_sub(core::mem::size_of::<Slab>()) / g.stride()) % g.chunks()
+    (at.wrapping_sub(core::mem::size_of::<Slab>()) / g.stride()) & g.slab_chunks().wrapping_sub(1)
 }
 
 // A chunk that no page has, every record empty, from the first slab of the list or from a new one, and the bytes that took from the
@@ -622,15 +745,15 @@ struct PageBox {
     #[cfg(feature = "aot")]
     want: [AtomicU32; PAGE_WORDS / 32], // jit/: a bit for each word the run loop asked to enter at
     #[cfg(feature = "aot")]
-    mpage: AtomicU64, // jit/: of a page of the code table, its page number + 1 (Table::filter); 0 for a page of a slot
+    mpage: AtomicU64,
     #[cfg(feature = "aot")]
-    jit_bytes: crate::jit::PerWorker<AtomicU32>, // Page::jit_bytes
+    jit_bytes: crate::jit::PerWorker<AtomicU32>, // PageHead::jit_bytes
     #[cfg(feature = "aot")]
-    looked: AtomicU64, // Page::jit_looked: a bit for each of up to 64 workers
+    looked: AtomicU64, // PageHead::jit_looked: a bit for each of up to 64 workers
     #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
     operands: AtomicPtr<crate::jit::OperandSpan>,
     #[cfg(all(feature = "jit", armuser_shared_memory))]
-    serial: AtomicU32, // Page::jit_serial
+    serial: AtomicU32, // PageHead::jit_serial
     #[cfg(feature = "jit")]
     group_threshold: crate::jit::PerWorker<core::sync::atomic::AtomicU8>,
     #[cfg(feature = "jit")]
@@ -706,7 +829,7 @@ unsafe fn free_page(
     let mut bytes = g.page_bytes();
     if !g.whole() {
         let table = (p as *mut u8).add(core::mem::size_of::<PageBox>()) as *const AtomicPtr<Rec>;
-        for k in 0..g.chunks() {
+        for k in 0..g.entries() {
             let c = (*table.add(k)).load(Relaxed);
             if !c.is_null() {
                 bytes += slab_give(slabs, g, c);
@@ -1059,9 +1182,21 @@ pub struct Shared {
     installed: crate::jit::Installed, // the modules made ahead of time (jit.h, armu_aot_install)
 }
 
+#[cfg(feature = "aarch32")]
+#[path = "engine/a32.rs"]
+mod a32;
+#[cfg(feature = "aarch32")]
+pub use a32::{ArmEngine, GuestCpu};
+
 /// The C object behind an [`Engine`] (`armu_engine`): the functions of [`crate::ffi`] take its address.
 // armu_engine.
 pub struct RawEngine {
+    #[cfg(feature = "aarch32")]
+    pub(crate) aarch32: bool,
+    #[cfg(feature = "aarch32")]
+    pub(crate) arm_features: u64,
+    #[cfg(feature = "aarch32")]
+    arm_rights: *const core::sync::atomic::AtomicU8,
     mu: Lock, // short: the published layout, the cpu list, the code table, owned, the hook
     op: Lock, // serializes changes of the address space; held across the wait for running cpus
     sh: UnsafeCell<Shared>,
@@ -1122,18 +1257,24 @@ impl RawEngine {
     // is kept as the head of this file says, which is shorter than the borrow of the engine: a running cpu hands it to its cursor
     // (Cursor::enter) and goes on with what the cursor gives back, which Pin::checkpoint ends.
     #[inline(always)]
-    pub(crate) fn page(&self, r: PageRef) -> Option<Page<'_>> {
+    pub(crate) fn page(&self, r: PageRef) -> Option<PageHead<'_>> {
+        NonNull::new(r.0).map(|p| PageHead(p, PhantomData))
+    }
+    #[inline(always)]
+    pub(crate) fn page_of<I: Record>(&self, r: PageRef) -> Option<Page<'_, I>> {
         // No reference to the box: its header is written when the page is retired.
-        NonNull::new(r.0).map(|p| Page(p, PhantomData))
+        self.page(r).and_then(PageHead::view).filter(|pg| pg.head.geo() == self.geo)
+    }
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_header(&self, p: usize) -> Option<PageHead<'_>> {
+        self.page(PageRef(p as *mut PageBox)).filter(|pg| pg.geo() == self.geo)
     }
     // The form of the decoded pages of the engine.
     pub fn geo(&self) -> Geo {
         self.geo
     }
-}
 
-// The two places where a run takes mu for the retired pages. Out of line: a run that has nothing to pass or to collect pays a test for each.
-impl RawEngine {
+    // The two places where a run takes mu for the retired pages. Out of line: a run that has nothing to pass or to collect pays a test for each.
     #[cold]
     #[inline(never)]
     fn pass(&self, c: &CpuShared) {
@@ -1342,10 +1483,10 @@ impl<'e> MuGuard<'e> {
 
 // A record of a page of the engine whose mu the maker holds (Pages::rec): what Pages::put may write.
 #[derive(Clone, Copy)]
-pub struct Open<'p>(&'p Rec);
-impl<'p> Open<'p> {
+pub struct Open<'p, I: Record = Insn>(&'p Rec<I>);
+impl<'p, I: Record> Open<'p, I> {
     #[inline(always)]
-    pub fn load(self) -> Seen<'p> {
+    pub fn load(self) -> Seen<'p, I> {
         self.0.load()
     }
 }
@@ -1353,8 +1494,8 @@ impl<'p> Open<'p> {
 // The decoded pages and the slot tables of the engine, under mu.
 pub struct Pages<'g>(*mut Shared, &'g RawEngine);
 impl<'g> Pages<'g> {
-    // A decoded page of the engine's form. Zero is Op::NONE in every record of a whole page and a null pointer in every entry of the
-    // table of a chunked one: no word is decoded.
+    // Allocate an unsealed page in this engine's geometry with empty records or null chunk pointers.
+    // The caller must populate it only with the matching record type and seal it before publication.
     pub fn new_page(&self) -> Option<PageBuf<'g>> {
         let g = self.1.geo;
         let p = unsafe { armu_code_calloc(1, g.page_bytes()) } as *mut PageBox;
@@ -1374,9 +1515,9 @@ impl<'g> Pages<'g> {
         Some(PageBuf(p, &self.1.code_cache_bytes))
     }
     // The chunk of the word k of pg, a page that the code table or a slot of this engine holds in this hold of mu: the one the page has,
-    // or a new one, every record empty (zero is Op::NONE), which enters the table of the page. None when the allocator has no memory.
+    // or a new one, every record empty, which enters the table of the page. None when the allocator has no memory.
     #[inline(always)]
-    fn chunk<'p>(&self, pg: Page<'p>, k: usize) -> Option<Chunk<'p>> {
+    fn chunk<'p, I: Record>(&self, pg: Page<'p, I>, k: usize) -> Option<Chunk<'p, I>> {
         match self.1.geo.chunk(pg, k) {
             Some(c) => Some(c),
             None => self.new_chunk(pg, k),
@@ -1385,50 +1526,31 @@ impl<'g> Pages<'g> {
     // Out of line: once for a chunk, where chunk runs once for a word.
     #[cold]
     #[inline(never)]
-    fn new_chunk<'p>(&self, pg: Page<'p>, k: usize) -> Option<Chunk<'p>> {
+    fn new_chunk<'p, I: Record>(&self, pg: Page<'p, I>, k: usize) -> Option<Chunk<'p, I>> {
         // Only a chunked page lacks a chunk, and pg has the form of this engine: the slabs are of that form.
-        let g = pg.geo();
-        if g.whole() || g != self.1.geo {
+        const { Rec::<I>::LAYOUT };
+        let g = pg.head.geo();
+        if !g.accepts::<I>() || g.whole() || g != self.1.geo {
             return None;
         }
         let (c, bytes) = unsafe { slab_take(&raw mut (*self.0).slabs, g) }?;
         self.1.code_cache_bytes.fetch_add(bytes, Relaxed);
         // mu keeps other writers out, and the entry was empty: the page owns the chunk from here on (free_page).
-        pg.entry(g, k).store(c, Release);
+        pg.entry(g, k).store(c.cast(), Release);
         pg.chunk(k)
     }
     // The record of the word k of pg, a page that the code table or a slot of this engine holds in this hold of mu, for the fill to
     // look at and to write: a chunked page that lacks the chunk of the word gets it here. None when the allocator has no memory for
     // the chunk.
     #[inline(always)]
-    pub(crate) fn rec<'p>(&self, pg: Page<'p>, k: usize) -> Option<Open<'p>> {
+    pub(crate) fn rec<'p, I: Record>(&self, pg: Page<'p, I>, k: usize) -> Option<Open<'p, I>> {
         Some(Open(self.chunk(pg, k)?.rec(k)))
     }
     // The record r, if it is empty, gets the instruction i. A record that has an instruction keeps it. The order of the stores is the
     // protocol of "Decoded pages" above.
     #[inline(always)]
-    pub(crate) fn put(&self, r: Open<'_>, i: Insn) {
-        // Every field is named, with no `..`: a field added to Insn is a compile error here, not a zero in a lazily filled record.
-        let Insn { op, rd, rn, rm, ra, sf, a, b, c, imm, imm2 } = i;
-        let rec = r.0;
-        if op == Op::NONE || rec.op().load(Relaxed) != Op::NONE as u16 {
-            return;
-        }
-        let p = rec.0.get();
-        // No reader looks behind an operation that is Op::NONE, and mu keeps other writers out: these fields are this thread's alone.
-        unsafe {
-            (&raw mut (*p).rd).write(rd);
-            (&raw mut (*p).rn).write(rn);
-            (&raw mut (*p).rm).write(rm);
-            (&raw mut (*p).ra).write(ra);
-            (&raw mut (*p).sf).write(sf);
-            (&raw mut (*p).a).write(a);
-            (&raw mut (*p).b).write(b);
-            (&raw mut (*p).c).write(c);
-            (&raw mut (*p).imm).write(imm);
-            (&raw mut (*p).imm2).write(imm2);
-        }
-        rec.op().store(op as u16, Release);
+    pub(crate) fn put<I: Record>(&self, r: Open<'_, I>, i: I) {
+        i.publish(r);
     }
     // The page r left the code table in this hold of mu: it is freed when no cpu can reach it (collect). The caller raises ATTN_CODE for
     // every cpu before it releases mu.
@@ -1607,24 +1729,24 @@ impl MuGuard<'_> {
     }
     // f for every decoded page of the engine: those the slots of the current layout hold, those of the code table, and the retired ones,
     // whose records no cpu reads any more but whose slot of compiled code the page still owns until it is freed.
-    pub(crate) fn each_page(&mut self, mut f: impl FnMut(Page<'_>, &mut Charges)) {
+    pub(crate) fn each_page(&mut self, mut f: impl FnMut(PageHead<'_>, &mut Charges)) {
         unsafe {
             let sh = self.sh();
             let mut p = (*sh).live;
             while let Some(pg) = NonNull::new(p) {
-                f(Page(pg, PhantomData), &mut (*sh).table.charges);
+                f(PageHead(pg, PhantomData), &mut (*sh).table.charges);
                 p = (*p).next;
             }
             for c in (*sh).table.code.iter().take((*sh).table.ncode as usize) {
                 if let Some(pg) = NonNull::new(c.code.0) {
-                    f(Page(pg, PhantomData), &mut (*sh).table.charges);
+                    f(PageHead(pg, PhantomData), &mut (*sh).table.charges);
                 }
             }
             let mut r = (*sh).retired;
             while !r.is_null() {
                 if (*r).page {
                     if let Some(pg) = NonNull::new(r as *mut PageBox) {
-                        f(Page(pg, PhantomData), &mut (*sh).table.charges);
+                        f(PageHead(pg, PhantomData), &mut (*sh).table.charges);
                     }
                 }
                 r = (*r).next;
@@ -1814,7 +1936,10 @@ struct KeptCode {
 // borrows st and cx, the holder of the running flag borrows kept, any thread borrows sh, and the links are the engine's, under mu.
 #[repr(C, align(64))]
 pub struct RawCpu {
+    #[cfg(not(feature = "aarch32"))]
     st: CpuState,
+    #[cfg(feature = "aarch32")]
+    st: a32::Bank,
     sh: CpuShared,
     cx: Ctx,
     kept: Kept,
@@ -1935,18 +2060,24 @@ pub struct Cursor<'r> {
 impl<'r> Cursor<'r> {
     // The decoded page of the cursor and the guest address of its first word, if the cursor has a page.
     #[inline(always)]
-    pub fn page(&self) -> Option<(Page<'_>, u64)> {
+    pub fn page(&self) -> Option<(Page<'_, Insn>, u64)> {
+        self.page_of()
+    }
+    #[inline(always)]
+    pub(crate) fn page_of<I: Record>(&self) -> Option<(Page<'_, I>, u64)> {
         // Not null: the page the last run ended in, which Pin::new left in place, or a page this run found since its last check point.
         let k = unsafe { &*self.code };
-        NonNull::new(k.page).map(|p| (Page(p, PhantomData), k.base))
+        let head = PageHead(NonNull::new(k.page)?, PhantomData);
+        let base = k.base;
+        head.view().map(|page| (page, base))
     }
     // The cursor is in `page`, based at base, from here on, and `chunk`, a chunk of that page, is what the run loop reads: the chunk
     // as one the cursor keeps. For this crate only: the page is one that the code table or a slot of the cpu's engine held when this
     // cpu, running, read it since its last check point, and so one no collection frees before the next (the head of this file).
     #[inline(always)]
-    pub(crate) fn enter<'c>(&'c self, page: Page<'_>, base: u64, chunk: Chunk<'_>) -> Chunk<'c> {
+    pub(crate) fn enter<'c, I: Record>(&'c self, page: Page<'_, I>, base: u64, chunk: Chunk<'_, I>) -> Chunk<'c, I> {
         unsafe {
-            (*self.code).page = page.0.as_ptr();
+            (*self.code).page = page.head.0.as_ptr();
             (*self.code).base = base;
         }
         Chunk { recs: chunk.recs, nmask: chunk.nmask, _p: PhantomData }
@@ -2093,7 +2224,7 @@ impl Regs<'_> {
 impl RawCpu {
     // The parts of a cpu for the thread that may run it: c is a live handle, and no other thread runs it or touches its state meanwhile (cpu.h).
     pub unsafe fn parts<'a>(c: *mut RawCpu) -> (Regs<'a>, &'a mut Ctx, Gate<'a>) {
-        (Regs { st: &raw mut (*c).st, _p: PhantomData }, &mut (*c).cx, RawCpu::gate(c))
+        (Regs { st: (&raw mut (*c).st).cast(), _p: PhantomData }, &mut (*c).cx, RawCpu::gate(c))
     }
     // The way into a run, made from the shared part alone: no reference to the registers or the run's part exists yet, so a caller may find the cpu
     // already running (ARMU_ERR_BUSY) without having aliased the running thread's `&mut`. c is a live handle.
@@ -2104,9 +2235,9 @@ impl RawCpu {
     pub unsafe fn shared<'a>(c: *const RawCpu) -> &'a CpuShared {
         &(*c).sh
     }
-    // The registers alone: c is a live handle that does not run.
+    // The registers alone: c is a live A64 handle that does not run.
     pub unsafe fn state<'a>(c: *mut RawCpu) -> &'a mut CpuState {
-        &mut (*c).st
+        &mut *Self::state_ptr(c)
     }
     // armu_cpu_clear_exclusive: c is a live handle that does not run.
     pub unsafe fn clear_monitor(c: *mut RawCpu) {
@@ -2117,7 +2248,11 @@ impl RawCpu {
         (&raw const (*c).cx.text).read()
     }
     pub unsafe fn state_ptr(c: *mut RawCpu) -> *mut CpuState {
-        &raw mut (*c).st
+        #[cfg(feature = "aarch32")]
+        if (*(*c).eng).aarch32 {
+            return null_mut();
+        }
+        (&raw mut (*c).st).cast()
     }
     // The feature set of the cpu's engine.
     pub unsafe fn features(c: *const RawCpu) -> u64 {
@@ -2130,17 +2265,32 @@ pub fn engine_new(features: u64, geo: Geo) -> *mut RawEngine {
     let Some(l) = NewLayout::empty() else { return null_mut() };
     let e = alloc_one::<RawEngine>();
     if !e.is_null() {
-        unsafe { engine_write(e, l, features, geo) };
+        unsafe {
+            engine_write(
+                e,
+                l,
+                features,
+                geo,
+                #[cfg(feature = "aarch32")]
+                false,
+            )
+        };
     }
     e
 }
 
 // Writes a new engine with the layout l into e, memory for an engine that holds none.
-unsafe fn engine_write(e: *mut RawEngine, l: NewLayout, features: u64, geo: Geo) {
+unsafe fn engine_write(e: *mut RawEngine, l: NewLayout, features: u64, geo: Geo, #[cfg(feature = "aarch32")] aarch32: bool) {
     unsafe {
         let n = l.0;
         core::mem::forget(l);
         e.write(RawEngine {
+            #[cfg(feature = "aarch32")]
+            aarch32,
+            #[cfg(feature = "aarch32")]
+            arm_features: 0,
+            #[cfg(feature = "aarch32")]
+            arm_rights: core::ptr::null(),
             mu: Lock::new(),
             op: Lock::new(),
             sh: UnsafeCell::new(Shared {
@@ -2199,7 +2349,14 @@ pub unsafe fn engine_renew(e: *mut RawEngine) -> bool {
     let Some(l) = NewLayout::empty() else { return false };
     let (features, geo) = ((*e).features, (*e).geo);
     engine_drop(e);
-    engine_write(e, l, features, geo);
+    engine_write(
+        e,
+        l,
+        features,
+        geo,
+        #[cfg(feature = "aarch32")]
+        false,
+    );
     true
 }
 
@@ -2404,6 +2561,10 @@ impl Engine {
     }
     /// `armu_cpu_new`: a new cpu (a guest thread), or `ARMU_ERR_NOMEM` when the allocator refuses. It borrows the engine, so the engine outlives it.
     pub fn new_cpu(&self) -> Result<Cpu<'_>, Error> {
+        #[cfg(feature = "aarch32")]
+        if self.raw().aarch32 {
+            return Err(Error::new(ARMU_ERR_ARG));
+        }
         let c = cpu_new(self.raw());
         if c.is_null() {
             Err(Error::new(ARMU_ERR_NOMEM))
@@ -2670,7 +2831,7 @@ unsafe impl Send for Cpu<'_> {}
 impl Cpu<'_> {
     /// `armu_cpu_state_ptr`: the registers, to read and to write between runs.
     pub fn state(&mut self) -> &mut CpuState {
-        unsafe { &mut (*self.0).st }
+        unsafe { RawCpu::state(self.0) }
     }
     /// `armu_event_text`: the name of the last fault, without a terminating NUL (ASCII; empty before the first fault).
     pub fn event_text(&self) -> &str {
@@ -2824,26 +2985,41 @@ mod proofs {
             assert!(words != 0 && words != 1024 && !(words.is_power_of_two() && (32..=512).contains(&words)));
             return;
         };
-        assert!(g.words() * g.chunks() == PAGE_WORDS && (words == 0 || g.words() == words as usize));
-        assert!(g.whole() == (g.chunks() == 1));
+        assert!(words == 0 || g.words() == words as usize);
+        check_geometry::<Insn>(g);
+        #[cfg(feature = "aarch32")]
+        {
+            assert!(Geo::HALFWORDS.positions() == 2048 && Geo::HALFWORDS.entries() == 64 && Geo::HALFWORDS.slab_chunks() == 32);
+            check_geometry::<crate::a32::classes::Insn32>(Geo::HALFWORDS);
+        }
+    }
+    fn check_geometry<I: Record>(g: Geo) {
+        assert!(g.accepts::<I>() && g.positions() << I::POSITION_SHIFT == 4096);
+        assert!(g.words() * g.entries() == g.positions());
+        assert!(g.whole() == (g.entries() == 1));
         // Page::entry and Chunk::rec, for any word index
         let k: usize = kani::any();
-        assert!((k & (PAGE_WORDS - 1)) >> g.0 < g.chunks());
-        assert!((k & (!g.nmask() >> 2) as usize) < g.words());
+        assert!((k & (g.positions() - 1)) >> g.shift() < g.entries());
+        assert!((k & (!g.nmask::<I>() >> I::POSITION_SHIFT) as usize) < g.words());
         // the two give the record of the word: its chunk, and its place in the chunk
-        let w = k & (PAGE_WORDS - 1);
-        assert!(((w >> g.0) << g.0) + (w & (!g.nmask() >> 2) as usize) == w);
+        let w = k & (g.positions() - 1);
+        assert!(((w >> g.shift()) << g.shift()) + (w & (!g.nmask::<I>() >> I::POSITION_SHIFT) as usize) == w);
         if !g.whole() {
             let c: usize = kani::any();
-            kani::assume(c < g.chunks());
+            kani::assume(c < g.slab_chunks());
             let at = slab_at(g, c);
-            assert!(at >= core::mem::size_of::<Slab>() && at % core::mem::align_of::<Rec>() == 0);
+            assert!(at >= core::mem::size_of::<Slab>() && at % core::mem::align_of::<Rec<I>>() == 0);
             assert!(g.words() * REC + core::mem::size_of::<*mut Slab>() <= g.stride());
             assert!(at + g.stride() <= g.slab_bytes());
             assert!(slab_index(g, at) == c);
-            assert!(g.chunks() >= 2 && g.chunks() <= 32 && g.full().count_ones() as usize == g.chunks() && g.full() & g.full().wrapping_add(1) == 0);
-            kani::cover!(g.chunks() == 32 && c == 31);
-            kani::cover!(g.chunks() == 2);
+            assert!(
+                g.slab_chunks() >= 2
+                    && g.slab_chunks() <= 32
+                    && g.full().count_ones() as usize == g.slab_chunks()
+                    && g.full() & g.full().wrapping_add(1) == 0
+            );
+            kani::cover!(g.slab_chunks() == 32 && c == 31);
+            kani::cover!(if I::POSITION_SHIFT == 2 { g.slab_chunks() == 2 } else { w == 2047 });
         }
         assert!(g.page_bytes() > core::mem::size_of::<PageBox>() && g.page_bytes() <= core::mem::size_of::<PageBox>() + PAGE_WORDS * REC);
     }
@@ -2853,23 +3029,35 @@ mod proofs {
     // offsets inside it. Bound: chunks of 32 and of 64 records; the arithmetic of the other sizes is the harness above.
     #[kani::proof]
     fn a_chunk_hands_out_its_own_records_or_the_empty_one() {
-        let recs = [const { Rec(UnsafeCell::new(EMPTY)) }; 64];
-        let g = if kani::any() { Geo(5) } else { Geo(6) };
-        let c = Chunk { recs: recs.as_ptr(), nmask: g.nmask(), _p: PhantomData };
+        check_chunk::<Insn, 64>(if kani::any() { Geo(5) } else { Geo(6) });
+        #[cfg(feature = "aarch32")]
+        check_chunk::<crate::a32::classes::Insn32, 32>(Geo::HALFWORDS);
+    }
+    fn check_chunk<I: Record, const N: usize>(g: Geo) {
+        let unit = 1u64 << I::POSITION_SHIFT;
+        let recs = [const { Rec::<I>(UnsafeCell::new(core::mem::MaybeUninit::zeroed())) }; N];
+        let c = Chunk { recs: recs.as_ptr(), nmask: g.nmask::<I>(), _p: PhantomData };
         let off: u64 = kani::any();
-        let r = c.at(off) as *const Rec;
-        let inside = off % 4 == 0 && off / 4 < g.words() as u64;
-        assert!((r == &raw const NO_REC) == !inside);
+        let r = c.at(off) as *const Rec<I>;
+        let inside = off % unit == 0 && off / unit < g.words() as u64;
+        assert!((r == I::EMPTY_REC as *const Rec<I>) == !inside);
+        let remaining = c.remaining(off);
+        assert!(remaining.is_empty() == !inside);
         if inside {
-            assert!(r == recs.as_ptr().wrapping_add((off / 4) as usize));
+            assert!(remaining.as_ptr() == r);
+            assert!(remaining.len() == g.words() - (off / unit) as usize);
+            assert!(r == recs.as_ptr().wrapping_add((off / unit) as usize));
         }
         assert!(!inside || c.base(0x40_0000 + off) == 0x40_0000);
         // the cursor without a chunk: the empty record for every pc
-        assert!(Chunk::NONE.at(off) as *const Rec == &raw const NO_REC);
+        assert!(Chunk::<I>::NONE.at(off) as *const Rec<I> == I::EMPTY_REC as *const Rec<I>);
+        let empty = Chunk::<I>::NONE.remaining(off);
+        assert!(empty.len() == usize::from(off == 0));
+        assert!(off != 0 || empty.as_ptr() == I::EMPTY_REC as *const Rec<I>);
         let k: usize = kani::any();
-        let r = c.rec(k) as *const Rec;
+        let r = c.rec(k) as *const Rec<I>;
         assert!(r == recs.as_ptr().wrapping_add(k % g.words()));
-        kani::cover!(inside && off / 4 == 63);
+        kani::cover!(inside && off / unit == N as u64 - 1);
     }
 
     // Which chunk a slab hands out (slab_pick): one that is free, with its bit set after, and none exactly when the slab is full. With
@@ -2885,13 +3073,13 @@ mod proofs {
         kani::assume(used & !g.full() == 0);
         match slab_pick(g, used) {
             Some((k, after)) => {
-                assert!(k < g.chunks() && used & (1 << k) == 0 && after == used | 1 << k && after & !g.full() == 0);
+                assert!(k < g.slab_chunks() && used & (1 << k) == 0 && after == used | 1 << k && after & !g.full() == 0);
                 assert!(after & !(1u32 << k) == used);
             }
             None => assert!(used == g.full()),
         }
         kani::cover!(slab_pick(g, used).is_none());
-        kani::cover!(g.chunks() == 32 && slab_pick(g, used) == Some((31, u32::MAX)));
+        kani::cover!(g.slab_chunks() == 32 && slab_pick(g, used) == Some((31, u32::MAX)));
     }
 }
 

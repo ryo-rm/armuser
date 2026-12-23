@@ -60,6 +60,7 @@ export interface Core {
    * `jit` compiles the pages the engine runs often (armu_jit_enable, a module with the feature jit): `threshold` counts entries into a page at block boundaries before compilation
    * (30000 by default, 0 to compile on the first entry), `maxCodeBytes` the emitted bytes of the live compiled pages past which no page is compiled (0, the default, no limit).
    * `groupPages` shares a module among nearby compiled pages on a worker. It defaults to false.
+   * ARM and Thumb share a compiled page. Grouped compilation is unavailable on 32-bit Arm.
    * `aot` installs code compiled ahead of time (armu_aot_install, a module with the feature jit or aot): the bundle modules `packAot` made, compiled by
    * the program, as `Engine.aotInstall` takes them. `aotRecord` gets each page the engine compiles (armu_jit_record, armu_jit_recorded), what `packAot` takes.
    * It is called inside `Cpu.run`, which has no way to throw for it and keep the run's event: an exception it throws leaves the run going on, the page runs
@@ -70,6 +71,8 @@ export interface Core {
 
 /** The options of `Core.newEngine`. */
 export type EngineOptions = {
+  /** Select ARM and Thumb with `aarch32`. Leave features and codeChunkInsns at their defaults. The default architecture is `aarch64`. */
+  architecture?: 'aarch64' | 'aarch32';
   features?: bigint | string[];
   codeChunkInsns?: number;
   jit?: { threshold?: number; maxCodeBytes?: number; groupPages?: boolean };
@@ -186,9 +189,15 @@ export interface Engine extends Disposable {
   [Symbol.dispose](): void;
 }
 
+/** A detached copy of armu_aarch32_state. */
+export type Aarch32State = { r: Uint32Array; d: BigUint64Array; cpsr: number; fpscr: number; tpidruro: number };
+
 /** One guest thread (armu_cpu). */
 export interface Cpu extends Disposable {
-  /** The state, read and written in place between runs. */
+  /** Copy the AArch32 registers between runs. R15 is the fetch address. CPSR bit 5 selects Thumb. */
+  readAarch32(): Aarch32State;
+  writeAarch32(state: Aarch32State): void;
+  /** The AArch64 state, read and written in place between runs. */
   readonly state: CpuState;
   /**
    * armu_cpu_run: runs until an event. `budget` 0 or none is no limit; `exact`, `blockEvents` and `trapSysreg` are ARMU_RUN_EXACT, ARMU_RUN_BLOCK_EVENTS and
@@ -254,6 +263,8 @@ interface Exports {
   armu_level_name(k: number): Pointer;
   armu_level_features(level: Pointer, set: Pointer, words: Pointer, missing: Pointer): number;
   armu_level_missing(level: Pointer, i: number): Pointer;
+  armu_engine_new_aarch32?(out: Pointer): number;
+  armu_cpu_aarch32_state?(c: Handle, regs: Pointer, write: number): number;
   armu_engine_new(cfg: Pointer, out: Pointer): number;
   armu_engine_free(e: Handle): void;
   armu_engine_features(e: Handle, set: Pointer, words: Pointer): number;
@@ -714,13 +725,16 @@ class CoreImpl implements Core {
   }
   // A new engine: one guest address space with its code cache. features is a set (a BigInt: the OR of masks) or a list of names; without it, or with 0n,
   // the engine has every feature the core reports. codeChunkInsns is armu_config.code_chunk_insns: 0, or the instructions of a chunk of decoded code.
-  newEngine({ features = 0n, codeChunkInsns = 0, jit, aot, aotRecord }: EngineOptions = {}): Engine {
+  newEngine({ architecture = 'aarch64', features = 0n, codeChunkInsns = 0, jit, aot, aotRecord }: EngineOptions = {}): Engine {
     if (!Number.isInteger(codeChunkInsns) || codeChunkInsns < 0 || codeChunkInsns > 0xffffffff) throw new RangeError('codeChunkInsns must be an unsigned 32-bit integer');
     if (jit !== undefined || aotRecord !== undefined) this.needJit();
     if (aot !== undefined) this.needAot();
     const { threshold = DEFAULT_JIT_THRESHOLD, maxCodeBytes = 0, groupPages = false } = jit ?? {};
     if (!Number.isInteger(threshold) || threshold < 0 || threshold > 0xffffffff) throw new RangeError('jit.threshold must be an unsigned 32-bit integer');
     if (!Number.isSafeInteger(maxCodeBytes) || maxCodeBytes < 0) throw new RangeError('jit.maxCodeBytes must be a non-negative integer');
+    if (architecture !== 'aarch64' && architecture !== 'aarch32') throw new RangeError('unknown architecture');
+    if (architecture === 'aarch32' && (features !== 0n || codeChunkInsns !== 0 || !this.x.armu_engine_new_aarch32 || !this.x.armu_cpu_aarch32_state))
+      throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'AArch32 requires a supporting module and default features and code chunks');
     let set = features as bigint;
     if (Array.isArray(features)) {
       const ids = new Map(this.features().map((f) => [f.name, f.mask]));
@@ -744,7 +758,8 @@ class CoreImpl implements Core {
       if (this.wide) v.setBigUint64(cfg + 8, BigInt(at), true);
       else v.setUint32(cfg + 8, at, true);
       v.setUint32(cfg + 8 + P, words, true);
-      this.check(this.x.armu_engine_new(this.big(cfg), this.big(out)));
+      if (architecture === 'aarch32') this.check(this.x.armu_engine_new_aarch32!(this.big(out)));
+      else this.check(this.x.armu_engine_new(this.big(cfg), this.big(out)));
       const engine = new EngineImpl(this, this.readPointer(out));
       try {
         if (aotRecord !== undefined) this.engines.set(address(engine.ptr as Pointer), { record: aotRecord, header: engine.aotHeader() });
@@ -879,7 +894,7 @@ class EngineImpl implements Engine {
     try {
       const v = core.dv();
       v.setUint32(cfg, size, true);
-      if (groupPages) v.setBigUint64(cfg + 16, 1n, true);
+      if (size === 24) v.setBigUint64(cfg + 16, 1n, true);
       v.setUint32(cfg + 4, threshold, true);
       v.setBigUint64(cfg + 8, BigInt(maxCodeBytes), true);
       core.check((core.x.armu_jit_enable as (e: Handle, cfg: Pointer) => number)(this.ptr, core.big(cfg)));
@@ -974,7 +989,39 @@ class CpuImpl implements Cpu {
   ptr: Pointer | null;
   event: number;
   stateAt: number;
-  state: CpuStateImpl;
+  private registers: CpuStateImpl | null;
+  get state(): CpuStateImpl {
+    if (!this.registers) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'use readAarch32 and writeAarch32 on an AArch32 CPU');
+    return this.registers;
+  }
+  readAarch32(): Aarch32State { return this.copyAarch32(); }
+  writeAarch32(state: Aarch32State): void { this.copyAarch32(state); }
+  private copyAarch32(state?: Aarch32State): Aarch32State {
+    const { core } = this;
+    if (!this.ptr) throw new ArmuserError('ERR_ARMUSER_STATE', 'the cpu was freed');
+    if (this.registers || !core.x.armu_cpu_aarch32_state) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'requires an AArch32 CPU');
+    const at = core.malloc(336);
+    if (!at) throw core.nomem();
+    try {
+      const v = core.dv();
+      if (state) {
+        if (state.r.length !== 16 || state.d.length !== 32 || ![state.cpsr, state.fpscr, state.tpidruro].every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff))
+          throw new RangeError('invalid AArch32 register set');
+        for (let i = 0; i < 16; i++) v.setUint32(at + i * 4, state.r[i], true);
+        for (let i = 0; i < 32; i++) v.setBigUint64(at + 64 + i * 8, state.d[i], true);
+        v.setUint32(at + 320, state.cpsr, true);
+        v.setUint32(at + 324, state.fpscr, true);
+        v.setUint32(at + 328, state.tpidruro, true);
+        v.setUint32(at + 332, 0, true);
+      }
+      core.check(core.x.armu_cpu_aarch32_state(this.ptr, core.big(at), state ? 1 : 0));
+      if (state) return state;
+      const r = new Uint32Array(16), d = new BigUint64Array(32);
+      for (let i = 0; i < r.length; i++) r[i] = v.getUint32(at + i * 4, true);
+      for (let i = 0; i < d.length; i++) d[i] = v.getBigUint64(at + 64 + i * 8, true);
+      return { r, d, cpsr: v.getUint32(at + 320, true), fpscr: v.getUint32(at + 324, true), tpidruro: v.getUint32(at + 328, true) };
+    } finally { core.release(at); }
+  }
   constructor(engine: EngineImpl, ptr: Pointer) {
     const { core } = engine;
     this.core = core;
@@ -987,7 +1034,7 @@ class CpuImpl implements Cpu {
     }
     this.stateAt = address(core.x.armu_cpu_state_ptr(ptr));
     // The state is a view of the cpu's block: once the cpu is freed the block belongs to whatever the allocator hands it to next, so every access then throws.
-    this.state = new CpuStateImpl(() => core.dv(), this.stateAt, () => new ArmuserError('ERR_ARMUSER_STATE', 'the cpu of this state was freed'));
+    this.registers = !this.stateAt ? null : new CpuStateImpl(() => core.dv(), this.stateAt, () => new ArmuserError('ERR_ARMUSER_STATE', 'the cpu of this state was freed'));
   }
   // Runs until an event (armu_cpu_run): budget is a number of instructions (0 or none = no limit), and exact, blockEvents and trapSysreg are the run flags of cpu.h.
   // The event has the members that cpu.h gives its kind.
@@ -1044,7 +1091,7 @@ class CpuImpl implements Cpu {
     if (this.#engine === null) return;
     this.core.x.armu_cpu_free(this.ptr);
     this.core.release(this.event);
-    this.state.kill();
+    this.registers?.kill();
     this.ptr = null;
     this.#engine.cpus.delete(this);
     this.#engine = null;

@@ -2,6 +2,7 @@
 // they reach every process the run makes, two runs of one instance keep their own settings and counters, a restore takes the settings it is
 // given and no others, installed code runs where nothing can be compiled, a module that leaves a slot empty or writes past its own is refused, and the command line
 // records a run and runs from what it recorded. Every run prints what the run without compiled code prints (tests/e2e/guest/jit_spawn.c).
+import { elf as armElf } from '../../../../tests/support/arm_guest.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,6 +66,39 @@ type Ran = { outcome: Outcome; out: string; stats: JitStats };
 const same = (a: Ran, b: Ran): void => expect({ outcome: a.outcome, out: a.out }).toEqual({ outcome: b.outcome, out: b.out });
 // Pages recorded (aotRecord), packed and compiled, two pages to a module. Two processes compile a page of the same words under one key: packAot keeps one.
 const bundleOf = (pages: AotPage[]): WebAssembly.Module[] => packAot(pages, { maxPages: 2 }).map((m) => new WebAssembly.Module(m as Uint8Array<ArrayBuffer>));
+
+describe('ARM bundles', () => {
+  test('a compiler-free module runs the recorded page', async ({ compiledLinux, hostOf, begin }) => {
+    const options = { elf: armElf, argv: ['/g'] };
+    const expected: string[] = [], actual: string[] = [], pages: AotPage[] = [];
+    using plain = await start({ ...compiledLinux.aot, ...options, host: hostOf(expected) });
+    const outcome = await drive(plain);
+    using seed = await start({ ...compiledLinux.jit, ...options, host: hostOf([]), jit: { threshold: 0 },
+      aotRecord: (page) => void pages.push(page) });
+    expect(await drive(seed)).toEqual(outcome);
+    expect(pages).toHaveLength(1);
+    const aot = bundleOf(pages);
+    using replay = await start({ ...compiledLinux.aot, ...options, host: hostOf(actual), aot });
+    expect(await drive(replay)).toEqual(outcome);
+    expect(actual).toEqual(expected);
+    const stats = replay.jitStats();
+    expect(stats.aotMatches).toBeGreaterThan(0);
+    expect(stats.aotMismatches).toBe(0);
+    expect(stats.insns).toBeGreaterThan(0);
+    expect(stats.pagesCompiled).toBe(0);
+    await expect(begin('loop', { aot }, compiledLinux.aot.bytes)).rejects.toMatchObject({ code: 'ERR_ARMUSER_MODULE', message: expect.stringContaining('its version') });
+  });
+
+  test('refuses an AArch64 bundle', async ({ compiledLinux, recordedBundle }) => {
+    await expect(start({ ...compiledLinux.aot, elf: armElf, argv: ['/g'], host: memoryHost(), aot: await recordedBundle('loop') }))
+      .rejects.toMatchObject({ code: 'ERR_ARMUSER_MODULE', message: expect.stringContaining('its version') });
+  });
+
+  test('refuses grouped compilation', async ({ compiledLinux }) => {
+    await expect(start({ ...compiledLinux.jit, elf: armElf, argv: ['/g'], host: memoryHost(), jit: { groupPages: true } }))
+      .rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL', message: expect.stringContaining('armu_linux_jit_enable') });
+  });
+});
 
 test('compiled stack accesses stay inline after the first touch', async ({ compiledLinux }) => {
   const elf = tinyElf([movz(1, 37), movz(2, 60000), 0xd14043e3, // sub x3, sp, #16, lsl #12
@@ -306,6 +340,11 @@ describe('where nothing can be compiled', () => {
 
   test('the compiler is refused by name', async ({ begin }) => {
     await expect(begin('loop', { jit: {}, compile: refuse })).rejects.toMatchObject({ code: 'ERR_ARMUSER_NO_COMPILE' });
+  });
+
+  test('the compiler is refused before the program is loaded', async ({ jitModules: modules, hostOf }) => {
+    const bytes = modules.jit;
+    await expect(start({ module: bytes, fingerprint: await fingerprint(bytes), elf: new Uint8Array(4), argv: ['/app/g'], host: hostOf([]), memoryBytes: MEMORY, jit: {}, compile: refuse })).rejects.toMatchObject({ code: 'ERR_ARMUSER_NO_COMPILE' });
   });
 
   test('a module without the feature refuses the options', async ({ begin, jitModules: modules, plainJitBytes: plain }) => {

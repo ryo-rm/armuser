@@ -104,7 +104,8 @@ int32_t armu_mem_region_set_exec(armu_engine *e, uint64_t addr, uint64_t size, u
    piece by piece: such host memory is part of one object of the caller's (one allocation or mapping), since an access across the two is one copy.
    An exclusive or atomic instruction is a host atomic operation: on host memory that is not aligned where the guest address is, it gives ARMU_FAULT_ALIGN.
    A map that overlaps an existing one replaces the overlap in one step, so no other thread sees a fault in between. Guest writes to pages that hold decoded code
-   invalidate that code. The writing cpu itself, like the others, runs the old instructions until its next check point or an ic ivau, also after an isb. A map that overlaps the direct region is ARMU_ERR_ARG, and so is a armu_mem_map_direct that overlaps a map.
+   invalidate that code. On AArch32 the writing cpu sees its store by its next check point, or immediately with ARMU_RUN_EXACT.
+   On AArch64 the writing cpu itself, like the others, runs the old instructions until its next check point or an ic ivau, also after an isb. A map that overlaps the direct region is ARMU_ERR_ARG, and so is a armu_mem_map_direct that overlaps a map.
    armu_mem_unmap: pages in the range that are not mapped are ignored. armu_mem_protect: every page of the range must be mapped (ARMU_ERR_UNMAPPED, nothing changed).
    Neither touches the direct region (ARMU_ERR_ARG if the range overlaps it; armu_mem_region_set_exec is its one protection change). */
 /* In a loader callback on this engine (see Sharing), ARMU_ERR_BUSY if another change holds the layout lock or this change would wait for a check point. */

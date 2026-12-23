@@ -1,7 +1,7 @@
 {
   "name": "@armuser/core",
-  "version": "1.5.0",
-  "description": "The AArch64 CPU core of armuser alone, as WebAssembly: decode and run arm64 instructions in guest memory you map, with no operating system",
+  "version": "2.0.0",
+  "description": "The Arm CPU core of armuser alone, as WebAssembly: decode and run AArch64, ARM and Thumb instructions in guest memory you map, with no operating system",
   "keywords": ["aarch64", "arm64", "emulator", "webassembly", "wasm", "cpu", "interpreter"],
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/ryo-rm/armuser.git", "directory": "packages/core" },

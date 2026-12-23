@@ -189,6 +189,8 @@ struct Slot<C> {
 }
 
 struct Slots<C> {
+    #[cfg(feature = "aarch32")]
+    arm: bool,
     slots: [Slot<C>; SLOTS],
     leaving: bool,  // a stop asked the attached workers to leave and one has not yet: only while one is attached
     pace: SidePace, // the stepping thread's, for its waits for a post
@@ -221,6 +223,8 @@ impl<C> Default for Board<C> {
         Board {
             lock: Mutex::new(Slots {
                 slots: core::array::from_fn(|_| slot()),
+                #[cfg(feature = "aarch32")]
+                arm: false,
                 leaving: false,
                 pace: SidePace::FIRST,
                 slices: 0,
@@ -378,18 +382,14 @@ impl<C: Cpu> Board<C> {
         }
     }
 
-    // The workers attached, the slices handed out, the most slots that were Running at once and the system calls handled while one was
-    // (armu_linux_test_board).
-    pub(crate) fn counts(&self) -> (u32, u64, u32, u64) {
-        let b = self.hold();
-        (self.attached.load(Ordering::Relaxed), b.slices, b.most, self.beside.load(Ordering::Relaxed))
-    }
-
-    // The loop of a worker (armu_linux_worker_run).
     #[cfg(any(not(target_family = "wasm"), armuser_shared_memory))]
     pub(crate) fn work(&self) -> i32 {
         use armuser_core::ffi::{ARMU_ERR_BUSY, ARMU_ERR_STATE, ARMU_OK};
         let mut b = self.hold();
+        #[cfg(feature = "aarch32")]
+        if b.arm {
+            return armuser_core::ffi::ARMU_ERR_UNIMPL;
+        }
         if b.leaving {
             return ARMU_ERR_STATE;
         }
@@ -460,6 +460,24 @@ impl<C: Cpu> Board<C> {
     #[cfg(all(target_family = "wasm", not(armuser_shared_memory)))]
     pub(crate) fn work(&self) -> i32 {
         armuser_core::ffi::ARMU_ERR_UNIMPL
+    }
+
+    // The workers attached, the slices handed out, the most slots that were Running at once and the system calls handled while one was
+    // (armu_linux_test_board).
+    pub(crate) fn counts(&self) -> (u32, u64, u32, u64) {
+        let b = self.hold();
+        (self.attached.load(Ordering::Relaxed), b.slices, b.most, self.beside.load(Ordering::Relaxed))
+    }
+
+    // Serialize architecture selection with attachment. A worker sees only the board.
+    #[cfg(feature = "aarch32")]
+    pub(crate) fn select_arm(&self, arm: bool) -> bool {
+        let mut b = self.hold();
+        if arm && b.slots.iter().any(|slot| slot.attached) {
+            return false;
+        }
+        b.arm = arm;
+        true
     }
 }
 

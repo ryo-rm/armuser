@@ -182,6 +182,60 @@ pub unsafe extern "C" fn armu_engine_new(cfg: *const RawConfig, out: *mut *mut R
     ARMU_OK
 }
 
+/// Create an AArch32 engine with the default feature set.
+#[cfg(feature = "aarch32")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_engine_new_aarch32(out: *mut *mut RawEngine) -> i32 {
+    if out.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    *out = null_mut();
+    match crate::a32::Engine::new_a32() {
+        Ok(e) => {
+            *out = e.as_raw();
+            core::mem::forget(e);
+            ARMU_OK
+        }
+        Err(err) => err.code(),
+    }
+}
+
+#[cfg(feature = "aarch32")]
+#[repr(C)]
+pub struct ArmState {
+    r: [u32; 16],
+    d: [u64; 32],
+    cpsr: u32,
+    fpscr: u32,
+    tpidruro: u32,
+    reserved: u32,
+}
+
+/// Copy the stopped CPU's registers in either direction, validating writes before committing.
+#[cfg(feature = "aarch32")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_cpu_aarch32_state(c: *mut RawCpu, regs: *mut ArmState, write: u32) -> i32 {
+    if c.is_null() || regs.is_null() || write > 1 {
+        return ARMU_ERR_ARG;
+    }
+    let Some(_held) = RawCpu::gate(c).enter_call() else { return ARMU_ERR_BUSY };
+    let Some(mut s) = crate::a32::Engine::arm_regs(c) else { return ARMU_ERR_ARG };
+    if write == 0 {
+        regs.write_unaligned(ArmState { r: s.r, d: s.d, cpsr: s.cpsr(), fpscr: s.fpscr(), tpidruro: s.tpidruro, reserved: 0 });
+        return ARMU_OK;
+    }
+    let v = regs.read_unaligned();
+    if v.reserved != 0 || s.restore(v.r, v.cpsr).is_err() || s.restore_vfp(v.d, v.fpscr).is_err() {
+        return ARMU_ERR_ARG;
+    }
+    s.tpidruro = v.tpidruro;
+    if let Err(code) = crate::a32::Engine::restore_arm(c, s) {
+        return code;
+    }
+    RawCpu::clear_monitor(c);
+    ARMU_OK
+}
+
 /// `armu_engine_free`: frees an engine whose cpus are all freed.
 #[no_mangle]
 pub unsafe extern "C" fn armu_engine_free(e: *mut RawEngine) {
@@ -252,6 +306,10 @@ pub unsafe extern "C" fn armu_sysreg_read(c: *mut RawCpu, enc: u32, val: *mut u6
     }
     // Held for the read, as for armu_cpu_clear_exclusive.
     let Some(_held) = RawCpu::gate(c).enter_call() else { return ARMU_ERR_BUSY };
+    #[cfg(feature = "aarch32")]
+    if RawCpu::state_ptr(c).is_null() {
+        return ARMU_ERR_ARG;
+    }
     match sysreg_read(RawCpu::state(c), enc, RawCpu::features(c)) {
         Some(v) => {
             val.write_unaligned(v);
@@ -268,6 +326,10 @@ pub unsafe extern "C" fn armu_sysreg_write(c: *mut RawCpu, enc: u32, val: u64) -
         return ARMU_ERR_ARG;
     }
     let Some(_held) = RawCpu::gate(c).enter_call() else { return ARMU_ERR_BUSY };
+    #[cfg(feature = "aarch32")]
+    if RawCpu::state_ptr(c).is_null() {
+        return ARMU_ERR_ARG;
+    }
     if sysreg_write(RawCpu::state(c), enc, val, RawCpu::features(c)) {
         ARMU_OK
     } else {
@@ -301,6 +363,10 @@ pub unsafe extern "C" fn armu_cpu_call_chain(c: *mut RawCpu, out: *mut u64, cap:
     *n = 0;
     let gate = RawCpu::gate(c);
     let Some(held) = gate.enter_call() else { return ARMU_ERR_BUSY };
+    #[cfg(feature = "aarch32")]
+    if RawCpu::state_ptr(c).is_null() {
+        return ARMU_ERR_ARG;
+    }
     let (pc, fp) = {
         let st = RawCpu::state(c);
         (st.pc, st.x[29])
@@ -347,11 +413,8 @@ pub unsafe extern "C" fn armu_cpu_run(c: *mut RawCpu, budget: u64, flags: u32, e
         Err(code) => return code,
     };
     let (mut st, cx, _) = RawCpu::parts(c);
-    match cpu_run_entered(&mut st, cx, gate, running, budget, flags) {
-        Ok(event) => {
-            ev.write_unaligned(event);
-            ARMU_OK
-        }
+    match cpu_run_entered(&mut st, cx, gate, running, budget, flags, |event| ev.write_unaligned(event)) {
+        Ok(()) => ARMU_OK,
         Err(code) => code,
     }
 }
@@ -617,7 +680,7 @@ pub unsafe extern "C" fn armu_level_missing(name: *const u8, i: u32) -> *const u
     let Some(l) = level_named(name) else { return core::ptr::null() };
     features::level_missing(l, i as usize).map_or(core::ptr::null(), |s| s.as_ptr())
 }
-/// `armu_engine_features`: the feature set of the engine.
+/// `armu_engine_features`: the A64 feature set. Internal A32 handles return an empty set.
 #[no_mangle]
 pub unsafe extern "C" fn armu_engine_features(e: *const RawEngine, set: *mut u64, words: usize) -> i32 {
     if e.is_null() {
@@ -635,6 +698,13 @@ pub unsafe extern "C" fn armu_engine_hwcaps(e: *const RawEngine, words: *mut u64
     }
     let (h, h2) = features::hwcaps((*e).features());
     let caps = [h | HWCAP_CPUID, h2];
+    #[cfg(feature = "aarch32")]
+    let caps = if (*e).aarch32 {
+        let (arm, arm2) = features::arm::hwcaps((*e).arm_features);
+        [arm, arm2]
+    } else {
+        caps
+    };
     if words.is_null() {
         return ARMU_ERR_ARG;
     }
@@ -927,14 +997,22 @@ pub(crate) fn jit_recorded(e: &RawEngine, key0: u64, key1: u64, base: u64, code:
 
 // The compiled function in the slot idx, entered at the word k of its page.
 #[cfg(feature = "aot")]
-pub(crate) fn jit_call(idx: u32, st: &mut CpuState, ctx: &mut JitCtx, k: u32) -> u32 {
-    #[cfg(armuser_jit_trace)]
-    crate::engine::trace::put(crate::engine::trace::CALL, &[idx]);
-    let f = unsafe { core::mem::transmute::<usize, extern "C" fn(*mut CpuState, *mut JitCtx, u32) -> u32>(idx as usize) };
-    f(st as *mut CpuState, ctx as *mut JitCtx, k)
+macro_rules! jit_caller {
+    ($name:ident, $state:ty) => {
+        pub(crate) fn $name(idx: u32, st: &mut $state, ctx: &mut JitCtx, k: u32) -> u32 {
+            #[cfg(armuser_jit_trace)]
+            crate::engine::trace::put(crate::engine::trace::CALL, &[idx]);
+            let f = unsafe { core::mem::transmute::<usize, extern "C" fn(*mut $state, *mut JitCtx, u32) -> u32>(idx as usize) };
+            f(st as *mut $state, ctx as *mut JitCtx, k)
+        }
+    };
 }
+#[cfg(feature = "aot")]
+jit_caller!(jit_call, CpuState);
+#[cfg(all(feature = "aot", feature = "aarch32"))]
+jit_caller!(jit_call_arm, crate::a32::State);
 
-/// `armu_jit_step`: compiled code calls this for one instruction it does not handle, the word k of its page at the address pc.
+/// `armu_jit_step`: compiled code calls this for one instruction it does not handle, at pc. The page index k counts words for A64 and halfwords for A32.
 /// # Safety
 /// Only compiled code calls it, with the state and the context of the run that entered it.
 #[cfg(feature = "aot")]
@@ -942,6 +1020,11 @@ pub(crate) fn jit_call(idx: u32, st: &mut CpuState, ctx: &mut JitCtx, k: u32) ->
 pub unsafe extern "C" fn armu_jit_step(st: *mut CpuState, ctx: *mut JitCtx, k: u32, pc: u64) -> u32 {
     let ctx = &mut *ctx;
     let m = &mut *(ctx.mem as *mut crate::vmem::Mem<'static>);
+    #[cfg(all(feature = "aot", feature = "aarch32"))]
+    if m.engine().aarch32 {
+        // enter passed the ARM bank for this engine. Never form a CpuState reference here.
+        return (*st.cast::<crate::a32::State>()).compiled_step(m, ctx, k, pc);
+    }
     crate::jit::step(k, &mut *st, m, ctx, pc)
 }
 
@@ -1067,6 +1150,11 @@ pub unsafe extern "C" fn armu_aot_install(e: *mut RawEngine, entries: *const Aot
 pub unsafe extern "C" fn armu_aot_header(e: *const RawEngine, out: *mut AotHeader) -> i32 {
     if e.is_null() || out.is_null() {
         return ARMU_ERR_ARG;
+    }
+    #[cfg(feature = "aarch32")]
+    if (*e).aarch32 {
+        out.write_unaligned(crate::jit::arm_header((*e).arm_features));
+        return ARMU_OK;
     }
     out.write_unaligned(crate::jit::header((*e).features_off()));
     ARMU_OK
@@ -1195,4 +1283,27 @@ pub unsafe extern "C" fn armu_jit_stats(e: *const RawEngine, out: *mut RawJitSta
     core::ptr::copy_nonoverlapping(&r as *const RawJitStats as *const u8, out as *mut u8, size.min(ours));
     core::ptr::write_bytes((out as *mut u8).add(size.min(ours)), 0, size - size.min(ours));
     ARMU_OK
+}
+
+#[cfg(all(test, feature = "aarch32", feature = "jit"))]
+#[test]
+fn arm_recording() {
+    let engine = crate::a32::Engine::new_a32().unwrap();
+    // The engine remains live and stopped throughout the call.
+    assert_eq!(unsafe { armu_jit_record(engine.as_raw(), 1) }, ARMU_OK);
+    assert_eq!(unsafe { armu_jit_record(engine.as_raw(), 0) }, ARMU_OK);
+}
+
+#[cfg(all(test, feature = "aarch32", feature = "aot"))]
+#[test]
+fn arm_header() {
+    let engine = crate::a32::Engine::with_arm_features(1).unwrap();
+    let mut arm = AotHeader::default();
+    assert_eq!(unsafe { armu_aot_header(engine.as_raw(), &mut arm) }, ARMU_OK);
+    let a64 = crate::Engine::new().unwrap().aot_header();
+    assert_eq!(a64.version, 20);
+    assert_ne!(arm.version, a64.version);
+    assert_ne!(arm.layout, a64.layout);
+    assert_eq!(arm.features, features::arm::all() & !1);
+    assert_eq!(arm.features >> 63, 0);
 }

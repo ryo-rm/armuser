@@ -2,7 +2,7 @@
 
 A [Hono](https://hono.dev) Worker: each POST starts two arm64 Linux guests, BusyBox `sort` and `uniq -c`, connected on the host with no shell. The body is the standard input of `sort`, its standard output is the standard input of `uniq -c`, and the Worker collects the output of the second command in memory. `src/index.ts` has the route. The guests' root is in the Worker's static assets, which `armuser --root DIR --write-assets assets` of `@armuser/linux` writes and `readRoot` of `@armuser/linux/assets` reads; each command reads it into a root of its own, so the guests share no files.
 
-The route calls `spawn` of `@armuser/linux/host-memory`, `readRoot` of `@armuser/linux/assets` and `armuser --write-assets` from `@armuser/linux` 1.5.0.
+The route calls `spawn` of `@armuser/linux/host-memory`, `readRoot` of `@armuser/linux/assets` and `armuser --write-assets` from `@armuser/linux` 2.0.0.
 
 Copy this example, then run the following in the copy with Node 26.14 and npm. `ROOT` is a directory that holds a static arm64 Linux BusyBox binary at `bin/busybox`.
 

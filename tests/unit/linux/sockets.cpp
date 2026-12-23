@@ -52,13 +52,25 @@ TEST_CASE("every_loopback_address_is_of_the_run") {
 }
 
 TEST_CASE("the_options_the_layer_does_not_take_stop_by_name") {
-  Guest timeout, quickack, tos;
-  timeout.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 1, 20, kBuf, 16}).finish();
-  socket_stops_with(timeout, "unimplemented setsockopt option 20 (SO_RCVTIMEO)");
-  quickack.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 6, 12, kBuf, 4}).finish();
-  socket_stops_with(quickack, "unimplemented setsockopt TCP option 12 (TCP_QUICKACK)");
-  tos.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 1, kBuf, 4}).finish();
-  socket_stops_with(tos, "unimplemented setsockopt IP option 1 (IP_TOS)");
+  Guest membership, options, group;
+  membership.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 35, kBuf, 8}).finish();
+  socket_stops_with(membership, "unimplemented setsockopt IP option 35 (IP_ADD_MEMBERSHIP)");
+  options.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 4, kBuf, 4}).finish();
+  socket_stops_with(options, "unimplemented setsockopt IP option 4 (IP_OPTIONS)");
+  group.sys(kSocket, {kInet6, kStream, 0}).sys(kSetsockopt, {3, 41, 20, kBuf, 20}).finish();
+  socket_stops_with(group, "unimplemented setsockopt IPv6 option 20 (IPV6_JOIN_GROUP)");
+}
+
+// The size of the send queue (TIOCOUTQ, 0x5411) is answered for a socket by a kernel's own layer, so it stops by name instead of becoming ENOTTY; SO_REUSEPORT lets
+// two sockets bind one port, which the layer does not share.
+TEST_CASE("the_send_queue_request_and_a_shared_port_stop_by_name_on_a_socket") {
+  Guest datagram, stream, port;
+  datagram.sys(kSocket, {kInet, kDatagram, 0}).sys(NR_ioctl, {3, 0x5411, kIn}).finish();
+  socket_stops_with(datagram, "unimplemented ioctl request 0x5411");
+  stream.sys(kSocket, {kInet, kStream, 0}).sys(NR_ioctl, {3, 0x5411, kIn}).finish();
+  socket_stops_with(stream, "unimplemented ioctl request 0x5411");
+  port.sys(kSocket, {kInet, kDatagram, 0}).sys(kSetsockopt, {3, 1, 15, kBuf, 4}).finish();
+  socket_stops_with(port, "unimplemented setsockopt of an option that changes how datagrams or packets are sent or received");
 }
 
 TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {

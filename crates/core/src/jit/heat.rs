@@ -3,7 +3,7 @@
 // plain load and store of the cpu's own memory. A count in the page itself, as without shared memory, costs a sequentially consistent store
 // at every entry (every atomic access of a shared WebAssembly memory is one), which slows every worker that enters the same pages.
 //
-// A page has the place of its serial (engine.rs, Page::jit_serial) modulo PLACES. Pages decoded one after another have places one after
+// A page has the place of its serial (engine.rs, PageHead::jit_serial) modulo PLACES. Pages decoded one after another have places one after
 // another, and a page decoded again (rewritten, or the engine's compiled code forgotten) has a new serial, so a count of a freed page is
 // never taken for the page made in its memory. A page whose place another page holds is counted in the page's heat word, by every cpu
 // whose place it lacks, and takes the place once that count passes the count of the page that holds it. So two pages that share a place

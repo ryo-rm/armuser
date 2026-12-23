@@ -4,9 +4,17 @@
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](https://github.com/ryo-rm/armuser/blob/main/LICENSE)
 ![WebAssembly](https://img.shields.io/badge/WebAssembly-654ff0)
 
-Run unmodified arm64 Linux programs, static or dynamically linked, from JavaScript. This is the Linux user-mode layer of [armuser](https://github.com/ryo-rm/armuser), an AArch64 user-mode emulator, as one WebAssembly module (32-bit memory). The guest reaches files, time and randomness only through a host object: the package has a Node host (one directory of this machine is the guest's `/`) and an in-memory host (no Node API, virtual time).
+Run unmodified arm64 and 32-bit Arm Linux programs, static or dynamically linked, from JavaScript. This is the Linux user-mode layer of [armuser](https://github.com/ryo-rm/armuser), as one WebAssembly module (32-bit memory). The guest reaches files, time and randomness only through a host object: the package has a Node host (one directory of this machine is the guest's `/`) and an in-memory host (no Node API, virtual time).
 
 Install [@armuser/linux from npm](https://www.npmjs.com/package/@armuser/linux) with `npm install @armuser/linux`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The default module interprets the instructions; two others also run guest code compiled to WebAssembly. It is not a whole Linux system: there is no kernel, and a system call it does not implement stops the run and names itself.
+
+## ARM EABI
+
+The ELF file selects 32-bit Arm automatically in every module. Static and dynamically linked little-endian EABI (version 1 or later) programs run in ARM and Thumb state, hard-float or soft-float. The same `jit`, `aot` and recording options apply on both architectures. A bundle for the other architecture gives `ERR_ARMUSER_MODULE`.
+
+The loader refuses EABI version 0. A dynamic segment needs an interpreter and the interpreter needs mapped program headers. Guest memory must end below the kuser page at `0xffff0000`. Big-endian data is unsupported. `SETEND BE` and writes setting CPSR.E stop with `AArch32 unsupported instruction`.
+
+The run reports unsupported ARM EABI calls by number. It cannot switch ELF class at exec, use worker threads, group compiled pages, profile registers, collect first-touch frames or export a core file.
 
 ## Command
 
@@ -33,7 +41,7 @@ const [stdout, outcome] = await Promise.all([new Response(child.stdout).bytes(),
 // stdout is bytes; outcome is { kind: 'exit', code }, { kind: 'signal', ... }, { kind: 'stop', ... } or { kind: 'yield' } when the budget ended the run
 ```
 
-The standard output of one command is a stream, and the standard input of another takes one, so commands are connected on the host with no shell, each in a guest and a root of its own. When the first ends, the second reads the end of file. When the second ends, the stream it reads is cancelled: that closes the read end of the pipe, so the first gets EPIPE and SIGPIPE at its next write and dies of it, as `yes | head` does under a shell. A command that never writes again is not ended by that; `signal`, `await using` and `budget` end a command. Any web `TransformStream` (`CompressionStream`, `TextDecoderStream`) can sit between two commands. `await using` ends a command that is still running at the end of its scope, by an exception as well, and frees its guest. Here `sort` is given lines, its output is compressed by the platform, and `zcat` reads that and prints the sorted lines, given a static arm64 BusyBox:
+The standard output of one command is a stream, and the standard input of another takes one, so commands are connected on the host with no shell, each in a guest and a root of its own. When the first ends, the second reads the end of file. When the second ends, the stream it reads is cancelled: that closes the read end of the pipe, so the first gets EPIPE and SIGPIPE at its next write and dies of it, as `yes | head` does under a shell. A command that never writes again is not ended by that; `await using` and `budget` end a command. Any web `TransformStream` (`CompressionStream`, `TextDecoderStream`) can sit between two commands. `child.kill(signal)` sends a signal to the command (SIGTERM by default) and aborting `signal` sends SIGTERM; a command that the signal does not end goes on. And `await using` sends SIGKILL to a command that is still running at the end of its scope, by an exception as well, and frees its guest. `outcome` resolves when the command ends, and what the command wrote stays readable. Here `sort` is given lines, its output is compressed by the platform, and `zcat` reads that and prints the sorted lines, given a static arm64 BusyBox:
 
 ```js
 import fs from 'node:fs';
@@ -51,7 +59,7 @@ await using zcat = command(['zcat'], sort.stdout.pipeThrough(new CompressionStre
 const output = await new Response(zcat.stdout).text();
 ```
 
-A command that waits for a standard input with nothing in it, or for room in a full pipe, is not run and does not poll: nothing steps its guest until the stream moves. The guest runs in short slices, so that aborting `signal` ends it and frees it within a few milliseconds even while it computes on, and commands that share an event loop take turns every 4 ms of run time. Each standard stream is a pipe of 65536 bytes: while that much of what a command wrote is unread, its next write waits, and then the whole write is taken, so a stream holds at most 65536 bytes plus one write of the command, in pieces of at most 65536 bytes. Its standard error goes to the console of the host and never makes the command wait, unless you pass `stderr: 'pipe'` (a stream that you must read, or the command stalls when it is full) or `'ignore'`. `stdin` may be bytes or a stream. The program is named by its path in the root (`argv[0]`, or `path`); the root may declare files by their size and bring their contents with `fetchFile`, as `memoryHost` does.
+A command that waits for a standard input with nothing in it, or for room in a full pipe, is not run and does not poll: nothing steps its guest until the stream moves. The guest runs in short slices, so that a signal sent to it acts within a few milliseconds even while it computes on, and commands that share an event loop take turns every 4 ms of run time. Each standard stream is a pipe of 65536 bytes: while that much of what a command wrote is unread, its next write waits, and then the whole write is taken, so a stream holds at most 65536 bytes plus one write of the command, in pieces of at most 65536 bytes. Its standard error goes to the console of the host and never makes the command wait, unless you pass `stderr: 'pipe'` (a stream that you must read, or the command stalls when it is full) or `'ignore'`. `stdin` may be bytes or a stream. The program is named by its path in the root (`argv[0]`, or `path`); the root may declare files by their size and bring their contents with `fetchFile`, as `memoryHost` does.
 `await using` needs a runtime with explicit resource management; Wrangler's esbuild leaves it as it is when its target supports `using`, and lowers it otherwise.
 
 A root stored with `armuser --root DIR --write-assets OUT` is read by `readRoot` of `@armuser/linux/assets`, which gives `fs` and `fetchFile`, from any web-standard fetch of the directory OUT: an object with a `fetch` method, such as a Workers assets binding, or a function from a URL to a promise of a `Response`. `OUT` is empty or a directory an earlier run wrote, and `readRoot` keeps every fetched file, including preloads, for the lifetime of the source object. Allow for all of them in the Worker’s memory limit. `spawn` fetches the program and its ELF interpreter before starting it. A Worker whose assets the platform serves itself serves these files to anyone who asks; the example sets `runWorkerFirst`.
@@ -89,7 +97,7 @@ Resident limit (`residentLimitBytes` of `restore`, `session.setResidentLimit`): 
 | busybox 1.37.0 (static), `nc` server, 16 MiB guest memory, in workerd, 2 requests | 4 MiB | 24 MiB | 2 MiB | 3 MiB | 100 | 9 MiB | none |
 | Ruby 3.4.13 `TCPServer` server, 256 MiB guest memory, on Node, 51 requests | 24 MiB | 42 MiB | 15 MiB | 6 MiB | 400 | 15 MiB | limit 3 MiB, no swap: at most 6 MiB resident, 14 MiB at the end |
 
-Each size and count is an upper bound that `examples/worker-server/test/memory.test.ts` and `examples/node-program/test/ruby_network.test.ts` of the repository assert on the 32-bit module, with the memory host and a page of 4 KiB; the WebAssembly memory is that of the module, without the JavaScript heap of the runtime. "At start" is the run from its start until every thread waits, where the snapshot is taken, in workerd for BusyBox and on Node for Ruby, with a reserve of 16 MiB for the kept state; the busybox guest is restored inside workerd from parts of 64 KiB.
+Each size and count is an upper bound that `examples/worker-server/test/memory.test.ts` and `examples/node-program/test/ruby_network.test.ts` of the repository assert on the wasm32 module, with the memory host and a page of 4 KiB; the WebAssembly memory is that of the module, without the JavaScript heap of the runtime. "At start" is the run from its start until every thread waits, where the snapshot is taken, in workerd for BusyBox and on Node for Ruby, with a reserve of 16 MiB for the kept state; the busybox guest is restored inside workerd from parts of 64 KiB.
 
 This reduces what is brought into the instance, not what the program needs. WebAssembly memory grows and never shrinks, so the pages a program keeps in use, its working set, must fit in the memory the runtime gives an isolate. A program that keeps hundreds of MiB in use does not fit, however it is restored.
 
@@ -159,9 +167,9 @@ Two more modules in each package run guest code compiled to WebAssembly. The mod
 
 | Module | Import specifiers | Holds | Size (wasm32) |
 |---|---|---|---|
-| default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter | 341.1 KiB, 1311.8 KiB |
-| jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code | 700.7 KiB, 1673.8 KiB |
-| aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code | 418.0 KiB, 1390.1 KiB |
+| default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter | 459.4 KiB, 1519.9 KiB |
+| jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code | 921.1 KiB, 1982.1 KiB |
+| aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code | 545.4 KiB, 1604.9 KiB |
 
 To check these sizes, build the wasm32 preset with `-DARMUSER_COMPILED_MODULES=ON` and run `wc -c packages/core/dist/armuser_core{,_jit,_aot}.wasm packages/linux/dist/armuser_linux{,_jit,_aot}.wasm` from the repository root. Divide each byte count by 1024.
 

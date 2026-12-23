@@ -1,0 +1,10 @@
+extra-dp-pc-rm 6
+t-extra-it-bits 168
+t-extra-it-dp 2352
+t-extra-it-dual 192
+t-extra-it-extend 516
+t-extra-it-fdata 360
+t-extra-it-gzip 288
+t-extra-it-move 864
+t-extra-it-vector 384
+t-extra-pc-high 90

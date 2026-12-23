@@ -816,7 +816,7 @@ impl<'r> Mem<'r> {
         view
     }
     // jit/: the page the cursor of the run loop is in now, a page of the page map with the number page, enters the table of
-    // Remembered::code. pg is its address (engine.rs, Page::addr).
+    // Remembered::code. pg is its address (engine.rs, PageHead::addr).
     #[cfg(feature = "aot")]
     pub fn jit_code_put(&mut self, page: u64, pg: usize) {
         let kept = self.pin.near();
@@ -1542,4 +1542,69 @@ mod proofs {
         }
         kani::cover!(reads && a & (PAGE - 1) == PAGE - 8);
     }
+}
+
+#[cfg(feature = "aarch32")]
+impl Mem<'_> {
+    // A single page needs just one ARM rights byte, even for an unaligned
+    // transfer. The pinned views alone never grant Linux guest access.
+    #[inline(always)]
+    pub(crate) fn arm_scalar(&mut self, addr: u32, bytes: &mut [u8], write: bool) -> bool {
+        if !matches!(bytes.len(), 1 | 2 | 4) {
+            return false;
+        }
+        let a = u64::from(addr);
+        let n = bytes.len() as u32;
+        if a & (PAGE - 1) > PAGE - u64::from(n) {
+            return false;
+        }
+        let need = if write { ARMU_PROT_W } else { ARMU_PROT_R };
+        let p = if !self.d.miss(a, n, need) {
+            unsafe { self.d.at(a) }
+        } else if let Some(p) = self.f.at(a, n, write) {
+            p
+        } else if let Some(p) = self.near(a, n, need) {
+            p
+        } else {
+            return false;
+        };
+        if self.engine().denied(a, 1, need).is_some() {
+            return false;
+        }
+        // Each view covers all bytes, disjoint from the interpreter's scratch.
+        let scratch = bytes.as_mut_ptr();
+        let (src, dst) = if write { (scratch, p) } else { (p, scratch) };
+        unsafe {
+            match n {
+                1 => dst.write(src.read()),
+                2 => dst.cast::<u16>().write_unaligned(src.cast::<u16>().read_unaligned()),
+                _ => dst.cast::<u32>().write_unaligned(src.cast::<u32>().read_unaligned()),
+            }
+        }
+        true
+    }
+}
+
+#[cfg(all(test, feature = "aarch32"))]
+#[test]
+fn arm_narrow_transfers_remember_read_and_write_pages_separately() {
+    use crate::a32::Access;
+    use crate::engine::{ArmEngine, RawCpu};
+    use crate::Prot;
+
+    let e = ArmEngine::new_a32().unwrap();
+    e.map(0x1000, PAGE, Prot::R | Prot::W).unwrap();
+    let cpu = e.new_a32_cpu().unwrap();
+    // This test owns the idle cpu for the lifetime of the pin.
+    let (_, cx, gate) = unsafe { RawCpu::parts(cpu.as_raw()) };
+    let mut running = gate.enter().unwrap();
+    let mut m = Mem::new(Pin::new(&mut running).0, cx);
+    m.access(0x1fff, &mut [42], Access::Write).unwrap();
+    assert!(m.cached(0x1fff, 1, ARMU_PROT_W).is_some());
+    assert!(m.cached(0x1fff, 1, ARMU_PROT_R).is_none());
+    let mut bytes = [0; 2];
+    m.read(0x1ffe, &mut bytes).unwrap();
+    assert_eq!(bytes, [0, 42]);
+    assert!(m.cached(0x1ffe, 2, ARMU_PROT_R).is_some());
+    assert!(m.cached(0x1fff, 2, ARMU_PROT_W).is_none());
 }

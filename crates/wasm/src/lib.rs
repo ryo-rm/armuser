@@ -347,6 +347,18 @@ pub unsafe extern "C" fn armu_wasm_linux_notify(p: *mut ArmuLinux) {
     armu_linux_notify(p)
 }
 
+// Sends a signal from outside the run (armu_linux_send_signal); the result is the ARMU_ERR_* code.
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_send_signal(p: *mut ArmuLinux, pid: i32, tid: i32, sig: u32) -> i32 {
+    armuser_linux::armu_linux_send_signal(p, i64::from(pid), i64::from(tid), sig)
+}
+
+// Waits for a signal of the embedder where the run would stop as a deadlock (armu_linux_set_wait_for_signal); the result is the ARMU_ERR_* code.
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_set_wait_for_signal(p: *mut ArmuLinux, enabled: u32) -> i32 {
+    armuser_linux::armu_linux_set_wait_for_signal(p, enabled)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_free(p: *mut ArmuLinux) {
     armu_linux_free(p)

@@ -44,17 +44,24 @@ Set `-DARMUSER_WASMTIME=/path/to/wasmtime` to use a local executable for the sta
 
 ## How correctness is established
 
+- For 32-bit Arm, `tests/difftest/a32/replay.sh` compares ARM and Thumb results with Raspberry Pi 5 recordings. Pass `--compiled` to check compiled code.
 - The [hardware comparison](#full-hardware-comparison) runs instructions on an AArch64 CPU and the core and compares registers, flags and memory. The native preset includes the smoke tests on macOS arm64 and Linux arm64.
 - Kernel: `tests/e2e/linux/` holds system-call programs whose output on the layer must equal the output recorded on a Linux kernel booted under qemu (`tests/e2e/linux/expected/`, recorded again by `oracle.mjs`). The ID registers a program can read are recorded the same way.
 - Real programs: the programs listed under "What is supported" in packages/linux/README.md check their own results.
 - Compiled code: the tests of label `jit` run their guests interpreted, compiled and from installed bundles, and compare the results, the floating-point forms with an interpreter built with integer arithmetic only.
 - Checks beyond the tests: TLA+ models of the core (the page map with the decoded pages, the lock of doubleword pairs and shared compiled code) and of the scheduler's count of waiting turns, written from the code and kept in step with it by review, with prefixes of twelve wasm32 worker recordings checked against the compiled-code model and six native worker recordings checked against the scheduler model; Kani harnesses for the guest-memory accessors, the page and frame bookkeeping, the floating-point fast paths, and, for a start from a core file, the walk of its notes, the reads of the note of armuser and the order of the memory runs its check accepts, each within a stated bound; the safe API of the core under Miri; and a test of all 2^32 instruction words through the decoder (`proofs/` with `ctest --preset proofs`, and the `rust-proofs` job of `.github/workflows/ci.yml`).
 
+### Recording ARM EABI guests
+
+On a Debian arm64 Raspberry Pi 5, install the dependencies listed in each record script. Copy each of `tests/e2e/a32/dyn` and `tests/e2e/a32/syscalls` to a fresh directory and run `sh record.sh` there as an ordinary user.
+Keep each output directory intact, including `recording.sha256`. Review all outputs and exit statuses before copying the syscall manifest to `tests/unit/linux/arm-eabi-syscalls.sha256` or writing the SHA-256 digest of the dynamic manifest to `tests/unit/linux/arm-eabi-dynamic.sha256`.
+When configuring the native preset, pass `-DARMUSER_A32_DYN_GUESTS=/absolute/path/to/a32-dyn-recording` and `-DARMUSER_A32_SYSCALL_GUESTS=/absolute/path/to/a32-syscall-recording`. Then run `ctest --preset native -R 'arm_eabi_(dynamic|syscall)'`.
+
 ## Full hardware comparison
 
 ### Instruction review on Linux arm64 or macOS arm64
 
-Use native GCC or Clang with C++20, Make, CMake 3.25 or later, the Node version pinned in [mise.toml](mise.toml) and the Rust toolchain from [checkout setup](#set-up-a-checkout). The fixtures use sh, awk, base64 and HTTPS access to the pinned inputs. Native-only review skips workspace packages and Wasm32 replay, so it needs neither pnpm nor the Emscripten SDK.
+Use native GCC or Clang with C++20, a clang with the ARM target and lld (the SDK's or on PATH; configuring stops with a named error without them), Make, CMake 3.25 or later, the Node version pinned in [mise.toml](mise.toml) and the Rust toolchain from [checkout setup](#set-up-a-checkout). The fixtures use sh, awk, base64 and HTTPS access to the pinned inputs. Native-only review skips workspace packages and Wasm32 replay, so it needs neither pnpm nor the Emscripten SDK.
 
 ```sh
 cmake --preset native -B build/hardware -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=OFF -DARMUSER_DIFFTEST_NATIVE_ONLY=ON && cmake --build build/hardware -j 2 && ctest --test-dir build/hardware -L difftest-full --no-tests=error -j 2 -V
@@ -103,6 +110,7 @@ The title of an issue or a pull request is in English. Its body is in the natura
 
 - A breach of the [repository rules](AGENTS.md#rules) on licences, pinning external inputs or dependencies between crates. Specifications, ABI documents and the behaviour of a real kernel or CPU are the sources.
 - A change that removes, renames or alters something published: a name, a value, a signature or a layout of the headers of `include/armuser/`, a key of an exports map or a declaration of a package. From 1.0.0 on the interface only grows, and the headers and the `.d.ts` say how.
+  The Rust feature `aarch32` is on by default in core, ELF and Linux. The same `jit` and `aot` features serve both architectures. AArch32 preserves the published C layouts, including `armu_cpu_state` and `armu_event`. The size of the opaque engine implementation can vary by build. Its A32 constructors and register access live under `armuser_core::__private`. The A64 feature query returns an empty set for an internal A32 handle. Linux HWCAP uses the separate A32 catalogue. On a fault, the bytes committed by a partial VSTn store follow Cortex-A76 behaviour.
 - Unimplemented behaviour that returns a guess. It stops by name, or returns the errno a kernel returns.
 - Expected output in `tests/e2e/linux/expected/` that was written by hand. It is recorded from a Linux kernel with `tests/e2e/linux/oracle.mjs`, on an AArch64 host under hvf or KVM (the script says why).
 - An instruction change that fails the [full hardware comparison](#full-hardware-comparison) on a form the host can run. Review permits uncovered forms due to absent host features. A [release](#release-comparison) requires every baseline form and both replays.

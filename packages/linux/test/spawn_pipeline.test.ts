@@ -9,6 +9,7 @@ const exit0 = { kind: 'exit', code: 0 };
 const bytesTransform = (stream: CompressionStream | DecompressionStream) => stream as unknown as ReadableWritablePair<Uint8Array, Uint8Array>;
 const rejected = (promise: Promise<unknown>) => promise.then(() => 'resolved', () => 'rejected');
 const sigpipe = { kind: 'signal', signal: 'SIGPIPE' };
+const sigkill = { kind: 'signal', signal: 'SIGKILL' };
 
 describe('commands connected on the host', () => {
   afterEach(() => { vi.restoreAllMocks(); });
@@ -59,7 +60,7 @@ describe('commands connected on the host', () => {
       const { input, a, b, c } = three(base, controller.signal);
       await c.stdout.getReader().read();
       controller.abort(new Error('enough'));
-      await expect(c.outcome).rejects.toThrow('enough');
+      expect(await c.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM' });
       expect([await a.outcome, await b.outcome]).toMatchObject([sigpipe, sigpipe]);
       expect([calls.count, calls.instances, await stopped(input)]).toEqual([3, 3, true]);
     });
@@ -87,7 +88,7 @@ describe('commands connected on the host', () => {
         throw new Error('left');
       };
       await expect(leave()).rejects.toThrow('left');
-      expect(await Promise.all(outcomes.map(rejected))).toEqual(['rejected', 'rejected', 'rejected']);
+      expect(await Promise.all(outcomes)).toMatchObject([sigkill, sigkill, sigkill]);
       expect([calls.count, calls.instances, await stopped(input)]).toEqual([3, 3, true]);
     });
   });
@@ -129,8 +130,16 @@ describe('commands connected on the host', () => {
       await frees.nextStep();
       expect([ended, frees.count]).toEqual([false, 1]);
       stop.abort(new Error('enough'));
-      await expect(a.outcome).rejects.toThrow('enough');
+      expect(await a.outcome).toMatchObject({ kind: 'signal', signal: 'SIGTERM' });
       expect(frees.count).toBe(2);
+    });
+
+    t('a command that was killed leaves its output to the next command, which reads it and then the end of file, as after kill -9', async ({ base }) => {
+      const frees = calls();
+      const a = launch(base, writesThenComputes()), b = launch(base, cat(), { stdin: a.stdout });
+      await frees.nextStep();
+      a.kill('SIGKILL');
+      expect([await collect(b.stdout).then(text), await a.outcome, await b.outcome]).toMatchObject(['ab', sigkill, exit0]);
     });
 
     t('a command that never writes again is not ended by a cancelled stdout, disposal ends it', async ({ base }) => {
@@ -142,7 +151,7 @@ describe('commands connected on the host', () => {
       await frees.nextStep();
       expect(ended).toBe(false);
       await a[Symbol.asyncDispose]();
-      expect([await rejected(a.outcome), frees.count]).toEqual(['rejected', 1]);
+      expect([await a.outcome, frees.count]).toMatchObject([sigkill, 1]);
     });
   });
 

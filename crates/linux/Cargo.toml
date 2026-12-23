@@ -9,7 +9,7 @@ repository.workspace = true
 keywords.workspace = true
 publish = false
 categories = ["emulators", "os::linux-apis"]
-description = "A Linux user-mode layer for the armuser AArch64 core: system calls, threads, signals and a host table for files, time and randomness"
+description = "A Linux user-mode layer for the armuser AArch64 and AArch32 core: system calls, threads, signals and a host table for files, time and randomness"
 # Only the sources: the tests, the C inputs of the repository and anything in a build directory stay out of the package.
 include = ["src/**/*.rs", "examples/*.rs", "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES"]
 
@@ -21,6 +21,8 @@ armuser-core.workspace = true
 armuser-elf.workspace = true
 
 [features]
+default = ["aarch32"]
+aarch32 = ["armuser-core/aarch32", "armuser-elf/aarch32"]
 # Compiled code for the engine of every process (src/jit.rs; include/armuser/linux.h and jit.h): the features of the core of the same names.
 jit = ["aot", "armuser-core/jit"]
 aot = ["armuser-core/aot"]

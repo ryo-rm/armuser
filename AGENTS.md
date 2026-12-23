@@ -1,6 +1,6 @@
 # Working on armuser
 
-armuser is an AArch64 user-mode emulator with C, Rust and JavaScript APIs.
+armuser is an Arm user-mode emulator (AArch64 and AArch32) with C, Rust and JavaScript APIs.
 Start with [checkout setup](CONTRIBUTING.md#set-up-a-checkout) and the
 [platform prerequisites](CONTRIBUTING.md#build-requirements).
 
@@ -51,6 +51,7 @@ mise exec -- hk check --all
 - For instruction changes, run `ctest --preset native -L difftest-smoke` on AArch64.
   For [full review](CONTRIBUTING.md#full-hardware-comparison) on macOS or Linux arm64, compare every form the host can run and check the printed count of forms not covered.
   Run `cmake --preset native -B build/hardware -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=OFF -DARMUSER_DIFFTEST_NATIVE_ONLY=ON && cmake --build build/hardware -j 2 && ctest --test-dir build/hardware -L difftest-full --no-tests=error -j 2 -V`.
+- For ARM and Thumb, replay the Raspberry Pi 5 recordings with `tests/difftest/a32/replay.sh`, then with `--compiled`.
 - For compiled code, configure a WebAssembly preset with `-DARMUSER_COMPILED_MODULES=ON` and run
   `ctest --preset wasm32 -L jit`, and the same on `wasm64`. On wasm32, `jit-trace` checks prefixes of twelve worker recordings against `CoreJit.tla`. `hk` lints the features `jit` and `wasm-relaxed-simd`.
 - For core or `crates/linux/src/guest.rs` changes, run `proofs-core` and the Kani, Miri

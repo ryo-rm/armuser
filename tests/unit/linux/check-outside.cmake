@@ -1,0 +1,6 @@
+set(pin "${CMAKE_CURRENT_LIST_DIR}/arm-eabi-outside.sha256")
+if(NOT EXISTS "${pin}")
+  message(FATAL_ERROR "ARM EABI outside-signal recording has not been reviewed and pinned")
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/verify-arm-recordings.cmake")
+verify_arm_recordings("${pin}")

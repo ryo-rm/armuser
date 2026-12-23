@@ -1,4 +1,4 @@
-//! The core of armuser, an AArch64 user-mode emulator: decoder, execution, guest memory and CPU state, without an operating system.
+//! The core of armuser, an AArch64 and AArch32 user-mode emulator: decoder, execution, guest memory and CPU state, without an operating system.
 //!
 //! It is the interpreter behind the C API of `include/armuser/cpu.h` and `include/armuser/mem.h`, and those headers hold the contract (they are in `include/armuser/` of the armuser repository, not in this package); this crate
 //! names the same things in Rust. Start from an [`Engine`] (one guest address space with its decoded code and its feature set), map memory into
@@ -66,6 +66,8 @@ mod generated {
 mod classes;
 #[macro_use]
 mod decode;
+#[cfg(feature = "aarch32")]
+mod a32;
 #[allow(unsafe_code)]
 mod api;
 mod branch;
@@ -210,6 +212,10 @@ pub mod ffi {
 // from one release to the next, which is why those crates name the exact version of this one.
 #[doc(hidden)]
 pub mod __private {
+    #[cfg(feature = "aarch32")]
+    pub mod a32 {
+        pub use crate::a32::*;
+    }
     #[cfg(feature = "aot")]
     pub use crate::api::worker_key_failures;
     pub use crate::api::{abort, map_fixed_frames, published_fixed_pieces};

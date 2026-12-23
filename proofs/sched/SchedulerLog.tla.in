@@ -4,7 +4,8 @@ Dropped == 0
 R(k,a,b,c,d,e) == [kind |-> k, args |-> <<a,b,c,d,e,0,0,0,0>>]
 Records == <<
   R(1,1,0,1,1,0), R(3,1,0,0,0,0), R(7,1,1,0,0,0), \* step, begin, dispatch
-  R(4,0,0,0,0,1), R(5,1,2,0,0,0), R(2,4,0,0,0,0)  \* end, post yield, step end
+  R(4,0,0,0,0,1), R(5,1,2,0,0,0), R(2,4,0,0,0,0), \* end, post yield, step end
+  R(14,9,0,10,0,0), R(14,1,0,10,0,0)              \* send to a pid not in the run, send to a pid in it
 >>
 Order == <<@order@>>
 =============================================================================

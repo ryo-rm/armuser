@@ -1,0 +1,14 @@
+extra-sys-sbo-hint 320
+extra-sys-sbo-mrs 80
+extra-sys-sbo-msr 360
+extra-sys-sbo-msr-imm 162
+extra-undefined-sbo-mrs-spsr 24
+t-extra-half-it-memory 232
+t-extra-half-it-mov 232
+t-extra-half-it-undefined 276
+t-extra-sys-sbo-mrs 48
+t-extra-unconditional-it-double 252
+t-extra-unconditional-it-half 252
+t-extra-unconditional-it-single 252
+t-extra-undefined-sbo-mrs-spsr 16
+t-extra-vfp-it 252

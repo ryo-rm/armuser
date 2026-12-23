@@ -581,6 +581,13 @@ pub(crate) fn memfd_create(p: &mut Proc, name: u64, flags: u64) -> i64 {
     p.install(Rc::new(f), flags & MFD_CLOEXEC != 0, 0)
 }
 
+impl File {
+    // Whether the open file is one the layer answers in place of a kernel's.
+    pub(crate) fn is_answer(&self) -> bool {
+        matches!(&self.special, Some(Special::Mem(m)) if m.answer.is_some())
+    }
+}
+
 // A descriptor of an open file of the layer's own: the bytes of `text`, read from the start, whose stat is `answer`. `flags` are those of openat: the access
 // mode, O_NONBLOCK and O_CLOEXEC are kept. The pages are charged to the budget as a memfd's are, and the bytes are a copy: the file does not follow what it
 // describes after it is opened, as a read of a kernel's file does not once it has been made.
@@ -596,7 +603,7 @@ pub(crate) fn open_answer(p: &mut Proc, text: &[u8], answer: Answer, flags: u64)
         p.h.state().release(data.pages.len() as u64 * PAGE_BYTES as u64);
         return err(ARMU_ERRNO_ENOMEM);
     }
-    let mut f = File::new(p.h, -1, ((flags & (0o3 | O_NONBLOCK)) as u32) | O_LARGEFILE);
+    let mut f = File::new(p.h, -1, ((flags & (0o3 | O_NONBLOCK)) as u32) | crate::abi!(p, flags as u32 & O_LARGEFILE, O_LARGEFILE));
     f.special = Some(Special::Mem(MemFd { data: RefCell::new(data), ino, ctime: now, answer: Some(answer) }));
     p.install(Rc::new(f), flags & 0o2000000 != 0, 0)
 }

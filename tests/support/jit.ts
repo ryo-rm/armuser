@@ -46,7 +46,7 @@ export function checkJitConfig(memory: WebAssembly.Memory, cfg: number, enable: 
   for (let size = 0; size <= 25; size++) check(size, 0n, 0, [4, 8, 16, 24, 25].includes(size) ? 0 : sizeError);
   check(16, 2n, 1, 0);
   check(24, 1n, 1, 0);
-  check(24, 2n, 0, sizeError);
+  check(24, 4n, 0, sizeError);
   check(25, 1n, 1, sizeError);
   check(65536, 1n, 0, 0);
   check(65537, 1n, 0, sizeError);

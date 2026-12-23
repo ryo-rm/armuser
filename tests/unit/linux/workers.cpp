@@ -297,6 +297,20 @@ TEST_CASE("test_a_fault_in_a_thread_on_a_worker_ends_the_program_by_sigsegv") {
   CHECK_EQ(g.out.signal, 11);
 }
 
+TEST_CASE("test_a_signal_from_outside_reaches_a_thread_that_ran_on_a_worker") {
+  constexpr uint32_t kSigusr1 = 10;
+  Proc g;
+  start_guest(g, {"threads", "count"});
+  Workers w(g.p, 2);
+  for (int i = 0; i < 3; i++) REQUIRE_EQ(g.step(1), ARMU_LINUX_YIELD);
+  CHECK_GT(counts_of(g.p).slices, 0u);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, kSigusr1), ARMU_OK);
+  CHECK_EQ(g.step(1), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, int32_t(kSigusr1));
+  w.stop();
+  for (int32_t r : w.results) CHECK_EQ(r, ARMU_OK);
+}
+
 TEST_CASE("test_threads_that_all_wait_with_workers_attached_stop_as_a_deadlock") {
   Proc g;
   CHECK_GT(run_guest(g, {"threads", "deadlock"}, 2).slices, 0u);

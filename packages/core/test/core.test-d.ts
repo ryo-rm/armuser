@@ -18,6 +18,7 @@ describe('compiled code', () => {
   test('is an option of an engine, not of the loader', () => {
     expectTypeOf<Parameters<Core['newEngine']>[0]>().toEqualTypeOf<
       | {
+          architecture?: 'aarch64' | 'aarch32';
           features?: bigint | string[];
           codeChunkInsns?: number;
           jit?: { threshold?: number; maxCodeBytes?: number; groupPages?: boolean };

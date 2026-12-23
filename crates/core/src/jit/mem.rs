@@ -15,7 +15,7 @@ impl E<'_> {
     // code compiled for an engine with a frame region (frames), what SLOW returns for it; without, armu_jit_step runs the instruction: 0 when
     // it went on, 1 when the run loop goes on. A store misses a remembered page that may have decoded code (CODE_MAP), whose invalidation
     // (Mem::stored) the helper makes.
-    pub(super) fn access_body(&mut self, write: bool, recording: bool) {
+    pub(super) fn access_body(&mut self, write: bool, recording: bool, #[cfg(feature = "aarch32")] arm: bool) {
         const S: u32 = 0;
         const C: u32 = 1;
         const A: u32 = 2;
@@ -40,6 +40,68 @@ impl E<'_> {
         self.op(0x71);
         self.op(0xad); // i64.extend_i32_u
         self.set(N);
+        #[cfg(feature = "aarch32")]
+        if arm {
+            // A single protection byte and a single pair of code filters
+            // must cover the entire access, even on a direct hit.
+            self.get(A);
+            self.i64c(PAGE as i64 - 1);
+            self.op(0x83);
+            self.i64c(PAGE as i64);
+            self.get(N);
+            self.op(0x7d);
+            self.op(0x56);
+            self.block(0x04);
+            self.pconst(0);
+            self.op(0x0f);
+            self.end();
+            self.get(A);
+            self.i64c(12);
+            self.op(0x88);
+            self.set(B);
+            self.get(C);
+            self.pload(ctx!(arm_rights));
+            self.tee(HA);
+            self.ptr_test();
+            self.block(0x04);
+            self.get(HA);
+            self.get(B);
+            self.ptr_of_i64();
+            self.padd();
+            self.mem(0x2d, 0);
+            self.i32c(i64::from(if write { ARMU_PROT_W } else { ARMU_PROT_R }));
+            self.op(0x71);
+            self.op(0x45);
+            self.block(0x04);
+            self.pconst(0);
+            self.op(0x0f);
+            self.end();
+            self.end();
+            if write {
+                self.get(C);
+                self.pload(ctx!(mon_ok));
+                self.mem(0x2d, 0);
+                for delta in [0, -1] {
+                    self.get(C);
+                    self.pload(ctx!(code_map));
+                    self.get(B);
+                    self.ptr_of_i64();
+                    self.pconst(delta);
+                    self.padd();
+                    self.pconst(CODE_MAP_SIZE as i64 - 1);
+                    self.pand();
+                    self.pconst(2);
+                    self.pshl();
+                    self.padd();
+                    self.mem(0x28, 0);
+                    self.op(0x72);
+                }
+                self.block(0x04);
+                self.pconst(0);
+                self.op(0x0f);
+                self.end();
+            }
+        }
         if self.pieces.is_none() {
             self.block(0x02);
             self.get(A);
@@ -144,6 +206,13 @@ impl E<'_> {
         self.byte(0x12); // return_call
         self.u(SLOW as u64);
         self.end();
+        #[cfg(feature = "aarch32")]
+        if arm {
+            // The caller knows the instruction bytes and Thumb width.
+            self.pconst(0);
+            self.byte(0x0b);
+            return;
+        }
         self.get(S);
         self.get(C);
         self.get(P);

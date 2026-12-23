@@ -67,6 +67,7 @@ void trace_intr(uc_engine *, uint32_t intno, void *user) { static_cast<Trace *>(
 
 TEST_CASE("test_open_takes_only_little_endian_arm64") {
   uc_engine *uc = nullptr;
+  CHECK_EQ(uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc), UC_ERR_ARCH);
   CHECK_EQ(uc_open(UC_ARCH_X86, UC_MODE_ARM, &uc), UC_ERR_ARCH);
   CHECK_EQ(uc_open(UC_ARCH_ARM64, UC_MODE_BIG_ENDIAN, &uc), UC_ERR_MODE);
   CHECK_EQ(uc_version(nullptr, nullptr), UC_MAKE_VERSION(UC_API_MAJOR, UC_API_MINOR) | UC_API_PATCH << 8 | UC_API_EXTRA);

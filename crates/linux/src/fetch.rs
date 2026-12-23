@@ -406,13 +406,13 @@ impl Proc {
                         m.name(arg(a, at), n as u64);
                     }
                 }
-                Named::Iov(vec, count) => iov(m, arg(a, vec), arg(a, count)),
-                Named::Msg(hdr) => msg(m, arg(a, hdr)),
+                Named::Iov(vec, count) => crate::abi!(self, self.name_arm_iov(arg(a, vec), arg(a, count)), iov(m, arg(a, vec), arg(a, count))),
+                Named::Msg(hdr) => crate::abi!(self, self.name_arm_msg(arg(a, hdr)), msg(m, arg(a, hdr))),
                 Named::Mmsg(vec, count) => {
                     let count = arg(a, count).min(IOV_MAX);
-                    m.name(arg(a, vec), count * 64);
+                    m.name(arg(a, vec), count * crate::abi!(self, 32, 64));
                     for i in 0..count {
-                        msg(m, arg(a, vec).wrapping_add(i * 64));
+                        crate::abi!(self, self.name_arm_msg(arg(a, vec).wrapping_add(i * 32)), msg(m, arg(a, vec).wrapping_add(i * 64)));
                     }
                 }
                 Named::By(f) => f(self, a),
@@ -426,14 +426,14 @@ impl Proc {
     // Before the handler of system call nr runs, in a run that has a page source: names what the call may touch. False when pages are
     // wanted: the call has not begun and is made again. True otherwise, and from here on a page that is not at hand stops the run with
     // the name of the call, or, for a call that moves bytes in pieces, ends the call with what it moved.
-    pub(crate) fn name_before(&self, nr: u64, a: &[u64; 6]) -> bool {
+    pub(crate) fn name_before(&self, _nr: u64, a: &[u64; 6]) -> bool {
         let fetch = &self.h.state().source.fetch;
-        let row = row_of(nr);
+        let row = crate::abi!(self, self.th.call.and_then(|c| c.row), row_of(_nr));
         let names = row.map_or(&[][..], |c| c.names);
         fetch.naming(self.pid);
         // The step is made again from its svc: with a resident limit the page of the svc is one of the pages it keeps.
         if fetch.keeps.get() {
-            self.mem.name(self.core.pc().wrapping_sub(4), 4);
+            crate::abi!(self, self.name_arm_svc(), self.mem.name(self.core.pc().wrapping_sub(4), 4));
         }
         self.name_call(names, a);
         if fetch.wanting() {
@@ -451,10 +451,11 @@ impl Proc {
     // waits nor ended its thread). Ok(true): the call moved nothing and is made again, and the file is on the list of the step.
     // Ok(false): the call moved some bytes before, and answers those. Err: the reason the run stops with, for a call that is not
     // known to have left everything as it was.
-    pub(crate) fn file_fetch(&self, nr: u64, r: i64, returned: bool) -> Result<bool, String> {
+    pub(crate) fn file_fetch(&self, _nr: u64, r: i64, returned: bool) -> Result<bool, String> {
         let fetch = &self.h.state().source.fetch;
         let Some((want, path)) = fetch.take_file() else { return Ok(false) };
-        let name = crate::syscall::syscall_name(nr).unwrap_or("a system call");
+        let name =
+            crate::abi!(self, self.th.call.map_or("a system call", |c| c.name()), crate::syscall::syscall_name(_nr).unwrap_or("a system call"));
         // The file of the descriptor, unless the handler said which file it read (execve).
         let path = if path.is_empty() {
             self.fds
@@ -520,7 +521,7 @@ impl Proc {
         }
         m.name(a[4], 16);
         m.name(a[5], 16);
-        if let Some(set) = m.read_u64(a[5]) {
+        if let Some(set) = crate::abi!(self, self.user_word(a[5]), m.read_u64(a[5])) {
             m.name(set, 8);
         }
     }
@@ -586,7 +587,7 @@ impl Proc {
 
 // The row of system call nr, by its number: the naming runs before every call of a run that has a page source, so it indexes a table by number
 // instead of searching the map of table::call by name.
-fn row_of(nr: u64) -> Option<&'static crate::table::Call> {
+pub(crate) fn row_of(nr: u64) -> Option<&'static crate::table::Call> {
     static BY_NR: std::sync::OnceLock<Vec<Option<&'static crate::table::Call>>> = std::sync::OnceLock::new();
     let rows = BY_NR.get_or_init(|| (0..1024).map(|n| crate::syscall::syscall_name(n).and_then(crate::table::call)).collect());
     rows.get(usize::try_from(nr).ok()?).copied().flatten()
@@ -769,7 +770,7 @@ const NAMED: &[(&str, &[Named])] = &[
     ("waitid", &[Bytes(2, SIGINFO), Bytes(4, RUSAGE)]),
     ("set_tid_address", &[Bytes(0, 4)]),
     ("futex", &[By(|p, a| p.name_futex(a))]),
-    ("get_robust_list", &[Bytes(1, 8), Bytes(2, 8)]),
+    ("get_robust_list", crate::arm_only!(&[By(crate::a32::name_robust)], &[Bytes(1, 8), Bytes(2, 8)])),
     ("getrusage", &[Bytes(1, RUSAGE)]),
     ("sched_getaffinity", &[Sized(2, 1, 1)]),
     ("sched_setaffinity", &[Sized(2, 1, 1)]),
@@ -924,4 +925,29 @@ pub unsafe extern "C" fn armu_linux_fetch_path(p: *const ArmuLinux, index: usize
     }
     len.write(w.path.len());
     ARMU_OK
+}
+
+#[cfg(feature = "aarch32")]
+impl Proc {
+    fn name_arm_svc(&self) {
+        if let Some(c) = self.th.call {
+            self.mem.name(c.pc, c.len);
+        }
+    }
+
+    fn name_arm_msg(&self, at: u64) {
+        self.mem.name(at, 28);
+        let Some(h) = self.arm_message(at) else { return };
+        self.mem.name(word(&h, 0), word(&h, 8));
+        self.name_arm_iov(word(&h, 16), word(&h, 24));
+        self.mem.name(word(&h, 32), word(&h, 40));
+    }
+    fn name_arm_iov(&self, at: u64, count: u64) {
+        let count = count.min(IOV_MAX);
+        self.mem.name(at, count * 8);
+        for i in 0..count {
+            let Ok(Some((addr, len))) = self.arm_iovec(at, i) else { return };
+            piece(&self.mem, addr, len);
+        }
+    }
 }

@@ -85,6 +85,7 @@ function rootOf(parts: Parts, addon: Uint8Array, files: Record<string, ArrayBuff
 export async function loadAddonWith(parts: () => Promise<Parts>, addon: ArrayBuffer | ArrayBufferView, options: LoadAddonOptions = {}): Promise<any> {
   const bytes = bytesOf(addon);
   if (bytes === null || !isElf(bytes)) throw new ArmuserError('ERR_ARMUSER_FORMAT', 'loadAddon(): the bytes are not a .node file (an ELF file)');
+  if (bytes[4] === 1) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'loadAddon(): ELF32 Node-API add-ons are unsupported');
   const { files = {}, memoryBytes, env, stdout, stderr, onUncaught } = options, p = await parts();
   // The clock is the runtime's at each reading: a guest that is kept for a long time must not see the time of the day it was loaded.
   const root = rootOf(p, bytes, files);

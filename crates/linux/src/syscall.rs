@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 // open flags of AArch64 Linux.
 pub(crate) const O_ACCMODE: u64 = 3;
+const EXDEV: i32 = 18;
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
@@ -625,7 +626,7 @@ impl Proc {
             put_u64(&mut k, at, ns.div_euclid(1_000_000_000) as u64);
             put_u64(&mut k, at + 8, ns.rem_euclid(1_000_000_000) as u64);
         }
-        if self.put(addr, &k).is_some() {
+        if crate::wire!(self, Stat64, return self.put_arm_stat(addr, &k), self.put(addr, &k)).is_some() {
             0
         } else {
             err(ARMU_ERRNO_EFAULT)
@@ -731,8 +732,7 @@ impl Proc {
         // A file this call creates belongs to the creator (calls/identity.rs). Without O_EXCL the call does not say whether it created the file: ask first.
         let born = if flags & O_CREAT != 0 && flags & O_PATH == 0 { Some(self.birth(&path)) } else { None }.filter(|b| !b.plain());
         let existed = born.is_some() && flags & O_EXCL == 0 && self.h.stat(&path, 0, &mut ArmuHostStat::default()) >= 0;
-        // O_NOATIME is for the owner of the file and for a process that may override the owner. The kernel refuses before it truncates, so the owner is
-        // checked before the host opens (a file that O_CREAT makes is the creator's). The layer keeps no access times, so nothing else changes.
+        // O_NOATIME requires ownership or privilege.
         if flags & O_NOATIME != 0 && flags & O_PATH == 0 && creds(self)[0].fs != 0 {
             let mut before = ArmuHostStat::default();
             if self.h.stat(&path, if flags & O_NOFOLLOW != 0 { ARMU_HOST_AT_SYMLINK_NOFOLLOW } else { 0 }, &mut before) >= 0
@@ -741,8 +741,7 @@ impl Proc {
                 return err(ARMU_ERRNO_EPERM);
             }
         }
-        // The permission of the file for what the call asks of it: read, write (O_TRUNC asks for it too), and for a name it makes the directory's. A directory that
-        // is written is the host's EISDIR, and a name that O_EXCL finds taken is its EEXIST: both come before the permission in a kernel.
+        // Check read and write access (including truncation) and directory permissions for creation.
         if flags & O_PATH == 0 && !self.fs_privileged() {
             let follow = flags & O_NOFOLLOW == 0;
             match self.stat_of(&path, follow) {
@@ -766,19 +765,21 @@ impl Proc {
                 None => {}
             }
         }
-        // The file's share of the budget is taken before the host opens it, as a kernel takes its file slot before the lookup: ENFILE must not leave a file
-        // created or truncated. The most an open can take is charged, and a file that is no directory gives back the share of one.
+        // Reserve before the host can create or truncate a file. Return the directory charge for ordinary files.
         let worst = FILE_BYTES + path.len() as u64 + DIR_BYTES;
         if !self.charge(worst) {
             return err(ENFILE);
+        }
+        #[cfg(feature = "aarch32")]
+        if let Some(e) = self.arm_truncation(flags, &path, worst) {
+            return e;
         }
         let hfd = self.h.open(&path, hf, (mode as u32) & 0o7777 & !self.umask);
         if hfd < 0 {
             self.h.state().release(worst);
             return hfd as i64;
         }
-        // O_LARGEFILE is set on every file a 64-bit process opens, and O_PATH is all a descriptor of that kind has. The host holds the file open for fstat.
-        let status = if flags & O_PATH != 0 { O_PATH } else { (flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)) | O_LARGEFILE };
+        let status = if flags & O_PATH != 0 { O_PATH } else { (flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)) | largefile!(self, flags) };
         let mut f = File::opened(self.h, hfd, status as u32, path, hf);
         f.charged.set(worst); // given back as f goes, on every return below
         if let Some(b) = born.as_ref().filter(|_| !existed) {
@@ -791,13 +792,16 @@ impl Proc {
         if r < 0 {
             return r as i64; // f closes the host fd as it goes
         }
+        #[cfg(feature = "aarch32")]
+        if self.large_open(flags, &s) {
+            return err(ARMU_ERRNO_EOVERFLOW);
+        }
         f.dir = s.mode & 0o170000 == 0o040000;
         f.chr = s.mode & 0o170000 == S_IFCHR;
         f.rdev = s.rdev;
         f.ino = s.ino;
         f.file_identity = (f.dir || s.mode & 0o170000 == 0o100000).then_some(s.file_identity);
-        // The path an open file keeps to open again, and for a directory the records of the host that getdents64 has not returned yet, are host memory the
-        // guest holds for as long as the file is open: they count against the budget of the run, and a run that has no more is out of files in the system.
+        // Retained paths and directory records count against the run budget.
         if !f.dir {
             self.h.state().release(DIR_BYTES);
             f.charged.set(worst - DIR_BYTES);
@@ -907,8 +911,7 @@ impl Proc {
         }
     }
 
-    // statx: the fields of struct stat, as the kernel reports them for every mask, in the 256 bytes of struct statx. The host has no birth time, no mount id
-    // and no attributes, so the mask says the basic fields (STATX_BASIC_STATS) and no more, which the kernel allows for any request.
+    // Convert the host stat to the fixed statx layout.
     fn statx(&mut self, dirfd: i64, path_addr: u64, flags: u64, mask: u64, buf: u64) -> i64 {
         // What no kernel takes: a flag it does not know, both sync-type flags, the reserved mask bit.
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE) != 0
@@ -949,8 +952,7 @@ impl Proc {
         }
     }
 
-    // access_ok of a kernel: a buffer that does not end inside the address space is EFAULT before any byte moves, however much of it is memory. (A buffer that
-    // starts inside and reaches past the end of the guest's memory, but not of the address space, still takes the bytes that fit.)
+    // Reject a buffer beyond the ABI address limit before moving any bytes.
     fn user_buffer(addr: u64, n: u64) -> bool {
         n == 0 || addr.checked_add(n).is_some_and(|end| end <= USER_END)
     }
@@ -967,7 +969,7 @@ impl Proc {
         if matches!(f.special, Some(Special::Epoll(_))) {
             return err(ARMU_ERRNO_EINVAL);
         }
-        if !Self::user_buffer(addr, n) {
+        if !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
             return err(ARMU_ERRNO_EFAULT);
         }
         if f.dir {
@@ -999,8 +1001,7 @@ impl Proc {
             return hfd as i64;
         }
         let h = self.h;
-        // The count a kernel answers is the whole of what the file has up to n, whatever the pieces it works in: the buffer in a lazy area goes in pieces
-        // of room, and a piece that comes back short is the end of the file (or what a device had), which ends the call.
+        // A short transfer ends the call, including when the next piece has no room.
         let want = self.mem.reach(addr, asked.min(IO_MAX));
         let mut total = 0u64;
         while total < want {
@@ -1168,7 +1169,7 @@ impl Proc {
         if matches!(f.special, Some(Special::Epoll(_))) {
             return err(ARMU_ERRNO_EINVAL);
         }
-        if !Self::user_buffer(addr, n) {
+        if !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
             return err(ARMU_ERRNO_EFAULT);
         }
         match &f.special {
@@ -1262,7 +1263,7 @@ impl Proc {
         }
         let Some(f) = self.data_file(fd) else { return err(ARMU_ERRNO_EBADF) };
         if let Some(kind) = f.special.as_ref().and_then(|s| s.kind()).filter(|_| !vectored) {
-            if !Self::user_buffer(addr, n) {
+            if !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
                 return err(ARMU_ERRNO_EFAULT);
             }
             return kind.at(self, &f, is_write, addr, n, offset);
@@ -1274,7 +1275,7 @@ impl Proc {
         if f.pipe.is_some() || f.special.is_some() {
             return err(ARMU_ERRNO_ESPIPE);
         }
-        if !vectored && !Self::user_buffer(addr, n) {
+        if !vectored && !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
             return err(ARMU_ERRNO_EFAULT);
         }
         if f.dir {
@@ -1306,14 +1307,12 @@ impl Proc {
         r
     }
 
-    // Before a call at an offset moves a host file back to its position: what a host function answered ARMU_HOST_FETCH_FIRST for begins where the
-    // call had moved the file (fetch.rs, position), not where it goes back to.
+    // Positional I/O checks the offset before touching the buffer.
     pub(crate) fn fetch_at_position(&self, hfd: i32) {
         self.h.state().source.fetch.position(hfd, || self.h.seek(hfd, 0, ARMU_HOST_SEEK_CUR));
     }
 
-    // The (address, length) pairs of the vector of cnt elements at iov, checked as a kernel checks one (import_iovec) before a byte moves: at most 1024 elements, a
-    // length with the sign bit set is EINVAL, a range that leaves the address space EFAULT. The total is cut to IO_MAX as a kernel cuts it to MAX_RW_COUNT.
+    // Check every iovec before moving data. Cap the total at MAX_RW_COUNT.
     pub(crate) fn read_iovec(&self, iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, i64> {
         if cnt > 1024 {
             return Err(err(ARMU_ERRNO_EINVAL));
@@ -1321,12 +1320,16 @@ impl Proc {
         let mut parts: Vec<(u64, u64)> = Vec::new();
         let mut left = IO_MAX;
         for i in 0..cnt {
-            let entry = iov.checked_add(16 * i).and_then(|a| Some((self.mem.read_u64(a)?, self.mem.read_u64(a.checked_add(8)?)?)));
+            let entry = crate::abi!(
+                self,
+                self.arm_iovec(iov, i)?,
+                iov.checked_add(16 * i).and_then(|a| Some((self.mem.read_u64(a)?, self.mem.read_u64(a.checked_add(8)?)?)))
+            );
             let Some((base, len)) = entry else { return Err(err(ARMU_ERRNO_EFAULT)) };
             if (len as i64) < 0 {
                 return Err(err(ARMU_ERRNO_EINVAL));
             }
-            if base.checked_add(len).is_none_or(|end| end > USER_END) {
+            if base.checked_add(len).is_none_or(|end| end > crate::abi!(self, 1 << 32, USER_END)) {
                 return Err(err(ARMU_ERRNO_EFAULT));
             }
             let len = len.min(left);
@@ -1336,9 +1339,7 @@ impl Proc {
         Ok(parts)
     }
 
-    // readv and writev: the descriptor, then the whole vector is checked before a byte moves (a length with the sign bit set is EINVAL, a range that leaves the
-    // address space EFAULT, as the order of a kernel's checks is), and the total is cut to IO_MAX as a kernel cuts it to MAX_RW_COUNT. Then one host call per
-    // element, and a short count ends the call.
+    // Validate the descriptor and full vector, then stop at the first short transfer.
     fn vector(&mut self, is_write: bool, fd: u64, iov: u64, cnt: u64) -> i64 {
         let Some(f) = self.data_file(fd) else { return err(ARMU_ERRNO_EBADF) };
         let parts = match self.read_iovec(iov, cnt) {
@@ -1391,6 +1392,9 @@ impl Proc {
         // The output of a kernel's direct copy is no file to append to, as splice has it.
         if output.status.get() as u64 & O_APPEND != 0 {
             return err(ARMU_ERRNO_EINVAL);
+        }
+        if input.is_answer() {
+            return err(ARMU_ERRNO_EINVAL); // a file of the layer's own cannot be mapped
         }
         if matches!(input.special, Some(Special::Mem(_))) || matches!(output.special, Some(Special::Mem(_))) {
             return self.limit("sendfile", "of a memfd", ""); // a regular file to a kernel
@@ -1493,6 +1497,9 @@ impl Proc {
         }
         if input.dir || output.dir {
             return err(ARMU_ERRNO_EISDIR);
+        }
+        if input.is_answer() {
+            return err(EXDEV); // a kernel's file of another filesystem
         }
         if matches!(input.special, Some(Special::Mem(_))) || matches!(output.special, Some(Special::Mem(_))) {
             return self.limit("copy_file_range", "of a memfd", ""); // a regular file to a kernel
@@ -1632,13 +1639,15 @@ impl Proc {
         // A kernel checks only that the buffer is user addresses, and writes records until one faults: the records that lie in guest memory are
         // the answer, and a first record that does not is EFAULT. The records past the memory stay for the next call, as for a shorter buffer.
         let room = self.mem.reach(addr, n.max(1));
-        if room == 0 || !Self::user_buffer(addr, n) {
+        if room == 0 || !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
             return err(ARMU_ERRNO_EFAULT);
         }
         // The records are built in host memory and go over in one copy.
         let mut out = vec![0u8; room.min(n) as usize];
         let mut pos = 0usize;
-        let r = Self::dirents(&f, self.h, &mut out, room.min(n) as usize, &mut pos);
+        // The call of the ARM EABI that predates linux_dirent64 (getdents) has the records of 32-bit words, with the type in their last byte.
+        let old = crate::arm_only!(self.arm_number() == Some(141), false);
+        let r = Self::dirents(&f, self.h, &mut out, room.min(n) as usize, &mut pos, old);
         if pos == 0 && room < n && r == Ok(err(ARMU_ERRNO_EINVAL)) {
             return err(ARMU_ERRNO_EFAULT);
         }
@@ -1656,9 +1665,11 @@ impl Proc {
 
     // Fills out with linux_dirent64 records: d_ino (8), d_off (8), d_reclen (2), d_type (1), d_name with its NUL, padded to a multiple of 8.
     // Err is the reason of a stop.
-    fn dirents(f: &File, h: Host, out: &mut [u8], n: usize, pos: &mut usize) -> Result<i64, &'static str> {
+    // With old, the records are those of linux_dirent: d_ino (4), d_off (4), d_reclen (2), d_name with its NUL, and d_type in the last byte, padded to
+    // a multiple of 4.
+    fn dirents(f: &File, h: Host, out: &mut [u8], n: usize, pos: &mut usize, old: bool) -> Result<i64, &'static str> {
         let mut emit = |pos: &mut usize, ino: u64, kind: u8, name: &[u8]| -> bool {
-            let reclen = (19 + name.len() + 1 + 7) & !7;
+            let reclen = if old { (10 + name.len() + 2 + 3) & !3 } else { (19 + name.len() + 1 + 7) & !7 };
             let Some(rec) = pos.checked_add(reclen).filter(|&e| e <= n).and_then(|e| out.get_mut(*pos..e)) else { return false };
             let cookie = f.cookie.get().wrapping_add(1);
             f.cookie.set(cookie);
@@ -1668,11 +1679,19 @@ impl Proc {
                     x.copy_from_slice(d);
                 }
             };
-            put(0, &ino.to_le_bytes());
-            put(8, &cookie.to_le_bytes());
-            put(16, &(reclen as u16).to_le_bytes());
-            put(18, &[kind]);
-            put(19, name);
+            if old {
+                put(0, &(ino as u32).to_le_bytes());
+                put(4, &(cookie as u32).to_le_bytes());
+                put(8, &(reclen as u16).to_le_bytes());
+                put(10, name);
+                put(reclen - 1, &[kind]);
+            } else {
+                put(0, &ino.to_le_bytes());
+                put(8, &cookie.to_le_bytes());
+                put(16, &(reclen as u16).to_le_bytes());
+                put(18, &[kind]);
+                put(19, name);
+            }
             *pos += reclen;
             true
         };
@@ -1788,9 +1807,7 @@ impl Proc {
         r
     }
 
-    // lseek on a directory: the position is the d_off of the last entry getdents64 gave (a count: "." is 1, ".." is 2, the host's entries follow), which seekdir
-    // and telldir of a C library hand back. The host takes only 0 (rewind), so a position past the dots rewinds the host and has it pass over the entries
-    // before it, as an opened-again directory does. SEEK_END is no position of a directory.
+    // Directory positions track the next entry, including after a rewind.
     fn seek_dir(&mut self, f: &File, hfd: i32, offset: i64, whence: u64) -> i64 {
         let target = match whence {
             0 => Some(offset),
@@ -1811,9 +1828,7 @@ impl Proc {
         k
     }
 
-    // SEEK_DATA and SEEK_HOLE of a file of the host. The host table tells no holes, so the layer answers as a kernel does for a file system that cannot:
-    // all of the file is data, and the one hole starts at its end (ENXIO from there on, and for a negative offset, as the recording of a kernel shows).
-    // A directory refuses the whence, as the recording shows too. A device or another kind of file stops by name.
+    // Treat the whole file as data followed by a hole at EOF.
     fn seek_hole_data(&mut self, f: &File, hfd: i32, offset: i64, whence: u64) -> i64 {
         if f.dir {
             return err(ARMU_ERRNO_EINVAL);
@@ -1838,6 +1853,10 @@ impl Proc {
     fn fcntl(&mut self, fd: u64, cmd: u64, arg: u64) -> i64 {
         let Some(f) = self.file(fd).cloned() else { return err(ARMU_ERRNO_EBADF) };
         let slot = usize::try_from(fd).unwrap_or(usize::MAX);
+        #[cfg(feature = "aarch32")]
+        if self.mem.is_arm() && !matches!(cmd, 0..=7 | 1030) {
+            return crate::a32::calls::fcntl_error(cmd);
+        }
         if !self.takes("fcntl", "command", cmd) {
             return 0;
         }
@@ -1896,7 +1915,7 @@ impl Proc {
         if f.status.get() as u64 & O_PATH != 0 {
             return err(ARMU_ERRNO_EBADF);
         }
-        let Some(raw) = self.mem.read_array::<32>(addr) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(raw) = crate::abi!(self, self.read_flock(addr), self.mem.read_array::<32>(addr)) else { return err(ARMU_ERRNO_EFAULT) };
         let word = |at: usize| i64::from_le_bytes(raw.get(at..at + 8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]));
         let half = |at: usize| i16::from_le_bytes(raw.get(at..at + 2).and_then(|b| b.try_into().ok()).unwrap_or([0; 2]));
         let (kind, whence, start, len) = (half(0), half(2), word(8), word(16));
@@ -1956,7 +1975,7 @@ impl Proc {
                     out[24..28].copy_from_slice(&(r.pid as i32).to_le_bytes());
                 }
             }
-            return if self.put(addr, &out).is_some() { 0 } else { err(ARMU_ERRNO_EFAULT) };
+            return if crate::abi!(self, return self.put_flock(addr, &out), self.put(addr, &out)).is_some() { 0 } else { err(ARMU_ERRNO_EFAULT) };
         }
         if !named {
             return 0;
@@ -2033,11 +2052,9 @@ impl Proc {
         0
     }
 
-    // getitimer and setitimer. ITIMER_REAL counts the clock of the host. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (cpu_ns, which is
-    // what CLOCK_PROCESS_CPUTIME_ID reads): the layer has no time of a system call to tell from the time of the program, so both count the same and a
-    // kernel's difference between them does not show. A process that waits does not run, so it is not signalled; one that spins is, after the time it
-    // asked for on the clock of the host, which a host with virtual time makes the same on every run. The value read back is what is left; a timer that
-    // is due but has not fired reads as one microsecond. A new value of NULL clears the timer.
+    // ITIMER_REAL uses the host clock. ITIMER_VIRTUAL and ITIMER_PROF both count cpu_ns because
+    // the emulator cannot separate user and kernel time. A pending expiration reads as one
+    // microsecond. Passing a null new value clears the timer.
     fn timer_value(&self, which: u64) -> [u8; 32] {
         let left = match which {
             0 => self.itimer.map(|(at, interval)| (at.saturating_sub(self.h.clock(ARMU_HOST_CLOCK_MONOTONIC)).max(1000), interval)),
@@ -2065,7 +2082,7 @@ impl Proc {
             return 0;
         }
         let value = self.timer_value(which);
-        if self.put(addr, &value).is_some() {
+        if crate::abi!(self, self.put_arm_timer_pair(addr, &value), self.put(addr, &value)).is_some() {
             0
         } else {
             err(ARMU_ERRNO_EFAULT)
@@ -2080,7 +2097,9 @@ impl Proc {
         }
         let mut fresh = [0u8; 32];
         if new != 0 {
-            let Some(raw) = self.mem.read_array::<32>(new) else { return err(ARMU_ERRNO_EFAULT) };
+            let Some(raw) = crate::abi!(self, self.arm_itimer(new), self.mem.read_array::<32>(new)) else {
+                return err(ARMU_ERRNO_EFAULT);
+            };
             fresh = raw;
         }
         let word = |at: usize| i64::from_le_bytes(fresh.get(at..at + 8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]));
@@ -2097,7 +2116,7 @@ impl Proc {
         } else if let Some(slot) = self.cpu_itimer.get_mut(which as usize - 1) {
             *slot = if value == 0 { None } else { Some((self.cpu_ns.saturating_add(value as u64), interval as u64)) };
         }
-        if old != 0 && self.put(old, &before).is_none() {
+        if old != 0 && crate::abi!(self, self.put_arm_timer_pair(old, &before), self.put(old, &before)).is_none() {
             return err(ARMU_ERRNO_EFAULT);
         }
         0
@@ -2192,15 +2211,15 @@ impl Proc {
     // standard stream is as ready as the host says (events::readiness). Without a ready fd the call waits when the timeout is null and returns 0 when it is zero.
     // A timeout makes the call wait, and run again at every turn of the thread until a descriptor is ready or the deadline passes (events.rs).
     fn ppoll(&mut self, fds: u64, n: u64, timeout: u64, sigmask: u64, sigsetsize: u64) -> i64 {
-        let limit = if timeout == 0 {
+        let limit = if crate::wire!(self, Poll, (timeout as i32) < 0, timeout == 0) {
             None
         } else {
-            Some(match self.timespec(timeout) {
+            Some(match crate::wire!(self, Poll, Ok(timeout as i64 * 1_000_000), self.timespec(timeout)) {
                 Ok(ns) => ns,
                 Err(e) => return e,
             })
         };
-        if let Err(e) = self.same_sigmask("ppoll", sigmask, sigsetsize) {
+        if let Err(e) = self.wait_sigmask(sigmask, sigsetsize) {
             return e;
         }
         if n > self.max_fds() as u64 {
@@ -2227,7 +2246,7 @@ impl Proc {
         }
         if ready == 0 {
             // No timeout waits for ever, which is no deadline.
-            let waits = if timeout == 0 { self.park(None) } else { self.park(deadline) };
+            let waits = if crate::wire!(self, Poll, false, timeout == 0) { self.park(None) } else { self.park_for_signal(deadline) };
             if let crate::events::Parked::Waiting = waits {
                 return 0;
             }
@@ -2353,7 +2372,7 @@ impl Proc {
         put_u64(&mut k, 32, peak / 1024);
         put_u64(&mut k, 0, ns / 1_000_000_000);
         put_u64(&mut k, 8, ns % 1_000_000_000 / 1000);
-        if self.put(addr, &k).is_some() {
+        if crate::abi!(self, self.put_arm_longs::<72>(addr, &k), self.put(addr, &k)).is_some() {
             0
         } else {
             err(ARMU_ERRNO_EFAULT)
@@ -2367,7 +2386,7 @@ impl Proc {
             let mut k = [0u8; 32];
             put_u64(&mut k, 0, self.cpu_ns / TICK_NS);
             put_u64(&mut k, 16, self.children_cpu_ns / TICK_NS);
-            if self.put(addr, &k).is_none() {
+            if crate::abi!(self, self.put_arm_longs::<16>(addr, &k), self.put(addr, &k)).is_none() {
                 return err(ARMU_ERRNO_EFAULT);
             }
         }
@@ -2422,7 +2441,7 @@ impl Proc {
         let mut ts = [0u8; 16];
         put_u64(&mut ts, 0, (ns / 1_000_000_000) as u64);
         put_u64(&mut ts, 8, (ns % 1_000_000_000) as u64);
-        if self.put(addr, &ts).is_some() {
+        if crate::abi!(self, return self.put_arm_time(addr, &ts), self.put(addr, &ts)).is_some() {
             0
         } else {
             err(ARMU_ERRNO_EFAULT)
@@ -2479,7 +2498,7 @@ impl Proc {
         }
         let mut ts = [0u8; 16];
         put_u64(&mut ts, 8, if matches!(id, 5 | 6) { 4_000_000 } else { 1 });
-        if self.put(addr, &ts).is_some() {
+        if crate::abi!(self, return self.put_arm_time(addr, &ts), self.put(addr, &ts)).is_some() {
             0
         } else {
             err(ARMU_ERRNO_EFAULT)
@@ -2499,7 +2518,7 @@ impl Proc {
             let mut t = [0u8; 16];
             put_u64(&mut t, 0, (ns / 1_000_000_000) as u64);
             put_u64(&mut t, 8, (ns % 1_000_000_000 / 1000) as u64);
-            if self.put(tv, &t).is_none() {
+            if crate::abi!(self, timeval!(self, tv, &t), self.put(tv, &t).is_none()) {
                 return err(ARMU_ERRNO_EFAULT);
             }
         }
@@ -2542,7 +2561,7 @@ impl Proc {
         }
         let mut next = [0u8; 32]; // the kernel sigaction: handler, flags, restorer, mask
         if act != 0 {
-            match self.mem.read_array::<32>(act) {
+            match crate::wire!(self, SignalAction, self.mem.read_array(act).map(crate::a32::layout::widen_action), self.mem.read_array::<32>(act)) {
                 Some(b) => next = b,
                 None => return err(ARMU_ERRNO_EFAULT),
             }
@@ -2553,7 +2572,7 @@ impl Proc {
         let slot = sig as usize;
         if old != 0 {
             let cur = self.sigactions.get(slot).copied().unwrap_or([0; 32]);
-            if self.put(old, &cur).is_none() {
+            if crate::wire!(self, SignalAction, self.put(old, &crate::a32::layout::sigaction(&cur)), self.put(old, &cur)).is_none() {
                 return err(ARMU_ERRNO_EFAULT);
             }
         }
@@ -2615,7 +2634,7 @@ impl Proc {
         ] {
             put_u64(&mut k, at, v);
         }
-        if self.put(addr, &k).is_some() {
+        if crate::wire!(self, Statfs64, return self.put_arm_statfs(addr, &k), self.put(addr, &k)).is_some() {
             0
         } else {
             err(ARMU_ERRNO_EFAULT)
@@ -2913,10 +2932,12 @@ impl Proc {
         // sec, nsec of the access time, sec, nsec of the modification time
         let mut t = [0i64, UTIME_NOW, 0, UTIME_NOW];
         if times != 0 {
-            let Some(b) = self.mem.read_array::<32>(times) else { return err(ARMU_ERRNO_EFAULT) };
-            for (d, w) in t.iter_mut().zip(b.as_chunks::<8>().0) {
-                *d = i64::from_le_bytes(*w);
-            }
+            let read = |this: &Self| {
+                let b = this.mem.read_array::<32>(times)?;
+                Some(std::array::from_fn(|i| i64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap_or_default())))
+            };
+            let Some(words) = crate::abi!(self, self.arm_timer_pair(times).ok(), read(self)) else { return err(ARMU_ERRNO_EFAULT) };
+            t = words;
         }
         let mut ns = [0i64; 2];
         let mut far = false;
@@ -2995,7 +3016,7 @@ impl Proc {
     }
 
     fn readlinkat(&mut self, dirfd: i64, path_addr: u64, buf: u64, size: u64) -> i64 {
-        if size == 0 {
+        if size == 0 || crate::abi!(self, (size as i64) < 0, false) {
             return err(ARMU_ERRNO_EINVAL);
         }
         let path = match self.resolve(dirfd, path_addr) {
@@ -3364,7 +3385,7 @@ impl Proc {
         put_u64(&mut k, 40, self.mem.free_bytes()); // freeram: the pages of the process's memory that nothing holds
         put_u64(&mut k, 80, 1); // procs (16 bits at byte 80)
         put_u64(&mut k, 104, 1); // mem_unit (32 bits at byte 104)
-        if self.put(addr, &k).is_some() {
+        if crate::abi!(self, self.put(addr, &crate::a32::layout::sysinfo(&k)), self.put(addr, &k)).is_some() {
             0
         } else {
             err(ARMU_ERRNO_EFAULT)
@@ -3376,14 +3397,16 @@ impl Proc {
         if pid != 0 && pid != self.pid as u64 && pid != self.th.tid as u64 {
             return self.limit("sched_getaffinity", "of another process", "");
         }
-        if size < 8 || !size.is_multiple_of(8) {
+        let processors = u64::from(self.h.state().processors.get().clamp(1, 64));
+        // The mask is counted in the words of the guest: a 32-bit one takes a multiple of four bytes, and a kernel writes at most one word of 64 bits.
+        if !size.is_multiple_of(crate::abi!(self, 4u64, 8u64)) || size.saturating_mul(8) < processors {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let processors = self.h.state().processors.get().clamp(1, 64);
-        if self.put(mask, &(u64::MAX >> (64 - processors)).to_le_bytes()).is_none() {
+        let n = size.min(8);
+        if self.put(mask, &(u64::MAX >> (64 - processors)).to_le_bytes()[..n as usize]).is_none() {
             return err(ARMU_ERRNO_EFAULT);
         }
-        8
+        n as i64
     }
 
     // prctl: the no_new_privs bit, which only ever goes from 0 to 1 and which exec keeps. The layer has no privileges to give or to take away.
@@ -3495,9 +3518,9 @@ impl Proc {
         self.stop(ARMU_STOP_UNIMPLEMENTED, &table::limit(call, text, detail))
     }
 
-    pub(crate) fn dispatch(&mut self, nr: u64, a: [u64; 6]) -> i64 {
-        match syscall_name(nr) {
-            Some(name) => match table::call(name) {
+    pub(crate) fn dispatch<#[cfg(feature = "aarch32")] const ARM: bool>(&mut self, nr: u64, a: [u64; 6]) -> i64 {
+        match crate::arm_only!(if ARM { self.th.call.and_then(|c| c.row.map(|row| row.name)) } else { syscall_name(nr) }, syscall_name(nr)) {
+            Some(name) => match crate::arm_only!(if ARM { self.th.call.and_then(|c| c.row) } else { table::call(name) }, table::call(name)) {
                 Some(call) if matches!(call.class, Class::OutOfScope | Class::Todo) => {
                     self.stop(ARMU_STOP_UNIMPLEMENTED, &format!("unimplemented system call {} ({})", name, nr))
                 }
@@ -3729,3 +3752,39 @@ macro_rules! kernel {
 #[path = "calls/mod.rs"]
 pub(crate) mod calls;
 pub(crate) static CALLS: &[Call] = &calls::ALL;
+
+#[cfg(feature = "aarch32")]
+impl Proc {
+    fn arm_truncation(&self, flags: u64, path: &[u8], worst: u64) -> Option<i64> {
+        if self.mem.is_arm()
+            && flags & (O_TRUNC | O_LARGEFILE | O_DIRECTORY) == O_TRUNC
+            && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL
+            && self.stat_of(path, flags & O_NOFOLLOW == 0).is_some_and(|s| crate::a32::calls::large_regular(&s))
+        {
+            self.h.state().release(worst);
+            return Some(err(ARMU_ERRNO_EOVERFLOW));
+        }
+        None
+    }
+    fn large_open(&self, flags: u64, s: &ArmuHostStat) -> bool {
+        self.mem.is_arm() && flags & (O_PATH | O_LARGEFILE) == 0 && crate::a32::calls::large_regular(s)
+    }
+}
+
+macro_rules! largefile {
+    ($p:expr,$flags:expr) => {
+        crate::abi!($p, $flags & O_LARGEFILE, O_LARGEFILE)
+    };
+}
+use largefile;
+#[cfg(feature = "aarch32")]
+macro_rules! timeval {
+    ($p:expr,$tv:expr,$t:expr) => {
+        match $p.put_arm_time($tv, $t) {
+            0 => false,
+            e => return e,
+        }
+    };
+}
+#[cfg(feature = "aarch32")]
+use timeval;

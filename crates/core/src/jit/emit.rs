@@ -266,7 +266,12 @@ impl E<'_> {
             e.op(0x6b);
         });
     }
-    // ctx.used += the i32 that `n` pushes.
+    #[cfg(feature = "aarch32")]
+    pub(super) fn acct_const(&mut self, n: u32) {
+        if n != 0 {
+            self.add_used(|e| e.i32c(i64::from(n)));
+        }
+    }
     pub(super) fn add_used(&mut self, n: impl Fn(&mut Self)) {
         self.get(CTX);
         self.get(CTX);
@@ -365,5 +370,133 @@ impl E<'_> {
     pub(super) fn vget(&mut self, n: u8) {
         self.get(ST);
         self.vmem(0x00, V_OFF + 16 * (n as u32 & 31));
+    }
+}
+
+impl E<'_> {
+    pub(super) fn packed_cond(&mut self, pair: u8, local: bool) {
+        let p = |e: &mut E| {
+            if local {
+                e.get(F);
+            } else {
+                e.get(ST);
+                e.mem(0x28, 280);
+            }
+        };
+        let bit = |e: &mut E, n: i64| {
+            p(e);
+            e.i32c(n);
+            e.op(0x76);
+            e.i32c(1);
+            e.op(0x71);
+        };
+        match pair {
+            0 => bit(self, 30),
+            1 => bit(self, 29),
+            2 => bit(self, 31),
+            3 => bit(self, 28),
+            4 => {
+                p(self);
+                self.i32c(29);
+                self.op(0x76);
+                self.i32c(3);
+                self.op(0x71);
+                self.i32c(1);
+                self.op(0x46);
+            }
+            5 | 6 => {
+                // n == v (and !z)
+                p(self);
+                self.i32c(31);
+                self.op(0x76);
+                bit(self, 28);
+                self.op(0x73);
+                if pair == 6 {
+                    bit(self, 30);
+                    self.op(0x72);
+                }
+                self.op(0x45);
+            }
+            _ => self.i32c(1),
+        }
+    }
+    pub(super) fn nz(&mut self, sf: bool) {
+        self.get(R);
+        if sf {
+            self.i64c(32);
+            self.op(0x88);
+        }
+        self.op(0xa7);
+        self.i32c(i64::from(i32::MIN));
+        self.op(0x71);
+        self.get(R);
+        self.op(0x50);
+        self.i32c(30);
+        self.op(0x74);
+        self.op(0x72);
+    }
+    pub(super) fn addsub(&mut self, sub: bool, sf: bool, flags: bool) {
+        let word = Word { wide: sf };
+        if !flags {
+            word.op(self, if sub { 0x6b } else { 0x6a });
+            word.result(self);
+            return;
+        }
+        word.extend(self);
+        self.set(B);
+        word.extend(self);
+        self.tee(A);
+        self.get(B);
+        self.op(if sub { 0x7d } else { 0x7c });
+        if !sf {
+            self.op(0xa7);
+            self.op(0xad);
+        }
+        self.set(R);
+        self.nz(sf);
+        self.get(if sub { A } else { R });
+        self.get(if sub { B } else { A });
+        self.op(if sub { 0x5a } else { 0x54 });
+        self.i32c(29);
+        self.op(0x74);
+        self.op(0x72);
+        self.overflow(sub, sf);
+        self.i32c(28);
+        self.op(0x74);
+        self.op(0x72);
+        self.set(F);
+    }
+    pub(super) fn overflow(&mut self, sub: bool, sf: bool) {
+        self.get(A);
+        self.get(R);
+        self.op(0x85);
+        self.get(B);
+        self.get(if sub { A } else { R });
+        self.op(0x85);
+        self.op(0x83);
+        self.i64c(if sf { 63 } else { 31 });
+        self.op(0x88);
+        self.op(0xa7);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Word {
+    pub(super) wide: bool,
+}
+
+impl Word {
+    // i32.clz through i32.rotr have corresponding i64 operators in the same order.
+    pub(super) fn op(self, e: &mut E, op32: u8) {
+        e.op(if self.wide { op32 + (0x79 - 0x67) } else { op32 });
+    }
+    pub(super) fn extend(self, e: &mut E) {
+        if !self.wide {
+            e.op(0xad); // i64.extend_i32_u
+        }
+    }
+    pub(super) fn result(self, e: &mut E) {
+        self.extend(e);
+        e.set(R);
     }
 }

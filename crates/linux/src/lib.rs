@@ -1,4 +1,4 @@
-//! The Linux user-mode layer of armuser: it runs an AArch64 Linux program, and the processes and threads it makes, on `armuser-core` engines.
+//! The Linux user-mode layer of armuser: it runs an AArch64 or ARM EABI5 Linux program, and the processes and threads it makes, on `armuser-core` engines.
 //! System calls, signals, the guest's memory and descriptors are inside the layer; files, time, random numbers and the network come from a table of
 //! functions that the embedder supplies ([`host::ArmuHost`]). A system call the layer does not implement stops the run by name.
 //!
@@ -37,6 +37,7 @@ pub mod host;
 mod inbound;
 mod lock;
 mod mm;
+mod outside_signal;
 mod proc;
 mod procfs;
 mod profile;
@@ -53,6 +54,7 @@ mod touch;
 mod trace;
 mod workers;
 pub use inbound::*;
+pub use outside_signal::*;
 mod hostcall;
 pub use dump::armu_linux_core_write;
 pub use fetch::{
@@ -145,13 +147,16 @@ pub struct ArmuLinuxOutcome {
     /// Written as 0.
     pub reserved: [u64; 3],
 }
-/// The first address of the hostcall region of every process of a run that has one (`ArmuLinuxConfig::hostcall_region_size`).
+/// The first address of the hostcall region of an AArch64 process (`ArmuLinuxConfig::hostcall_region_size`).
 pub const ARMU_LINUX_HOSTCALL_REGION_LO: u64 = guest::LAZY_HI;
 /// What the budget of `armu_linux_step` is charged, in instructions, for a system call, a fault, a signal acted on and the turn of a waiting thread.
 pub const ARMU_LINUX_CALL_COST: u64 = 1024;
 
 // The first guest address. Everything below it faults, address 0 included.
 pub(crate) const GUEST_LO: u64 = 0x10000;
+// The first address of a 32-bit guest: the vm.mmap_min_addr of the oracle machine, which a 64-bit program meets too, but this layer keeps for it GUEST_LO.
+#[cfg(feature = "aarch32")]
+pub(crate) const A32_LO: u64 = 0x1000;
 pub(crate) const PAGE: u64 = 4096;
 pub(crate) fn page_up(v: u64) -> u64 {
     v.saturating_add(PAGE - 1) & !(PAGE - 1)
@@ -188,7 +193,7 @@ pub struct ArmuLinuxConfig {
     pub first_touch_frames: u32,
     /// 0, or 1: every step runs exactly its budget of instructions, so the schedule does not depend on the steps (linux.h says what it costs).
     pub exact_budget: u32,
-    /// 0, or the bytes of the hostcall region of every process, from `ARMU_LINUX_HOSTCALL_REGION_LO` (at most 2^47).
+    /// 0, or the hostcall region size in bytes. At most 2^47 for ELF64 or 0xf000 for ARM EABI.
     pub hostcall_region_size: u64,
     /// The processors the guest is told of, 1 to 64; 0 is 1.
     pub processors: u32,
@@ -556,9 +561,9 @@ pub(crate) enum Vforked {
     Borrows, // the child runs on the address space of its parent
 }
 
-// One process: a machine (engine, cpus, guest memory), the kernel state of a Linux process and its threads. A thread is one more cpu on the same
-// engine and memory (thread.rs).
 pub(crate) struct Proc {
+    #[cfg(feature = "aarch32")]
+    abi_diagnostic: Cell<Option<a32::Diagnostic>>,
     pub space: u64,
     pub prof_seen: Cell<(u64, u64)>,
     pub pid: i64,
@@ -659,6 +664,7 @@ pub struct ArmuLinux {
     pub(crate) charged: u64, // what the last armu_linux_step was charged (armu_linux_charged)
     pub(crate) stretch_left: u64,
     pub(crate) exact: bool, // armu_linux_config.exact_budget: the core runs every stretch with ARMU_RUN_EXACT
+    pub(crate) wait_for_signal: bool,
     pub(crate) profile: bool,
     pub(crate) again: bool, // the last step ended asking for contents in the middle of the turn of the current thread (ARMU_LINUX_FETCH): the next step runs that thread first, before anything else is looked at
     pub(crate) paused: bool, // every thread waits for the host or for a deadline the host does not wait for: the step returns ARMU_LINUX_WAIT
@@ -712,7 +718,7 @@ impl Proc {
     }
     // Writes guest memory and drops the decoded code the bytes overlap.
     pub(crate) fn put(&mut self, addr: u64, data: &[u8]) -> Option<()> {
-        self.mem.write(addr, data)?;
+        arm_only!(self.mem.user_write(addr, data), self.mem.write(addr, data))?;
         if data.is_empty() {
             return Some(());
         }
@@ -804,10 +810,12 @@ impl Proc {
         if h.state().touch.borrow().frames != 0 {
             mem.set_recording();
         }
-        let machine = Machine::new(&mut mem, code_chunk_insns, h.state().hostcall_region_size.get())?;
+        let machine = arm_only!(Machine::fresh, Machine::new)(&mut mem, code_chunk_insns, h.state().hostcall_region_size.get())?;
         let space = h.state().new_space();
         jit::made_proc(Box::new(Proc {
             space,
+            #[cfg(feature = "aarch32")]
+            abi_diagnostic: Cell::new(None),
             prof_seen: Cell::new((0, 0)),
             pid: proc::FIRST_PID,
             ppid: proc::NO_PARENT,
@@ -871,11 +879,9 @@ impl Proc {
         (identity_state::stack(self) & !(PAGE - 1)).clamp(PAGE, default_stack_limit(self.size).max(PAGE))
     }
 
-    // Loads the program, and its interpreter when it has one, and builds the initial stack, from the top down: the strings and the random bytes, then the
-    // auxiliary vector, envp, argv and argc. sp points at argc. AT_EXECFN is execfn, or argv[0] without one. As a kernel does, the layer does not link:
-    // a dynamic program starts at the entry of its interpreter, which gets AT_BASE, AT_PHDR and AT_ENTRY of the program and links it as guest code.
-    // Positions: a position-independent program goes to one sixteenth of the memory, aligned to its largest segment alignment, with the heap above it;
-    // the interpreter is placed like an mmap area, at the top below the stack. Err is the ARMU_ERR_* code and the reason.
+    // Load the program and interpreter, then build strings, auxv, envp, argv and argc down from the top. SP points at argc.
+    // PIE starts at one sixteenth of memory, aligned to its largest segment. The interpreter goes below the stack.
+    // A dynamic program starts in its interpreter, which uses AT_BASE, AT_PHDR and AT_ENTRY to link the program.
     pub(crate) fn exec(
         &mut self,
         elf: &[u8],
@@ -888,9 +894,10 @@ impl Proc {
         let stack_size = self.stack_size();
         self.stack_lo = top - stack_size;
         let oops = |(code, why): (i32, &str)| (code, why.to_string());
+        #[cfg(feature = "aarch32")]
+        self.select_abi(elf, top)?;
         self.mem.reset(self.stack_lo, stack_size);
-        // A reset the page map refused left the old program's frames in place (guest.rs, reset): the run stops with that reason, not with
-        // what loading over them would answer.
+        // A failed reset leaves the old frames in place. Report that error before loading over them.
         if let Some((_, why)) = self.h.state().source.failure().filter(|_| self.mem.framed()) {
             return Err((ARMU_ERR_NOMEM, why));
         }
@@ -907,7 +914,7 @@ impl Proc {
         let mut load = |this: &mut Proc, file: &[u8], base: u64, slot: usize| {
             if this.mem.needs_load_mapping() {
                 let image = armuser_elf::check(file, base).map_err(oops)?;
-                if image.lo < GUEST_LO || image.hi > top {
+                if image.lo < this.lo() || image.hi > top {
                     return Err((ARMU_ERR_UNMAPPED, "PT_LOAD segment is outside guest memory".to_string()));
                 }
                 if !this.mem.prepare_load(image.lo, image.hi - image.lo) {
@@ -918,7 +925,7 @@ impl Proc {
             armuser_elf::load(&this.core.elf_mem(), file, base).map_err(oops)
         };
         let mut interp_image = None;
-        if let Some(file) = interp {
+        if let Some(file) = abi!(self, None, interp) {
             let base = interpreter_base(file, self.size, self.stack_lo).map_err(oops)?;
             let image = load(self, file, base, 0)?;
             // The area runs to the stack: the page or so between the end of the interpreter and the stack is no use to a mapping, and a kernel puts
@@ -932,18 +939,16 @@ impl Proc {
             interp_image = Some(image);
         }
         let low_end = self.maps.first().map_or(self.stack_lo, |m| m.0);
-        let base = program_base(elf, self.size).map_err(oops)?;
-        self.image = load(self, elf, base, 1)?;
-        self.filed.push((self.image.lo, page_up(self.image.hi))); // the kernel fills these pages from the file again after MADV_DONTNEED
-                                                                  // What a report says of the program: the name execve was given (or argv[0] for the first program), and the interpreter's own.
+        let base = abi!(self, 0, program_base(elf, self.size).map_err(oops)?);
+        self.image = crate::abi!(self, self.load_arm(elf, interp, &mut interp_image)?, load(self, elf, base, 1)?);
+        abi!(self, (), self.filed.push((self.image.lo, page_up(self.image.hi))));
         let named: Rc<[u8]> = Rc::from(execfn.or_else(|| argv.first().map(|a| a.as_slice())).unwrap_or(b""));
         if let (Some(file), Some(i)) = (interp, interp_image) {
-            let name = armuser_elf::interpreter(elf).ok().flatten().map(Rc::<[u8]>::from);
+            let name = interpreter(elf).ok().flatten().map(Rc::<[u8]>::from);
             self.map_image(file, i.base, name.as_ref());
         }
         self.map_image(elf, self.image.base, Some(&named).filter(|n| !n.is_empty()));
         self.mem.hide_all();
-        // The name of the thread is the last component of the file name, cut to fit (the kernel's comm of 16 bytes holds 15 and a NUL).
         let name = execfn.or_else(|| argv.first().map(|a| a.as_slice())).unwrap_or(b"");
         let base_name = name.rsplit(|&c| c == b'/').next().unwrap_or(b"");
         self.th.comm = [0; 16];
@@ -961,12 +966,14 @@ impl Proc {
         } else {
             self.mem.take(self.stack_lo, stack_size)
         };
-        if !self.mem.hold(lo, page_up(self.image.hi).saturating_sub(lo)) || !stack {
+        if !abi!(self, true, self.mem.hold(lo, page_up(self.image.hi).saturating_sub(lo))) || !stack {
             return Err(short());
         }
         for (lo, hi) in loaded {
             self.mem.load_done(lo, hi.saturating_sub(lo));
         }
+        #[cfg(feature = "aarch32")]
+        self.mem.protect(self.stack_lo, top, if self.image.exec_stack != 0 { 7 } else { 3 });
         self.mem.started();
 
         let mut sp = top;
@@ -989,7 +996,7 @@ impl Proc {
             return Err((ARMU_ERR_ARG, "the host has no random bytes for AT_RANDOM".to_string()));
         }
         let at_random = push(self, &random);
-        let at_platform = push(self, b"aarch64\0");
+        let at_platform = push(self, abi!(self, b"v8l\0", b"aarch64\0"));
         let mut first_arg = 0;
         if let Some(path) = execfn {
             let mut z = path.to_vec();
@@ -1014,9 +1021,9 @@ impl Proc {
         }
         words.push(0);
         // The hwcaps are the core's answer for this engine (armu_engine_hwcaps), which comes from the feature table that also fills the ID registers, less the
-        // bits that the release uname reports does not define.
+        // bits absent from the reported release. The arm64 compat auxv also omits VFPD32 (bit 19), even with all 32 D registers available.
         let (all, all2) = self.core.hwcaps();
-        let (hwcap, hwcap2) = table::visible_hwcaps(all, all2);
+        let (hwcap, hwcap2) = abi!(self, (all & !(1 << 19), all2), table::visible_hwcaps(all, all2));
         let aux: [[u64; 2]; 19] = [
             [AT_PHDR, self.image.phdr],
             [AT_PHENT, self.image.phent as u64],
@@ -1042,21 +1049,21 @@ impl Proc {
             words.push(a[0]);
             words.push(a[1]);
         }
-        self.auxv = aux.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        self.auxv = aux.iter().flatten().flat_map(|w| arm_only!(w.to_le_bytes().into_iter().take(abi!(self, 4, 8)), w.to_le_bytes())).collect();
         self.psargs = argv.iter().map(|a| a.as_slice()).collect::<Vec<_>>().join(&b' ');
         self.psargs.truncate(80);
         // AAPCS64: sp is a multiple of 16 at the entry point. The table is not bounded by the strings pushed above (each one takes a byte, its word 8), so
         // the subtraction can run out of stack.
         let no_room = || (ARMU_ERR_UNMAPPED, "the arguments and the environment do not fit on the stack".to_string());
-        let table = (words.len() as u64).saturating_mul(8);
+        let table = (words.len() as u64).saturating_mul(abi!(self, 4, 8));
         let sp = sp.checked_sub(table).map(|s| s & !15).filter(|&s| ok && s >= self.stack_lo + 4096).ok_or_else(no_room)?;
         let mut bytes = Vec::with_capacity(words.len() * 8);
         for w in &words {
-            bytes.extend_from_slice(&w.to_le_bytes());
+            abi!(self, bytes.extend_from_slice(&(*w as u32).to_le_bytes()), bytes.extend_from_slice(&w.to_le_bytes()));
         }
         self.mem.write(sp, &bytes).ok_or_else(no_room)?;
-        self.core.set_sp(sp);
-        self.core.set_pc(interp_image.map_or(self.image.entry, |i| i.entry));
+        crate::abi!(self, self.core.update_arm(|s| s.r[13] = sp as u32), self.core.set_sp(sp));
+        crate::abi!(self, (), self.core.set_pc(interp_image.map_or(self.image.entry, |i| i.entry)));
         self.record_loader_touches();
         Ok(())
     }
@@ -1201,10 +1208,10 @@ impl ArmuLinux {
                     *used = used.saturating_add(ARMU_LINUX_CALL_COST);
                     continue;
                 }
-                // A thread of an event that was reported: the embedder has answered in its registers, and it goes on in this iteration, after the
-                // signals that came meanwhile.
                 Wait::Hostcall { held: false } => {
                     if let Some(p) = self.procs.get_mut(self.cur) {
+                        #[cfg(feature = "aarch32")]
+                        p.th.finish_arm_hostcall(); // Commit the answer before delivering pending signals.
                         p.th.wait = Wait::None;
                     }
                     Wait::None
@@ -1241,8 +1248,7 @@ impl ArmuLinux {
         let given = if budget != 0 { stretch.min(budget - *used) } else { stretch };
         let slice = if self.profile { given.min(self.procs.get(self.cur).map_or(u64::MAX, |p| p.profile_left())) } else { given };
         let cut_by_profile = slice < given;
-        // The time a thread runs is the time between its entry into the core and its return: what it waits for is not counted, as a kernel
-        // counts the time a thread is on a cpu. The clock is the host's, so the count is as steady as the host's monotonic clock.
+        // Charge host monotonic time inside the core, excluding waits.
         let began = self.procs.get(self.cur).map_or(-1, |p| p.h.clock(host::ARMU_HOST_CLOCK_MONOTONIC));
         let ran = core.run(slice, self.exact);
         *used = used.saturating_add(slice);
@@ -1262,7 +1268,8 @@ impl ArmuLinux {
                 Ok(ev) => trace::end_code(armuser_core::ffi::ARMU_OK, ev),
                 Err(r) => trace::end_code(*r, &armuser_core::ffi::RawEvent::default()),
             };
-            self.trace(trace::TURN, &trace::call_words(code, core)[..3]);
+            let words = trace::call_words(code, arm_only!(self.trace_call(code, &ran), core));
+            self.trace(trace::TURN, &words[..3]);
         }
         let ev = match ran {
             Ok(ev) => ev,
@@ -1283,7 +1290,8 @@ impl ArmuLinux {
                 self.stretch = FIRST_STRETCH;
                 self.turn_ran = 0;
                 self.stretch_left = 0;
-                self.syscall()
+                // Private ARM helper traps never enter the syscall table.
+                arm_only!(self.svc_entry(&ev), self.syscall())
             }
             ARMU_EV_YIELD => {
                 self.waiting = 0;
@@ -1394,8 +1402,8 @@ impl ArmuLinux {
         if let Some(r) = done {
             p.th.wait = Wait::None;
             p.th.deadline = None;
-            p.core.set_pc(p.core.pc().wrapping_add(4));
-            p.core.set_x(0, r as u64);
+            crate::abi!(p, p.resume_svc(), p.core.set_pc(p.core.pc().wrapping_add(4)));
+            crate::abi!(p, p.complete_call(r), p.core.set_x(0, r as u64));
             self.waiting = 0;
             return;
         }
@@ -1488,7 +1496,10 @@ impl ArmuLinux {
         let Some(first) = first else {
             // WaitSound of proofs/sched: a thread asked the host, which had nothing, and no notify has come since the count of waiting turns began.
             // A thread held in a host call waits for the embedder, which is the host as well.
-            if self.procs.iter().flat_map(|p| p.each_thread()).any(|t| (t.wait != Wait::None && t.done.is_none() && t.host) || t.in_hostcall()) {
+            // With armu_linux_set_wait_for_signal the embedder is that host too: a signal of its own can end what nothing else does.
+            if self.wait_for_signal
+                || self.procs.iter().flat_map(|p| p.each_thread()).any(|t| (t.wait != Wait::None && t.done.is_none() && t.host) || t.in_hostcall())
+            {
                 return self.pause(-1);
             }
             // DeadlockSound of proofs/sched: the turns counted are those of every thread, and each one is inside a wait that nothing has ended.
@@ -1497,9 +1508,13 @@ impl ArmuLinux {
             debug_assert!(self.procs.iter().all(|p| p.each_thread().all(|t| t.wait != Wait::None
                 && t.done.is_none()
                 && (matches!(t.wait, Wait::Vfork { .. }) || (t.pending | p.pending) & !t.sigmask == 0))));
-            // Each thread waits inside a system call, whose number is in x8 while its pc is at the svc: the stop names them, so that a program stuck in
-            // rt_sigsuspend or in epoll_pwait is not pointed at a pipe.
-            let mut names: Vec<&str> = self.procs.iter().flat_map(|p| p.each_thread()).filter_map(|t| syscall::syscall_name(t.core.x(8))).collect();
+            // Name the calls that are actually waiting.
+            let mut names: Vec<&str> = self
+                .procs
+                .iter()
+                .flat_map(|p| p.each_thread())
+                .filter_map(|t| arm_only!(entry::wait_name(t), syscall::syscall_name(t.core.x(8))))
+                .collect();
             names.sort_unstable();
             names.dedup();
             return self.stop(
@@ -1530,10 +1545,7 @@ impl ArmuLinux {
         self.waiting = 0;
     }
 
-    // A fault of the current thread. A system register the layer does not answer stops the run by name. A memory fault, an alignment fault,
-    // an undefined instruction and brk become the signal Linux sends to the faulting thread. The signal is
-    // forced: a thread that blocks or ignores it dies by it, as does one with the default action. True when the thread goes on running: the fault was
-    // answered in place, or a handler was entered.
+    // Resolve restartable memory faults and counter reads. Force synchronous signals even when blocked or ignored.
     fn fault(&mut self, ev: &armuser_core::ffi::RawEvent, core: Core) -> bool {
         use armuser_core::ffi::{
             ARMU_FAULT_ALIGN, ARMU_FAULT_BRK, ARMU_FAULT_FETCH, ARMU_FAULT_PROT, ARMU_FAULT_READ, ARMU_FAULT_SYSREG, ARMU_FAULT_UNDEFINED,
@@ -1543,13 +1555,36 @@ impl ArmuLinux {
         // The core leaves its text alone for a page without a frame: if the access turns out to be a fault, it is named as the core names it.
         let no_frame = ev.kind == armuser_core::ffi::ARMU_EV_NO_FRAME;
         let (pc, text) = match (no_frame, kind) {
-            (false, _) => (core.pc(), core.event_text()),
+            (false, _) => (core.pc(), arm_only!(core.fault_text(ev), core.event_text())),
             (true, ARMU_FAULT_FETCH) => (core.pc(), "instruction fetch outside mapped memory".to_string()),
             (true, ARMU_FAULT_WRITE) => (core.pc(), "data write".to_string()),
             (true, _) => (core.pc(), "data read".to_string()),
         };
         // The counter of the processor: Linux lets a program read the frequency and the virtual counter, and the core has no clock to answer with. The
         // counter counts nanoseconds of the monotonic clock of the host, and the frequency says so.
+        #[cfg(feature = "aarch32")]
+        if kind == ARMU_FAULT_SYSREG && self.procs.get(self.cur).is_some_and(|p| p.mem.is_arm()) {
+            let thumb = self.procs.get(self.cur).and_then(|p| p.core.arm()).is_some_and(|s| s.cpsr() & 32 != 0);
+            let word = if thumb { ev.insn.rotate_left(16) } else { ev.insn };
+            let (low, high, now) =
+                (word >> 12 & 15, word >> 16 & 15, self.procs.get(self.cur).map_or(-1, |p| p.h.clock(host::ARMU_HOST_CLOCK_MONOTONIC)));
+            let counter = match word & 0x0ff0_0fff {
+                0x0e10_0f10 if word >> 16 & 15 == 14 => Some((1_000_000_000u64, false)),
+                0x0c50_0f1e if now >= 0 => Some((now as u64, true)),
+                _ => None,
+            };
+            if let (Some((value, wide)), Some(p)) = (counter, self.procs.get_mut(self.cur)) {
+                p.core.update_arm(|s| {
+                    s.r[low as usize] = value as u32;
+                    if wide {
+                        s.r[high as usize] = (value >> 32) as u32;
+                    }
+                    s.step_over(ev.reserved[1] as u32);
+                });
+                self.waiting = 0;
+                return true;
+            }
+        }
         if kind == ARMU_FAULT_SYSREG {
             let (reg, rt) = (ev.insn & 0xffff_ffe0, (ev.insn & 31) as usize);
             let now = self.procs.get(self.cur).map_or(-1, |p| p.h.clock(host::ARMU_HOST_CLOCK_MONOTONIC));
@@ -1575,7 +1610,7 @@ impl ArmuLinux {
             && ev.code & ARMU_FAULT_PROT == 0
             && !(kind == ARMU_FAULT_FETCH && ev.size == 0)
         {
-            let (at, n) = if kind == ARMU_FAULT_FETCH { (pc, 4) } else { (addr, (ev.size as u64).max(1)) };
+            let (at, n) = if kind == ARMU_FAULT_FETCH && arm_only!(core.native(), true) { (pc, 4) } else { (addr, (ev.size as u64).max(1)) };
             let touched = self.procs.get_mut(self.cur).map(|p| {
                 if !p.mem.framed() {
                     return p.mem.touch(at, n);
@@ -1617,23 +1652,22 @@ impl ArmuLinux {
         }
         // A fault at an address that a mapping holds is one of permission, as from a kernel: a page of a reservation that mprotect has not opened,
         // which is on no page map while first touches are recorded.
-        let (at, n) = if kind == ARMU_FAULT_FETCH { (pc, 4) } else { (addr, (ev.size as u64).max(1)) };
+        let (at, n) = if kind == ARMU_FAULT_FETCH && arm_only!(core.native(), true) { (pc, 4) } else { (addr, (ev.size as u64).max(1)) };
         let held = matches!(kind, ARMU_FAULT_READ | ARMU_FAULT_WRITE | ARMU_FAULT_FETCH)
             && self.procs.get(self.cur).is_some_and(|p| at.checked_add(n).is_some_and(|end| p.mapped(at & !(PAGE - 1), page_up(end))));
-        let access = if ev.code & ARMU_FAULT_PROT != 0 || held { SEGV_ACCERR } else { SEGV_MAPERR };
+        // The emulation of SWP and SWPB in a kernel signals SEGV_ACCERR for every address, mapped or not.
+        let swap = arm_only!(!core.native() && ev.insn >> 28 != 15 && ev.insn & 0x0fb0_0ff0 == 0x0100_0090, false);
+        let access = if ev.code & ARMU_FAULT_PROT != 0 || held || swap { SEGV_ACCERR } else { SEGV_MAPERR };
         // The syndrome a handler finds in the esr record: the exception class, IL, and for a data abort the write bit and the fault status
         // (a translation or a permission fault of level 3, or an alignment fault).
         let status = if access == SEGV_ACCERR { 0x0f } else { 0x07 };
         let esr = |class: u64, bits: u64| class << 26 | 1 << 25 | bits;
         let (sig, code, at, esr, what) = match kind {
-            // Every undefined instruction is SIGILL, as on a CPU that lacks it: an encoding no instruction owns, "UDF", an instruction of a feature the
-            // engine does not report (the ID registers and the hwcaps say so, and libraries probe by executing one under a handler), and a reserved
-            // form of a reported feature (a core gap is told by its text and stops by name below). The reason of a death names the word, the
-            // pc and, when the core knows it, the feature. An mrs of an ID register the core does not answer is one the kernel does not answer either
-            // (tests/e2e/linux/idreg.c records which).
-            // A gap or an error of the core is no undefined instruction on any CPU: it stops by name, whatever handler the guest installed.
+            // Reserved encodings and disabled features raise SIGILL. A known implementation gap stops by name.
+            // A missing ID register follows the kernel behavior recorded in idreg.c.
             ARMU_FAULT_UNDEFINED
-                if text.starts_with("internal error")
+                if arm_only!(core.state_ptr().is_null() && ev.reserved[2] != 0, false)
+                    || text.starts_with("internal error")
                     || text.contains("undecodable")
                     || text.contains("not implemented")
                     || text.contains("unclassified") =>
@@ -1651,7 +1685,7 @@ impl ArmuLinux {
                 return false;
             }
             ARMU_FAULT_FETCH if ev.size == 0 => (SIGBUS, BUS_ADRALN, pc, esr(0x22, 0), format!("{} 0x{:x}", text, pc)),
-            ARMU_FAULT_FETCH => (SIGSEGV, access, pc, esr(0x20, status), format!("{} at pc 0x{:x}", text, pc)),
+            ARMU_FAULT_FETCH => (SIGSEGV, access, arm_only!(core.fetch_site(pc, addr), pc), esr(0x20, status), format!("{} at pc 0x{:x}", text, pc)),
             ARMU_FAULT_READ => (SIGSEGV, access, addr, esr(0x24, status), format!("{} at 0x{:x}, pc 0x{:x}", text, ev.addr, pc)),
             ARMU_FAULT_WRITE => (SIGSEGV, access, addr, esr(0x24, 0x40 | status), format!("{} at 0x{:x}, pc 0x{:x}", text, ev.addr, pc)),
             ARMU_FAULT_ALIGN => (SIGBUS, BUS_ADRALN, addr, esr(0x24, 0x21), format!("{} at 0x{:x}, pc 0x{:x}", text, ev.addr, pc)),
@@ -1698,24 +1732,22 @@ impl ArmuLinux {
         self.exit(at, SIGKILL as i32);
     }
 
-    // The one entry of guest code into the layer: handles the system call in x8 of the current thread with arguments x0 to x5. The result goes to x0,
-    // unless the thread waits or ends.
+    // Keep the original ABI and normalized arguments across waits and host fetches.
     fn syscall(&mut self) {
-        self.call();
-        // What the layer does from here on is no part of the call, should a stop have to name who needed a page (fetch.rs).
+        crate::arm_only!(self.call_with_abi_diagnostic::<false>(), self.call());
         if self.state.source.on() {
             self.state.source.fetch.over();
         }
     }
-    fn call(&mut self) {
+    fn call<#[cfg(feature = "aarch32")] const ARM: bool>(&mut self) {
         let Some(p) = self.procs.get_mut(self.cur) else { return };
-        let a = [p.core.x(0), p.core.x(1), p.core.x(2), p.core.x(3), p.core.x(4), p.core.x(5)];
-        let nr = p.core.x(8);
+        let a = crate::arm_only!(p.call_args::<ARM>(), [p.core.x(0), p.core.x(1), p.core.x(2), p.core.x(3), p.core.x(4), p.core.x(5)]);
+        let nr = crate::arm_only!(if ARM { p.pending_call().original } else { p.core.x(8) }, p.core.x(8));
         // A run that has a page source names what the call may touch before the handler runs (fetch.rs). Where the source answers "fetch
         // first" the call has not begun: pc goes back to the svc, the thread is as it was, and the step ends asking.
         let framed = p.mem.framed();
         if framed && !p.name_before(nr, &a) {
-            p.core.set_pc(p.core.pc().wrapping_sub(4));
+            crate::arm_only!(p.retry_call::<ARM>(), p.core.set_pc(p.core.pc().wrapping_sub(4)));
             self.again = true;
             return;
         }
@@ -1725,7 +1757,7 @@ impl ArmuLinux {
         p.th.resumed = matches!(p.th.wait, Wait::Retry | Wait::Poll);
         p.th.wait = Wait::None;
         let wrote = p.th.wrote;
-        let mut r = p.dispatch(nr, a);
+        let mut r = crate::arm_only!(if ARM { p.dispatch_arm(nr, a) } else { p.dispatch::<false>(nr, a) }, p.dispatch(nr, a));
         if matches!(p.after, After::Return) && p.th.wrote != 0 {
             r = std::mem::take(&mut p.th.wrote) as i64;
         }
@@ -1734,7 +1766,10 @@ impl ArmuLinux {
         // The call asked the host for bytes, for room or for events and the host had none: if the thread waits, the host can end the wait.
         p.th.host = p.h.state().host_wait.replace(false) && matches!(after, After::Block);
         if p.th.wait == Wait::None {
-            // A wait for events that ends leaves no deadline and no result behind (ArmuLinux::check).
+            // A call that ends without a handler puts back the mask it replaced.
+            if let Some(mask) = sigevents_state::frame_mask(p) {
+                p.th.sigmask = mask;
+            }
             (p.th.deadline, p.th.done) = (None, None);
         }
         let missed = framed && p.name_over();
@@ -1759,7 +1794,7 @@ impl ArmuLinux {
                 Ok(false) => {}
                 Ok(true) => {
                     // The call moved nothing and is made again when the embedder has the bytes: the thread is as it was before the call.
-                    p.core.set_pc(p.core.pc().wrapping_sub(4));
+                    crate::arm_only!(p.retry_call::<ARM>(), p.core.set_pc(p.core.pc().wrapping_sub(4)));
                     (p.th.wait, p.th.host) = (waited, hosted);
                     self.again = true;
                     return;
@@ -1786,11 +1821,15 @@ impl ArmuLinux {
         if self.result != 0 {
             return;
         }
+        #[cfg(feature = "aarch32")]
+        if ARM && matches!(after, After::Resume) {
+            self.procs[self.cur].th.call = None;
+        }
         let many = self.threads() > 1;
         match after {
             After::Return | After::Kernel(_) | After::Resume | After::Yield => {
-                if let Some(p) = self.procs.get(self.cur).filter(|_| !matches!(after, After::Resume)) {
-                    p.core.set_x(0, r as u64);
+                if let Some(p) = arm_only!(self.procs.get_mut(self.cur), self.procs.get(self.cur)).filter(|_| !matches!(after, After::Resume)) {
+                    crate::arm_only!(if ARM { p.complete_call(r) } else { p.core.set_x(0, r as u64) }, p.core.set_x(0, r as u64));
                 }
                 self.waiting = 0;
                 self.calls = self.calls.saturating_add(1);
@@ -1802,7 +1841,7 @@ impl ArmuLinux {
                 // pc goes back to the svc, whose arguments are still in the registers: a call that runs again starts there, and a parked one
                 // returns from there.
                 if let Some(p) = self.procs.get_mut(self.cur) {
-                    p.core.set_pc(p.core.pc().wrapping_sub(4));
+                    crate::arm_only!(p.retry_call::<ARM>(), p.core.set_pc(p.core.pc().wrapping_sub(4)));
                     if p.th.wait == Wait::None {
                         p.th.wait = Wait::Retry;
                     }
@@ -1906,6 +1945,7 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         stretch_left: 0,
         charged: 0,
         exact: cfg.exact_budget != 0,
+        wait_for_signal: false,
         profile: cfg.profile_period != 0,
         again: false,
         paused: false,
@@ -2079,8 +2119,7 @@ pub unsafe extern "C" fn armu_linux_exec(p: *mut ArmuLinux, elf: *const u8, n: u
     if p.is_null() {
         return ARMU_ERR_ARG;
     }
-    // The loader calls the host (random for AT_RANDOM, the files of an interpreter): the run is held as armu_linux_step holds it, so that a host
-    // function cannot free it or run it under the load.
+    // Hold the run across loader callbacks so the host cannot free or reenter it.
     let shared = shared_of(p);
     if shared.running.replace(true) {
         return ARMU_ERR_BUSY;
@@ -2090,13 +2129,12 @@ pub unsafe extern "C" fn armu_linux_exec(p: *mut ArmuLinux, elf: *const u8, n: u
     r
 }
 
-// What the layer says of the header of a file it will not run although it is an ELF file: another class, byte order, machine or type (linux.h,
-// armu_linux_exec: ARMU_ERR_UNIMPL). A file that is not one at all is malformed and the loader says why.
+// Refuse unsupported ELF types here. The loader diagnoses malformed headers.
 fn not_run(file: &[u8]) -> Option<&'static str> {
     if file.len() < 64 || !file.starts_with(b"\x7fELF") {
         return None;
     }
-    if file[4] != 2 || file[5] != 1 || file[18..20] != [183, 0] {
+    if !arm_only!(a32::is_arm(file), false) && (file[4] != 2 || file[5] != 1 || file[18..20] != [183, 0]) {
         return Some("not a little-endian AArch64 ELF64 file");
     }
     if file[16..18] != [2, 0] && file[16..18] != [3, 0] {
@@ -2105,8 +2143,7 @@ fn not_run(file: &[u8]) -> Option<&'static str> {
     None
 }
 
-// The code armu_linux_exec returns for a refusal of the loader: the room it lacks (ARMU_ERR_UNMAPPED) is the memory of the run. The layer chooses
-// dyn_base itself, so the loader's ARMU_ERR_ARG can only mean a segment alignment the file states: a defect of the file.
+// The layer chooses dyn_base, so ARMU_ERR_ARG here means invalid alignment in the file.
 fn refusal(code: i32) -> i32 {
     match code {
         ARMU_ERR_UNMAPPED => ARMU_ERR_NOMEM,
@@ -2117,7 +2154,6 @@ fn refusal(code: i32) -> i32 {
 
 #[allow(unsafe_code)]
 unsafe fn exec_held(k: &mut ArmuLinux, elf: *const u8, n: usize, argv: *const *const c_char, envp: *const *const c_char) -> i32 {
-    // A run that has ended takes no program (ARMU_ERR_STATE).
     if k.result != 0 {
         k.set_message("armu_linux_exec: the run has ended");
         return ARMU_ERR_STATE;
@@ -2135,7 +2171,12 @@ unsafe fn exec_held(k: &mut ArmuLinux, elf: *const u8, n: usize, argv: *const *c
         k.set_message(why);
         return ARMU_ERR_UNIMPL;
     }
-    let name = armuser_elf::interpreter(file).ok().flatten().map(|path| String::from_utf8_lossy(path).into_owned());
+    #[cfg(feature = "aarch32")]
+    if let Err((code, why)) = first.check_arm_image(file, GUEST_LO + first.size) {
+        k.set_message(&why);
+        return code;
+    }
+    let name = interpreter(file).ok().flatten().map(|path| String::from_utf8_lossy(path).into_owned());
     let interp = match first.interpreter_of(file) {
         Ok(i) => i,
         // armu_linux_exec is no step and does not fetch (linux.h, "Fetch"): the message names the file the host did not have at hand.
@@ -2145,7 +2186,6 @@ unsafe fn exec_held(k: &mut ArmuLinux, elf: *const u8, n: usize, argv: *const *c
             k.set_message(&format!("the interpreter {} is not at hand: the host answered ARMU_HOST_FETCH_FIRST, which armu_linux_exec does not fetch (linux.h, \"Fetch\")", String::from_utf8_lossy(&path)));
             return ARMU_ERR_HOST;
         }
-        // The program's own header table is no good: the file is malformed.
         Err(proc::Refused::Errno(e)) if name.is_none() => {
             k.set_message(&format!("the interpreter cannot be used: errno {}", -e));
             return ARMU_ERR_FORMAT;
@@ -2163,7 +2203,7 @@ unsafe fn exec_held(k: &mut ArmuLinux, elf: *const u8, n: usize, argv: *const *c
         k.set_message(why);
         return ARMU_ERR_UNIMPL;
     }
-    match first.exec(file, interp.as_deref(), &strings(argv), &strings(envp), None) {
+    match arm_only!(initial!(k, file, interp, argv, envp), first.exec(file, interp.as_deref(), &strings(argv), &strings(envp), None)) {
         Ok(()) => ARMU_OK,
         Err((code, why)) => {
             // A refusal after the image was loaded leaves no program: the run can take another one, and a run of it stops by name.
@@ -2457,3 +2497,51 @@ pub unsafe extern "C" fn armu_linux_message(p: *const ArmuLinux) -> *const c_cha
 // Compiled code (include/armuser/jit.h) in a build with the feature aot or jit. Declared last and hooked in on existing lines, so that the panic
 // locations of a build without the features stay where they were.
 mod jit;
+
+#[cfg(feature = "aarch32")]
+mod a32;
+
+// Keep ABI-specific expressions out of the default build, including their types.
+#[cfg(feature = "aarch32")]
+macro_rules! arm_only {
+    ($enabled:expr, $default:expr) => {
+        $enabled
+    };
+}
+#[cfg(not(feature = "aarch32"))]
+macro_rules! arm_only {
+    ($enabled:expr, $default:expr) => {
+        $default
+    };
+}
+pub(crate) use arm_only;
+
+macro_rules! abi {
+    ($p:expr, $arm:expr, $native:expr) => {
+        crate::arm_only!(if $p.mem.is_arm() { $arm } else { $native }, $native)
+    };
+}
+pub(crate) use abi;
+
+#[cfg(feature = "aarch32")]
+mod entry;
+macro_rules! wire {
+    ($p:expr, $layout:ident, $arm:expr, $native:expr) => {
+        crate::arm_only!(if $p.layout() == Some(crate::a32::calls::Layout::$layout) { $arm } else { $native }, $native)
+    };
+}
+pub(crate) use wire;
+
+#[cfg(feature = "aarch32")]
+macro_rules! initial {
+    ($k:expr,$file:expr,$interp:expr,$argv:expr,$envp:expr) => {
+        $k.load_initial($file, $interp.as_deref(), &strings($argv), &strings($envp))
+    };
+}
+#[cfg(feature = "aarch32")]
+use initial;
+
+#[cfg(feature = "aarch32")]
+use a32::interpreter;
+#[cfg(not(feature = "aarch32"))]
+use armuser_elf::interpreter;

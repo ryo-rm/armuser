@@ -6,7 +6,7 @@ use crate::Proc;
 
 pub(crate) const ROWS: &[Call] = &[
     call("rt_sigreturn", "", &[], &[], |p, _| p.rt_sigreturn()),
-    call("kill", "", &[], &["of a process group"], kernel!("kill")),
+    call("kill", "", &[], &[], kernel!("kill")),
     call("tkill", "", &[], &[], kernel!("tkill")),
     call("tgkill", "", &[], &[], kernel!("tgkill")),
     call("sigaltstack", "", &[bits("ss_flags", 16, &[("SS_ONSTACK", 1), ("SS_DISABLE", 2)], &[("SS_AUTODISARM", 0x8000_0000)])], &[], |p, a| {
@@ -101,7 +101,7 @@ impl Proc {
             if let Some(tail) = tail {
                 b[16..32].copy_from_slice(&tail); // the sender gave these bytes whole (post_tail in proc.rs)
             }
-            if self.put(info, &b).is_none() {
+            if self.put(info, &crate::abi!(self, crate::a32::layout::wait_info(b), b)).is_none() {
                 return err(ARMU_ERRNO_EFAULT);
             }
         }

@@ -1,15 +1,15 @@
 // Sockets: the rows of the call table (table.rs) that belong to this group, one each, and their handlers. What a socket is and holds is in
 // sockets_state.rs, and what a datagram socket does in datagrams_state.rs. The kernel's answers are in tests/e2e/linux/sockets.c.
-use super::datagrams_state::{
-    BIND_LOCAL, BIND_LOOPBACK, IPV6_RECVERR, IP_RECVERR, NOTHING_SENT, RECVERR_STREAM, TO_HOST_SOCKET, TO_OUTSIDE, TO_THE_RUN,
-};
+use super::datagrams_state::{BIND_LOCAL, IPPROTO_UDP, IPV6_RECVERR, IP_RECVERR, NOTHING_SENT, RECVERR_STREAM, TO_HOST_SOCKET, TO_OUTSIDE};
 use super::netlink_state::{AF_NETLINK, CONNECT_STOP, NOT_ROUTE, OPTION_STOP, REQUEST_STOP, TO_PORT, WAITING_STOP};
+use super::options_state::{ANCILLARY, FILTER, LOW_WATER, PACKET_OPTION, TIMEOUT_WAIT};
 use super::sockets_state::*;
 use crate::syscall::*;
 use crate::thread::Wait;
 use crate::{After, File, Proc, Special};
 use std::rc::Rc;
 
+const CLOSED_WHILE_WAITING: &str = "of a socket that another thread closes while the receive waits on it";
 const SOCK_NONBLOCK: u64 = O_NONBLOCK;
 const SOCK_CLOEXEC: u64 = O_CLOEXEC;
 const SO_REUSEADDR: u64 = 2;
@@ -32,6 +32,8 @@ const FAST_OPEN_WAITS: &str = "with MSG_FASTOPEN on a socket that waits";
 const FAST_OPEN_CONNECT: &str = "of a socket with TCP_FASTOPEN_CONNECT";
 const IPV6_V6ONLY: u64 = 26;
 const MSG_WAITFORONE: u64 = 0x10000;
+const MSG_PEEK: u64 = 2;
+const MSG_TRUNC: u64 = 0x20;
 const EACCES: i32 = 13;
 const ENETUNREACH: i32 = 101;
 // struct mmsghdr: a struct msghdr of 56 bytes, then the length of the message as an unsigned int.
@@ -155,7 +157,7 @@ pub(crate) const ROWS: &[Call] = &[
         "sendto",
         "write close datagram send connect status",
         &[SEND_FLAGS],
-        &[TO_THE_RUN, TO_OUTSIDE, TO_HOST_SOCKET, TO_PORT, REQUEST_STOP, WAITING_STOP, FAST_OPEN_WAITS],
+        &[TO_OUTSIDE, TO_HOST_SOCKET, TO_PORT, REQUEST_STOP, WAITING_STOP, FAST_OPEN_WAITS],
         |p, a| {
             let a = ints(a, [0, 3, 5]);
             p.sendto(a)
@@ -165,18 +167,18 @@ pub(crate) const ROWS: &[Call] = &[
         "sendmsg",
         "write close datagram send connect status",
         &[SEND_FLAGS],
-        &["with ancillary data", TO_THE_RUN, TO_OUTSIDE, TO_HOST_SOCKET, TO_PORT, REQUEST_STOP, WAITING_STOP, FAST_OPEN_WAITS],
+        &["with ancillary data", TO_OUTSIDE, TO_HOST_SOCKET, TO_PORT, REQUEST_STOP, WAITING_STOP, FAST_OPEN_WAITS],
         |p, a| {
             let a = ints(a, [0, 2]);
             p.sendmsg(a[0], a[1], a[2])
         },
     ),
     // The stops of a datagram socket name recvfrom, whichever call receives.
-    call("recvfrom", "read close datagram receive", &[RECEIVE_FLAGS], &[NOTHING_SENT, TO_OUTSIDE], |p, a| {
+    call("recvfrom", "read close datagram receive", &[RECEIVE_FLAGS], &[NOTHING_SENT, TO_OUTSIDE, TIMEOUT_WAIT, CLOSED_WHILE_WAITING], |p, a| {
         let a = ints(a, [0, 3]);
         p.recvfrom(a)
     }),
-    call("recvmsg", "read close datagram receive", &[RECEIVE_FLAGS], &[], |p, a| {
+    call("recvmsg", "read close datagram receive", &[RECEIVE_FLAGS], &[CLOSED_WHILE_WAITING], |p, a| {
         let a = ints(a, [0, 2]);
         p.recvmsg(a[0], a[1], a[2])
     }),
@@ -203,7 +205,7 @@ pub(crate) const ROWS: &[Call] = &[
             value("IPv6 option", 10, &[("IPV6_V6ONLY", IPV6_V6ONLY), ("IPV6_RECVERR", IPV6_RECVERR)], IPV6_OPTIONS),
             value("IP option", 10, &[("IP_RECVERR", IP_RECVERR)], IP_OPTIONS),
         ],
-        &["of an option of IPPROTO_IPV6 on a socket of another family", "of an option of IPPROTO_UDP", RECVERR_STREAM, OPTION_STOP],
+        &[FILTER, ANCILLARY, PACKET_OPTION, LOW_WATER, "of an option of IPPROTO_UDP", RECVERR_STREAM, OPTION_STOP],
         |p, a| {
             let a = ints(a, [0, 1, 2, 4]);
             p.setsockopt(a[0], a[1], a[2], a[3], a[4])
@@ -235,13 +237,7 @@ pub(crate) const ROWS: &[Call] = &[
             value("IPv6 option", 10, &[("IPV6_V6ONLY", IPV6_V6ONLY), ("IPV6_RECVERR", IPV6_RECVERR)], IPV6_OPTIONS),
             value("IP option", 10, &[("IP_RECVERR", IP_RECVERR)], IP_OPTIONS),
         ],
-        &[
-            "of an option of IPPROTO_IPV6 on a socket of another family",
-            "of SO_PEERCRED on a socket of an internet family",
-            "of an option of IPPROTO_UDP",
-            RECVERR_STREAM,
-            OPTION_STOP,
-        ],
+        &["of SO_PEERCRED on a socket of an internet family", "of an option of IPPROTO_UDP", RECVERR_STREAM, OPTION_STOP],
         |p, a| {
             let a = ints(a, [0, 1, 2]);
             p.getsockopt(a[0], a[1], a[2], a[3], a[4])
@@ -262,37 +258,37 @@ pub(crate) const ROWS: &[Call] = &[
             p.connect_call(a[0], a[1], a[2])
         },
     ),
-    call(
-        "bind",
-        "stat open fchown fstat close",
-        &[],
-        &["of a local socket to a name the kernel chooses", OUTSIDE, BIND_LOOPBACK, BIND_LOCAL],
-        |p, a| {
-            let a = ints(a, [0, 2]);
-            p.bind(a[0], a[1], a[2])
-        },
-    ),
+    call("bind", "stat open fchown fstat close", &[], &["of a local socket to a name the kernel chooses", OUTSIDE, BIND_LOCAL], |p, a| {
+        let a = ints(a, [0, 2]);
+        p.bind(a[0], a[1], a[2])
+    }),
     call("listen", "", &[], &[], |p, a| {
         let a = ints(a, [0, 1]);
         p.listen(a[0], a[1])
     }),
-    call("accept", "", &[], &[], |p, a| {
+    call("accept", "", &[], &[TIMEOUT_WAIT], |p, a| {
         let a = ints(a, [0]);
         p.accept(a[0], a[1], a[2], 0)
     }),
-    call("accept4", "", &[], &[], |p, a| {
+    call("accept4", "", &[], &[TIMEOUT_WAIT], |p, a| {
         let a = ints(a, [0, 3]);
         p.accept(a[0], a[1], a[2], a[3])
     }),
-    call("recvmmsg", "datagram receive", &[RECEIVE_FLAGS], &["with a timeout", "that waits for more messages after the first"], |p, a| {
-        let a = ints(a, [0, 2, 3]);
-        p.recvmmsg(a)
-    }),
+    call(
+        "recvmmsg",
+        "datagram receive",
+        &[RECEIVE_FLAGS],
+        &["with a timeout", "that waits for more messages after the first", CLOSED_WHILE_WAITING],
+        |p, a| {
+            let a = ints(a, [0, 2, 3]);
+            p.recvmmsg(a)
+        },
+    ),
     call(
         "sendmmsg",
         "datagram send connect status",
         &[SEND_FLAGS],
-        &["with ancillary data", TO_THE_RUN, TO_OUTSIDE, TO_HOST_SOCKET, TO_PORT, REQUEST_STOP, WAITING_STOP, FAST_OPEN_WAITS],
+        &["with ancillary data", TO_OUTSIDE, TO_HOST_SOCKET, TO_PORT, REQUEST_STOP, WAITING_STOP, FAST_OPEN_WAITS],
         |p, a| {
             let a = ints(a, [0, 2, 3]);
             p.sendmmsg(a[0], a[1], a[2], a[3])
@@ -310,12 +306,30 @@ fn ints<const N: usize>(mut a: [u64; 6], which: [usize; N]) -> [u64; 6] {
     a
 }
 
+// The flags of a receive that the table checks: a datagram socket acts on MSG_PEEK and MSG_TRUNC, so they are not among the stops.
+fn receive_flags(s: &Sock, flags: u64) -> u64 {
+    let flags = flags & 0xffff;
+    if s.datagram.is_some() {
+        flags & !(MSG_PEEK | MSG_TRUNC)
+    } else {
+        flags
+    }
+}
+
 fn word(raw: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(raw.get(at..at + 8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]))
 }
 
 impl Proc {
     // The socket a call acts on: EBADF for no descriptor, ENOTSOCK for what is none.
+    // The socket of a receive. A receive that waited and runs again finds its descriptor closed when another thread closed it: a kernel keeps the wait on the
+    // socket, which the layer does not, so the run stops where the receive would go on.
+    fn receive_sock(&mut self, fd: u64, call: &str) -> Result<(Rc<File>, Rc<Sock>), i64> {
+        match self.sock(fd) {
+            Err(e) if self.th.resumed && e == err(ARMU_ERRNO_EBADF) => Err(self.limit(call, CLOSED_WHILE_WAITING, "")),
+            found => found,
+        }
+    }
     fn sock(&self, fd: u64) -> Result<(Rc<File>, Rc<Sock>), i64> {
         let Some(f) = self.file(fd).filter(|f| f.status.get() as u64 & O_PATH == 0).cloned() else { return Err(err(ARMU_ERRNO_EBADF)) };
         match f.socket().cloned() {
@@ -603,7 +617,7 @@ impl Proc {
                 return err(ARMU_ERRNO_EAGAIN);
             }
             inbound_state::watch(&s, self.h.state());
-            return self.wait_for(Wait::Retry, None);
+            return self.socket_wait(&s, "accept");
         };
         // The descriptor comes first, so that a process without a free one loses no connection.
         if !self.has_fd() {
@@ -927,7 +941,7 @@ impl Proc {
     // library sends a query so when the answer did not fit a datagram. A socket that does not wait is told EINPROGRESS and no byte goes, which
     // is what a kernel answers that has no cookie of the peer (tests/e2e/linux/datagram.c); the wait for the connection and the send on it follow.
     fn fast_open(&mut self, call: &str, f: &File, fd: u64, msg: u64, flags: u64) -> i64 {
-        let Some(head) = self.mem.read_array::<16>(msg) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(head) = crate::abi!(self, self.arm_message_name(msg), self.mem.read_array::<16>(msg)) else { return err(ARMU_ERRNO_EFAULT) };
         self.fast_open_to(call, f, fd, word(&head, 0), word(&head, 8) as u32 as u64, flags)
     }
     // The same for sendto, whose address and length are arguments.
@@ -961,7 +975,13 @@ impl Proc {
         let name = if s.netlink().is_some() {
             s.netlink_name(peer)
         } else {
-            s.with(|st| if peer { st.remote.encode(s.family) } else { st.local.encode(s.family) })
+            if peer {
+                s.with(|st| st.remote.encode(s.family))
+            } else if s.datagram.is_some() {
+                s.datagram_local()
+            } else {
+                s.with(|st| st.local.encode(s.family))
+            }
         };
         let n = (len as usize).min(name.len());
         if self.put(addr, name.get(..n).unwrap_or_default()).is_none() || self.put(length, &(name.len() as u32).to_le_bytes()).is_none() {
@@ -1025,13 +1045,16 @@ impl Proc {
             if let Some(answer) = self.netlink_level("setsockopt", level) {
                 return answer;
             }
-        } else if let Some(answer) = s.datagram.as_ref().filter(|_| !s.local()).and_then(|_| self.datagram_level("setsockopt", level)) {
+        } else if let Some(answer) = s.datagram.as_ref().filter(|_| !s.local()).and_then(|_| self.datagram_level("setsockopt", level, option)) {
             return answer;
         }
         let arg = match self.option_level(&s, "setsockopt", level, option) {
             Ok(arg) => arg,
             Err(e) => return e,
         };
+        if let Some(answer) = self.kept_option(&s, level, option, value, len) {
+            return answer;
+        }
         if !self.takes("setsockopt", arg, option) {
             return 0;
         }
@@ -1095,13 +1118,16 @@ impl Proc {
             if let Some(answer) = self.netlink_level("getsockopt", level) {
                 return answer;
             }
-        } else if let Some(answer) = s.datagram.as_ref().filter(|_| !s.local()).and_then(|_| self.datagram_level("getsockopt", level)) {
+        } else if let Some(answer) = s.datagram.as_ref().filter(|_| !s.local()).and_then(|_| self.datagram_level("getsockopt", level, option)) {
             return answer;
         }
         let arg = match self.option_level(&s, "getsockopt", level, option) {
             Ok(arg) => arg,
             Err(e) => return e,
         };
+        if let Some(answer) = self.kept_answer(&s, level, option, value, length) {
+            return answer;
+        }
         if !self.takes("getsockopt", arg, option) {
             return 0;
         }
@@ -1168,9 +1194,10 @@ impl Proc {
             _ if s.local() => Err(err(ARMU_ERRNO_EOPNOTSUPP)),
             IPPROTO_TCP if option > 44 => Err(err(ARMU_ERRNO_ENOPROTOOPT)),
             IPPROTO_TCP => Ok("TCP option"),
-            IPPROTO_IPV6 if s.family != AF_INET6 => Err(self.limit(call, "of an option of IPPROTO_IPV6 on a socket of another family", "")),
+            IPPROTO_IPV6 if s.family != AF_INET6 => Err(err(unknown)),
             IPPROTO_IPV6 => Ok("IPv6 option"),
             IPPROTO_IP => Ok("IP option"),
+            IPPROTO_UDP if s.datagram.is_some() => Ok("UDP option"),
             _ => Err(err(unknown)),
         }
     }
@@ -1205,15 +1232,15 @@ impl Proc {
         self.send_call(&f, &s, &[(a[1], a[2])], a[3], named, false)
     }
     fn recvfrom(&mut self, a: [u64; 6]) -> i64 {
-        let (f, s) = match self.sock(a[0]) {
+        let (f, s) = match self.receive_sock(a[0], "recvfrom") {
             Ok(found) => found,
             Err(e) => return e,
         };
-        if !self.takes("recvfrom", "flags", a[3] & 0xffff) {
+        if !self.takes("recvfrom", "flags", receive_flags(&s, a[3])) {
             return 0;
         }
         let nonblock = f.status.get() as u64 & O_NONBLOCK != 0 || a[3] & MSG_DONTWAIT != 0;
-        let r = self.socket_receive(&s, &[(a[1], a[2].min(IO_MAX))], nonblock);
+        let r = self.socket_receive(&s, &[(a[1], a[2].min(IO_MAX))], nonblock, a[3]);
         if r >= 0 && matches!(self.after, After::Return) && a[4] != 0 && a[5] != 0 {
             let e = self.give_sender(&s, a[4], a[5]);
             if e < 0 {
@@ -1222,17 +1249,21 @@ impl Proc {
         }
         r
     }
-    // The message of sendmsg and recvmsg at addr: name and its length, the vector and its length, the ancillary data and its length, and flags.
-    // Gives the vector, and whether there is a name: one whose length is 0 is none, whatever the pointer. A message that is sent with ancillary data (a descriptor, the credentials) stops the run; a
-    // buffer for the ancillary data of a message that is received stays empty, since nothing sends any.
+    // Gives the vector, and whether there is a name: one whose length is 0 is none, whatever the pointer. Ancillary sends stop the run.
     fn message(&mut self, addr: u64, call: &str, sends: bool) -> Result<(Vec<(u64, u64)>, bool), i64> {
-        let Some(raw) = self.mem.read_array::<56>(addr) else { return Err(err(ARMU_ERRNO_EFAULT)) };
+        let Some(raw) = crate::abi!(self, self.arm_message(addr), self.mem.read_array::<56>(addr)) else { return Err(err(ARMU_ERRNO_EFAULT)) };
         let (name, name_len, iov, count, control_len) = (word(&raw, 0), word(&raw, 8) as u32, word(&raw, 16), word(&raw, 24), word(&raw, 40));
         if count > 1024 {
             return Err(err(ARMU_ERRNO_EMSGSIZE));
         }
         if sends && control_len != 0 {
+            #[cfg(feature = "aarch32")]
+            self.arm_control(word(&raw, 32), control_len)?;
             return Err(self.limit(call, "with ancillary data", ""));
+        }
+        #[cfg(feature = "aarch32")]
+        if self.mem.is_arm() {
+            return Ok((self.read_iovec(iov, count)?, name != 0 && name_len != 0));
         }
         let mut parts = Vec::new();
         for i in 0..count {
@@ -1274,14 +1305,17 @@ impl Proc {
     // What a message that was received says of itself: the sender where the caller gave room for a name, no ancillary data and no flags.
     fn message_received(&mut self, s: &Rc<Sock>, msg: u64) {
         let name = Self::sender(s);
-        let given = self.mem.read_array::<16>(msg).map(|h| (word(&h, 0), word(&h, 8) as u32));
+        let given = crate::abi!(self, self.arm_message_name(msg), self.mem.read_array::<16>(msg)).map(|h| (word(&h, 0), word(&h, 8) as u32));
         let n = given.map_or(0, |(_, len)| (len as usize).min(name.len()));
         if let Some((at, _)) = given.filter(|&(at, _)| at != 0 && n != 0) {
             let _ = self.put(at, name.get(..n).unwrap_or_default());
         }
-        let _ = self.put(msg.saturating_add(8), &(if given.is_some_and(|(at, _)| at != 0) { name.len() as u32 } else { 0 }).to_le_bytes());
-        let _ = self.put(msg.saturating_add(40), &0u64.to_le_bytes());
-        let _ = self.put(msg.saturating_add(48), &s.datagram_flags().to_le_bytes());
+        let _ = self.put(
+            msg.saturating_add(crate::abi!(self, 4, 8)),
+            &(if given.is_some_and(|(at, _)| at != 0) { name.len() as u32 } else { 0 }).to_le_bytes(),
+        );
+        let _ = crate::abi!(self, self.put_word(msg.saturating_add(20), 0), self.put(msg.saturating_add(40), &0u64.to_le_bytes()));
+        let _ = self.put(msg.saturating_add(crate::abi!(self, 24, 48)), &s.datagram_flags().to_le_bytes());
     }
     fn sendmsg(&mut self, fd: u64, msg: u64, flags: u64) -> i64 {
         let (f, s) = match self.sock(fd) {
@@ -1297,7 +1331,7 @@ impl Proc {
         }
     }
     fn recvmsg(&mut self, fd: u64, msg: u64, flags: u64) -> i64 {
-        let (f, s) = match self.sock(fd) {
+        let (f, s) = match self.receive_sock(fd, "recvmsg") {
             Ok(found) => found,
             Err(e) => return e,
         };
@@ -1305,11 +1339,11 @@ impl Proc {
             Ok((parts, _)) => parts,
             Err(e) => return e,
         };
-        if !self.takes("recvmsg", "flags", flags & 0xffff) {
+        if !self.takes("recvmsg", "flags", receive_flags(&s, flags)) {
             return 0;
         }
         let nonblock = f.status.get() as u64 & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0;
-        let r = self.socket_receive(&s, &parts, nonblock);
+        let r = self.socket_receive(&s, &parts, nonblock, flags);
         if r >= 0 && matches!(self.after, After::Return) {
             self.message_received(&s, msg);
         }
@@ -1328,7 +1362,7 @@ impl Proc {
         }
         let mut sent = 0u64;
         while sent < count.min(MESSAGES_MAX) {
-            let at = vec.saturating_add(MMSGHDR * sent);
+            let at = vec.saturating_add(crate::abi!(self, 32, MMSGHDR) * sent);
             let r = match self.message(at, "sendmmsg", true) {
                 Ok((parts, _)) if s.datagram.is_some() => self.datagram_sendmsg(&f, &s, at, &parts, flags, sent != 0, "sendmmsg"),
                 Ok((_, true)) if flags & MSG_FASTOPEN != 0 && !s.local() && !s.connected() => self.fast_open("sendmmsg", &f, fd, at, flags),
@@ -1338,7 +1372,7 @@ impl Proc {
             if !matches!(self.after, After::Return) || self.stopped.is_some() {
                 return r; // the first message waits, or the run stopped
             }
-            if r < 0 || self.put(at.saturating_add(56), &(r as u32).to_le_bytes()).is_none() {
+            if r < 0 || self.put(at.saturating_add(crate::abi!(self, 28, 56)), &(r as u32).to_le_bytes()).is_none() {
                 return if sent != 0 {
                     sent as i64
                 } else if r < 0 {
@@ -1356,22 +1390,22 @@ impl Proc {
     // waits; the ones after it take what is there when the caller says so (MSG_WAITFORONE, or no waiting at all).
     fn recvmmsg(&mut self, a: [u64; 6]) -> i64 {
         let (fd, vec, count, flags, timeout) = (a[0], a[1], a[2], a[3], a[4]);
-        let (f, s) = match self.sock(fd) {
+        let (f, s) = match self.receive_sock(fd, "recvmmsg") {
             Ok(found) => found,
             Err(e) => return e,
         };
         if timeout != 0 {
             return self.limit("recvmmsg", "with a timeout", "");
         }
-        if !self.takes("recvmmsg", "flags", flags & 0xffff) {
+        if !self.takes("recvmmsg", "flags", receive_flags(&s, flags)) {
             return 0;
         }
         let nonblock = f.status.get() as u64 & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0;
         let mut received = 0u64;
         while received < count.min(MESSAGES_MAX) {
-            let at = vec.saturating_add(MMSGHDR * received);
+            let at = vec.saturating_add(crate::abi!(self, 32, MMSGHDR) * received);
             let r = match self.message(at, "recvmmsg", false) {
-                Ok((parts, _)) => self.socket_receive(&s, &parts, nonblock || received != 0),
+                Ok((parts, _)) => self.socket_receive(&s, &parts, nonblock || received != 0, flags),
                 Err(e) => e,
             };
             if !matches!(self.after, After::Return) || self.stopped.is_some() {
@@ -1380,7 +1414,7 @@ impl Proc {
             if r == err(ARMU_ERRNO_EAGAIN) && received != 0 && !nonblock && flags & MSG_WAITFORONE == 0 {
                 return self.limit("recvmmsg", "that waits for more messages after the first", "");
             }
-            if r < 0 || self.put(at.saturating_add(56), &(r as u32).to_le_bytes()).is_none() {
+            if r < 0 || self.put(at.saturating_add(crate::abi!(self, 28, 56)), &(r as u32).to_le_bytes()).is_none() {
                 return if received != 0 {
                     received as i64
                 } else if r < 0 {

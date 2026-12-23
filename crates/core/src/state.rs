@@ -487,8 +487,27 @@ pub fn set_nzcv(st: &mut CpuState, f: u32) {
     st.pstate = (st.pstate & !0xf000_0000) | (f & 0xf000_0000);
 }
 
+// For each NZCV value, bit c is the outcome of condition c.
+const CONDITIONS: [u16; 16] = {
+    let mut masks = [0; 16];
+    let mut flags = 0;
+    while flags < 16 {
+        let mut c = 0;
+        while c < 16 {
+            masks[flags] |= (condition((flags as u32) << 28, c) as u16) << c;
+            c += 1;
+        }
+        flags += 1;
+    }
+    masks
+};
+
 #[inline(always)]
 pub fn cond_holds(nzcv: u32, c: u8) -> bool {
+    CONDITIONS[(nzcv >> 28) as usize] & (1 << (c & 15)) != 0
+}
+
+const fn condition(nzcv: u32, c: u8) -> bool {
     let (n, z, cf, v) = ((nzcv >> 31) & 1 != 0, (nzcv >> 30) & 1 != 0, (nzcv >> 29) & 1 != 0, (nzcv >> 28) & 1 != 0);
     let r = match c >> 1 {
         0 => z,

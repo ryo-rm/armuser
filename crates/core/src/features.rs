@@ -178,15 +178,21 @@ pub fn floor() -> u64 {
 
 // The set of an engine for the words of armu_config.features. Err(true): the set names a feature the core does not report (or a bit of no
 // feature). Err(false): it leaves out a base feature, or a feature that one of its features requires.
+macro_rules! select_from {
+    ($config:ident, $table:expr, $available:expr, $base:expr, $requires:expr) => {{
+        if $config & !$available != 0 {
+            return Err(true);
+        }
+        let closed = $table.iter().enumerate().all(|(k, f)| $config & (1 << f.bit) == 0 || $requires(k) & !$config == 0);
+        if $config & $base != $base || !closed {
+            return Err(false);
+        }
+        Ok($config)
+    }};
+}
+
 pub fn select(config: u64) -> Result<u64, bool> {
-    if config & !all() != 0 {
-        return Err(true);
-    }
-    let closed = FEATURES.iter().enumerate().all(|(k, f)| config & (1 << f.bit) == 0 || requires(k) & !config == 0);
-    if config & floor() != floor() || !closed {
-        return Err(false);
-    }
-    Ok(config)
+    select_from!(config, FEATURES, all(), floor(), requires)
 }
 
 // The fields of one ID register that the features of the set give it.
@@ -206,15 +212,21 @@ pub fn id_fields(reg: IdReg, set: u64) -> u64 {
 }
 
 // (AT_HWCAP, AT_HWCAP2) bits of the features of the set.
-pub fn hwcaps(set: u64) -> (u64, u64) {
-    let (mut h, mut h2) = (0u64, 0u64);
-    for f in FEATURES {
-        if set & (1 << f.bit) != 0 {
-            h |= f.hwcap;
-            h2 |= f.hwcap2;
+macro_rules! hwcaps_from {
+    ($set:ident, $table:expr) => {{
+        let (mut h, mut h2) = (0u64, 0u64);
+        for f in $table {
+            if $set & (1 << f.bit) != 0 {
+                h |= f.hwcap;
+                h2 |= f.hwcap2;
+            }
         }
-    }
-    (h, h2)
+        (h, h2)
+    }};
+}
+
+pub fn hwcaps(set: u64) -> (u64, u64) {
+    hwcaps_from!(set, FEATURES)
 }
 
 // The features, as a set, that the word w needs beyond ARMv8.0 with FP and AdvSIMD: the table tools/gen_a64_encodings.ts derives from the Arm JSON by taking each
@@ -329,4 +341,70 @@ pub fn level_set(l: &Level) -> u64 {
 pub fn level_missing(l: &Level, i: usize) -> Option<&'static str> {
     let table = FEATURES.iter().enumerate().filter(|&(k, f)| l.requires(f.need) && !reported(k)).map(|(_, f)| f.name);
     table.chain(ABSENT.iter().filter(|&&(_, v)| l.requires(v)).map(|&(name, _)| name)).nth(i)
+}
+
+// ARMv8-A AArch32 EL0. CP15 identification registers remain inaccessible,
+// so no row exposes an ID field. TPIDRURO is a separate user TLS facility.
+// HWCAP_HALF describes halfword memory accesses. The FP16 conversions
+// are part of VFPv4. The cryptographic extension and CRC32 report AT_HWCAP2 bits.
+#[cfg(feature = "aarch32")]
+pub(crate) mod arm {
+    use super::*;
+    const fn row(name: &'static str, bit: u32, base: bool, hwcap: u64) -> Feature {
+        Feature { name, bit, base, hwcap, hwcap2: 0, fields: &[], need: v8(0), off: "disabled AArch32 instruction\0" }
+    }
+    // The cryptographic extension and CRC32 set bits of AT_HWCAP2 only.
+    const fn crypto(name: &'static str, bit: u32, hwcap2: u64) -> Feature {
+        Feature { hwcap2, ..row(name, bit, false, 0) }
+    }
+    const TABLE: &[Feature] = &[
+        row("ARM and Thumb-2\0", 0, true, (1 << 1) | (1 << 2) | (1 << 4) | (1 << 7) | (1 << 17) | (1 << 18)),
+        row("TLS\0", 1, false, 1 << 15),
+        row("scalar VFP\0", 2, false, (1 << 6) | (1 << 13) | (1 << 16) | (1 << 19)),
+        row("Advanced SIMD\0", 3, false, 1 << 12),
+        crypto("CRC32\0", 4, 1 << 4),
+        crypto("AES\0", 5, 1 << 0),
+        crypto("PMULL\0", 6, 1 << 1),
+        crypto("SHA1\0", 7, 1 << 2),
+        crypto("SHA256\0", 8, 1 << 3),
+        row("dot product\0", 9, false, 1 << 24),
+        row("rounding doubling multiply accumulate\0", 10, false, 0),
+        row("half-precision scalar floating point\0", 11, false, 1 << 22),
+        row("half-precision Advanced SIMD\0", 12, false, 1 << 23),
+    ];
+    pub const TLS: u64 = 1 << 1;
+    pub const VFP: u64 = 1 << 2;
+    pub const NEON: u64 = 1 << 3;
+    pub const CRC32: u64 = 1 << 4;
+    pub const AES: u64 = 1 << 5;
+    pub const PMULL: u64 = 1 << 6;
+    pub const SHA1: u64 = 1 << 7;
+    pub const SHA256: u64 = 1 << 8;
+    pub const DOT: u64 = 1 << 9;
+    pub const RDM: u64 = 1 << 10;
+    pub const FP16: u64 = 1 << 11;
+    pub const FP16_SIMD: u64 = 1 << 12;
+    pub const fn all() -> u64 {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < TABLE.len() {
+            bits |= 1 << TABLE[i].bit;
+            i += 1;
+        }
+        bits
+    }
+    pub fn select(bits: u64) -> Result<u64, bool> {
+        let base = TABLE.iter().filter(|f| f.base).fold(0, |set, f| set | (1 << f.bit));
+        select_from!(bits, TABLE, all(), base, |k| match k {
+            3 => VFP,
+            5 | 7 | 8 | 9 | 10 => NEON,
+            6 => NEON | AES,
+            11 => VFP,
+            12 => NEON | FP16,
+            _ => 0u64,
+        })
+    }
+    pub fn hwcaps(bits: u64) -> (u64, u64) {
+        hwcaps_from!(bits, TABLE)
+    }
 }

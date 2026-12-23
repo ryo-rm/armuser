@@ -214,23 +214,6 @@ impl Proc {
         Some(self.wait_for(Wait::Retry, None))
     }
 
-    // The signal mask a wait call brings (ppoll, epoll_pwait) is taken when it is the one the thread has, which is what an event loop asks for; another
-    // one stops the run by name. Err is an errno result.
-    pub(crate) fn same_sigmask(&mut self, call: &str, addr: u64, size: u64) -> Result<(), i64> {
-        if addr == 0 {
-            return Ok(());
-        }
-        if size != 8 {
-            return Err(err(ARMU_ERRNO_EINVAL));
-        }
-        let Some(mask) = self.mem.read_u64(addr) else { return Err(err(ARMU_ERRNO_EFAULT)) };
-        const KILL_AND_STOP: u64 = 1 << 8 | 1 << 18;
-        if mask & !KILL_AND_STOP != self.th.sigmask & !KILL_AND_STOP {
-            return Err(self.limit(call, "with a signal mask that differs from the process's", ""));
-        }
-        Ok(())
-    }
-
     // The calling thread, as a file that is asked what it is ready for sees it.
     pub(crate) fn asker(&self) -> Asker {
         Asker { pending: self.th.pending | self.pending, posted: crate::syscall::calls::sigevents_state::posted(self) }
@@ -259,13 +242,26 @@ impl Proc {
         Parked::Waiting
     }
 
+    // park for a call that fails with EINTR when its time has passed and its mask lets a pending signal through: it waits one more turn, in which the
+    // scheduler acts on the signal.
+    pub(crate) fn park_for_signal(&mut self, until: Option<i64>) -> Parked {
+        let parked = self.park(until);
+        match (&parked, until) {
+            (Parked::Expired, Some(deadline)) if crate::syscall::calls::sigevents_state::unblocked_by_wait_mask(self) => {
+                self.wait_for(Wait::Poll, Some(deadline));
+                Parked::Waiting
+            }
+            _ => parked,
+        }
+    }
+
     // The calls that wait with a timespec give back the time they did not use (a kernel does, whatever the C library shows of it).
     pub(crate) fn leave_time(&mut self, addr: u64, deadline: i64) {
         let left = deadline.saturating_sub(self.h.clock(ARMU_HOST_CLOCK_MONOTONIC)).max(0);
         let mut ts = [0u8; 16];
         ts[0..8].copy_from_slice(&((left / 1_000_000_000) as u64).to_le_bytes());
         ts[8..16].copy_from_slice(&((left % 1_000_000_000) as u64).to_le_bytes());
-        let _ = self.put(addr, &ts);
+        let _ = crate::abi!(self, self.arm_wait_time(addr, &mut ts), self.put(addr, &ts));
     }
 
     fn new_special(&mut self, special: Special, status: u32, cloexec: bool) -> i64 {
@@ -430,20 +426,20 @@ impl Proc {
         }
     }
 
-    // epoll_pwait: the events of the watches that have some to report. timeout is in milliseconds, negative to wait for ever.
-    // The order is that of a kernel's list of ready watches as far as the layer can know it: a watch joins the list when a call finds it ready (the
-    // watches that a call finds together, in the order they were added), a level-triggered watch that was reported goes to the end of the list,
-    // and the watches that did not fit in the buffer stay at its head, so that calls with a small buffer go round all the ready watches.
-    // An edge-triggered watch (EPOLLET) leaves the list when it is reported and joins again at its next edge (due). EPOLLONESHOT disarms the watch
-    // it reports until EPOLL_CTL_MOD. EPOLLEXCLUSIVE asks that not every set that watches the file be woken: the layer tells every set, which
-    // epoll_ctl(2) allows ("one or more").
+    // Return ready watches in discovery order, rotating reported level events to the back.
+    // EPOLLONESHOT disarms on delivery. Edge events rejoin at the next edge.
     pub(crate) fn epoll_pwait(&mut self, epfd: u64, events: u64, max: u64, timeout: u64, sigmask: u64, size: u64) -> i64 {
+        #[cfg(feature = "aarch32")]
+        let span = match self.arm_epoll_span(timeout) {
+            Ok(span) => span,
+            Err(e) => return e,
+        };
         let max = max as i32;
+        if let Err(e) = self.wait_sigmask(sigmask, size) {
+            return e;
+        }
         if max <= 0 {
             return err(ARMU_ERRNO_EINVAL);
-        }
-        if let Err(e) = self.same_sigmask("epoll_pwait", sigmask, size) {
-            return e;
         }
         // A kernel checks only that the buffer is user addresses, and writes events until one faults: the events that fit in guest memory are
         // reported, the others stay ready, as with a smaller max. A first event that does not fit is EFAULT.
@@ -502,7 +498,7 @@ impl Proc {
         }
         if out.is_empty() {
             let ms = timeout as i32;
-            let until = (ms >= 0).then(|| self.deadline(i64::from(ms) * 1_000_000));
+            let until = crate::abi!(self, span.map(|ns| self.deadline(ns)), (ms >= 0).then(|| self.deadline(i64::from(ms) * 1_000_000)));
             self.park(until);
             return 0;
         }
@@ -518,16 +514,13 @@ impl Proc {
 fn bit(set: &[u8], i: usize) -> bool {
     set.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 != 0)
 }
-
 impl Proc {
-    // pselect6: the sets of descriptors that can be read, written and have exceptions (none ever does), a timeout, and a pointer to the signal mask and
-    // its size. What it leaves in a set is the descriptors that are ready.
+    // pselect6 leaves only ready descriptors in each set. No descriptor reports exceptions.
     pub(crate) fn pselect6(&mut self, nfds: u64, sets: [u64; 3], timeout: u64, mask: u64) -> i64 {
-        let n = nfds as i32;
-        if n < 0 {
+        if (nfds as i32) < 0 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let n = (n as usize).min(1024);
+        let n = (nfds as u32 as usize).min(1024);
         let limit = if timeout == 0 {
             None
         } else {
@@ -536,15 +529,18 @@ impl Proc {
                 Err(e) => return e,
             })
         };
-        if mask != 0 {
-            let (Some(ptr), Some(size)) = (self.mem.read_u64(mask), mask.checked_add(8).and_then(|a| self.mem.read_u64(a))) else {
+        if mask != 0 && !self.th.resumed {
+            let (Some(ptr), Some(size)) = crate::arm_only!(
+                (self.user_word(mask), mask.checked_add(self.pointer_size()).and_then(|a| self.user_word(a))),
+                (self.mem.read_u64(mask), mask.checked_add(8).and_then(|a| self.mem.read_u64(a)))
+            ) else {
                 return err(ARMU_ERRNO_EFAULT);
             };
-            if let Err(e) = self.same_sigmask("pselect6", ptr, size) {
+            if let Err(e) = self.wait_sigmask(ptr, size) {
                 return e;
             }
         }
-        let bytes = n.div_ceil(64) * 8;
+        let bytes = crate::abi!(self, n.div_ceil(32) * 4, n.div_ceil(64) * 8);
         let mut input: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for (set, at) in input.iter_mut().zip(sets) {
             if at != 0 {
@@ -574,7 +570,7 @@ impl Proc {
             }
         }
         if ready == 0 {
-            if let Parked::Waiting = self.park(deadline) {
+            if let Parked::Waiting = self.park_for_signal(deadline) {
                 return 0;
             }
         }

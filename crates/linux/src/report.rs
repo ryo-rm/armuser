@@ -235,11 +235,11 @@ impl Proc {
     // The mappings of a program the loader placed: each segment as a kernel maps it, the part the file holds under the file's name and the zeros past
     // it anonymous.
     pub(crate) fn map_image(&mut self, file: &[u8], bias: u64, name: Option<&Rc<[u8]>>) {
-        if let (Some(name), Some(id)) = (name, armuser_elf::build_id(file)) {
+        if let (Some(name), Some(id)) = (name, crate::abi!(self, None, armuser_elf::build_id(file))) {
             self.vm.ids.push((name.clone(), Rc::from(id)));
         }
         let mut segs = Vec::new();
-        armuser_elf::segments(file, |s| segs.push(s));
+        crate::abi!(self, self.arm_segments(file, &mut segs), armuser_elf::segments(file, |s| segs.push(s)));
         for s in segs {
             let prot = (if s.flags & 4 != 0 { PROT_READ } else { 0 })
                 | (if s.flags & 2 != 0 { PROT_WRITE } else { 0 })
@@ -368,7 +368,7 @@ fn process_totals(q: &Proc) -> ArmuMemoryProcess {
         mappings: maps.len() as u64,
         mapped_bytes: size,
         rss_bytes: rss,
-        memory_bytes: q.size,
+        memory_bytes: q.mem.size(),
         held_bytes: q.mem.held_bytes(),
         peak_bytes: q.mem.peak_bytes().max(q.children_peak),
         free_bytes: q.mem.free_bytes(),

@@ -36,6 +36,16 @@ local clippyJit = new Step {
   check = "cargo clippy -p armuser-core --target wasm32-unknown-unknown --features jit,wasm-relaxed-simd --locked -- -D warnings"
 }
 
+local clippyJitNoAarch32 = new Step {
+  env { ["RUSTFLAGS"] = "--cfg=armuser_code_allocator" }
+  check = "cargo clippy -p armuser-core --target wasm32-unknown-unknown --no-default-features --features jit,wasm-relaxed-simd --locked -- -D warnings"
+}
+
+// ELF and Linux without the default feature aarch32: the cfg(not(feature = "aarch32")) blocks of Linux.
+local clippyNoAarch32 = new Step {
+  check = "cargo clippy -p armuser-linux -p armuser-elf --all-targets --no-default-features --locked -- -D warnings"
+}
+
 // hk has no builtin for fallow (its knip builtin is another tool). --fail-on-issues makes every finding fail, a warning and a duplicate included.
 local fallow = new Step {
   check = "pnpm exec fallow dead-code --fail-on-issues && pnpm exec fallow dupes --fail-on-issues && pnpm exec fallow architecture --fail-on-issues"
@@ -55,8 +65,10 @@ hooks {
       ["oxlint"] = oxlint
       ["actionlint"] = actionlint
       ["clippy"] = clippy
+      ["clippy-no-aarch32"] = clippyNoAarch32
       ["clippy-plain"] = clippyPlain
       ["clippy-jit"] = clippyJit
+      ["clippy-jit-no-aarch32"] = clippyJitNoAarch32
       ["fallow"] = fallow
     }
   }
@@ -66,8 +78,10 @@ hooks {
       ["oxlint"] = oxlint
       ["actionlint"] = actionlint
       ["clippy"] = clippy
+      ["clippy-no-aarch32"] = clippyNoAarch32
       ["clippy-plain"] = clippyPlain
       ["clippy-jit"] = clippyJit
+      ["clippy-jit-no-aarch32"] = clippyJitNoAarch32
       ["fallow"] = fallow
     }
   }

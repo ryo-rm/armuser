@@ -261,6 +261,23 @@ TEST_CASE("test_fionread_of_a_file_whose_size_the_host_reports_beyond_the_larges
   CHECK_EQ(g.x(19), 0);
 }
 
+// The identity of the file system (FS_IOC_GETFSUUID, FS_IOC_GETFSSYSFSPATH) is answered for every file by a kernel's file system layer: it stops by name.
+TEST_CASE("test_the_file_system_identity_requests_stop_by_name") {
+  for (const uint64_t request : {0x80111500ull, 0x80811501ull}) {
+    Proc g;
+    g.host.add("/f", false, "abcd");
+    Guest c;
+    c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 12).sys(NR_ioctl, {3, request, kBuf}, 19).finish();
+    g.start(c);
+    g.put_str(kPath, "/f");
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    char want[64];
+    snprintf(want, sizeof want, "unimplemented ioctl request 0x%llx", (unsigned long long) request);
+    CHECK_EQ(std::string(armu_linux_message(g.p)), want);
+  }
+}
+
 // The host takes times from the year 1678 to 2262 (nanoseconds in an int64_t, with the smallest value for "keep"): a time beyond them stops by name
 // instead of wrapping into another time.
 TEST_CASE("test_utimensat_stops_by_name_on_a_time_the_host_cannot_hold") {

@@ -903,3 +903,32 @@ TEST_CASE("test_with_exact_budget_the_turns_are_the_same_whether_or_not_steps_en
   CHECK_EQ(std::string(fetched.c_str()), at_hand.c_str());
   CHECK_EQ(at_hand.find("ab") != std::string::npos && at_hand.find("ba") != std::string::npos, true);
 }
+
+// A signal sent while contents are awaited waits for the contents: the thread that asked repeats its step first, and the signal is acted on after it.
+TEST_CASE("test_a_signal_sent_while_contents_are_awaited_is_acted_on_after_the_step_that_asked") {
+  Program p;
+  p.code.spin().sys(NR_write, {1, kD + 100, 2 * kPage + 500}, 19).spin();
+  Proc g;
+  g.start(p.code, kMemSize, 0, kImage);
+  to_pause(g, p.code);
+  Late s;
+  // The pages of the program are at hand; only the pages of the buffer are late, so the first return of ARMU_LINUX_FETCH is the write's.
+  s.store.fill(g.p);
+  for (const auto &page : s.store.pages) s.at_hand.insert(page.first);
+  pattern(g, kD, 5 * kPage, 1);
+  s.store.fill(g.p);
+  REQUIRE_EQ(armu_linux_set_page_source(g.p, Late::give, &s), ARMU_OK);
+  resume(g);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_FETCH);
+  CHECK_EQ(g.host.out.size(), 0);
+  CHECK_EQ(armu_linux_send_signal(g.p, 0, 0, 9), ARMU_OK);
+  for (int i = 0; i < 100 && g.result == ARMU_LINUX_FETCH; i++) {
+    for (const armu_fetch_request &q : requests_of(g))
+      for (uint32_t k = 0; k < q.count; k++) s.at_hand.insert((uint64_t) q.block << 32 | (q.page + k));
+    g.run();
+  }
+  CHECK_EQ(g.host.out.size(), 2 * kPage + 500);
+  CHECK_EQ(g.result, ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 9);
+}

@@ -1,8 +1,8 @@
 {
   "supportEntry": [
-    "tests/difftest/gen.ts", "tests/difftest/report.ts", "tests/difftest/merge_vectors.ts", "tests/unit/jit_release.js", "tests/unit/worker_clock.mjs",
-    // The scripts of the benchmarks of compiled code, run by hand (bench/jit/build.sh, run.mjs, linux.ts and real/bench.mjs, which preloads real/preload.mjs or real/count.mjs).
-    "bench/jit/*.mjs", "bench/jit/neon/run.mjs", "bench/jit/linux.ts", "bench/jit/real/*.mjs", "bench/jit/real/*.cjs",
+    "tests/difftest/gen.ts", "tests/difftest/a32/gen.ts", "tests/difftest/a32/encoding-table.ts", "tests/difftest/a32/test-vfp.ts", "tests/difftest/report.ts", "tests/difftest/merge_vectors.ts", "tests/unit/jit_release.js", "tests/unit/worker_clock.mjs",
+    // The scripts of the interpreter and compiled code benchmarks, run by hand (bench/jit/build.sh, run.mjs, linux.ts and real/bench.mjs, which preloads real/preload.mjs or real/count.mjs).
+    "bench/a32/*.mjs", "bench/jit/*.mjs", "bench/jit/neon/run.mjs", "bench/jit/linux.ts", "bench/jit/real/*.mjs", "bench/jit/real/*.cjs",
     "examples/worker-*/cloudflare.config.ts", "examples/worker-*/wrangler.config.ts",
     "packages/*/test/*.test-d.ts", "packages/node-api/test/node_tests_preload.ts", "packages/node-api/test/guests/build_node_tests.ts",
     // The globalSetup of the project workerd, named by tests/support/projects.ts.

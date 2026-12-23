@@ -63,11 +63,15 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          tools: java cmake
+          preset: native
+          tools: cmake java node pnpm
+          emscripten: 'true'
           tlc: 'true'
 
       - name: Models
         shell: bash
         run: |
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
           cmake --preset proofs
           ctest --preset proofs -L tlc --no-tests=error

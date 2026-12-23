@@ -9,8 +9,8 @@ use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::Relaxed;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
-#[cfg(all(feature = "jit", feature = "wasm-float"))]
-pub(super) const COUNT: bool = option_env!("ARMU_JIT_COUNT").is_some();
+#[cfg(all(feature = "jit", any(feature = "wasm-float", feature = "aarch32")))]
+pub(crate) const COUNT: bool = option_env!("ARMU_JIT_COUNT").is_some();
 
 pub(super) const COMPILED: usize = 0;
 pub(super) const REFUSED: usize = 1;
@@ -53,7 +53,7 @@ pub struct EngineJit {
     pub(super) max_code_bytes: AtomicU64,
     #[cfg(feature = "jit")]
     pub(super) record: AtomicBool,
-    // With shared memory: the serial of the last decoded page made (engine.rs, Page::jit_serial), under mu.
+    // With shared memory: the serial of the last decoded page made (engine.rs, PageHead::jit_serial), under mu.
     #[cfg(all(feature = "jit", armuser_shared_memory))]
     pages: AtomicU32,
     pub(super) filter: AtomicUsize,

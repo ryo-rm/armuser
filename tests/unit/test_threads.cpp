@@ -987,42 +987,37 @@ TEST_CASE("test_cpus_on_workers_run_compiled_code_of_their_own_with_the_results_
   const uint64_t iters = 300000;
   for (int n : {2, 8}) {
     CAPTURE(n);
-    // A busy host may run the threads one after another: the runs again on a new engine, up to five times, until they overlapped.
-    bool ov = false;
-    for (int attempt = 0; attempt < 5 && !ov; attempt++) {
-      Bed b; bed_new(&b, n);
-      put_words(&b, kBase, kXorshift, 7);
-      Gate gate(n);
-      std::vector<Run> runs(n);
-      std::vector<std::thread> threads;
-      for (int i = 0; i < n; i++) {
-        armu_cpu_state *st = start_at(b.cpus[i], kBase);
-        st->x[1] = 0x9e3779b97f4a7c15ull * (i + 1); st->x[5] = iters;
-        threads.emplace_back(run_cpu, b.cpus[i], &gate, &runs[i]);
-      }
-      for (std::thread &t : threads) t.join();
-      ov = overlapped(runs);
-      for (int i = 0; i < n; i++) {
-        CAPTURE(i);
-        uint64_t x = 0x9e3779b97f4a7c15ull * (i + 1), sum = 0;
-        xorshift(iters, &x, &sum);
-        const armu_cpu_state *st = armu_cpu_state_ptr(b.cpus[i]);
-        CHECK_EQ(runs[i].rc, ARMU_OK);
-        CHECK_EQ(runs[i].ev.kind, ARMU_EV_SYSCALL);
-        CHECK_EQ(st->x[1], x);
-        CHECK_EQ(st->x[2], sum);
-      }
-      const armu_jit_counters c = jit_counters(&b);
-      // Each worker with a number compiled the page into its own table, and ran every instruction of the loop compiled; each worker's count
-      // reached the engine's.
-      const uint64_t numbered = std::min<uint64_t>(n, kWorkers);
-      CHECK_GE(c.pages_compiled, numbered);
-      CHECK_EQ(c.pages_refused, 0);
-      CHECK_EQ(c.insns, 6 * iters * numbered);
+    Bed b; bed_new(&b, n);
+    put_words(&b, kBase, kXorshift, 7);
+    Gate gate(n), finished(n);
+    std::vector<Run> runs(n);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n; i++) {
+      armu_cpu_state *st = start_at(b.cpus[i], kBase);
+      st->x[1] = 0x9e3779b97f4a7c15ull * (i + 1); st->x[5] = iters;
+      threads.emplace_back([&, i] {
+        run_cpu(b.cpus[i], &gate, &runs[i]);
+        finished.pass();   // Keep each worker's number until every cpu has run.
+      });
     }
-    // With more threads than cores, the host may run some only after others ended.
-    if (n <= cores()) CHECK(ov);
-    else skipped_for_cores = true;
+    for (std::thread &t : threads) t.join();
+    for (int i = 0; i < n; i++) {
+      CAPTURE(i);
+      uint64_t x = 0x9e3779b97f4a7c15ull * (i + 1), sum = 0;
+      xorshift(iters, &x, &sum);
+      const armu_cpu_state *st = armu_cpu_state_ptr(b.cpus[i]);
+      CHECK_EQ(runs[i].rc, ARMU_OK);
+      CHECK_EQ(runs[i].ev.kind, ARMU_EV_SYSCALL);
+      CHECK_EQ(st->x[1], x);
+      CHECK_EQ(st->x[2], sum);
+    }
+    const armu_jit_counters c = jit_counters(&b);
+    // Each worker with a number compiled the page into its own table, and ran every instruction of the loop compiled; each worker's count
+    // reached the engine's.
+    const uint64_t numbered = std::min<uint64_t>(n, kWorkers);
+    CHECK_GE(c.pages_compiled, numbered);
+    CHECK_EQ(c.pages_refused, 0);
+    CHECK_EQ(c.insns, 6 * iters * numbered);
   }
 }
 

@@ -10,7 +10,7 @@ set(JIT_DIR "" CACHE PATH "the modules with compiled code, ARMUSER_JIT_DIR of th
 set(KIND jit CACHE STRING "the component of compiled code the install tree has: jit or aot, ARMUSER_CONSUME_KIND of the integration test")
 set(MODE find_package CACHE STRING "find_package or pkg_config")
 if(MODE STREQUAL find_package)
-  find_package(armuser 1.0 CONFIG REQUIRED COMPONENTS core ${KIND})
+  find_package(armuser 2.0 CONFIG REQUIRED COMPONENTS core ${KIND})
   set(core armuser::core)
 elseif(MODE STREQUAL pkg_config)
   find_package(PkgConfig REQUIRED)

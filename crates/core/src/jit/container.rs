@@ -8,12 +8,12 @@ use super::{JitCtx, Loading, Worker};
 use crate::decode::{Insn, Op};
 #[cfg(armuser_jit_trace)]
 use crate::engine::trace;
-use crate::engine::{slots_give, slots_take, Block, Page, RawEngine};
+use crate::engine::{slots_give, slots_take, Block, Page, PageHead, RawEngine};
 use crate::state::*;
 use crate::vmem::Mem;
 use core::sync::atomic::Ordering::Relaxed;
 
-const MODULE_BYTES: usize = 512 * 1024;
+pub(super) const MODULE_BYTES: usize = 512 * 1024;
 const HEAD: [u8; 8] = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
 // type 0 (i32 i32 i32) -> i32, type 1 (i32 i32 i32 i64) -> i32, type 2 (i32 i32 i64 i32) -> i32, type 3 (i32 i32 i32 i32) -> i32;
 // imports env.step (type 1), env.mem and env.tab, the function table of the instance; LINK (type 2), STOP (type 3), SLOW, READ and
@@ -57,13 +57,51 @@ const SECTIONS: &[u8] = if WIDE { &SECTIONS64 } else { &SECTIONS32 };
 const SECTIONS: &[u8] = if WIDE { &SECTIONS64_SHARED } else { &SECTIONS32_SHARED };
 
 impl E<'_> {
-    // The body of LINK (st, ctx, a, n): count n instructions, then leave for the target a, on in the compiled code of the target's page when
-    // the budget and the attention word allow, a is aligned, the target's page has compiled code, and the page is found without a call: in
-    // its slot of the direct region, or, on the page map, in the table of the pages compiled code may continue in (vmem.rs, JitCode); else
-    // back to the run loop. A word that is not an entry there returns MISS from that page's code.
-    // On the page map the lookup costs the loads of dlo, nslots and the table's address from the context, of the entry's page number and
-    // page, of jit_off and of the page's table index, and the store of the page into the context: no call and no lock.
-    fn link_body(&mut self, pieces: Option<PieceRegion>) {
+    pub(super) fn dispatch(
+        &mut self,
+        first: usize,
+        last: usize,
+        has: impl Fn(usize) -> bool,
+        level: impl Fn(&mut Self, usize),
+        key: impl FnOnce(&mut Self),
+        miss: impl FnOnce(&mut Self),
+    ) {
+        for k in (first..=last).rev() {
+            if has(k) {
+                self.block(0x02);
+                level(self, k);
+            }
+        }
+        self.block(0x02);
+        key(self);
+        self.byte(0x0e);
+        self.u((last - first + 1) as u64);
+        let mut rank = 0;
+        for k in first..=last {
+            if has(k) {
+                rank += 1;
+                self.u(rank);
+            } else {
+                self.u(0);
+            }
+        }
+        self.u(0);
+        self.end();
+        miss(self);
+        self.ret(MISS);
+    }
+
+    // LINK accounts for pending instructions and polls before looking up the target in the direct region or JitCode.
+    // The ISA supplies accounting, exit state, target validation and entry encoding. A missing slot returns to the engine.
+    // The destination dispatcher can still return MISS for a valid page with no such entry.
+    pub(super) fn link_body(
+        &mut self,
+        pieces: Option<PieceRegion>,
+        count: impl FnOnce(&mut Self, u32),
+        leave: impl Fn(&mut Self, u32),
+        aligned: impl FnOnce(&mut Self, u32),
+        entry: impl FnOnce(&mut Self),
+    ) {
         const A: u32 = 2;
         const N: u32 = 3;
         const HA: u32 = 4;
@@ -79,16 +117,13 @@ impl E<'_> {
                 self.byte(x);
             }
         }
-        self.add_used(|e| e.get(N));
+        count(self, N);
         self.must_stop();
         self.block(0x04);
-        self.pc_local(A);
+        leave(self, A);
         self.ret(LEAVE);
         self.end();
-        self.get(A);
-        self.i64c(3);
-        self.op(0x83);
-        self.op(0x50);
+        aligned(self, A);
         self.block(0x04);
         // HA = the page: B = A - dlo, a slot when B / PAGE < nslots
         self.get(A);
@@ -185,11 +220,7 @@ impl E<'_> {
         self.get(ST);
         self.get(CTX);
         self.get(A);
-        self.i64c(2);
-        self.op(0x88);
-        self.op(0xa7);
-        self.i32c(PAGE_WORDS as i64 - 1);
-        self.op(0x71);
+        entry(self);
         self.get(F);
         self.ptr_of_i32();
         self.byte(0x13); // return_call_indirect type 0, table 0
@@ -198,7 +229,7 @@ impl E<'_> {
         self.end();
         self.end();
         self.end();
-        self.pc_local(A);
+        leave(self, A);
         self.ret(LEAVE);
         self.byte(0x0b);
     }
@@ -226,7 +257,7 @@ impl E<'_> {
     // and a has a frame for the access (vmem.rs, FrameView::at), the host address of the bytes, 2 or more (a frame is not 0 and is
     // aligned past the clean bit); else armu_jit_step runs the instruction: 0 when it went on, 1 when the run loop goes on. For a store
     // the frame is not clean: a store to a frame drops no decoded code, as one to the direct region drops none.
-    fn slow_body(&mut self, recording: bool) {
+    fn slow_body(&mut self, recording: bool, #[cfg(feature = "aarch32")] arm: bool) {
         const S: u32 = 0;
         const C: u32 = 1;
         const A: u32 = 2;
@@ -338,6 +369,12 @@ impl E<'_> {
             self.byte(0x12);
             self.u(super::emit::READ as u64);
             self.end();
+        }
+        #[cfg(feature = "aarch32")]
+        if arm {
+            self.pconst(0);
+            self.byte(0x0b);
+            return;
         }
         // armu_jit_step for the word i, at ctx.base + 4 i
         self.get(S);
@@ -457,9 +494,9 @@ fn float_locals(_: &Insn) -> bool {
     false
 }
 
-type WordSet = [u32; PAGE_WORDS / 32];
+pub(super) type WordSet = [u32; PAGE_WORDS / 32];
 
-fn insert(set: &mut WordSet, k: usize) -> bool {
+pub(super) fn insert(set: &mut WordSet, k: usize) -> bool {
     let Some(word) = set.get_mut(k / 32) else { return false };
     let bit = 1 << (k % 32);
     let new = *word & bit == 0;
@@ -490,11 +527,11 @@ struct Entries {
     recording: bool,
 }
 
-fn requested(page: Page<'_>, w: Worker) -> WordSet {
+pub(super) fn requested(page: PageHead<'_>, w: Worker) -> WordSet {
     page.jit(w).2.each_ref().map(|word| word.load(Relaxed))
 }
 
-fn entries(page: Page<'_>, base: u64, mut ent: WordSet, recording: bool) -> Entries {
+fn entries(page: Page<'_, Insn>, base: u64, mut ent: WordSet, recording: bool) -> Entries {
     let needs_fp = |x: &Insn| float_locals(x) || (x.op == Op::VLDST && x.ra != 0);
     let mut fp_locals = false;
     let mut rows = false;
@@ -545,7 +582,7 @@ fn entries(page: Page<'_>, base: u64, mut ent: WordSet, recording: bool) -> Entr
     Entries { starts: ent, fp_locals, rows, recording }
 }
 
-pub(super) fn compile_page(m: &mut Mem, page: Page<'_>, base: u64, replacing: Option<u32>, w: Worker, st: &CpuState) -> Option<(u32, u32)> {
+pub(super) fn compile_page(m: &mut Mem, page: PageHead<'_>, base: u64, replacing: Option<u32>, w: Worker, st: &CpuState) -> Option<(u32, u32)> {
     let e = m.engine();
     let j = &e.jit;
     let _loading = Loading::begin(e, w);
@@ -576,6 +613,7 @@ pub(super) fn compile_page(m: &mut Mem, page: Page<'_>, base: u64, replacing: Op
     let extending = replacing.is_some();
     let charge = replacing.unwrap_or(0);
     let credit = if charge < crate::engine::GROUP { u64::from(charge) } else { e.lock().jit_parts().0.charges.credit(&[charge]) };
+    let records = page.view()?;
     let roots = requested(page, w);
     let frames = m.frame_view().1 != 0;
     let count = if extending { roots.iter().map(|word| word.count_ones()).sum::<u32>() } else { 0 };
@@ -589,16 +627,24 @@ pub(super) fn compile_page(m: &mut Mem, page: Page<'_>, base: u64, replacing: Op
     }
     let made = (|| {
         let mut words = [0u32; PAGE_WORDS];
-        let filled = crate::memory::fill_whole(e, page, base, recording.then_some(&mut words))?;
-        let ent = entries(page, base, roots, recording);
+        let filled = crate::memory::fill_whole(e, records, base, recording.then_some(&mut words))?;
+        let ent = entries(records, base, roots, recording);
         let mut buf = Block::<u8>::zeroed(MODULE_BYTES).or_else(|| {
             j.failed(6);
             None
         })?;
         let pieces = piece_region(m);
-        let (sec, start) = prefix(&mut buf, frames, 1, pieces, recording)?;
+        let (sec, start) = prefix(
+            &mut buf,
+            frames,
+            1,
+            pieces,
+            recording,
+            #[cfg(feature = "aarch32")]
+            false,
+        )?;
         let body = buf.get_mut(start..)?;
-        let mut emit = |inline| emit_body(body, page, base, &ent, m, inline, pieces);
+        let mut emit = |inline| emit_body(body, records, base, &ent, m, inline, pieces);
         let n = start + emit(true).or_else(|| emit(false))?;
         patch_size(&mut buf, sec, n)?;
         Some((buf, n, filled, words, ent))
@@ -647,7 +693,7 @@ fn fits(e: &RawEngine, size: u64, credit: u64) -> bool {
     max == 0 || e.jit.code_bytes.load(Relaxed).saturating_sub(credit).saturating_add(size) <= max
 }
 
-fn load(e: &RawEngine, code: &[u8], count: u32, credit: u64, w: Worker) -> Result<u32, usize> {
+pub(super) fn load(e: &RawEngine, code: &[u8], count: u32, credit: u64, w: Worker) -> Result<u32, usize> {
     #[cfg(armuser_shared_memory)]
     let j = &e.jit;
     let n = code.len() as u64;
@@ -676,7 +722,7 @@ fn load(e: &RawEngine, code: &[u8], count: u32, credit: u64, w: Worker) -> Resul
     loaded
 }
 
-fn patch_size(b: &mut [u8], sec: usize, n: usize) -> Option<()> {
+pub(super) fn patch_size(b: &mut [u8], sec: usize, n: usize) -> Option<()> {
     let size = (n - sec - 5) as u32;
     for (k, byte) in b.get_mut(sec..sec + 5)?.iter_mut().enumerate() {
         *byte = ((size >> (7 * k)) & 127) as u8 | if k < 4 { 128 } else { 0 };
@@ -684,7 +730,7 @@ fn patch_size(b: &mut [u8], sec: usize, n: usize) -> Option<()> {
     Some(())
 }
 
-fn compile_group(m: &mut Mem, page: Page<'_>, base: u64, w: Worker, pieces: Option<PieceRegion>) -> Option<(u32, u32)> {
+fn compile_group(m: &mut Mem, page: PageHead<'_>, base: u64, w: Worker, pieces: Option<PieceRegion>) -> Option<(u32, u32)> {
     const PAGES: usize = super::MAX_RUNTIME_SLOTS as usize;
     const GROUP_BYTES: usize = 256 * 1024;
     let e = m.engine();
@@ -700,6 +746,7 @@ fn compile_group(m: &mut Mem, page: Page<'_>, base: u64, w: Worker, pieces: Opti
             continue;
         }
         let Some(other) = crate::memory::decoded_neighbor(m, addr) else { continue };
+        let other = other.head;
         let charge = other.jit_bytes(w).load(Relaxed);
         if charge != 0 {
             previous = previous.max(other.group_threshold(w).load(Relaxed));
@@ -724,13 +771,22 @@ fn compile_group(m: &mut Mem, page: Page<'_>, base: u64, w: Worker, pieces: Opti
         None
     })?;
     let frames = m.frame_view().1 != 0;
-    let (sec, mut n) = prefix(&mut buf, frames, count as u8, pieces, false)?;
+    let (sec, mut n) = prefix(
+        &mut buf,
+        frames,
+        count as u8,
+        pieces,
+        false,
+        #[cfg(feature = "aarch32")]
+        false,
+    )?;
     for ((pg, addr), charge) in members.iter().copied().zip(&mut charges) {
         *charge = pg.jit_bytes(w).load(Relaxed);
-        crate::memory::fill_whole(e, pg, addr, None)?;
-        let ent = entries(pg, addr, requested(pg, w), false);
+        let records = pg.view()?;
+        crate::memory::fill_whole(e, records, addr, None)?;
+        let ent = entries(records, addr, requested(pg, w), false);
         loop {
-            if let Some(body) = emit_body(buf.get_mut(n..)?, pg, addr, &ent, m, true, pieces) {
+            if let Some(body) = emit_body(buf.get_mut(n..)?, records, addr, &ent, m, true, pieces) {
                 n += body;
                 break;
             }
@@ -787,7 +843,14 @@ fn compile_group(m: &mut Mem, page: Page<'_>, base: u64, w: Worker, pieces: Opti
     Some((first, charge))
 }
 
-fn prefix(b: &mut [u8], frames: bool, count: u8, pieces: Option<PieceRegion>, recording: bool) -> Option<(usize, usize)> {
+pub(super) fn prefix(
+    b: &mut [u8],
+    frames: bool,
+    count: u8,
+    pieces: Option<PieceRegion>,
+    recording: bool,
+    #[cfg(feature = "aarch32")] arm: bool,
+) -> Option<(usize, usize)> {
     let mut e = E {
         b,
         n: 0,
@@ -855,7 +918,32 @@ fn prefix(b: &mut [u8], frames: bool, count: u8, pieces: Option<PieceRegion>, re
     e.byte(5 + count);
     let link = e.n;
     e.n += 5;
-    e.link_body(pieces);
+    #[cfg(not(feature = "aarch32"))]
+    let arm = false;
+    if arm {
+        #[cfg(feature = "aarch32")]
+        super::arm::link(&mut e);
+    } else {
+        // A64 passes a pending count and publishes PC on exit. Its entries are word indices.
+        e.link_body(
+            pieces,
+            |e, n| e.add_used(|e| e.get(n)),
+            |e, a| e.pc_local(a),
+            |e, a| {
+                e.get(a);
+                e.i64c(3);
+                e.op(0x83);
+                e.op(0x50);
+            },
+            |e| {
+                e.i64c(2);
+                e.op(0x88);
+                e.op(0xa7);
+                e.i32c(PAGE_WORDS as i64 - 1);
+                e.op(0x71);
+            },
+        );
+    }
     patch_size(e.b, link, e.n)?;
     let stop = e.n;
     e.n += 5;
@@ -863,19 +951,28 @@ fn prefix(b: &mut [u8], frames: bool, count: u8, pieces: Option<PieceRegion>, re
     patch_size(e.b, stop, e.n)?;
     let slow = e.n;
     e.n += 5;
-    e.slow_body(recording);
+    e.slow_body(
+        recording,
+        #[cfg(feature = "aarch32")]
+        arm,
+    );
     patch_size(e.b, slow, e.n)?;
     for write in [false, true] {
         let at = e.n;
         e.n += 5;
-        e.access_body(write, recording);
+        e.access_body(
+            write,
+            recording,
+            #[cfg(feature = "aarch32")]
+            arm,
+        );
         patch_size(e.b, at, e.n)?;
     }
     e.ok.then_some((sec, e.n))
 }
 
 #[cfg(not(armuser_shared_memory))]
-fn short_call(e: &mut E, m: &Mem, page: Page<'_>, i: u32, pc: u64, target: u64) -> Option<()> {
+fn short_call(e: &mut E, m: &Mem, page: Page<'_, Insn>, i: u32, pc: u64, target: u64) -> Option<()> {
     if target.wrapping_sub(e.base) < PAGE || i + 1 == PAGE_WORDS as u32 {
         return None;
     }
@@ -931,7 +1028,7 @@ fn short_call(e: &mut E, m: &Mem, page: Page<'_>, i: u32, pc: u64, target: u64) 
     e.i32c(i64::from(leaf.is_none()));
     e.link();
     e.end();
-    let rebuild = page.rebuild(Worker::ONE);
+    let rebuild = page.head.rebuild(Worker::ONE);
     if rebuild.load(Relaxed) >> 16 < 2 {
         e.pconst(rebuild.as_ptr() as i64);
         e.mem(0x28, 0);
@@ -947,7 +1044,15 @@ fn short_call(e: &mut E, m: &Mem, page: Page<'_>, i: u32, pc: u64, target: u64) 
     Some(())
 }
 
-fn emit_body(b: &mut [u8], page: Page<'_>, base: u64, ent: &Entries, m: &Mem, inline_access: bool, pieces: Option<PieceRegion>) -> Option<usize> {
+fn emit_body(
+    b: &mut [u8],
+    page: Page<'_, Insn>,
+    base: u64,
+    ent: &Entries,
+    m: &Mem,
+    inline_access: bool,
+    pieces: Option<PieceRegion>,
+) -> Option<usize> {
     let frames = m.frame_view().1 != 0;
     let mut e = E {
         b,
@@ -1046,43 +1151,29 @@ fn emit_body(b: &mut [u8], page: Page<'_>, base: u64, ent: &Entries, m: &Mem, in
     e.set(START);
     e.block(0x03);
     e.lp = e.open;
-    // A block for each entry, the last outermost, so that the end of an entry's block is where its word's code starts; inside them the
-    // block whose end is the arm for a word that is not an entry.
     let is = |k: usize| ent.starts.get(k / 32).is_some_and(|w| w >> (k % 32) & 1 != 0);
-    for k in (0..PAGE_WORDS).rev() {
-        if is(k) {
-            e.block(0x02);
-            if let Some(l) = e.lvl.get_mut(k) {
-                *l = e.open;
-            }
-        }
-    }
-    e.block(0x02);
     let last = (0..PAGE_WORDS).rev().find(|&k| is(k)).unwrap_or(0);
-    e.get(K);
-    e.byte(0x0e);
-    e.u(last as u64 + 1);
-    let mut rank = 0u64;
-    for k in 0..=last {
-        if is(k) {
-            rank += 1;
-            e.u(rank);
-        } else {
-            e.u(0);
-        }
-    }
-    e.u(0);
-    e.end();
-    // Not an entry: st.pc = the word, for the interpreter.
-    e.get(ST);
-    e.get(BS);
-    e.get(K);
-    e.op(0xad);
-    e.i64c(2);
-    e.op(0x86);
-    e.op(0x7c);
-    e.mem(0x37, 256);
-    e.ret(MISS);
+    e.dispatch(
+        0,
+        last,
+        is,
+        |e, k| {
+            if let Some(level) = e.lvl.get_mut(k) {
+                *level = e.open;
+            }
+        },
+        |e| e.get(K),
+        |e| {
+            e.get(ST);
+            e.get(BS);
+            e.get(K);
+            e.op(0xad);
+            e.i64c(2);
+            e.op(0x86);
+            e.op(0x7c);
+            e.mem(0x37, 256);
+        },
+    );
     // A word that is not an entry and follows one that always leaves or branches is never reached: it has no code.
     let mut live = false;
     let mut previous = None;

@@ -107,6 +107,11 @@
          between two steps only (armu_linux_hostcall_hold, armu_linux_hostcall_resume), calls armu_linux_step again after every host call, and
          may resume a thread it holds whenever it calls again (HostAnswer).
 
+     A14 The embedder sends a signal between two steps ("hsignal" in Ops, armu_linux_send_signal) to a process or one of its threads, from
+         KillSigs, and calls armu_linux_step again (HostSignal). The call leaves the mark that armu_linux_notify leaves. With "sigwait" in Ops
+         (armu_linux_set_wait_for_signal) a run in which nothing can end any wait returns "waiting for the host" where it would stop as a
+         "deadlock", so that no "deadlock" stop is reached.
+
    TIE TO THE CODE. Review, two assertions, and recorded runs. The functions named above carry a comment that names this file.
    ArmuLinux::idle asserts in debug builds a part of what DeadlockSound says at the "deadlock" stop (every thread waits and none has a result), and ArmuLinux::check asserts that the count is at most the number of threads; the "proofs" preset runs the
    unit tests of the layer with these assertions on. The sched-trace tests run guests of tests/unit/linux/workers.cpp on workers, with the
@@ -194,7 +199,7 @@ vars == <<procs, cur, th, rest, turn, waiting, calls, result, tg, ppid, zombies,
 ASSUME Ops \subseteq {"nop", "pipe2", "close", "dup", "read", "write", "sendfile", "ppoll", "clone", "clone_thread", "wait", "kill", "tkill", "exit",
                      "exit_group", "sched_yield", "set_tid", "sigaction", "sigmask", "sigreturn", "execve", "futex_wait", "futex_wake",
                      "futex_requeue", "nanosleep", "hread", "hpoll", "store", "fault", "robust", "timeout", "bitset", "cmp", "fork_ctid",
-                     "hsupply", "hsleep", "hostcall", "profile"}
+                     "hsupply", "hsleep", "hostcall", "profile", "hsignal", "sigwait"}
 ASSUME KillSigs \subseteq {10, 11, 13, 17} /\ CatchSigs \subseteq {10, 11, 13, 17} /\ Dispositions \subseteq {"dfl", "ign", "h", "hr"}
 ASSUME Workers \in Nat
 
@@ -525,7 +530,7 @@ Pass(b, t, moved) ==
   IN IF WaitEarly /\ w < NThreads(b) THEN {Paused(b1)}
      ELSE IF w >= NThreads(b) /\ FixLentOut /\ LentOut(b) THEN {NextTurn([b1 EXCEPT !.waiting = NThreads(b)])}
      ELSE IF w < NThreads(b) THEN {NextTurn(b1)}
-     ELSE IF due = {} THEN (IF HostWaits(b1) # {} THEN {Paused(b1)} ELSE {[b1 EXCEPT !.result = "deadlock"]})
+     ELSE IF due = {} THEN (IF HostWaits(b1) # {} \/ "sigwait" \in Ops THEN {Paused(b1)} ELSE {[b1 EXCEPT !.result = "deadlock"]})
      ELSE {NextTurn([Fresh(b1) EXCEPT !.done = [u \in Ids |-> IF u \in D THEN "timeout" ELSE @[u]]]) : D \in (SUBSET due) \ {{}}}
           \cup (IF "hsleep" \in Ops THEN {Paused(b1)} ELSE {})
 
@@ -768,8 +773,23 @@ HostAnswer ==
        /\ Commit([(IF R = {} THEN S ELSE Fresh(S)) EXCEPT !.wait = [u \in Ids |-> IF u \in H THEN "held" ELSE IF u \in R THEN "none" ELSE @[u]],
                                                          !.result = "run", !.ran = [NoRan EXCEPT !.k = "host"]])
   /\ used' = 0 /\ work' = 0
+\* armu_linux_send_signal, between two steps: the signal joins the pending set of the process g (t = 0) or of its thread t, and the mark that
+\* armu_linux_notify leaves is set, which ArmuLinux::pass takes as it does for HostSupply.
+SignalAdded(g, t, sig) ==
+  LET n == IF t = 0 THEN [S EXCEPT !.ppend[g] = @ \cup {sig}] ELSE [S EXCEPT !.tpend[t] = @ \cup {sig}]
+  IN [(IF FixNotify THEN Fresh(n) ELSE n) EXCEPT !.ran = [NoRan EXCEPT !.k = "host"]]
+SignalSent(g, t, sig) ==
+  /\ result \in {"yield", "wait", "hostcall"} /\ g \in Groups(S) /\ (t = 0 \/ t \in Group(S, g))
+  /\ Commit(SignalAdded(g, t, sig))
+  /\ UNCHANGED <<used, work>>
+\* The embedder sends a signal and calls armu_linux_step again; HostResume and HostAnswer are its other reasons to call again.
+HostSignal ==
+  /\ "hsignal" \in Ops /\ result \in {"yield", "wait", "hostcall"}
+  /\ \E sig \in KillSigs, g \in Groups(S) : \E t \in {0} \cup Group(S, g) :
+       Commit([SignalAdded(g, t, sig) EXCEPT !.result = "run"])
+  /\ used' = 0 /\ work' = 0
 \* A run that has ended stays as it is, and so does one that waits for a host that has nothing new.
-Next == Step \/ Budgeted \/ WorkerPost \/ WorkerStore \/ HostSupply \/ HostResume \/ HostAnswer \/ (result \in {"exit", "deadlock", "wait"} /\ UNCHANGED vars)
+Next == Step \/ Budgeted \/ WorkerPost \/ WorkerStore \/ HostSupply \/ HostResume \/ HostAnswer \/ HostSignal \/ (result \in {"exit", "deadlock", "wait"} /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 
 FrameBound == \A t \in Ids : Len(frames[t]) <= MaxFrames
@@ -787,7 +807,7 @@ AllStuck(s) == \A t \in Live(s) : Stuck(s, t)
 
 \* No thread is with a worker or has an end from one to handle.
 Home(s) == \A t \in Ids : s.out[t] = "none"
-DeadlockSound == result = "deadlock" => AllStuck(S) /\ HostWaits(S) = {} /\ Home(S)
+DeadlockSound == result = "deadlock" => ~("sigwait" \in Ops) /\ AllStuck(S) /\ HostWaits(S) = {} /\ Home(S)
 
 \* Explore every successor of the waiting turns for one round, without
 \* host actions, worker posts, or step budget boundaries.
@@ -797,14 +817,14 @@ Reports(s, k, goal) ==
   IF k = 0 \/ s.result # "run" THEN s.result = goal
   ELSE Turn(s) # {} /\ \A n \in Turn(s) : Reports(n, k - 1, goal)
 DeadlockComplete == (result = "run" /\ AllStuck(S)) =>
-  Reports(S, NThreads(S), IF HostWaits(S) = {} THEN "deadlock" ELSE "wait")
+  Reports(S, NThreads(S), IF HostWaits(S) = {} /\ ~("sigwait" \in Ops) THEN "deadlock" ELSE "wait")
 
 \* A turn of the thread t would leave it waiting: Stuck, but for a deadline, which the host may wait for.
 Idle(s, t) ==
   /\ s.wait[t] \notin {"none", "hostcall"} /\ Acts(s, t) = {}
   /\ s.wait[t] \in {"retry", "poll"} => IF s.timed[t] THEN MayBlock(s, t) ELSE MustBlock(s, t)
   /\ Parked(s, t) => s.done[t] = "none"
-WaitSound == result = "wait" => Home(S) /\ (\A t \in Live(S) : Idle(S, t)) /\ (HostWaits(S) # {} \/ \E t \in Live(S) : Timed(S, t))
+WaitSound == result = "wait" => Home(S) /\ (\A t \in Live(S) : Idle(S, t)) /\ (HostWaits(S) # {} \/ "sigwait" \in Ops \/ \E t \in Live(S) : Timed(S, t))
 StepBound == work <= Budget
 \* The charges of a step are what it ran, with what the slices out were given and what the ones that ended give back and the step has not yet
 \* taken: once nothing is out and all is taken back, exactly what it ran. Not after the end of the run, which keeps no count.

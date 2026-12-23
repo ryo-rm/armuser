@@ -128,7 +128,7 @@ fn round<const D: bool>(u: u64, mode: u8) -> (u64, bool) {
 
 // One element. width is 0, or 32 or 64 for the forms that need the result inside the signed integer range.
 #[inline(always)]
-fn frint<const D: bool>(u: u64, mode: u8, exact: bool, width: u32, fl: &mut u32) -> u64 {
+pub(crate) fn frint<const D: bool>(u: u64, mode: u8, exact: bool, width: u32, fl: &mut u32) -> u64 {
     let lim = width.wrapping_sub(1) as i32; // the magnitude 2^lim is the first one out of range
     let minimum = sign::<D>() | (((bias::<D>() + lim) as u64) << fbits::<D>());
     let (u, mode) = (fz::<D>(u, fl), mode_of(mode, *fl));

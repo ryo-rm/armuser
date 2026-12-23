@@ -159,10 +159,18 @@ describe('an ELF file whose dynamic section is malformed', () => {
     ['DT_NEEDED naming a string beyond the table', (l: ReturnType<typeof layout>) => l.view.setBigUint64(l.needed + 8, 1n << 40n, true)],
     ['DT_STRTAB at an address no segment holds', (l: ReturnType<typeof layout>) => l.view.setBigUint64(l.strtab + 8, 1n << 40n, true)],
     ['a program header table beyond the file', (l: ReturnType<typeof layout>) => l.view.setBigUint64(32, 1n << 40n, true)],
-    ['an ELF32 header', (_: ReturnType<typeof layout>, bytes: Uint8Array) => { bytes[4] = 1; }],
+    ['an invalid ELF class', (_: ReturnType<typeof layout>, bytes: Uint8Array) => { bytes[4] = 0; }],
   ] as const)('%s is ERR_ARMUSER_FORMAT', async ([, change], { builder }) => {
     const e = await failure(loadAddon(broken(await builder.clockAddon('libgone.so'), change)));
     expect(e.code).toBe('ERR_ARMUSER_FORMAT');
+  });
+
+  test('ELF32 is refused before looking up a missing dependency', async ({ builder }) => {
+    const addon = new Uint8Array(await builder.clockAddon('libgone.so'));
+    addon[4] = 1;
+    const e = await failure(loadAddon(addon));
+    expect(e.code).toBe('ERR_ARMUSER_UNIMPL');
+    expect(e.message).toContain('ELF32');
   });
 
   test('in a library of files is ERR_ARMUSER_FORMAT too, naming the file', async ({ builder }) => {

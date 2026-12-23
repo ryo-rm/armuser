@@ -56,13 +56,13 @@ export function counted(total: number) {
 export const counting = () => {
   const original = WebAssembly.instantiate.bind(WebAssembly) as (m: WebAssembly.Module, i: WebAssembly.Imports) => Promise<WebAssembly.Instance>;
   let stepped = Promise.withResolvers<void>();
-  const calls = { count: 0, instances: 0, steps: 0, nextStep: () => stepped.promise };
+  const calls = { count: 0, instances: 0, steps: 0, nextStep: () => stepped.promise, onFree: undefined as (() => void) | undefined };
   vi.spyOn(WebAssembly, 'instantiate').mockImplementation((async (module: WebAssembly.Module, imports: WebAssembly.Imports) => {
     const instance = await original(module, imports);
     calls.instances++;
     const table = { ...instance.exports } as Record<string, unknown>;
     const free = table.armu_wasm_linux_free as (...a: unknown[]) => unknown, step = table.armu_wasm_linux_step as (...a: unknown[]) => unknown;
-    table.armu_wasm_linux_free = (...args: unknown[]) => { calls.count++; return free(...args); };
+    table.armu_wasm_linux_free = (...args: unknown[]) => { calls.count++; const result = free(...args); calls.onFree?.(); return result; };
     table.armu_wasm_linux_step = (...args: unknown[]) => {
       const result = step(...args);
       calls.steps++;
@@ -138,3 +138,19 @@ export const writesOnce = (bytes: number, nonBlocking = false) => tinyElf([
 const MOV_X1_X0 = 0xaa0003e1;
 const LSR_X0_20 = 0xd354fc00;   // lsr x0, x0, #20
 const NEG_X0 = 0xcb0003e0;   // sub x0, xzr, x0
+
+const MARK = 'p\0\0\0\0\0\0\0' + '\0'.repeat(8);   // "p", then the empty set that rt_sigsuspend waits with
+/** write(1, "p", 1); rt_sigsuspend(empty set): it is ready, and it waits for nothing but a signal, as pause() does. */
+export const parks = () => tinyElf([adr(1, 40), movz(0, 1), movz(2, 1), movz(8, 64), SVC, adr(0, 28), movz(1, 8), movz(8, 133), SVC, B_SELF], MARK);
+/** Sets the action of SIGTERM (`handler`: the word of the instruction that loads the handler into x4), then it does what `parks` does. The handler is exit_group(0). */
+const parksWith = (handler: number) => tinyElf([
+  SUB_X1_SP_4096, handler, adr(5, 96), str(4, 1, 0), (movz(6, 0x0400) | (1 << 21)) >>> 0, str(6, 1, 8), str(5, 1, 16), str(31, 1, 24),
+  movz(0, 15), movz(2, 0), movz(3, 8), movz(8, 134), SVC,
+  adr(1, 60), movz(0, 1), movz(2, 1), movz(8, 64), SVC, adr(0, 48), movz(1, 8), movz(8, 133), SVC, B_SELF,
+  movz(0, 0), movz(8, 94), SVC,   // the handler
+  movz(8, 139), SVC,   // the restorer: rt_sigreturn
+], MARK);
+/** A handler of SIGTERM that exits with status 0; the guest writes "p" when it is set, and then waits for a signal. */
+export const exitsOnSigterm = () => parksWith(adr(4, 88));
+/** SIGTERM is ignored; the guest writes "p" when that is set, and then waits for a signal. */
+export const ignoresSigterm = () => parksWith(movz(4, 1));

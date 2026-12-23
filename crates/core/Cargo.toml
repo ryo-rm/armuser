@@ -9,14 +9,20 @@ repository.workspace = true
 keywords.workspace = true
 publish = false
 categories = ["emulators", "no-std"]
-description = "The core of an AArch64 user-mode emulator: decoder, execution, memory and CPU state, with no dependencies and no panicking path"
+description = "The core of an AArch64 and AArch32 user-mode emulator: decoder, execution, memory and CPU state, with no dependencies and no panicking path"
 # Only the sources: the tests, the C inputs of the repository and anything in a build directory stay out of the package.
 include = ["src/**/*.rs", "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES"]
 
 [lib]
 name = "armuser_core"
 
+[[test]]
+name = "a32_replay"
+required-features = ["aarch32"]
+
 [features]
+default = ["aarch32"]
+aarch32 = []
 # On WebAssembly, common floating-point cases use its float instructions where results equal the integer kernels' (src/fp/float.rs, src/jit/fp.rs).
 wasm-float = []
 # Compiled code fuses single-precision vector FMLA and FMLS with relaxed SIMD after a check in the running engine (src/jit/relaxed.rs); in no shipped module. A module built with it needs an engine with relaxed SIMD.

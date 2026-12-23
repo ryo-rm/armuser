@@ -17,6 +17,7 @@
    Guest-visible behaviour. For data accesses, an address with bit 55 clear ignores its top 8 bits (as Linux TBI0 does). Instruction fetch and armu_code_invalidate use
    the full address; a guest's ic ivau ignores the top byte of its address as a data access does. A guest mrs or msr works on NZCV, DIT (with FEAT_DIT), FPCR, FPSR, TPIDR_EL0 (read and write), TPIDRRO_EL0, CTR_EL0 (DIC = 0), DCZID_EL0, and MIDR, MPIDR, REVIDR and
    ID_AA64* (read only). Any other register gives ARMU_FAULT_SYSREG.
+   An AArch32 mrc of CNTFRQ and mrrc of CNTVCT give ARMU_FAULT_SYSREG with pc at the instruction; the host answers them and advances pc by the length in reserved[1].
    FP control: the implemented bits of FPCR are AHP (26), DN (25), FZ (24), RMode (23:22) and FZ16 (19), mask 0x07c80000, and every floating-point instruction
    honours them as ARMv8.0 with FEAT_FP16 defines: the rounding mode of the arithmetic and of the conversions that do not name their own, flush-to-zero of
    denormal operands and of tiny results (FZ16 for half-precision arithmetic), the default NaN, and the alternative half-precision format of the conversions to
@@ -81,7 +82,7 @@ typedef struct armu_cpu armu_cpu;        /* one guest thread */
    own members is 0 (ARMU_ERR_SIZE: the caller asks for what this library cannot do). A size below sizeof(uint32_t), above 65536 or one that ends inside a member is ARMU_ERR_SIZE too. So a caller built
    against older headers keeps working, and a newer one fails the call, never the program. A structure the library fills (armu_cpu_state, armu_event)
    has a size that never changes, with a reserved tail written as 0, where a later member reads 0 as the behaviour of the version that left it reserved.
-   code_chunk_insns chooses between the speed of calls and the memory of decoded code (mem.h, armu_code_cache_bytes, has the numbers). The engine decodes a
+   code_chunk_insns does not select the form of decoded pages on AArch32. On AArch64 it chooses between the speed of calls and the memory of decoded code (mem.h, armu_code_cache_bytes, has the numbers). The engine decodes a
    4 KiB page of code into records of 32 bytes a word, and keeps them
      1024 (or 0, the default)   whole (ARMU_CODE_CHUNK_INSNS_WHOLE_PAGE): the 1024 records of a page in one block, taken when the first instruction of the page runs. Nothing is looked
                                 up between two instructions of a page: a call to another function of the page and its return cost what any other
@@ -170,7 +171,7 @@ typedef struct {
    where it is the failing instruction. ARMU_EV_SYSCALL, ARMU_EV_HOSTCALL, ARMU_EV_FAULT, ARMU_EV_BREAKPOINT and ARMU_EV_NO_FRAME are exact to the instruction in every run.
    ARMU_EV_YIELD     code = ARMU_YIELD_BUDGET or ARMU_YIELD_STOP_REQUEST.
    ARMU_EV_SYSCALL   an svc instruction. code = imm16, pc = the instruction after the svc. Read x8 and x0..x5, write x0, and run again.
-   ARMU_EV_HOSTCALL  pc entered the hostcall region (armu_engine_set_hostcall_region). addr = the address entered, pc = x30.
+   ARMU_EV_HOSTCALL  pc entered the hostcall region (armu_engine_set_hostcall_region). addr = the address entered, pc = x30 (AArch32 returns through LR as BX LR).
    ARMU_EV_FAULT     code = an ARMU_FAULT_* kind. The failing instruction has not updated any register, and results of earlier instructions stay.
                    A store may have written part of its data before it faulted. The caller can fix the cause and run again to repeat the instruction.
                    addr = the first address of the failing access (for a pair, the failing element; for a page-crossing access, its first address;
@@ -235,6 +236,23 @@ enum {
 
 uint32_t armu_version(void);                                    /* major << 16 | minor << 8 | patch of the library; ARMU_VERSION (version.h) is that of the headers */
 const char *armu_strerror(int32_t err);                         /* a static text, never NULL, valid for the life of the program; "unknown error" for a code this version does not know */
+/* The ARM and Thumb engine owns its address space as armu_engine_new does.
+   ARMU_ERR_ARG for NULL out, ARMU_ERR_NOMEM on allocation failure. armu_cpu_state_ptr returns NULL for its CPUs.
+   SETEND BE and writes setting CPSR.E stop with "AArch32 unsupported instruction". Data is little-endian.
+   armu_cpu_run with ARMU_RUN_BLOCK_EVENTS, ARMU_RUN_MEM_HOOK or ARMU_RUN_TRAP_SYSREG returns ARMU_ERR_UNIMPL.
+   armu_engine_features returns an empty A64 set. armu_engine_hwcaps returns ARM Linux capabilities. */
+int32_t armu_engine_new_aarch32(armu_engine **out);
+typedef struct {
+  uint32_t r[16];  /* R15 is the fetch address, aligned to two bytes in Thumb state and four in ARM state. */
+  uint64_t d[32];
+  uint32_t cpsr, fpscr, tpidruro, reserved;
+} armu_aarch32_state;
+ARMU_STATIC_ASSERT(sizeof(armu_aarch32_state) == 336, "armu_aarch32_state layout");
+/* Copy a stopped ARM CPU to regs (write = 0) or replace its registers (write = 1). CPSR mode must be user (0x10),
+   bit 5 selects Thumb and reserved must be zero. ARMU_ERR_BUSY while running, ARMU_ERR_ARG for NULL, an A64 CPU,
+   another write value or invalid state. A refused write leaves every register unchanged. A successful write
+   clears the exclusive reservation. ARMU_RUN_EXACT is the only supported run flag (others return ARMU_ERR_UNIMPL). */
+int32_t armu_cpu_aarch32_state(armu_cpu *c, armu_aarch32_state *regs, uint32_t write);
 int32_t armu_engine_new(const armu_config *cfg, armu_engine **out);   /* *out is NULL after a failure: no handle is made, and the code is the whole message */
 void armu_engine_free(armu_engine *e);                            /* free every cpu of the engine first; a cpu left behind may only be freed, by armu_cpu_free */
 /* From armu_jit_load, armu_aot_compare or armu_jit_recorded on the same engine
@@ -243,13 +261,16 @@ int32_t armu_engine_set_breakpoints(armu_engine *e, const uint64_t *addrs, size_
 /* pc inside [lo, lo + size) -> ARMU_EV_HOSTCALL, addr = that pc, pc := x30, however pc got there: a branch, a run that starts there, code that runs on into it. One region
    per engine; size = 0 is none. It must not overlap the direct region and must end below 2^64 (ARMU_ERR_ARG). It may cover pages of the page map: their words inside
    it are not instructions while it is there, and the decoded code of those pages is dropped by the call. Other cpus see a change at their next check point (mem.h).
+   On AArch32 a nonempty region must end at or below 2^32. Entry returns through LR as BX LR, preserving arguments in r0-r3 and on the stack.
+   An invalid LR with low bits 10 gives an unpredictable instruction fault at the entry address.
    From armu_jit_load, armu_aot_compare or armu_jit_recorded on this engine, returns ARMU_ERR_BUSY if another layout change holds the lock. */
 int32_t armu_engine_set_hostcall_region(armu_engine *e, uint64_t lo, uint64_t size);
 int32_t armu_cpu_new(armu_engine *e, armu_cpu **out);            /* *out is NULL after a failure */
 void armu_cpu_free(armu_cpu *c);                                 /* not while the cpu runs, and not from its hook callback */
 armu_cpu_state *armu_cpu_state_ptr(armu_cpu *c);                /* the state inside the cpu: the same pointer at every call, valid until armu_cpu_free */
 /* Run until an event. budget = the number of instructions after which the run yields with ARMU_YIELD_BUDGET, 0 = no limit. Without ARMU_RUN_EXACT the
-   budget is checked at taken branches and 4 KiB page crossings, so a run executes at most 1024 instructions more than the budget.
+   budget is checked at taken branches and 4 KiB page crossings, so a run executes at most 1024 instructions past the budget on AArch64
+   and 2048 on AArch32.
    A run on a cpu that is already running returns ARMU_ERR_BUSY, and so does a run that starts while another thread is inside armu_cpu_clear_exclusive,
    armu_sysreg_read, armu_sysreg_write or armu_event_text on the same cpu: they hold the cpu for the length of the call. The calls of jit.h that forget
    compiled code hold every cpu of their engine so, and those four wait until such a call is done. ARMU_RUN_MEM_HOOK without a hook set is ARMU_ERR_ARG, and so are a flag bit that is none of ARMU_RUN_*

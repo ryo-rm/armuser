@@ -36,7 +36,7 @@ extern "C" {
    to tell the pages still equal to it from the others.
    Where it cannot agree with a kernel: the stack and the direct region as above; a file mapping, whose pages the layer reads whole at the call of mmap and
    a kernel reads at the first access; dev and inode of the smaps lines, which the layer does not have (the JavaScript text gives 00:00 and 0).
-   Totals. armu_linux_memory_run: processes and mappings count the live ones; memory_bytes is armu_linux_config.memory_bytes, the memory of each process;
+   Totals. armu_linux_memory_run: processes and mappings count the live ones; memory_bytes is the size of the block of each process: armu_linux_config.memory_bytes, and 61440 more for a 32-bit process, whose block starts at 4096;
    held_bytes and free_bytes are the sums over the live processes of the bytes they hold and of the bytes of their blocks that nothing holds;
    peak_bytes is the most that any one process held at a time (ru_maxrss of getrusage), and one of its children that was waited for counts; code_cache_bytes
    is the sum of armu_code_cache_bytes (mem.h) of their engines; wasm_memory_bytes is the size of the linear memory of a WebAssembly build, and 0 elsewhere.

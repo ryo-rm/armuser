@@ -1,0 +1,16 @@
+extra-dp-pc-both 1728
+extra-dp-pc-rm 2016
+extra-dp-pc-rn 1728
+t-extra-it-bits 168
+t-extra-it-dp 2352
+t-extra-it-dual 192
+t-extra-it-extend 516
+t-extra-it-fdata 360
+t-extra-it-gzip 288
+t-extra-it-move 864
+t-extra-it-vector 384
+t-extra-pc-high 165
+t-extra-pld 480
+t-extra-pldw 384
+t-extra-pli 480
+t-extra-refused-cmp-pc 48
