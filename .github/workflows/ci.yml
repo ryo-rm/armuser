@@ -408,12 +408,16 @@ jobs:
       # Node for the generators; CMake and Java for the preset proofs, which fetches their inputs.
       - uses: ./.github/actions/toolchain
         with:
-          tools: node cmake java
+          preset: native
+          tools: cmake java node pnpm
+          emscripten: 'true'
 
       - name: Regenerate and compare
         shell: bash
         run: |
           set -euo pipefail
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
           cmake --preset proofs
           ctest --test-dir build/proofs -L generated --no-tests=error
           node tools/gen_syscalls.ts build/ext/linux-unistd.h crates/linux/src/generated/syscalls.rs

@@ -4,8 +4,8 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/build/target}"
 t=wasm32-wasip1
 export RUSTFLAGS="-Clink-arg=--export-table -Clink-arg=--growable-table -Clink-arg=--export=armu_jit_step -Clink-arg=--export=armu_jit_slots -Clink-arg=--export=armu_aot_header -Clink-arg=--export=calloc -Clink-arg=--export=free"
 build() {
-    cargo test --offline --locked --release --target "$t" -p "$1" --features "$2" --lib --no-run --message-format json |
-        sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'
+    messages=$(cargo test --offline --locked --release --target "$t" -p "$1" --features "$2" --lib --no-run --message-format json-render-diagnostics) || return $?
+    printf '%s\n' "$messages" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'
 }
 producer=$(build armuser-core jit)
 consumer=$(build armuser-core aot)
