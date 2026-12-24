@@ -211,7 +211,6 @@ if(EMSCRIPTEN)
   set(ARMU_RUST_TARGET ${ARMU_EM_TARGET})
   list(APPEND ARMU_CARGO_ARGS --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD})
   set(ARMU_LIB_DIR ${ARMU_LIB_CARGO_DIR}/${ARMU_EM_TARGET}/release)
-  set(ARMU_CORE_LIB ${ARMU_LIB_DIR}/libarmuser_core.a)
   set(ARMU_CORE_ARGS ${ARMU_CARGO_ARGS})
   string(JOIN " " ARMU_ATOMICS_STRING ${ARMU_ATOMICS_FLAGS})
   set(ARMU_ATOMICS_ENV "RUSTFLAGS=${ARMU_ATOMICS_STRING}" ARMU_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
@@ -222,15 +221,34 @@ if(EMSCRIPTEN)
   if(NOT ARMU_EM_CONFIG_RESULT EQUAL 0 OR ARMU_SDK_LLVM_BIN STREQUAL "")
     message(FATAL_ERROR "em-config LLVM_ROOT failed: Emscripten 7.0.3 must be on the PATH (tools/drop_builtin_mem.sh needs its llvm-nm)")
   endif()
-  set(ARMU_DROP_MEM ${PROJECT_SOURCE_DIR}/tools/drop_builtin_mem.sh ${ARMU_SDK_LLVM_BIN})
+  # Cargo restores its own archive if it is edited. Only publish the checked copy when its contents differ.
+  function(armu_wasm_archive target input output)
+    get_filename_component(dir "${input}" DIRECTORY)
+    get_filename_component(name "${input}" NAME)
+    set(file ${dir}/stripped/${name})
+    set(script ${PROJECT_SOURCE_DIR}/tools/drop_builtin_mem.sh)
+    add_custom_command(OUTPUT ${file}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}/stripped
+      COMMAND ${CMAKE_COMMAND} -E copy ${input} ${file}.tmp
+      COMMAND ${script} ${ARMU_SDK_LLVM_BIN} ${file}.tmp
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${file}.tmp ${file}
+      COMMAND ${CMAKE_COMMAND} -E rm -f ${file}.tmp
+      DEPENDS ${target} ${input} ${script} VERBATIM)
+    set(${output} ${file} PARENT_SCOPE)
+  endfunction()
+
+  function(armu_wasm_test_archive target archive)
+    add_custom_target(${target}_cargo ${ARGN}
+      BYPRODUCTS ${${archive}} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} VERBATIM)
+    armu_wasm_archive(${target}_cargo ${${archive}} file)
+    add_custom_target(${target} DEPENDS ${file})
+    set(${archive} ${file} PARENT_SCOPE)
+  endfunction()
+
   if(ARMUSER_WASI_TESTS)
     include(cmake/tests.cmake)
     return()
   endif()
-  set(ARMU_DROP_CORE COMMAND ${ARMU_DROP_MEM} ${ARMU_CORE_LIB})
-  set(ARMU_DROP_ELF COMMAND ${ARMU_DROP_MEM} ${ARMU_LIB_DIR}/libarmuser_elf.a)
-  set(ARMU_DROP_LINUX COMMAND ${ARMU_DROP_MEM} ${ARMU_LIB_DIR}/libarmuser_linux.a)
-  set(ARMU_DROP_UNICORN COMMAND ${ARMU_DROP_MEM} ${ARMU_LIB_DIR}/libarmuser_unicorn_compat.a)
 
   if(ARMU_BUILD_TESTS)
     # The standalone module of the core: a WebAssembly module with no JavaScript glue, the allocator imported, optimized by wasm-opt.
@@ -270,7 +288,6 @@ if(EMSCRIPTEN)
     set(ARMU_PLAIN_OPT -O3 --inline-max-combined-binary-size 32768)
     set(ARMU_EMSCRIPTEN_STEPS
       COMMAND ${ARMU_LIB_RUN} ${ARMU_CARGO} build -p armuser-wasm ${ARMU_CARGO_ARGS}
-      COMMAND ${ARMU_DROP_MEM} ${ARMU_LIB_DIR}/libarmuser_wasm.a
       COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO} rustc -p armuser-core --crate-type cdylib --release --target-dir ${ARMU_CARGO_DIR} --target ${ARMU_STANDALONE_TARGET} ${ARMU_BUILD_STD_CORE} ${ARMU_FEATURES} ${ARMU_FREESTANDING} ${ARMU_STANDALONE_LINK}
       COMMAND ${ARMU_WASM_OPT} ${ARMU_PLAIN_OPT} ${ARMU_STANDALONE_LINKED} -o ${ARMU_STANDALONE}
       COMMAND ${ARMU_CARGO_RUN} ${ARMU_CODE_ALLOCATOR_ENV} ${ARMU_CARGO} rustc -p armuser-wasm --crate-type cdylib --release --target-dir ${ARMU_CARGO_DIR} --target ${ARMU_STANDALONE_TARGET} ${ARMU_BUILD_STD} ${ARMU_FEATURES}
@@ -327,20 +344,15 @@ if(EMSCRIPTEN)
   endif()
 else()
   set(ARMU_LIB_DIR ${ARMU_CARGO_DIR}/release)
-  set(ARMU_CORE_LIB ${ARMU_LIB_DIR}/libarmuser_core.a)
   set(ARMU_CORE_ARGS ${ARMU_CARGO_ARGS})
   set(ARMU_EMSCRIPTEN_STEPS "")
-  set(ARMU_DROP_CORE "")
-  set(ARMU_DROP_ELF "")
-  set(ARMU_DROP_LINUX "")
-  set(ARMU_DROP_UNICORN "")
   set(ARMU_EMSCRIPTEN_OUTPUTS "")
 endif()
 # The libraries, each by its short name NAME: the file libarmuser_NAME.a, the target armuser_NAME and the component NAME of the package.
 set(ARMU_LIBRARIES core elf linux unicorn_compat)
-set(ARMU_LIBRARY_FILES ${ARMU_LIBRARIES})
-list(TRANSFORM ARMU_LIBRARY_FILES PREPEND ${ARMU_LIB_DIR}/libarmuser_)
-list(TRANSFORM ARMU_LIBRARY_FILES APPEND .a)
+set(ARMU_CARGO_ARCHIVES ${ARMU_LIBRARIES})
+list(TRANSFORM ARMU_CARGO_ARCHIVES PREPEND ${ARMU_LIB_DIR}/libarmuser_)
+list(TRANSFORM ARMU_CARGO_ARCHIVES APPEND .a)
 # The shared libraries and the Linux worker tests need the same standard library and cfg, including in dependencies.
 set(ARMU_LIB_COMMAND ${ARMU_CARGO} rustc)
 if(EMSCRIPTEN)
@@ -356,20 +368,31 @@ if(ARMUSER_SHARED_MEMORY)
 endif()
 set(ARMU_LIB_RUSTC ${ARMU_LIB_RUN} ${ARMU_LIB_COMMAND})
 # One target runs the cargo steps one after the other (cargo decides what is stale), so that no more than two compilers run at a time.
-add_custom_target(armuser_rust ALL
+add_custom_target(armuser_cargo
   COMMAND ${ARMU_LIB_RUSTC} -p armuser-core --crate-type staticlib ${ARMU_CORE_ARGS} ${ARMU_FREESTANDING}
-  ${ARMU_DROP_CORE}
   COMMAND ${ARMU_LIB_RUSTC} -p armuser-elf --crate-type staticlib ${ARMU_CARGO_ARGS} ${ARMU_FREESTANDING}
-  ${ARMU_DROP_ELF}
   COMMAND ${ARMU_LIB_RUSTC} -p armuser-linux --crate-type staticlib ${ARMU_CARGO_ARGS} ${ARMU_LINUX_FEATURES}
-  ${ARMU_DROP_LINUX}
   COMMAND ${ARMU_LIB_RUSTC} -p armuser-unicorn-compat --crate-type staticlib ${ARMU_CARGO_ARGS}
-  ${ARMU_DROP_UNICORN}
   ${ARMU_EMSCRIPTEN_STEPS}
-  BYPRODUCTS ${ARMU_LIBRARY_FILES} ${ARMU_EMSCRIPTEN_OUTPUTS}
+  BYPRODUCTS ${ARMU_CARGO_ARCHIVES} ${ARMU_EMSCRIPTEN_OUTPUTS}
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
   COMMENT "cargo: the armuser libraries"
   VERBATIM)
+
+if(EMSCRIPTEN)
+  set(ARMU_LIBRARY_FILES "")
+  foreach(input IN LISTS ARMU_CARGO_ARCHIVES)
+    armu_wasm_archive(armuser_cargo ${input} file)
+    list(APPEND ARMU_LIBRARY_FILES ${file})
+  endforeach()
+  if(ARMU_BUILD_TESTS)
+    armu_wasm_archive(armuser_cargo ${ARMU_LIB_DIR}/libarmuser_wasm.a ARMU_WASM_LIB)
+  endif()
+else()
+  set(ARMU_LIBRARY_FILES ${ARMU_CARGO_ARCHIVES})
+endif()
+add_custom_target(armuser_rust ALL DEPENDS ${ARMU_LIBRARY_FILES} ${ARMU_WASM_LIB})
+add_dependencies(armuser_rust armuser_cargo)
 
 # armuser::core (target armuser_core): the core alone. armuser::elf (armuser_elf): the loaders (include/armuser/elf.h and so.h) with the core in one library.
 # armuser::linux (armuser_linux): the Linux layer with the loaders and the core in one library. armuser::unicorn_compat (armuser_unicorn_compat): the
@@ -379,8 +402,7 @@ include(GNUInstallDirs)
 if(ARMUSER_INSTALL AND (IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}" OR IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}"))
   message(FATAL_ERROR "armuser installs a tree that can be moved: CMAKE_INSTALL_LIBDIR and CMAKE_INSTALL_INCLUDEDIR must be relative")
 endif()
-foreach(short IN LISTS ARMU_LIBRARIES)
-  set(file ${ARMU_LIB_DIR}/libarmuser_${short}.a)
+foreach(short file IN ZIP_LISTS ARMU_LIBRARIES ARMU_LIBRARY_FILES)
   add_library(armuser_${short} INTERFACE)
   add_library(armuser::${short} ALIAS armuser_${short})
   set_target_properties(armuser_${short} PROPERTIES EXPORT_NAME ${short})

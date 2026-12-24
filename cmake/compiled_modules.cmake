@@ -191,12 +191,10 @@ endforeach()
 # with the JavaScript library of jit.h (crates/core/armuser_jit.js), so that each worker of the shared memory compiles into its own function table.
 set(ARMU_SHARED_JIT_DIR ${PROJECT_BINARY_DIR}/cargo-shared-jit)
 set(ARMU_SHARED_JIT_CORE ${ARMU_SHARED_JIT_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
-add_custom_target(armuser_core_shared_jit
+armu_wasm_test_archive(armuser_core_shared_jit ARMU_SHARED_JIT_CORE
   COMMAND ${ARMU_CARGO_RUN} ${ARMU_ATOMICS_ENV} ${ARMU_CARGO} rustc -p armuser-core --features jit --crate-type staticlib --release
-    --target-dir ${ARMU_SHARED_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES}
-  COMMAND ${ARMU_DROP_MEM} ${ARMU_SHARED_JIT_CORE}
-  BYPRODUCTS ${ARMU_SHARED_JIT_CORE} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core with atomics and jit" VERBATIM)
-add_dependencies(armuser_core_shared_jit armuser_rust)
+    --target-dir ${ARMU_SHARED_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES} COMMENT "cargo: the core with atomics and jit")
+add_dependencies(armuser_core_shared_jit_cargo armuser_rust)
 add_executable(armuser_threads_jit tests/unit/test_threads.cpp)
 add_dependencies(armuser_threads_jit armuser_core_shared_jit)
 target_compile_definitions(armuser_threads_jit PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
@@ -216,11 +214,9 @@ set_property(TEST threads_jit_bundles PROPERTY LABELS threads jit)
 # Wasm Workers link without pthread keys. Build the shared core for that host.
 set(ARMU_WORKERS_JIT_DIR ${PROJECT_BINARY_DIR}/cargo-wasm-workers-jit)
 set(ARMU_WORKERS_JIT_CORE ${ARMU_WORKERS_JIT_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
-add_custom_target(armuser_core_wasm_workers_jit
+armu_wasm_test_archive(armuser_core_wasm_workers_jit ARMU_WORKERS_JIT_CORE
   COMMAND ${ARMU_CARGO_RUN} ${ARMU_ATOMICS_ENV} ${ARMU_CARGO} rustc -p armuser-core --features jit --crate-type staticlib --release
-    --target-dir ${ARMU_WORKERS_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} --cfg=armuser_wasm_workers
-  COMMAND ${ARMU_DROP_MEM} ${ARMU_WORKERS_JIT_CORE}
-  BYPRODUCTS ${ARMU_WORKERS_JIT_CORE} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core for Wasm Workers with jit" VERBATIM)
+    --target-dir ${ARMU_WORKERS_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} --cfg=armuser_wasm_workers COMMENT "cargo: the core for Wasm Workers with jit")
 add_executable(armuser_wasm_workers_jit tests/unit/test_wasm_workers.c)
 add_dependencies(armuser_wasm_workers_jit armuser_core_wasm_workers_jit)
 target_compile_definitions(armuser_wasm_workers_jit PRIVATE ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
@@ -258,12 +254,10 @@ function(armu_worker_variant workers)
   set(ARMU_VARIANT_JIT_CORE ${ARMU_VARIANT_JIT_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
   set(ARMU_VARIANT_ENV ${ARMU_ATOMICS_ENV})
   list(TRANSFORM ARMU_VARIANT_ENV REPLACE "^ARMU_JIT_WORKERS=.*" "ARMU_JIT_WORKERS=${workers}")
-  add_custom_target(armuser_core_shared_jit_w${workers}
+  armu_wasm_test_archive(armuser_core_shared_jit_w${workers} ARMU_VARIANT_JIT_CORE
     COMMAND ${ARMU_CARGO_RUN} ${ARMU_VARIANT_ENV} ${ARMU_CARGO} rustc -p armuser-core --features jit --crate-type staticlib --release
-      --target-dir ${ARMU_VARIANT_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES}
-    COMMAND ${ARMU_DROP_MEM} ${ARMU_VARIANT_JIT_CORE}
-    BYPRODUCTS ${ARMU_VARIANT_JIT_CORE} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core with atomics and jit for ${workers} workers" VERBATIM)
-  add_dependencies(armuser_core_shared_jit_w${workers} armuser_core_shared_jit)
+      --target-dir ${ARMU_VARIANT_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES} COMMENT "cargo: the core with atomics and jit for ${workers} workers")
+  add_dependencies(armuser_core_shared_jit_w${workers}_cargo armuser_core_shared_jit)
   add_executable(armuser_threads_jit_w${workers} tests/unit/test_threads.cpp)
   add_dependencies(armuser_threads_jit_w${workers} armuser_core_shared_jit_w${workers})
   target_compile_definitions(armuser_threads_jit_w${workers} PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_TEST_JIT_WORKERS=${workers})
@@ -304,12 +298,10 @@ endif()
 if(NOT ARMU_MEMORY64)
   set(ARMU_TRACE_JIT_DIR ${PROJECT_BINARY_DIR}/cargo-shared-jit-trace)
   set(ARMU_TRACE_JIT_CORE ${ARMU_TRACE_JIT_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
-  add_custom_target(armuser_core_shared_jit_trace
+  armu_wasm_test_archive(armuser_core_shared_jit_trace ARMU_TRACE_JIT_CORE
     COMMAND ${ARMU_CARGO_RUN} ${ARMU_ATOMICS_ENV} ${ARMU_CARGO} rustc -p armuser-core --features jit --crate-type staticlib --release
-      --target-dir ${ARMU_TRACE_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES} --cfg=armuser_jit_trace
-    COMMAND ${ARMU_DROP_MEM} ${ARMU_TRACE_JIT_CORE}
-    BYPRODUCTS ${ARMU_TRACE_JIT_CORE} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the core with atomics, jit and the record of its steps" VERBATIM)
-  add_dependencies(armuser_core_shared_jit_trace armuser_core_shared_jit)
+      --target-dir ${ARMU_TRACE_JIT_DIR} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES} --cfg=armuser_jit_trace COMMENT "cargo: the core with atomics, jit and the record of its steps")
+  add_dependencies(armuser_core_shared_jit_trace_cargo armuser_core_shared_jit)
   add_executable(armuser_threads_jit_trace tests/unit/test_threads.cpp)
   add_dependencies(armuser_threads_jit_trace armuser_core_shared_jit_trace)
   target_compile_definitions(armuser_threads_jit_trace PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_JIT_TRACE ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
