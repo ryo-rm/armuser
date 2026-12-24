@@ -60,11 +60,13 @@ mise exec -- hk check --all
   corresponding TLA+ model in `proofs/` when a modeled operation changes. The `sched-trace` label runs the six native worker recordings against that model.
 - Configure and build with `cmake --preset proofs && cmake --build --preset proofs`.
   Use `ctest --preset proofs -L proofs-core` or `-L proofs-sched` for the selected family.
-- Before release, run `ctest --preset proofs`, the `rust-proofs` CI job and the full hardware gate with `ARMUSER_DIFFTEST_REQUIRE_ALL=ON` and both replays.
+- Before release, run `ctest --preset proofs` and the full hardware gate with `ARMUSER_DIFFTEST_REQUIRE_ALL=ON` and both replays.
   Choose a host using the [feature list generated from the baseline](CONTRIBUTING.md#release-comparison).
   Run `cmake --preset native -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=ON -DARMUSER_DIFFTEST_NATIVE_ONLY=OFF && cmake --build --preset native && ctest --preset native -L "difftest-full|difftest-wasm" --no-tests=error -j 2 -V`.
-  Align Cargo and npm versions, `include/armuser/version.h`, example ranges and lockfiles. The [release workflow](.github/workflows/release.yml)
-  requires an annotated tag on the commit that passed push CI on `main`. Run the manual
-  `ci.yml` workflow on that same commit to verify Rust proofs. It runs only those proofs, so start it
-  when the commit lands on `main`, beside the push run. GitHub must verify
-  the tag signature for every release except `v1.0.0`, which may also use an unsigned tag.
+  Align Cargo and npm versions, `include/armuser/version.h`, example ranges and lockfiles.
+  Open a pull request from a `release/*` branch of this repository against `main`. Keep it up to date
+  with `main` and wait for all of [CI](.github/workflows/ci.yml), including `rust-proofs` and `release gate`, to pass.
+  Change the job and step list of `.github/release-ci.cjs` together with `ci.yml`.
+  Squash merge and tag the resulting commit on `main` with an annotated tag. The [release workflow](.github/workflows/release.yml)
+  requires the tagged tree to match the tested tree. Push CI on `main` can run alongside the release.
+  GitHub must verify the tag signature for every release except `v1.0.0`, which may also use an unsigned tag.

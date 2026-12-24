@@ -117,7 +117,7 @@ runs:
       shell: bash
       env:
         PRESET: ${{ inputs.build }}
-        VARIANT: ${{ github.job == 'jit' && 'compiled' || 'default' }}
+        VARIANT: ${{ startsWith(github.job, 'jit') && 'compiled' || 'default' }}
         CONFIG: ${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/loom/Cargo.lock', 'CMakePresets.json', 'CMakeLists.txt', 'cmake/*.cmake', 'tools/drop_builtin_mem.sh', '.github/actions/toolchain/action.yml') }}
       run: |
         echo "prefix=cargo-$RUNNER_OS-$RUNNER_ARCH-$PRESET-$VARIANT-$CONFIG-" >> "$GITHUB_OUTPUT"
