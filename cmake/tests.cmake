@@ -125,11 +125,10 @@ target_link_libraries(armuser_unit PRIVATE doctest::doctest)
 target_include_directories(armuser_unit PRIVATE tests/include)
 if(EMSCRIPTEN)
   function(armu_wasm_test_core target dir archive)
-    add_custom_target(${target}
+    armu_wasm_test_archive(${target} ${archive}
       COMMAND ${ARMU_CARGO_RUN} ${ARMU_UNIT_ENV} ${ARMU_CARGO} rustc -p armuser-core --crate-type staticlib --release
-        --target-dir ${dir} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARGN} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES}
-      COMMAND ${ARMU_DROP_MEM} ${archive}
-      BYPRODUCTS ${archive} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} VERBATIM)
+        --target-dir ${dir} --target ${ARMU_EM_TARGET} ${ARMU_BUILD_STD} ${ARGN} ${ARMU_FREESTANDING} ${ARMU_TEST_ENTRIES})
+    set(${archive} ${${archive}} PARENT_SCOPE)
   endfunction()
   if(ARMUSER_WASI_TESTS)
     set(ARMU_TEST_CORE_TARGET armuser_core_tests)
@@ -139,9 +138,9 @@ if(EMSCRIPTEN)
     set(ARMU_TEST_DIR ${PROJECT_BINARY_DIR}/cargo-shared)
   endif()
   set(ARMU_TEST_CORE ${ARMU_TEST_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
-  armu_wasm_test_core(${ARMU_TEST_CORE_TARGET} ${ARMU_TEST_DIR} ${ARMU_TEST_CORE} ${ARMU_FEATURES})
+  armu_wasm_test_core(${ARMU_TEST_CORE_TARGET} ${ARMU_TEST_DIR} ARMU_TEST_CORE ${ARMU_FEATURES})
   if(NOT ARMUSER_WASI_TESTS)
-    add_dependencies(${ARMU_TEST_CORE_TARGET} armuser_rust)
+    add_dependencies(${ARMU_TEST_CORE_TARGET}_cargo armuser_rust)
   endif()
   add_dependencies(armuser_unit ${ARMU_TEST_CORE_TARGET})
   target_link_libraries(armuser_unit PRIVATE ${ARMU_TEST_CORE})
@@ -173,8 +172,8 @@ armu_unit_tests(unit_chunked armuser_unit TIMEOUT 300 ARGS ${ARMU_CORE_REPORT} 3
 if(EMSCRIPTEN)
   set(ARMU_FLOAT_DIR ${PROJECT_BINARY_DIR}/cargo-float)
   set(ARMU_FLOAT_CORE ${ARMU_FLOAT_DIR}/${ARMU_EM_TARGET}/release/libarmuser_core.a)
-  armu_wasm_test_core(armuser_core_float ${ARMU_FLOAT_DIR} ${ARMU_FLOAT_CORE} --features wasm-float)
-  add_dependencies(armuser_core_float ${ARMU_TEST_CORE_TARGET})
+  armu_wasm_test_core(armuser_core_float ${ARMU_FLOAT_DIR} ARMU_FLOAT_CORE --features wasm-float)
+  add_dependencies(armuser_core_float_cargo ${ARMU_TEST_CORE_TARGET})
   add_executable(armuser_unit_wasm_float tests/unit/test_core.cpp ${ARMU_CLASS_TESTS})
   add_dependencies(armuser_unit_wasm_float armuser_core_float)
   target_link_libraries(armuser_unit_wasm_float PRIVATE ${ARMU_FLOAT_CORE} doctest::doctest)
@@ -458,7 +457,7 @@ if(EMSCRIPTEN)
   add_executable(armuser_linux_emscripten ${ARMU_WASM_SOURCE})
   # The Rust library holds the entry points, the Linux layer, the loader and the core. -O3 at the link makes Emscripten run wasm-opt on the module.
   add_dependencies(armuser_linux_emscripten armuser_rust)
-  target_link_libraries(armuser_linux_emscripten PRIVATE ${ARMU_LIB_DIR}/libarmuser_wasm.a)
+  target_link_libraries(armuser_linux_emscripten PRIVATE ${ARMU_WASM_LIB})
   target_link_options(armuser_linux_emscripten PRIVATE -O3)
   add_test(NAME core_standalone COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/standalone.test.ts
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/core)
@@ -596,12 +595,10 @@ if(EMSCRIPTEN)
     set(ARMU_SHARED_LINUX_DIR ${PROJECT_BINARY_DIR}/cargo-shared-linux)
   endif()
   set(ARMU_SHARED_LINUX ${ARMU_SHARED_LINUX_DIR}/${ARMU_EM_TARGET}/release/libarmuser_linux.a)
-  add_custom_target(armuser_linux_shared
+  armu_wasm_test_archive(armuser_linux_shared ARMU_SHARED_LINUX
     COMMAND ${ARMU_SHARED_RUSTC} ${ARMU_BUILD_STD} -p armuser-linux --crate-type staticlib --release
-      --target-dir ${ARMU_SHARED_LINUX_DIR} --target ${ARMU_EM_TARGET} ${ARMU_FEATURES} ${ARMU_LINUX_FEATURES}
-    COMMAND ${ARMU_DROP_MEM} ${ARMU_SHARED_LINUX}
-    BYPRODUCTS ${ARMU_SHARED_LINUX} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the Linux layer and its standard library with atomics" VERBATIM)
-  add_dependencies(armuser_linux_shared armuser_core_shared)
+      --target-dir ${ARMU_SHARED_LINUX_DIR} --target ${ARMU_EM_TARGET} ${ARMU_FEATURES} ${ARMU_LINUX_FEATURES} COMMENT "cargo: the Linux layer and its standard library with atomics")
+  add_dependencies(armuser_linux_shared_cargo armuser_core_shared)
   add_executable(armuser_linux_workers tests/unit/test_linux.cpp tests/unit/linux/workers.cpp)
   add_dependencies(armuser_linux_workers armuser_linux_shared armuser_guests)
   target_include_directories(armuser_linux_workers PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
