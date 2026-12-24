@@ -173,7 +173,7 @@ TEST_CASE("test_a_file_is_mapped_from_an_offset_with_zeros_past_its_end_and_its_
   CHECK_EQ(std::all_of(second.begin() + (6000 - 0x1000), second.end(), [](uint8_t b) { return b == 0; }), true);
 }
 
-TEST_CASE("test_mmap_of_a_file_checks_the_descriptor_and_a_growing_mapping_stops_by_name") {
+TEST_CASE("test_mmap_of_a_file_checks_the_descriptor_and_takes_a_growing_mapping") {
   Proc g;
   g.host.add("/f", false, "file");
   g.host.add("/dir", true);
@@ -194,8 +194,8 @@ TEST_CASE("test_mmap_of_a_file_checks_the_descriptor_and_a_growing_mapping_stops
   g.put_str(kPath, "/f");
   g.put_str(kPath + 0x20, "/dir");
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mmap flags 0x100 (MAP_GROWSDOWN)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(28) > 0, true);
   CHECK_EQ(g.x(27), kStackLo - 0x2000);
   CHECK_EQ(g.x(22), -kEnodev);
   CHECK_EQ(g.x(23), -kEacces);
@@ -282,6 +282,83 @@ TEST_CASE("test_a_write_to_a_file_that_a_shared_mapping_holds_stops_by_name_unti
   CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented write a write to a file that a shared mapping holds");
 }
 
+// The mapping holds the file, not its name: a write through a descriptor of it stops after the name is gone too.
+TEST_CASE("test_a_write_to_a_mapped_file_whose_name_was_removed_stops_by_name") {
+  Proc g;
+  g.host.add("/f", false, "file");
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
+      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)
+      .sys(NR_unlinkat, {kAtFdcwd, kPath, 0}, 21)
+      .sys(NR_write, {3, kBuf, 1}, 22)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented write a write to a file that a shared mapping holds");
+}
+
+TEST_CASE("test_a_write_to_a_mapped_file_that_a_rename_replaced_stops_by_name") {
+  Proc g;
+  g.host.add("/f", false, "file");
+  g.host.add("/other", false, "other");
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
+      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)
+      .sys(NR_renameat, {kAtFdcwd, kPath + 0x20, kAtFdcwd, kPath}, 21)
+      .sys(NR_write, {3, kBuf, 1}, 22)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.put_str(kPath + 0x20, "/other");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented write a write to a file that a shared mapping holds");
+}
+
+// A host may give the inode number of a removed file to a new one, with another file_identity: that one is not the mapped file.
+TEST_CASE("test_a_write_to_another_file_with_the_inode_number_of_a_mapped_one_goes_through") {
+  Proc g;
+  g.host.add("/f", false, "file");
+  g.host.add("/g", false, "other");
+  g.host.files["/f"].file_identity = 5;
+  g.host.files["/g"].file_identity = 6;
+  g.host.files["/g"].ino = g.host.files["/f"].ino;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
+      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)
+      .sys(NR_openat, {kAtFdcwd, kPath + 0x20, 2, 0}, 21)
+      .sys(NR_write, {4, kBuf, 1}, 22)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.put_str(kPath + 0x20, "/g");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(22), 1);
+}
+
+TEST_CASE("test_a_truncating_open_of_a_mapped_file_through_a_link_stops_by_name") {
+  Proc g;
+  g.host.add("/d", true);
+  g.host.add("/d/f", false, "file");
+  g.host.files["/via"] = Node{false, "d", g.host.inos++, true};
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19)
+      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)
+      .sys(NR_openat, {kAtFdcwd, kPath + 0x20, 01001, 0}, 21)          // O_WRONLY | O_TRUNC
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/d/f");
+  g.put_str(kPath + 0x20, "/via/f");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented openat O_TRUNC of a file that a shared mapping holds");
+}
+
 // A kernel fills the pages of the program and of its interpreter from their files after MADV_DONTNEED: zeros would be wrong, so the run stops.
 TEST_CASE("test_madvise_dontneed_over_the_program_stops_by_name_and_accepts_shared_memory") {
   Proc g;
@@ -313,8 +390,8 @@ TEST_CASE("test_mprotect_changes_nothing_and_checks_the_range_is_aligned_and_map
       .finish();
   g.start(c);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mprotect protection 0x1000000 (PROT_GROWSDOWN)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(27), -kEinval);
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.x(21), -kEinval);
   CHECK_EQ(g.x(22), -kEnomem);
@@ -355,14 +432,19 @@ TEST_CASE("test_prctl_sched_getaffinity_and_fadvise64_answer_as_a_kernel_with_on
   CHECK_EQ(g.x(16), -9);
 }
 
-TEST_CASE("test_prctl_options_the_layer_does_not_have_stop_by_name") {
+TEST_CASE("test_prctl_options_the_layer_does_not_have_are_einval") {
   Proc g;
   Guest c;
-  c.sys(NR_prctl, {22, 0, 0, 0, 0}).finish();   // PR_SET_SECCOMP
+  c.sys(NR_prctl, {22, 2, 0, 0, 0}, 19)     // PR_SET_SECCOMP
+      .sys(NR_prctl, {1, 9, 0, 0, 0}, 20)   // PR_SET_PDEATHSIG
+      .sys(NR_prctl, {65, 1, 0, 0, 0}, 21)  // PR_SET_MDWE
+      .finish();
   g.start(c);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented prctl option 22 (PR_SET_SECCOMP)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEinval);
+  CHECK_EQ(g.x(20), -kEinval);
+  CHECK_EQ(g.x(21), -kEinval);
 }
 
 // execve asks the file for the execute bit of the class of the caller (the owner's, the group's, the others'), by the file-system ids; for root any one of

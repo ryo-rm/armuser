@@ -68,33 +68,40 @@ pub(crate) const ROWS: &[Call] = &[
         kernel!("clone"),
     ),
     call("clone3", "", &[], &["with set_tid"], kernel!("clone3")),
+    // No process stops, so WUNTRACED, WSTOPPED and WCONTINUED report nothing; every child is made with SIGCHLD, so __WCLONE finds none.
     call(
         "wait4",
         "",
-        &[bits("options", 16, &[("WNOHANG", 1), ("WUNTRACED", 2)], WAIT_STOPS)],
-        &["with a resource usage pointer", "for a process group"],
+        &[bits(
+            "options",
+            16,
+            &[("WNOHANG", 1), ("WUNTRACED", 2), ("WCONTINUED", 8), ("__WALL", 0x4000_0000), ("__WCLONE", 0x8000_0000)],
+            &[("__WNOTHREAD", 0x2000_0000)],
+        )],
+        &[],
         kernel!("wait4"),
     ),
     call(
         "waitid",
         "",
         &[
-            value("idtype", 10, &[("P_ALL", 0), ("P_PID", 1)], &[("P_PGID", 2), ("P_PIDFD", 3)]),
+            value("idtype", 10, &[("P_ALL", 0), ("P_PID", 1), ("P_PGID", 2), ("P_PIDFD", 3)], &[]),
             bits(
                 "options",
                 16,
-                &[("WNOHANG", 1), ("WEXITED", 4)],
                 &[
+                    ("WNOHANG", 1),
                     ("WSTOPPED", 2),
+                    ("WEXITED", 4),
                     ("WCONTINUED", 8),
                     ("WNOWAIT", 0x0100_0000),
-                    ("__WNOTHREAD", 0x2000_0000),
                     ("__WALL", 0x4000_0000),
                     ("__WCLONE", 0x8000_0000),
                 ],
+                &[("__WNOTHREAD", 0x2000_0000)],
             ),
         ],
-        &["without WEXITED", "with a resource usage pointer"],
+        &[],
         kernel!("waitid"),
     ),
     call("setpgid", "", &[], &[], kernel!("setpgid")),
@@ -123,15 +130,7 @@ pub(crate) const ROWS: &[Call] = &[
                     ("FUTEX_WAIT_BITSET", 9),
                     ("FUTEX_WAKE_BITSET", 10),
                 ],
-                &[
-                    ("FUTEX_WAKE_OP", 5),
-                    ("FUTEX_LOCK_PI", 6),
-                    ("FUTEX_UNLOCK_PI", 7),
-                    ("FUTEX_TRYLOCK_PI", 8),
-                    ("FUTEX_WAIT_REQUEUE_PI", 11),
-                    ("FUTEX_CMP_REQUEUE_PI", 12),
-                    ("FUTEX_LOCK_PI2", 13),
-                ],
+                &[("FUTEX_WAKE_OP", 5)],
             ),
             // The flags that come in the same word as the operation.
             bits("flags", 10, &[("FUTEX_PRIVATE_FLAG", 128), ("FUTEX_CLOCK_REALTIME", 256)], &[]),
@@ -155,32 +154,12 @@ pub(crate) const ROWS: &[Call] = &[
     // A kernel older than these calls answers ENOSYS, and the C libraries go on without them.
     call("membarrier", "", &[], &[], |_, _| err(ARMU_ERRNO_ENOSYS)),
     call("rseq", "", &[], &[], |_, _| err(ARMU_ERRNO_ENOSYS)),
-    call("sched_getaffinity", "", &[], &["of another process"], |p, a| p.sched_getaffinity(a[0], a[1], a[2])),
-    call(
-        "prctl",
-        "",
-        &[value(
-            "option",
-            10,
-            &[
-                ("PR_SET_NO_NEW_PRIVS", 38),
-                ("PR_GET_NO_NEW_PRIVS", 39),
-                ("PR_CAPBSET_READ", 23),
-                ("PR_SET_NAME", 15),
-                ("PR_GET_NAME", 16),
-                ("PR_SET_THP_DISABLE", 41),
-                ("PR_GET_THP_DISABLE", 42),
-                ("PR_SET_VMA", PR_SET_VMA),
-            ],
-            &[("PR_SET_SECCOMP", 22)],
-        )],
-        &[],
-        |p, a| p.prctl(a[0], [a[1], a[2], a[3], a[4]]),
-    ),
-    call("sched_getscheduler", "", &[], &["of another process"], |p, a| p.sched_getscheduler(a[0])),
+    call("sched_getaffinity", "", &[], &[], kernel!("sched_getaffinity")),
+    call("prctl", "", &[], &[], |p, a| p.prctl(a[0], [a[1], a[2], a[3], a[4]])),
+    call("sched_getscheduler", "", &[], &[], kernel!("sched_getscheduler")),
     call("sched_get_priority_max", "", &[], &[], |_, a| sched_priority(a[0], 99)),
     call("sched_get_priority_min", "", &[], &[], |_, a| sched_priority(a[0], 1)),
-    call("sched_getparam", "", &[], &["of another process"], |p, a| p.sched_getparam(a[0], a[1])),
+    call("sched_getparam", "", &[], &[], kernel!("sched_getparam")),
     call("uname", "", &[], &[], |p, a| p.uname(a[0])),
     call("getpid", "", &[], &[], |p, _| p.pid),
     call("gettid", "", &[], &[], |p, _| p.th.tid),
@@ -204,71 +183,54 @@ pub(crate) const ROWS: &[Call] = &[
     absent("lsm_list_modules", 6, 8),
     absent("listns", 6, 19),
     absent("rseq_slice_yield", 7, 0),
-    // Administration and privilege: out of scope, the run stops and names the call.
-    out_of_scope("vhangup"),
-    out_of_scope("acct"),
-    out_of_scope("unshare"),
-    out_of_scope("kexec_load"),
-    out_of_scope("init_module"),
-    out_of_scope("delete_module"),
-    out_of_scope("syslog"),
-    out_of_scope("ptrace"),
-    out_of_scope("restart_syscall"),
-    out_of_scope("reboot"),
-    out_of_scope("sethostname"),
-    out_of_scope("setdomainname"),
-    out_of_scope("perf_event_open"),
-    out_of_scope("setns"),
-    out_of_scope("kcmp"),
-    out_of_scope("finit_module"),
-    out_of_scope("seccomp"),
-    out_of_scope("bpf"),
-    out_of_scope("kexec_file_load"),
-    // The layer has one cpu and runs every process under SCHED_OTHER at nice 0 with the default I/O priority. A call that asks for what is already so
-    // succeeds; one that asks for another state would have to be remembered and enforced, so it stops and names what was asked.
-    // The kernel sorts a pid by thread id, and the layer answers for the calling process or thread only: any other id stops (a gone process is ESRCH in a kernel).
-    call("sched_setparam", "", &[], &["of another process"], |p, a| sched_setparam(p, a[0] as i32, a[1])),
-    call("sched_setscheduler", "", &[], &["of another process", "to a policy other than SCHED_OTHER", "with SCHED_RESET_ON_FORK"], |p, a| {
-        sched_setscheduler(p, a[0] as i32, a[1] as i32, a[2])
-    }),
-    call("sched_setaffinity", "", &[], &["of another process"], |p, a| sched_setaffinity(p, a[0] as i32, a[1] as u32, a[2])),
-    call("sched_rr_get_interval", "", &[], &["of another process"], |p, a| sched_rr_get_interval(p, a[0] as i32, a[1])),
-    call(
-        "sched_setattr",
-        "",
-        &[],
-        &["of another process", "to a policy other than SCHED_OTHER", "with scheduling flags", "with a nice value", "with the flags of the call"],
-        |p, a| sched_setattr(p, a[0] as i32, a[1], a[2] as u32),
-    ),
-    call("sched_getattr", "", &[], &["of another process"], |p, a| sched_getattr(p, a[0] as i32, a[1], a[2] as u32, a[3] as u32)),
+    // Administration and privilege: out of scope, each answers the errno given.
+    out_of_scope("vhangup", ARMU_ERRNO_EPERM),
+    out_of_scope("acct", ARMU_ERRNO_EPERM),
+    out_of_scope("unshare", ARMU_ERRNO_EPERM),
+    out_of_scope("kexec_load", ARMU_ERRNO_EPERM),
+    out_of_scope("init_module", ARMU_ERRNO_EPERM),
+    out_of_scope("delete_module", ARMU_ERRNO_EPERM),
+    out_of_scope("syslog", ARMU_ERRNO_EPERM),
+    out_of_scope("ptrace", ARMU_ERRNO_EPERM),
+    out_of_scope("restart_syscall", ARMU_ERRNO_ENOSYS),
+    out_of_scope("reboot", ARMU_ERRNO_EPERM),
+    out_of_scope("sethostname", ARMU_ERRNO_EPERM),
+    out_of_scope("setdomainname", ARMU_ERRNO_EPERM),
+    out_of_scope("perf_event_open", ARMU_ERRNO_EPERM),
+    call("setns", "", &[], &[], |p, a| err(if p.file(a[0]).is_none() { ARMU_ERRNO_EBADF } else { ARMU_ERRNO_EPERM })),
+    out_of_scope("kcmp", ARMU_ERRNO_ENOSYS),
+    out_of_scope("finit_module", ARMU_ERRNO_EPERM),
+    out_of_scope("seccomp", ARMU_ERRNO_EINVAL),
+    out_of_scope("bpf", ARMU_ERRNO_EPERM),
+    out_of_scope("kexec_file_load", ARMU_ERRNO_EPERM),
+    // The layer has one cpu and runs every process under SCHED_OTHER at nice 0 with the default I/O priority. A call about a process of the run
+    // answers for it as for the caller (proc.rs, scheduling), and one that asks for another state is EPERM.
+    call("sched_setparam", "", &[], &[], kernel!("sched_setparam")),
+    call("sched_setscheduler", "", &[], &[], kernel!("sched_setscheduler")),
+    call("sched_setaffinity", "", &[], &[], kernel!("sched_setaffinity")),
+    call("sched_rr_get_interval", "", &[], &[], kernel!("sched_rr_get_interval")),
+    call("sched_setattr", "", &[], &[], kernel!("sched_setattr")),
+    call("sched_getattr", "", &[], &[], kernel!("sched_getattr")),
     // Every cpu number and node number is 0: the run has one cpu.
     call("getcpu", "", &[], &[], |p, a| getcpu(p, a[0], a[1])),
     call(
         "personality",
         "",
-        // Only the ordinary persona: PER_LINUX32 is EINVAL as in a kernel without AArch32 (the low byte of the value decides), and every other bit would be
-        // remembered across exec and acted on by the address-space layout.
-        &[value(
+        // PER_LINUX32 is EINVAL as in a kernel without AArch32 (the low byte of the value decides). The bits taken change nothing here: addresses are
+        // not randomized and protection is not enforced.
+        &[bits(
             "persona",
             16,
-            &[("PER_LINUX", 0)],
-            &[("ADDR_NO_RANDOMIZE", 0x40000), ("READ_IMPLIES_EXEC", 0x400000), ("ADDR_COMPAT_LAYOUT", 0x200000), ("MMAP_PAGE_ZERO", 0x100000)],
+            &[("ADDR_NO_RANDOMIZE", 0x40000), ("ADDR_COMPAT_LAYOUT", 0x200000), ("READ_IMPLIES_EXEC", 0x400000)],
+            &[("MMAP_PAGE_ZERO", 0x100000)],
         )],
         &[],
         |p, a| personality(p, a[0] as u32),
     ),
-    call(
-        "ioprio_set",
-        "",
-        &[],
-        &["of another process", "of a process group or a user that is not this process's", "to a value other than the default"],
-        |p, a| ioprio_set(p, a[0] as i32, a[1] as i32, a[2] as i32),
-    ),
-    call("ioprio_get", "", &[], &["of another process", "of a process group or a user that is not this process's"], |p, a| {
-        ioprio_get(p, a[0] as i32, a[1] as i32)
-    }),
+    call("ioprio_set", "", &[], &[], kernel!("ioprio_set")),
+    call("ioprio_get", "", &[], &[], kernel!("ioprio_get")),
     // The robust list of the calling thread. The list of another thread is in its own thread.
-    call("get_robust_list", "", &[], &["of another thread"], |p, a| get_robust_list(p, a[0] as i32, a[1], a[2])),
+    call("get_robust_list", "", &[], &[], |p, a| get_robust_list(p, a[0] as i32, a[1], a[2])),
     // The dirfd is looked at only when the path is relative; AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW stop.
     call(
         "execveat",
@@ -283,23 +245,11 @@ pub(crate) const ROWS: &[Call] = &[
         execveat,
     ),
     // A pidfd names a process of the run (handles_state.rs). The calls that look at other processes are answered with every process in reach.
-    call(
-        "pidfd_send_signal",
-        "",
-        &[bits("flags", 16, &[("PIDFD_SIGNAL_THREAD", 1), ("PIDFD_SIGNAL_THREAD_GROUP", 2)], &[("PIDFD_SIGNAL_PROCESS_GROUP", 4)])],
-        &["with a siginfo"],
-        kernel!("pidfd_send_signal"),
-    ),
-    call("pidfd_open", "", &[bits("flags", 16, &[("PIDFD_NONBLOCK", O_NONBLOCK)], &[("PIDFD_THREAD", 0x80)])], &[], kernel!("pidfd_open")),
+    call("pidfd_send_signal", "", &[], &["with a siginfo"], kernel!("pidfd_send_signal")),
+    call("pidfd_open", "", &[], &[], kernel!("pidfd_open")),
     call("pidfd_getfd", "", &[], &[], kernel!("pidfd_getfd")),
-    // A file in memory: sealing and huge pages need more than the file does.
-    call(
-        "memfd_create",
-        "",
-        &[bits("flags", 16, &[("MFD_CLOEXEC", 1), ("MFD_EXEC", 0x10)], &[("MFD_ALLOW_SEALING", 2), ("MFD_HUGETLB", 4), ("MFD_NOEXEC_SEAL", 8)])],
-        &[],
-        |p, a| handles_state::memfd_create(p, a[0], a[1]),
-    ),
+    // A file in memory.
+    call("memfd_create", "", &[], &[], |p, a| handles_state::memfd_create(p, a[0], a[1])),
     call("flock", "", &[], &[], |p, a| handles_state::flock(p, a[0], a[1])),
 ];
 
@@ -325,9 +275,6 @@ fn sched_setparam(p: &mut Proc, pid: i32, param: u64) -> i64 {
         return err(ARMU_ERRNO_EINVAL);
     }
     let Some(priority) = p.mem.read_u32(param) else { return err(ARMU_ERRNO_EFAULT) };
-    if !own(p, pid) {
-        return p.limit("sched_setparam", "of another process", "");
-    }
     // SCHED_OTHER takes no priority but 0.
     if priority != 0 {
         err(ARMU_ERRNO_EINVAL)
@@ -347,16 +294,11 @@ fn sched_setscheduler(p: &mut Proc, pid: i32, policy: i32, param: u64) -> i64 {
     if !matches!(base, 0 | 1 | 2 | 3 | 5) || (real_time && !(1..=99).contains(&priority)) || (!real_time && priority != 0) {
         return err(ARMU_ERRNO_EINVAL);
     }
-    if !own(p, pid) {
-        return p.limit("sched_setscheduler", "of another process", "");
+    if policy != 0 {
+        err(ARMU_ERRNO_EPERM)
+    } else {
+        0
     }
-    if policy & SCHED_RESET_ON_FORK != 0 {
-        return p.limit("sched_setscheduler", "with SCHED_RESET_ON_FORK", "");
-    }
-    if base != 0 {
-        return p.limit("sched_setscheduler", "to a policy other than SCHED_OTHER", "");
-    }
-    0
 }
 
 // The mask has one cpu. Only the first min(size, 8) bytes of the mask are read, so a short size is a mask padded with zeros and a long one is cut.
@@ -368,9 +310,6 @@ fn sched_setaffinity(p: &mut Proc, pid: i32, size: u32, mask: u64) -> i64 {
     }
     if pid < 0 {
         return err(ESRCH);
-    }
-    if !own(p, pid) {
-        return p.limit("sched_setaffinity", "of another process", "");
     }
     // The cpu that is there is cpu 0: a mask without it names no cpu that exists.
     if bytes[0] & 1 == 0 {
@@ -385,14 +324,8 @@ fn sched_rr_get_interval(p: &mut Proc, pid: i32, ts: u64) -> i64 {
     if pid < 0 {
         return err(ARMU_ERRNO_EINVAL);
     }
-    if !own(p, pid) {
-        return p.limit("sched_rr_get_interval", "of another process", "");
-    }
-    if p.put(ts, &[0u8; 16]).is_some() {
-        0
-    } else {
-        err(ARMU_ERRNO_EFAULT)
-    }
+    let none = [0u8; 16];
+    crate::abi!(p, p.put_arm_time(ts, &none), p.put(ts, &none).map_or(err(ARMU_ERRNO_EFAULT), |()| 0))
 }
 
 // struct sched_attr, as the kernel fills it for a process of SCHED_OTHER, priority 0 and nice 0: the runtime is the base slice of the pinned kernel on one cpu,
@@ -400,9 +333,6 @@ fn sched_rr_get_interval(p: &mut Proc, pid: i32, ts: u64) -> i64 {
 fn sched_getattr(p: &mut Proc, pid: i32, attr: u64, size: u32, flags: u32) -> i64 {
     if attr == 0 || pid < 0 || !(ATTR_VER0..=ATTR_MAX).contains(&size) || flags != 0 {
         return err(ARMU_ERRNO_EINVAL);
-    }
-    if !own(p, pid) {
-        return p.limit("sched_getattr", "of another process", "");
     }
     let n = size.min(ATTR_SIZE);
     let mut out = [0u8; ATTR_SIZE as usize];
@@ -462,18 +392,8 @@ fn sched_setattr(p: &mut Proc, pid: i32, attr: u64, flags: u32) -> i64 {
     {
         return err(ARMU_ERRNO_EINVAL);
     }
-    if !own(p, pid) {
-        return p.limit("sched_setattr", "of another process", "");
-    }
-    if policy != 0 {
-        return p.limit("sched_setattr", "to a policy other than SCHED_OTHER", "");
-    }
-    if attr_flags != 0 {
-        return p.limit("sched_setattr", "with scheduling flags", "");
-    }
-    // The kernel keeps a nice value inside -20..=19, so every value out of it is the nearest bound.
-    if nice != 0 {
-        return p.limit("sched_setattr", "with a nice value", "");
+    if policy != 0 || attr_flags != 0 || nice != 0 {
+        return err(ARMU_ERRNO_EPERM);
     }
     0
 }
@@ -488,18 +408,21 @@ fn getcpu(p: &mut Proc, cpu: u64, node: u64) -> i64 {
     0
 }
 
-// The persona is always PER_LINUX (0), which the call returns as the one it replaced.
+// The call returns the persona it replaced, or with all bits set only the persona.
 fn personality(p: &mut Proc, persona: u32) -> i64 {
+    let old = p.identity.persona as i64;
     if persona == u32::MAX {
-        return 0;
+        return old;
     }
     // PER_LINUX32 is a 32-bit persona, which a kernel without AArch32 refuses; the kernel looks at the low byte only.
     if persona & 0xff == 8 {
         return err(ARMU_ERRNO_EINVAL);
     }
     // A persona that is not taken stops the run: the call then returns what the run is told to ignore.
-    p.takes("personality", "persona", persona as u64);
-    0
+    if p.takes("personality", "persona", persona as u64) {
+        p.identity.persona = persona;
+    }
+    old
 }
 
 // The class of an I/O priority is in bits 13 to 15, and its level in the low three bits of the data. A class of none has no level.
@@ -511,7 +434,7 @@ fn ioprio_valid(value: i32) -> bool {
     }
 }
 
-// Every process has the default priority, which a process reads back as 0: a set to it changes nothing, and any other value would have to be kept.
+// Every process has the default priority, which a process reads back as 0: a set to it changes nothing, and any other value is EPERM.
 fn ioprio_set(p: &mut Proc, which: i32, who: i32, value: i32) -> i64 {
     if !ioprio_valid(value) {
         return err(ARMU_ERRNO_EINVAL);
@@ -523,24 +446,37 @@ fn ioprio_set(p: &mut Proc, which: i32, who: i32, value: i32) -> i64 {
         3 => who == 0 || who as u32 == p.uid,
         _ => return err(ARMU_ERRNO_EINVAL),
     };
-    if !ours {
-        return p.limit("ioprio_set", if which == 1 { "of another process" } else { "of a process group or a user that is not this process's" }, "");
-    }
-    if value != 0 {
-        return p.limit("ioprio_set", "to a value other than the default", "");
+    if !ours || value != 0 {
+        return err(ARMU_ERRNO_EPERM);
     }
     0
 }
 
 fn ioprio_get(p: &mut Proc, which: i32, who: i32) -> i64 {
     match which {
-        1 if who < 0 => err(ESRCH),
         1 if own(p, who) => 0,
-        1 => p.limit("ioprio_get", "of another process", ""),
         2 if who == 0 || who as i64 == p.pgid => IOPRIO_DEFAULT_GROUP,
         3 if who == 0 || who as u32 == p.uid => IOPRIO_DEFAULT_GROUP,
-        2 | 3 => p.limit("ioprio_get", "of a process group or a user that is not this process's", ""),
+        1..=3 => err(ESRCH),
         _ => err(ARMU_ERRNO_EINVAL),
+    }
+}
+
+// A call whose argument names a process: for one of the run, the answer the layer gives the caller, since every process has the same scheduling state.
+pub(crate) fn scheduling(p: &mut Proc, name: &str, a: [u64; 6]) -> i64 {
+    let pid = a[0] as i32;
+    match name {
+        "sched_getparam" => p.sched_getparam(a[0], a[1]),
+        "sched_getscheduler" => p.sched_getscheduler(a[0]),
+        "sched_getaffinity" => p.sched_getaffinity(a[0], a[1], a[2]),
+        "sched_setparam" => sched_setparam(p, pid, a[1]),
+        "sched_setscheduler" => sched_setscheduler(p, pid, a[1] as i32, a[2]),
+        "sched_setaffinity" => sched_setaffinity(p, pid, a[1] as u32, a[2]),
+        "sched_rr_get_interval" => sched_rr_get_interval(p, pid, a[1]),
+        "sched_getattr" => sched_getattr(p, pid, a[1], a[2] as u32, a[3] as u32),
+        "sched_setattr" => sched_setattr(p, pid, a[1], a[2] as u32),
+        "ioprio_get" => ioprio_get(p, a[0] as i32, a[1] as i32),
+        _ => ioprio_set(p, a[0] as i32, a[1] as i32, a[2] as i32),
     }
 }
 
@@ -550,7 +486,7 @@ fn get_robust_list(p: &mut Proc, pid: i32, head: u64, size: u64) -> i64 {
         return err(ESRCH);
     }
     if pid != 0 && pid as i64 != p.th.tid {
-        return p.limit("get_robust_list", "of another thread", "");
+        return err(ARMU_ERRNO_EPERM);
     }
     if crate::arm_only!(p.put_word(size, 3 * p.pointer_size()).is_none(), p.put(size, &24u64.to_le_bytes()).is_none()) {
         return err(ARMU_ERRNO_EFAULT);

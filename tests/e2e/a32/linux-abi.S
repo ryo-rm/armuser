@@ -146,11 +146,11 @@ end_auxv:
     cmp r0, #0
     bne fail
     ldr r0, [sp, #260]
-    ldr r1, =0x63726161
+    ldr r1, =0x766d7261             @ "armv"
     cmp r0, r1
     bne fail
     ldr r0, [sp, #264]
-    ldr r1, =0x00343668
+    ldr r1, =0x00006c38             @ "8l"
     cmp r0, r1
     bne fail
 
@@ -273,6 +273,8 @@ boundary:
     beq test_old_clock
     cmp r1, #'i'
     beq test_stat_time
+    cmp r1, #'n'
+    beq test_numbers
     b fail
 
 test_range:
@@ -355,9 +357,9 @@ test_locks:
     cmn r0, #22
     bne fail
     mov r0, #1
-    mov r1, #9
+    mov r1, #36
     svc #0
-    cmn r0, #38
+    cmn r0, #22
     bne fail
     @ F_GETLK uses a 16-byte flock, including a signed 32-bit length.
     mov r0, #0
@@ -491,6 +493,110 @@ overflow_copyout:
     bne fail
     ldr r0, [sp]
     cmp r0, r4
+    bne fail
+    b success
+
+test_numbers:
+    @ getpgrp is the group getpgid(0) names.
+    mov r10, #15
+    mov r7, #65
+    svc #0
+    mov r4, r0
+    cmp r4, #0
+    ble fail
+    mov r0, #0
+    mov r7, #132
+    svc #0
+    cmp r0, r4
+    bne fail
+    mov r10, #16
+    @ setrlimit takes two words, and all ones is infinity.
+    mov r0, #1
+    str r0, [sp]
+    mvn r0, #0
+    str r0, [sp, #4]
+    mov r0, #4
+    mov r1, sp
+    mov r7, #75
+    svc #0
+    cmp r0, #0
+    bne fail
+    mov r0, #4
+    add r1, sp, #8
+    mov r7, #191
+    svc #0
+    cmp r0, #0
+    bne fail
+    ldrd r0, r1, [sp, #8]
+    cmp r0, #1
+    bne fail
+    cmn r1, #1
+    bne fail
+    mov r10, #17
+    @ The interval of the round robin is two words: the third one stays.
+    mov r4, #73
+    str r4, [sp, #8]
+    mov r0, #0
+    mov r1, sp
+    mov r7, #161
+    svc #0
+    cmp r0, #0
+    bne fail
+    ldr r0, [sp, #8]
+    cmp r0, r4
+    bne fail
+    mov r10, #18
+    @ A sigevent has the signal after a value of one word: SIGALRM.
+    mov r0, #0
+    str r0, [sp]
+    str r0, [sp, #8]
+    mov r0, #14
+    str r0, [sp, #4]
+    mov r0, #1
+    mov r1, sp
+    add r2, sp, #64
+    mov r7, #257
+    svc #0
+    cmp r0, #0
+    bne fail
+    mov r0, #0
+    str r0, [sp]
+    str r0, [sp, #4]
+    str r0, [sp, #12]
+    mov r0, #1000
+    str r0, [sp, #8]
+    ldr r0, [sp, #64]
+    mov r1, #0
+    mov r2, sp
+    mov r3, #0
+    mov r7, #258
+    svc #0
+    cmp r0, #0
+    bne fail
+    ldr r0, [sp, #64]
+    add r1, sp, #16
+    mov r7, #259
+    svc #0
+    cmp r0, #0
+    bne fail
+    @ The value left is some of the 1000 s: not 0 and no more.
+    ldr r0, [sp, #24]
+    ldr r1, [sp, #28]
+    orrs r2, r0, r1
+    beq fail
+    movw r1, #1000
+    cmp r0, r1
+    bgt fail
+    @ The strings of argv and envp follow one another.
+    mov r10, #19
+    ldr r0, [sp, #516]
+    ldr r1, [sp, #520]
+    add r0, r0, #6                  @ "guest"
+    cmp r0, r1
+    bne fail
+    ldr r0, [sp, #528]
+    add r1, r1, #8                  @ "numbers"
+    cmp r0, r1
     bne fail
     b success
 

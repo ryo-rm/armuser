@@ -9,6 +9,15 @@ import { HOST_KINDS, type hostFactory } from '../../../tests/support/hosts.ts';
 
 const ENOTDIR = 20, ENOENT = 2, S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFCHR = 0o020000;
 const enc = (s: string) => new TextEncoder().encode(s);
+const O_DIRECTORY = 0o40000;
+// The names of every record readdir gives for the directory open as fd.
+function listed(h: ReturnType<ReturnType<typeof hostFactory>>, fd: number): string[] {
+  const out: string[] = [], b = new Uint8Array(64);
+  for (let n = h.readdir(fd, b); n > 0; n = h.readdir(fd, b)) {
+    for (let at = 0; at < n; at += 11 + b[at + 8]!) out.push(new TextDecoder().decode(b.subarray(at + 11, at + 11 + b[at + 8]!)));
+  }
+  return out;
+}
 const stat = (h: ReturnType<ReturnType<typeof hostFactory>>) => (p: string) => {
   const b = new Uint8Array(64), r = h.stat(enc(p), 0, b), v = new DataView(b.buffer);
   return r < 0 ? r : { size: Number(v.getBigUint64(8, true)), mode: v.getUint32(40, true), rdev: v.getBigUint64(56, true) };
@@ -35,6 +44,14 @@ describe.each(HOST_KINDS)('the %s host', (kind) => {
       expect(st.rdev).toBe(0x103n);
     });
     test('a name that is no device is the files\'', ({ answers }) => { expect(answers.stat('/d/console')).toMatchObject({ size: 1 }); });
+    test('a listing of /dev names every device once, among the files', ({ answers }) => {
+      const { h } = answers, fd = h.open(enc('/dev'), O_DIRECTORY, 0);
+      expect(listed(h, fd).sort()).toEqual(['console', 'full', 'null', 'random', 'tty', 'urandom', 'zero']);
+    });
+    test('a listing of /dev says that a device is one where the files hold a file of its name', ({ answers }) => {
+      const { h } = answers, fd = h.open(enc('/dev'), O_DIRECTORY, 0), b = new Uint8Array(512), n = h.readdir(fd, b);
+      expect(new TextDecoder().decode(b.subarray(0, n))).toContain('\x02null');
+    });
     test('the device opened through a link takes writes and reads nothing', ({ answers }) => {
       const { h } = answers;
       const fd = h.open(enc('/d/null'), 2, 0);

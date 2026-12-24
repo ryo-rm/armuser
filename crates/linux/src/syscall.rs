@@ -5,10 +5,12 @@ use crate::generated::syscalls::SYSCALLS;
 use crate::guest::CStrError;
 use crate::host::*;
 use crate::lock::{self, Key};
+use crate::place::{Place, State};
+use crate::procfs::Opened;
 use crate::table::{self, Arg, Call, Class};
 use crate::thread::Wait;
 use crate::{After, Fd, File, Pipe, Proc, Special, PAGE};
-use crate::{ARMU_STOP_HOST, ARMU_STOP_INTERNAL, ARMU_STOP_UNIMPLEMENTED};
+use crate::{ARMU_STOP_HOST, ARMU_STOP_UNIMPLEMENTED};
 use calls::identity_state::{self, creds};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -19,20 +21,19 @@ pub(crate) const O_ACCMODE: u64 = 3;
 const EXDEV: i32 = 18;
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
-const O_CREAT: u64 = 0o100;
-const O_EXCL: u64 = 0o200;
-const O_NOCTTY: u64 = 0o400;
-const O_TRUNC: u64 = 0o1000;
-const O_APPEND: u64 = 0o2000;
+pub(crate) const O_CREAT: u64 = 0o100;
+pub(crate) const O_EXCL: u64 = 0o200;
+pub(crate) const O_TRUNC: u64 = 0o1000;
+pub(crate) const O_APPEND: u64 = 0o2000;
+const CAP_SETPCAP: u32 = 8;
 const CAP_V1: u32 = 0x1998_0330;
 const CAP_V2: u32 = 0x2007_1026;
 const CAP_V3: u32 = 0x2008_0522;
-const PR_SET_VMA: u64 = 0x5356_4d41;
 pub(crate) const CAP_LAST_CAP: u64 = 40; // CAP_CHECKPOINT_RESTORE, the last capability of the pinned kernel
-const O_NONBLOCK: u64 = 0o4000;
-const O_DIRECTORY: u64 = 0o40000;
-const O_NOFOLLOW: u64 = 0o100000;
-const O_LARGEFILE: u64 = 0o400000;
+pub(crate) const O_NONBLOCK: u64 = 0o4000;
+pub(crate) const O_DIRECTORY: u64 = 0o40000;
+pub(crate) const O_NOFOLLOW: u64 = 0o100000;
+pub(crate) const O_LARGEFILE: u64 = 0o400000;
 pub(crate) const O_NOATIME: u64 = 0o1000000;
 const RENAME_NOREPLACE: u64 = 1;
 const O_CLOEXEC: u64 = 0o2000000;
@@ -56,12 +57,37 @@ const F_DUPFD_CLOEXEC: u64 = 1030;
 const F_GETLK: u64 = 5;
 const F_SETLK: u64 = 6;
 const F_SETLKW: u64 = 7;
+const F_SETOWN: u64 = 8;
+const F_GETOWN: u64 = 9;
+const F_SETSIG: u64 = 10;
+const F_GETSIG: u64 = 11;
+const F_SETOWN_EX: u64 = 15;
+const F_GETOWN_EX: u64 = 16;
+// The kinds of struct f_owner_ex: a thread (0), a process and a process group.
+const F_OWNER_PID: u32 = 1;
+const F_OWNER_PGRP: u32 = 2;
+pub(crate) const ASYNC_SET: &str = "F_SETFL that turns on O_ASYNC, which sends no SIGIO";
+pub(crate) const ASYNC_REQUEST: &str = "FIOASYNC that turns on O_ASYNC, which sends no SIGIO";
+
+// Whether a kernel would send SIGIO for the file: a pipe, a socket, a character device and a stream of the host.
+fn signals(f: &File) -> bool {
+    f.pipe.is_some() || f.socket().is_some() || f.chr || (!f.reopen && f.special.is_none())
+}
+const F_SETPIPE_SZ: u64 = 1031;
+const F_GETPIPE_SZ: u64 = 1032;
+const O_DSYNC: u64 = 0o10000;
+const O_ASYNC: u64 = 0o20000;
+const O_DIRECT: u64 = 0o200000;
+const O_SYNC: u64 = 0o4000000 | O_DSYNC;
+const O_TMPFILE: u64 = 0o20000000;
+const ENOTDIR: i32 = 20;
 const EDEADLK: i32 = 35;
 const ENOLCK: i32 = 37;
 const EBUSY: i32 = 16;
 pub(crate) const ESRCH: i32 = 3;
 pub(crate) const EINTR: i32 = 4;
 pub(crate) const E2BIG: i32 = 7;
+pub(crate) const ETXTBSY: i32 = 26;
 
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_NOSIGNAL: u64 = 0x4000;
@@ -73,19 +99,17 @@ const SO_RCVBUF: u64 = 8;
 const SO_PROTOCOL: u64 = 38;
 const SO_DOMAIN: u64 = 39;
 const ARMU_ERRNO_ENOPROTOOPT: i32 = 92;
-const TCGETS: u64 = 0x5401;
 const FIONREAD: u64 = 0x541b;
-const FIONBIO: u64 = 0x5421;
-const FIONCLEX: u64 = 0x5450;
-const FIOCLEX: u64 = 0x5451;
+pub(crate) const FIONBIO: u64 = 0x5421;
+pub(crate) const FIONCLEX: u64 = 0x5450;
+pub(crate) const FIOCLEX: u64 = 0x5451;
 const FICLONE: u64 = 0x4004_9409;
-const ARMU_ERRNO_EOPNOTSUPP: i32 = 95;
+pub(crate) const ARMU_ERRNO_EOPNOTSUPP: i32 = 95;
 const ARMU_ERRNO_ENOTSOCK: i32 = 88;
 const ARMU_ERRNO_EFBIG: i32 = 27;
 const ARMU_ERRNO_ENODATA: i32 = 61;
 const ARMU_ERRNO_EAFNOSUPPORT: i32 = 97;
 const ARMU_ERRNO_EPROTONOSUPPORT: i32 = 93;
-const TIOCGWINSZ: u64 = 0x5413;
 pub(crate) const PATH_MAX: u64 = 4096;
 const ENFILE: i32 = 23;
 // What an open host file takes of the budget of host memory besides its path (the record of the file), and what a directory keeps of the host's records.
@@ -95,9 +119,9 @@ pub(crate) const DIR_BYTES: u64 = 4096;
 // descriptor's directory, which a walk may go through first, as many. A link costs two calls and a ".." in a path of a process without the privilege one
 // more, to ask the host what the directory it leaves allows.
 const WALK_MAX: u32 = 2 * PATH_MAX as u32;
-const IO_MAX: u64 = 1 << 30; // one read or write moves at most this many bytes, so the count fits the host's int32_t
-                             // sendfile and copy_file_range move at most this many bytes a call and return the short count (as a kernel may), so that no call holds the step of a run
-                             // for as long as the host takes to copy a count the guest chose: /dev/zero to /dev/null with a count of 2^63 would not end.
+pub(crate) const IO_MAX: u64 = 1 << 30; // one read or write moves at most this many bytes, so the count fits the host's int32_t
+                                        // sendfile and copy_file_range move at most this many bytes a call and return the short count (as a kernel may), so that no call holds the step of a run
+                                        // for as long as the host takes to copy a count the guest chose: /dev/zero to /dev/null with a count of 2^63 would not end.
 const COPY_MAX: u64 = 1 << 20;
 // The end of the address space of a process, which no range of a call may pass (access_ok of a kernel with 48-bit addresses).
 pub(crate) const USER_END: u64 = 1 << 48;
@@ -219,11 +243,15 @@ impl Proc {
     pub(crate) fn resolve_following(&self, dirfd: i64, addr: u64, follow: bool) -> Result<Vec<u8>, i64> {
         let path = self.resolve(dirfd, addr)?;
         self.follows(&path, follow)?;
-        Ok(path)
+        if follow {
+            self.follow_virtual(path)
+        } else {
+            Ok(path)
+        }
     }
     // The same for a path the caller has read already.
     pub(crate) fn resolve_name(&self, dirfd: i64, rel: &[u8]) -> Result<Vec<u8>, i64> {
-        let path = self.walk(dirfd, rel)?;
+        let path = self.walk(dirfd, rel, false)?;
         match tail_of(rel) {
             Tail::Name => Ok(path),
             _ => self.must_be_dir(path, false),
@@ -233,14 +261,65 @@ impl Proc {
     // the entry itself, and what the end of the path means is the call's to say (entry_refusal and create_refusal).
     pub(crate) fn resolve_entry(&self, dirfd: i64, addr: u64) -> Result<(Vec<u8>, Tail), i64> {
         let rel = self.string(addr)?;
-        let path = self.walk(dirfd, &rel)?;
+        let path = self.walk(dirfd, &rel, false)?;
         Ok((path, tail_of(&rel)))
+    }
+    // The same for a call that renames or removes entries, with the path as given kept: real_name may have to walk it again.
+    fn resolve_named_entry(&self, dirfd: i64, addr: u64) -> Result<(Vec<u8>, Tail, Vec<u8>), i64> {
+        let rel = self.string(addr)?;
+        let path = self.walk(dirfd, &rel, false)?;
+        let tail = tail_of(&rel);
+        Ok((path, tail, rel))
+    }
+    // Whether a rename or a removal of the entry at path can be one of a name the layer keeps: its last component, which no walk resolves, is in
+    // one of them (or is the root of a tree of the layer's). Any other needs no walk of its directories.
+    fn may_be_tracked(&self, path: &[u8]) -> bool {
+        let name = path.rsplit(|&c| c == b'/').next().unwrap_or_default();
+        let has = |kept: &[u8]| kept.split(|&c| c == b'/').any(|part| part == name);
+        name == b"proc"
+            || name == b"sys"
+            || self.settled_places().iter().any(|p| has(&p.path()))
+            || self.h.state().sockets.try_borrow().is_ok_and(|g| g.any_path(has))
+    }
+    // path, which a walk made of rel, without the links of its directories, as tracked names are; path itself when they do not all resolve, or
+    // the walk was physical.
+    fn real_name(&self, dirfd: i64, rel: &[u8], path: Vec<u8>) -> Vec<u8> {
+        if !self.fs_privileged() {
+            return path;
+        }
+        self.walk(dirfd, rel, true).unwrap_or(path)
+    }
+    // Makes the name of a tracked file the one without links, while the path still leads to it. Err is the error of the walk of the path.
+    pub(crate) fn settle_name(&self, place: &Place) -> Result<(), i64> {
+        let Some(path) = place.named().filter(|_| !place.settled()) else { return Ok(()) };
+        let mut real = match (place.entry, path.iter().rposition(|&c| c == b'/')) {
+            (true, Some(cut)) => {
+                let mut dir = self.canonical(path.get(..cut).unwrap_or_default())?;
+                dir.extend_from_slice(path.get(cut..).unwrap_or_default());
+                dir
+            }
+            _ => self.canonical_file(&path)?,
+        };
+        if real.is_empty() {
+            real.push(b'/');
+        }
+        place.settle(real);
+        Ok(())
+    }
+    // Every tracked name, settled: before a rename or a removal, which finds them by these names.
+    fn settled_places(&self) -> Vec<Rc<Place>> {
+        let places = self.h.state().places.borrow().live();
+        for place in &places {
+            // A name that leads nowhere (the file was changed from outside the run) stays as it was given.
+            let _ = self.settle_name(place);
+        }
+        places
     }
     // A path that ends in a slash, "." or ".." must name a directory, and follows a symbolic link there. A name that is not there is the call's to answer,
     // unless strict says that the directory has to exist.
     fn must_be_dir(&self, path: Vec<u8>, strict: bool) -> Result<Vec<u8>, i64> {
         let mut s = ArmuHostStat::default();
-        let r = self.h.stat(&path, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut s);
+        let r = self.lstat_path(&path, &mut s);
         if r < 0 {
             return if strict { Err(r as i64) } else { Ok(path) };
         }
@@ -258,7 +337,7 @@ impl Proc {
         }
         if tail == Tail::Slash {
             let mut s = ArmuHostStat::default();
-            if self.h.stat(path, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut s) < 0 {
+            if self.lstat_path(path, &mut s) < 0 {
                 return None;
             }
             return match (s.mode & 0o170000 == 0o040000, call) {
@@ -285,10 +364,14 @@ impl Proc {
             return None;
         }
         let mut s = ArmuHostStat::default();
-        if self.h.stat(path, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut s) < 0 {
+        if self.lstat_path(path, &mut s) < 0 {
             return Some(err(ARMU_ERRNO_ENOENT));
         }
-        // The name is taken, unless what the end of the path asks for is a directory and it is none (or a link to nothing).
+        // A slash after a name that is taken is EEXIST whatever the name is.
+        if tail == Tail::Slash {
+            return Some(err(ARMU_ERRNO_EEXIST));
+        }
+        // The name is taken, unless "." or ".." asks for a directory and it is none (or a link to nothing).
         Some(match self.must_be_dir(path.to_vec(), true) {
             Ok(_) => err(ARMU_ERRNO_EEXIST),
             Err(e) => e,
@@ -344,7 +427,12 @@ impl Proc {
     }
     fn stat_of(&self, path: &[u8], follow: bool) -> Option<ArmuHostStat> {
         let mut s = ArmuHostStat::default();
-        (self.h.stat(path, if follow { 0 } else { ARMU_HOST_AT_SYMLINK_NOFOLLOW }, &mut s) >= 0).then_some(s)
+        (self.stat_path(path, if follow { 0 } else { ARMU_HOST_AT_SYMLINK_NOFOLLOW }, &mut s) >= 0).then_some(s)
+    }
+    // Whether a process of the run executes the file at path. The host is asked only while one executes a file.
+    fn runs(&self, path: &[u8], follow: bool) -> bool {
+        let busy = &self.h.state().busy;
+        busy.borrow().executes_any() && self.stat_of(path, follow).is_some_and(|s| busy.borrow().executed(s.ino, s.mtime_ns))
     }
     fn parent_of(path: &[u8]) -> Vec<u8> {
         match path.iter().rposition(|&c| c == b'/') {
@@ -425,44 +513,69 @@ impl Proc {
     }
 
     // The path that a path of the guest names, relative to dirfd, as an absolute normalized path whose last name is not followed (the call asks the host to
-    // follow it or not). A walk of a process with the privilege that has no ".." is lexical and asks the host nothing. Any other is physical, as a kernel's
+    // follow it or not). With real the walk is physical. A walk of a process with the privilege that has no ".." is lexical and asks the host nothing. Any other is physical, as a kernel's
     // is: each name but the last is looked up (one host stat), a symbolic link in the middle is followed (one more host call to read it), the search
     // permission of each directory is checked, and ".." leaves the directory the links lead to, not the name before it. It makes at most WALK_MAX host
     // calls, whatever the path, and a path that needs more is ENAMETOOLONG.
-    fn walk(&self, dirfd: i64, rel: &[u8]) -> Result<Vec<u8>, i64> {
+    fn walk(&self, dirfd: i64, rel: &[u8], real: bool) -> Result<Vec<u8>, i64> {
         if rel.is_empty() {
             return Err(err(ARMU_ERRNO_ENOENT));
         }
         let absolute = rel.first() == Some(&b'/');
         let mut base: Vec<u8> = Vec::new();
-        let mut at_fd = false;
+        let mut at_fd = None;
         if !absolute {
-            if dirfd as i32 == AT_FDCWD {
-                base.extend_from_slice(&self.cwd);
+            let place = if dirfd as i32 == AT_FDCWD {
+                self.cwd.clone()
             } else {
                 let f = self.file(dirfd as u64).ok_or(err(ARMU_ERRNO_EBADF))?;
                 if !f.dir {
                     return Err(err(ARMU_ERRNO_ENOTDIR));
                 }
-                let handle = f.named_handle();
-                if handle < 0 {
-                    return Err(i64::from(handle));
+                let place = f.name.clone().ok_or(err(ARMU_ERRNO_ENOTDIR))?;
+                if !matches!(f.special, Some(Special::Proc(_))) && place.state() == State::Named {
+                    let handle = f.named_handle();
+                    if handle < 0 {
+                        return Err(i64::from(handle));
+                    }
                 }
-                base.extend_from_slice(&f.path);
-                at_fd = true;
+                at_fd = Some(place.clone());
+                place
+            };
+            // Of a directory whose name is gone only the parent is reached.
+            let up = rel.split(|&c| c == b'/').find(|p| !p.is_empty() && *p != b".") == Some(b"..");
+            match place.state() {
+                State::Named => {}
+                State::Removed if up => {}
+                _ => return Err(err(ARMU_ERRNO_ENOENT)),
             }
+            base = place.path();
         }
         if base == b"/" {
             base.clear();
         }
         let parts: Vec<&[u8]> = rel.split(|&c| c == b'/').collect();
-        let physical = !self.fs_privileged() || parts.contains(&&b".."[..]);
+        let own = |p: &[u8]| [&b"/proc"[..], b"/dev/fd", b"/dev/std", b"/dev/shm/"].iter().any(|o| p.starts_with(o));
+        let mut plain: Vec<u8> = Vec::new();
+        for p in base.split(|&c| c == b'/').chain(parts.iter().copied()).filter(|p| !p.is_empty() && *p != b".") {
+            plain.push(b'/');
+            plain.extend_from_slice(p);
+        }
+        if rel.ends_with(b"/") {
+            plain.push(b'/');
+        }
+        let physical = real || !self.fs_privileged() || parts.contains(&&b".."[..]) || own(&plain);
         let mut out = if physical {
-            // The working directory is a path that chdir made physical. The path of a descriptor is not: it is walked first, and no permission is asked of
+            // The working directory is a path that chdir made physical. That of a descriptor is made so first, and no permission is asked of
             // the directories on the way to it, which were checked when it was opened.
-            if at_fd {
-                let before = base.split(|&c| c == b'/').map(|p| Step { part: p.to_vec(), kind: Kind::Middle, check: false }).collect();
-                base = self.walk_from(Vec::new(), before, true)?;
+            if let Some(place) = &at_fd {
+                if place.state() == State::Named {
+                    self.settle_name(place)?;
+                    base = place.path();
+                    if base == b"/" {
+                        base.clear();
+                    }
+                }
             }
             let last = parts.iter().rposition(|p| !p.is_empty() && *p != b".");
             let todo = parts
@@ -531,7 +644,7 @@ impl Proc {
                 return Err(err(ARMU_ERRNO_ENAMETOOLONG));
             }
             let mut s = ArmuHostStat::default();
-            let r = self.h.stat(&next, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut s);
+            let r = self.lstat_path(&next, &mut s);
             if r < 0 {
                 if strict {
                     return Err(r as i64);
@@ -545,6 +658,13 @@ impl Proc {
                     out = next;
                     known = Some(s);
                 }
+                // A link to an open file without a path: the walk ends at it, and cannot go through it.
+                0o120000 if self.object_link(&next) => {
+                    if step.kind != Kind::Followed {
+                        return Err(err(ARMU_ERRNO_ENOTDIR));
+                    }
+                    out = next;
+                }
                 0o120000 => {
                     links += 1;
                     lookups += 1;
@@ -552,7 +672,7 @@ impl Proc {
                         return Err(err(ARMU_ERRNO_ELOOP));
                     }
                     let mut target = vec![0u8; PATH_MAX as usize];
-                    let n = self.h.readlink(&next, &mut target);
+                    let n = self.readlink_path(&next, &mut target);
                     if n < 0 {
                         return Err(n as i64);
                     }
@@ -609,6 +729,18 @@ impl Proc {
         self.walk_from(Vec::new(), todo, true)
     }
 
+    // The same for a path whose last name may be any file.
+    fn canonical_file(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
+        let parts: Vec<&[u8]> = path.split(|&c| c == b'/').collect();
+        let last = parts.iter().rposition(|p| !p.is_empty());
+        let todo = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Step { part: p.to_vec(), kind: if Some(i) == last { Kind::Followed } else { Kind::Middle }, check: false })
+            .collect();
+        self.walk_from(Vec::new(), todo, true)
+    }
+
     fn put_stat(&mut self, addr: u64, s: &ArmuHostStat) -> i64 {
         let mut k = [0u8; 128]; // struct stat
         put_u64(&mut k, 0, 1); // dev
@@ -634,36 +766,27 @@ impl Proc {
     }
 
     fn openat(&mut self, dirfd: i64, path_addr: u64, flags: u64, mode: u64) -> i64 {
-        // O_NONBLOCK passes: the host opens only files and directories, and a read or a write of those never waits.
-        if !self.takes("openat", "flags", flags) {
-            return 0;
-        }
         // O_PATH keeps only what names the file: the other flags, the access mode among them, are ignored, and nothing is created.
         let flags = if flags & O_PATH != 0 { flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } else { flags };
         if flags & O_ACCMODE == 3 {
             return self.limit("openat", "with the access mode 3", "");
         }
+        // A file system without them: no unnamed files (O_TMPFILE, which needs write access) and no direct I/O.
+        if flags & O_TMPFILE != 0 {
+            return err(if flags & O_DIRECTORY != 0 && flags & O_ACCMODE != 0 { ARMU_ERRNO_EOPNOTSUPP } else { ARMU_ERRNO_EINVAL });
+        }
+        if flags & O_DIRECT != 0 {
+            return err(ARMU_ERRNO_EINVAL);
+        }
         let (path, tail) = match self.resolve_entry(dirfd, path_addr) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        // The files of /proc and /sys the layer answers itself (procfs.rs). A name that asks for a directory is not one.
-        if tail != Tail::Name && flags & O_CREAT == 0 && self.procfs_file(&path).is_some() {
-            return err(ARMU_ERRNO_ENOTDIR);
-        }
-        if tail == Tail::Name && flags & O_PATH == 0 {
-            if let Some(file) = self.procfs_file(&path) {
-                return if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                    err(ARMU_ERRNO_EEXIST)
-                } else if flags & O_DIRECTORY != 0 {
-                    err(ARMU_ERRNO_ENOTDIR)
-                } else if (file.read_only_at_open || !self.fs_privileged()) && flags & (O_ACCMODE | O_TRUNC) != 0 {
-                    err(ARMU_ERRNO_EACCES)
-                } else {
-                    calls::handles_state::open_answer(self, &file.text, file.answer, flags)
-                };
-            }
-        }
+        // The files of /proc, /sys and /dev the layer answers itself (procfs).
+        let path = match self.open_virtual(path, tail, flags) {
+            Opened::Done(answer) => return answer,
+            Opened::Host(path) => path,
+        };
         // A path that ends in a slash, "." or ".." names a directory, which no call makes with a file: O_CREAT is EISDIR for a name that can be made, and ENOENT
         // for one whose directory is not there.
         let path = if tail == Tail::Name {
@@ -689,7 +812,7 @@ impl Proc {
         if flags & O_PATH != 0 && flags & O_NOFOLLOW != 0 {
             let mut s = ArmuHostStat::default();
             if self.h.stat(&path, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut s) >= 0 && s.mode & 0o170000 == 0o120000 {
-                return self.limit("openat", "with O_PATH and O_NOFOLLOW of a symbolic link", "");
+                return if flags & O_DIRECTORY != 0 { err(ENOTDIR) } else { self.open_link(path, flags) };
             }
         }
         // The directories a symbolic link at the end of the name leads through are searched, unless the call does not follow it (a name that O_EXCL makes is
@@ -717,7 +840,7 @@ impl Proc {
                 hf |= h;
             }
         }
-        if flags & O_TRUNC != 0 && self.h.state().shared_maps.borrow().holds(&path) {
+        if flags & O_TRUNC != 0 && self.shares(&path) {
             return self.limit("openat", "O_TRUNC of a file that a shared mapping holds", "");
         }
         // The name of a socket cannot be opened, though the host holds it as a file (calls/sockets_state.rs). The host is asked only while such a name exists.
@@ -765,6 +888,11 @@ impl Proc {
                 None => {}
             }
         }
+        // A program that runs cannot be written. O_CREAT with O_EXCL is EEXIST for it, which the host answers.
+        let writes = flags & O_PATH == 0 && flags & (O_ACCMODE | O_TRUNC) != 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
+        if writes && self.runs(&path, flags & O_NOFOLLOW == 0) {
+            return err(ETXTBSY);
+        }
         // Reserve before the host can create or truncate a file. Return the directory charge for ordinary files.
         let worst = FILE_BYTES + path.len() as u64 + DIR_BYTES;
         if !self.charge(worst) {
@@ -777,9 +905,17 @@ impl Proc {
         let hfd = self.h.open(&path, hf, (mode as u32) & 0o7777 & !self.umask);
         if hfd < 0 {
             self.h.state().release(worst);
+            // A link of the host's that leads to a file of the layer's is one the host cannot follow.
+            if hfd == -ARMU_ERRNO_ENOENT && flags & O_NOFOLLOW == 0 {
+                if let Some(into) = self.host_link_into(&path) {
+                    if let Opened::Done(answer) = self.open_virtual(into, tail, flags) {
+                        return answer;
+                    }
+                }
+            }
             return hfd as i64;
         }
-        let status = if flags & O_PATH != 0 { O_PATH } else { (flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)) | largefile!(self, flags) };
+        let status = if flags & O_PATH != 0 { O_PATH } else { (flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_SYNC)) | largefile!(self, flags) };
         let mut f = File::opened(self.h, hfd, status as u32, path, hf);
         f.charged.set(worst); // given back as f goes, on every return below
         if let Some(b) = born.as_ref().filter(|_| !existed) {
@@ -801,11 +937,32 @@ impl Proc {
         f.rdev = s.rdev;
         f.ino = s.ino;
         f.file_identity = (f.dir || s.mode & 0o170000 == 0o100000).then_some(s.file_identity);
+        if s.mode & 0o170000 == 0o100000 && flags & O_PATH == 0 && flags & O_ACCMODE != 0 {
+            f.writing = Some(self.h.state().busy.borrow_mut().write(s.ino));
+        }
         // Retained paths and directory records count against the run budget.
         if !f.dir {
             self.h.state().release(DIR_BYTES);
             f.charged.set(worst - DIR_BYTES);
         }
+        self.install(Rc::new(f), flags & O_CLOEXEC != 0, 0)
+    }
+
+    // Whether a shared mapping holds the file at the path, which may go through links.
+    fn shares(&self, path: &[u8]) -> bool {
+        let maps = &self.h.state().shared_maps;
+        maps.borrow().holds(path) || !maps.borrow().is_empty() && self.canonical_file(path).is_ok_and(|real| maps.borrow().holds(&real))
+    }
+
+    // A descriptor of a symbolic link itself (O_PATH with O_NOFOLLOW): it names the link for fstat and readlinkat, and nothing is open on the host.
+    fn open_link(&mut self, path: Vec<u8>, flags: u64) -> i64 {
+        let charged = FILE_BYTES + path.len() as u64;
+        if !self.charge(charged) {
+            return err(ENFILE);
+        }
+        let mut f = File::new(self.h, -1, O_PATH as u32);
+        (f.link, f.name) = (true, Some(Place::new(self.h, path, false, true)));
+        f.charged.set(charged);
         self.install(Rc::new(f), flags & O_CLOEXEC != 0, 0)
     }
 
@@ -816,7 +973,8 @@ impl Proc {
             // No descriptor but the working directory, which AT_FDCWD names.
             if dirfd as i32 == AT_FDCWD {
                 let mut s = ArmuHostStat::default();
-                let r = self.h.stat(&self.cwd, 0, &mut s);
+                let Some(cwd) = self.cwd.named() else { return Err(err(ARMU_ERRNO_ENOENT)) };
+                let r = self.stat_path(&cwd, 0, &mut s);
                 return if r < 0 { Err(r as i64) } else { Ok(s) };
             }
             return self.fd_stat(dirfd as u64);
@@ -826,28 +984,13 @@ impl Proc {
         let tail = tail_of(&rel);
         let path = self.resolve_name(dirfd, &rel)?;
         self.follows(&path, follow)?;
-        if let Some(file) = self.procfs_file(&path) {
-            // The answered files are files: a name that asks for a directory is ENOTDIR (the host, which has none of them, did not say so).
-            if tail != Tail::Name {
-                return Err(err(ARMU_ERRNO_ENOTDIR));
-            }
-            let now = self.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
-            return Ok(ArmuHostStat {
-                mode: 0o100444,
-                nlink: 1,
-                size: file.answer.size,
-                uid: file.answer.uid,
-                gid: file.answer.gid,
-                atime_ns: now,
-                mtime_ns: now,
-                ctime_ns: now,
-                ..ArmuHostStat::default()
-            });
-        }
         let mut s = ArmuHostStat::default();
-        let r = self.h.stat(&path, if flags & AT_SYMLINK_NOFOLLOW != 0 { ARMU_HOST_AT_SYMLINK_NOFOLLOW } else { 0 }, &mut s);
+        let r = self.stat_path(&path, if follow { 0 } else { ARMU_HOST_AT_SYMLINK_NOFOLLOW }, &mut s);
         if r < 0 {
             Err(r as i64)
+        } else if tail != Tail::Name && s.mode & 0o170000 != 0o040000 && self.node_at(&path).is_some() {
+            // A name that asks for a directory: the host says ENOTDIR for its own files, and has none of these.
+            Err(err(ARMU_ERRNO_ENOTDIR))
         } else {
             // The file a bind made is a socket to the guest (calls/sockets_state.rs).
             if self.names_socket(&s) {
@@ -859,10 +1002,16 @@ impl Proc {
 
     fn fd_stat(&mut self, fd: u64) -> Result<ArmuHostStat, i64> {
         let Some(f) = self.file(fd).cloned() else { return Err(err(ARMU_ERRNO_EBADF)) };
+        self.file_stat(&f)
+    }
+
+    // What fstat says of an open file, of this process or of another of the run.
+    pub(crate) fn file_stat(&self, f: &File) -> Result<ArmuHostStat, i64> {
         let mut s = ArmuHostStat::default();
         if let Some(special) = &f.special {
-            if let Some(own) = special.kind().and_then(|k| k.stat(self, &f)) {
-                return Ok(own);
+            if let Some(own) = special.kind().and_then(|k| k.stat(self, f)) {
+                // A socket is told apart by its number, as the link of its descriptor names it.
+                return Ok(ArmuHostStat { ino: if own.ino == 0 { f.ino } else { own.ino }, ..own });
             }
             // An eventfd and an epoll descriptor are anonymous files: no type bits, the mode 0600.
             let now = self.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
@@ -872,6 +1021,7 @@ impl Proc {
             // A pipe has no time of its own to report: the layer says now, where a kernel says when the pipe was made.
             let now = self.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
             return Ok(ArmuHostStat {
+                ino: f.pipe.as_ref().map_or(0, |p| p.ino),
                 mode: S_IFIFO | 0o600,
                 nlink: 1,
                 uid: self.uid,
@@ -881,6 +1031,10 @@ impl Proc {
                 ctime_ns: now,
                 ..s
             });
+        }
+        if f.link {
+            let r = self.h.stat(&f.path(), ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut s);
+            return if r < 0 { Err(r as i64) } else { Ok(s) };
         }
         let hfd = f.handle();
         if hfd < 0 {
@@ -1380,11 +1534,46 @@ impl Proc {
         total
     }
 
-    // sendfile without an offset: copy from the position of in_fd to out_fd, as a read and a write would.
+    // sendfile with an offset copies from there, writes back where it ended and leaves the position of in_fd alone.
     fn sendfile(&mut self, out_fd: u64, in_fd: u64, offset_addr: u64, n: u64) -> i64 {
-        if offset_addr != 0 {
-            return self.limit("sendfile", "with an offset pointer", "");
+        if offset_addr == 0 {
+            return self.copy_file(out_fd, in_fd, n);
         }
+        let Some(from) = self.mem.read_u64(offset_addr) else { return err(ARMU_ERRNO_EFAULT) };
+        if (from as i64) < 0 {
+            return err(ARMU_ERRNO_EINVAL);
+        }
+        let Some(input) = self.data_file(in_fd) else { return err(ARMU_ERRNO_EBADF) };
+        if input.pipe.is_some() || input.special.is_some() || input.dir {
+            return err(ARMU_ERRNO_EINVAL);
+        }
+        let hfd = input.handle();
+        if hfd < 0 {
+            return hfd as i64;
+        }
+        let was = self.h.seek(hfd, 0, ARMU_HOST_SEEK_CUR);
+        if was < 0 {
+            return was;
+        }
+        let at = self.h.seek(hfd, from as i64, ARMU_HOST_SEEK_SET);
+        if at < 0 {
+            return at;
+        }
+        input.seek_done(at);
+        let r = self.copy_file(out_fd, in_fd, n);
+        let end = input.pos.get();
+        if self.h.seek(hfd, was, ARMU_HOST_SEEK_SET) < 0 {
+            return self.stop(ARMU_STOP_HOST, "sendfile: the host did not move the file back to its position");
+        }
+        input.seek_done(was);
+        if self.put(offset_addr, &end.to_le_bytes()).is_none() {
+            return err(ARMU_ERRNO_EFAULT);
+        }
+        r
+    }
+
+    // sendfile from the position of in_fd: copy to out_fd, as a read and a write would.
+    fn copy_file(&mut self, out_fd: u64, in_fd: u64, n: u64) -> i64 {
         let (Some(input), Some(output)) = (self.data_file(in_fd), self.data_file(out_fd)) else { return err(ARMU_ERRNO_EBADF) };
         if input.status.get() as u64 & O_ACCMODE == O_WRONLY || output.status.get() as u64 & O_ACCMODE == 0 {
             return err(ARMU_ERRNO_EBADF);
@@ -1393,13 +1582,13 @@ impl Proc {
         if output.status.get() as u64 & O_APPEND != 0 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        if input.is_answer() {
+        if matches!(input.special, Some(Special::Proc(_))) {
             return err(ARMU_ERRNO_EINVAL); // a file of the layer's own cannot be mapped
         }
         if matches!(input.special, Some(Special::Mem(_))) || matches!(output.special, Some(Special::Mem(_))) {
             return self.limit("sendfile", "of a memfd", ""); // a regular file to a kernel
         }
-        if input.pipe.is_some() || input.special.is_some() || (output.special.is_some() && output.socket().is_none()) {
+        if input.pipe.is_some() || input.special.is_some() || input.dir || (output.special.is_some() && output.socket().is_none()) {
             return err(ARMU_ERRNO_EINVAL); // Linux: the input must be a file that can be mapped
         }
         let inf = input.handle();
@@ -1491,14 +1680,14 @@ impl Proc {
             return err(ARMU_ERRNO_EINVAL);
         }
         let (Some(input), Some(output)) = (self.data_file(in_fd), self.data_file(out_fd)) else { return err(ARMU_ERRNO_EBADF) };
+        if input.dir || output.dir {
+            return err(ARMU_ERRNO_EISDIR);
+        }
         let (in_mode, out_mode) = (input.status.get() as u64, output.status.get() as u64);
         if in_mode & O_ACCMODE == O_WRONLY || out_mode & O_ACCMODE == 0 || out_mode & O_APPEND != 0 {
             return err(ARMU_ERRNO_EBADF);
         }
-        if input.dir || output.dir {
-            return err(ARMU_ERRNO_EISDIR);
-        }
-        if input.is_answer() {
+        if matches!(input.special, Some(Special::Proc(_))) {
             return err(EXDEV); // a kernel's file of another filesystem
         }
         if matches!(input.special, Some(Special::Mem(_))) || matches!(output.special, Some(Special::Mem(_))) {
@@ -1539,6 +1728,13 @@ impl Proc {
         // The same file, and ranges that overlap: a kernel refuses to copy a file over itself.
         if same_file(&input, &output) {
             let (a, b) = (offsets[0].unwrap_or(input.pos.get()), offsets[1].unwrap_or(output.pos.get()));
+            // The count ends where the file does, as a kernel clamps it before it looks for an overlap.
+            let mut st = ArmuHostStat::default();
+            let r = self.h.fstat(inf, &mut st);
+            if r < 0 {
+                return r as i64;
+            }
+            n = n.min(st.size.saturating_sub(a as u64));
             if (a as u64) < (b as u64).saturating_add(n) && (b as u64) < (a as u64).saturating_add(n) {
                 return err(ARMU_ERRNO_EINVAL);
             }
@@ -1642,12 +1838,29 @@ impl Proc {
         if room == 0 || !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
             return err(ARMU_ERRNO_EFAULT);
         }
+        let proc_dir = matches!(f.special, Some(Special::Proc(_)));
+        // A directory whose name is gone lists nothing. The links of its path are taken out first, for the parent that ".." names.
+        if let Some(place) = f.name.as_ref().filter(|_| !proc_dir) {
+            if place.state() != State::Named {
+                return err(ARMU_ERRNO_ENOENT);
+            }
+            if let Err(e) = self.settle_name(place) {
+                return e;
+            }
+        }
         // The records are built in host memory and go over in one copy.
         let mut out = vec![0u8; room.min(n) as usize];
         let mut pos = 0usize;
         // The call of the ARM EABI that predates linux_dirent64 (getdents) has the records of 32-bit words, with the type in their last byte.
         let old = crate::arm_only!(self.arm_number() == Some(141), false);
-        let r = Self::dirents(&f, self.h, &mut out, room.min(n) as usize, &mut pos, old);
+        let len = room.min(n) as usize;
+        let r = match &f.special {
+            Some(Special::Proc(dir)) => Ok(dir.dirents(self, &f, &mut out[..len], &mut pos, old)),
+            _ => {
+                let extras = self.added_entries(&f.path());
+                Self::dirents(&f, self.h, &mut out[..len], &mut pos, old, &extras)
+            }
+        };
         if pos == 0 && room < n && r == Ok(err(ARMU_ERRNO_EINVAL)) {
             return err(ARMU_ERRNO_EFAULT);
         }
@@ -1663,54 +1876,40 @@ impl Proc {
         }
     }
 
-    // Fills out with linux_dirent64 records: d_ino (8), d_off (8), d_reclen (2), d_type (1), d_name with its NUL, padded to a multiple of 8.
-    // Err is the reason of a stop.
-    // With old, the records are those of linux_dirent: d_ino (4), d_off (4), d_reclen (2), d_name with its NUL, and d_type in the last byte, padded to
-    // a multiple of 4.
-    fn dirents(f: &File, h: Host, out: &mut [u8], n: usize, pos: &mut usize, old: bool) -> Result<i64, &'static str> {
-        let mut emit = |pos: &mut usize, ino: u64, kind: u8, name: &[u8]| -> bool {
-            let reclen = if old { (10 + name.len() + 2 + 3) & !3 } else { (19 + name.len() + 1 + 7) & !7 };
-            let Some(rec) = pos.checked_add(reclen).filter(|&e| e <= n).and_then(|e| out.get_mut(*pos..e)) else { return false };
-            let cookie = f.cookie.get().wrapping_add(1);
-            f.cookie.set(cookie);
-            rec.fill(0);
-            let mut put = |at: usize, d: &[u8]| {
-                if let Some(x) = rec.get_mut(at..at + d.len()) {
-                    x.copy_from_slice(d);
-                }
-            };
-            if old {
-                put(0, &(ino as u32).to_le_bytes());
-                put(4, &(cookie as u32).to_le_bytes());
-                put(8, &(reclen as u16).to_le_bytes());
-                put(10, name);
-                put(reclen - 1, &[kind]);
-            } else {
-                put(0, &ino.to_le_bytes());
-                put(8, &cookie.to_le_bytes());
-                put(16, &(reclen as u16).to_le_bytes());
-                put(18, &[kind]);
-                put(19, name);
-            }
-            *pos += reclen;
-            true
-        };
+    // The files of the layer's that a directory of the host lists after its own: those of the tree that the host has nothing of the name of.
+    fn added_entries(&self, dir: &[u8]) -> Vec<(Vec<u8>, u64, u8)> {
+        if dir != b"/dev" {
+            return Vec::new();
+        }
+        [&b"fd"[..], b"shm", b"stderr", b"stdin", b"stdout"]
+            .iter()
+            .filter_map(|name| {
+                let node = self.node_at(&[b"/dev/", *name].concat())?;
+                Some((name.to_vec(), self.ino_of(node), (node.kind() >> 12) as u8))
+            })
+            .collect()
+    }
+
+    // Fills out with the records of a directory of the host, then those of added. Err is the reason of a stop.
+    fn dirents(f: &File, h: Host, out: &mut [u8], pos: &mut usize, old: bool, added: &[(Vec<u8>, u64, u8)]) -> Result<i64, &'static str> {
+        let mut emit = |pos: &mut usize, ino: u64, kind: u8, name: &[u8]| record(f, out, pos, old, ino, kind, name);
         let ret = |pos: usize, e: i64| Ok(if pos > 0 { pos as i64 } else { e });
         let hfd = f.named_handle();
         if hfd < 0 {
             return ret(*pos, i64::from(hfd));
         }
-        // The host does not list "." and "..": the layer adds them, with the inode numbers the host reports for the directory and its parent.
+        // The host does not list "." and "..": the layer adds them, with the inode number of the directory and the one the host reports for its
+        // parent.
         while f.dots.get() < 2 {
-            let mut dir = f.path.clone();
+            let mut s = ArmuHostStat { ino: f.ino, ..ArmuHostStat::default() };
             if f.dots.get() == 1 {
+                let mut dir = f.path();
                 let cut = dir.iter().rposition(|&c| c == b'/').filter(|&i| i != 0).unwrap_or(1);
                 dir.truncate(cut);
-            }
-            let mut s = ArmuHostStat::default();
-            let r = h.stat(&dir, 0, &mut s);
-            if r < 0 {
-                return ret(*pos, r as i64);
+                let r = h.stat(&dir, 0, &mut s);
+                if r < 0 {
+                    return ret(*pos, r as i64);
+                }
             }
             // Type 4 is a directory. The name is "." or "..".
             let name: &[u8] = if f.dots.get() == 0 { b"." } else { b".." };
@@ -1721,6 +1920,7 @@ impl Proc {
         }
         // The host's records come in a buffer of their own, and the ones that do not fit what the guest gave stay in `held` for the next call, so that a buffer of
         // one record is enough, as for a kernel. A directory opened again passes over the records it had returned: a chunk may hold nothing else, so it reads on.
+        let mut ended = false;
         loop {
             if f.held.borrow().is_empty() {
                 let mut rec = vec![0u8; 4096];
@@ -1729,6 +1929,7 @@ impl Proc {
                     return ret(*pos, got as i64);
                 }
                 if got == 0 {
+                    ended = true;
                     break;
                 }
                 rec.truncate(got as usize);
@@ -1766,6 +1967,16 @@ impl Proc {
             if *pos > 0 {
                 break;
             }
+        }
+        for (name, ino, kind) in added.iter().skip(f.extra.get() as usize).take_while(|_| ended) {
+            if f.skip.get() > 0 {
+                f.skip.set(f.skip.get() - 1);
+            } else if emit(pos, *ino, *kind, name) {
+                f.entries.set(f.entries.get().saturating_add(1));
+            } else {
+                return ret(*pos, err(ARMU_ERRNO_EINVAL));
+            }
+            f.extra.set(f.extra.get() + 1);
         }
         Ok(*pos as i64)
     }
@@ -1825,6 +2036,7 @@ impl Proc {
         f.cookie.set(k as u64);
         f.entries.set(past);
         f.skip.set(past);
+        f.extra.set(0);
         k
     }
 
@@ -1853,13 +2065,6 @@ impl Proc {
     fn fcntl(&mut self, fd: u64, cmd: u64, arg: u64) -> i64 {
         let Some(f) = self.file(fd).cloned() else { return err(ARMU_ERRNO_EBADF) };
         let slot = usize::try_from(fd).unwrap_or(usize::MAX);
-        #[cfg(feature = "aarch32")]
-        if self.mem.is_arm() && !matches!(cmd, 0..=7 | 1030) {
-            return crate::a32::calls::fcntl_error(cmd);
-        }
-        if !self.takes("fcntl", "command", cmd) {
-            return 0;
-        }
         match cmd {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 if arg >= self.max_fds() as u64 {
@@ -1882,24 +2087,68 @@ impl Proc {
                 // no end to go to) record and do nothing with. A host file was opened with or without append, and the host cannot change that.
                 // O_LARGEFILE is always set on a 64-bit kernel.
                 let now = f.status.get() as u64;
-                if !self.takes("fcntl", "F_SETFL flags", arg) {
-                    return 0;
+                if arg & O_DIRECT != 0 {
+                    return err(ARMU_ERRNO_EINVAL);
                 }
                 if (arg ^ now) & O_APPEND != 0 && f.reopen {
                     return self.limit("fcntl", "F_SETFL that changes O_APPEND of a host file", "");
+                }
+                // A file has nothing to signal: its O_ASYNC stays as the open left it.
+                if arg & !now & O_ASYNC != 0 && signals(&f) {
+                    return self.limit("fcntl", ASYNC_SET, "");
                 }
                 let changes = if f.reopen { O_NONBLOCK } else { O_NONBLOCK | O_APPEND };
                 f.status.set(((now & !changes) | (arg & changes)) as u32);
                 0
             }
             F_GETLK | F_SETLK | F_SETLKW => self.record_lock(&f, cmd, arg),
-            _ => self.stop(ARMU_STOP_INTERNAL, "fcntl: a command of the call table has no handler"),
+            _ if f.status.get() as u64 & O_PATH != 0 => err(ARMU_ERRNO_EBADF),
+            F_SETOWN => {
+                let who = arg as i32;
+                f.owner.set((if who < 0 { F_OWNER_PGRP } else { F_OWNER_PID }, who.wrapping_abs()));
+                0
+            }
+            F_GETOWN => {
+                let (kind, id) = f.owner.get();
+                i64::from(if kind == F_OWNER_PGRP { -id } else { id })
+            }
+            F_SETOWN_EX => {
+                let Some(raw) = self.mem.read_array::<8>(arg) else { return err(ARMU_ERRNO_EFAULT) };
+                let [a, b, c, d, e, g, h, i] = raw;
+                let kind = u32::from_le_bytes([a, b, c, d]);
+                if kind > F_OWNER_PGRP {
+                    return err(ARMU_ERRNO_EINVAL);
+                }
+                f.owner.set((kind, i32::from_le_bytes([e, g, h, i])));
+                0
+            }
+            F_GETOWN_EX => {
+                let (kind, id) = f.owner.get();
+                let mut raw = [0u8; 8];
+                raw[..4].copy_from_slice(&kind.to_le_bytes());
+                raw[4..].copy_from_slice(&id.to_le_bytes());
+                if self.put(arg, &raw).is_some() {
+                    0
+                } else {
+                    err(ARMU_ERRNO_EFAULT)
+                }
+            }
+            F_SETSIG if arg as u32 <= 64 => {
+                f.signum.set(arg as i32);
+                0
+            }
+            F_GETSIG => f.signum.get() as i64,
+            F_GETPIPE_SZ | F_SETPIPE_SZ if f.pipe.is_none() => err(ARMU_ERRNO_EBADF),
+            F_GETPIPE_SZ => PIPE_CAP as i64,
+            F_SETPIPE_SZ if arg as u32 as usize <= PIPE_CAP => PIPE_CAP as i64,
+            F_SETPIPE_SZ => err(ARMU_ERRNO_EPERM),
+            _ => err(ARMU_ERRNO_EINVAL),
         }
     }
 
     // The locks of a file go when the process closes any descriptor of it (see lock.rs).
     pub(crate) fn release_locks(&self, f: &File) {
-        if f.reopen && !f.path.is_empty() {
+        if f.reopen && !f.path().is_empty() {
             let freed = self.h.state().locks.borrow_mut().release_file(&lock_key(f), self.pid);
             self.h.state().release(freed);
         }
@@ -1958,7 +2207,7 @@ impl Proc {
             return err(ARMU_ERRNO_EBADF);
         }
         // A file that is not a host file has no name to lock: every lock on it is the holder's alone.
-        let named = f.reopen && !f.path.is_empty();
+        let named = f.reopen && !f.path().is_empty();
         let key = lock_key(f);
         let state = self.h.state();
         let write = kind == F_WRLCK;
@@ -2024,11 +2273,16 @@ impl Proc {
                 Err(answer) => return answer,
             }
         } else if let Some(socket) = f.socket() {
-            // The bytes of a connection outside the run wait in the host, which the table does not ask for their count.
+            // A listener has no bytes to count, and those of a connection outside the run wait in the host, which the table does not ask for their count.
+            if socket.listening() {
+                return err(ARMU_ERRNO_EINVAL);
+            }
             if socket.carried(self.h.state()) {
-                return self.limit("ioctl", "FIONREAD of a connection outside the run", "");
+                return err(ARMU_ERRNO_ENOTTY);
             }
             socket.held() as i64
+        } else if matches!(f.special, Some(Special::Epoll(_))) {
+            return err(ARMU_ERRNO_EINVAL);
         } else if f.dir {
             return err(ARMU_ERRNO_ENOTTY);
         } else if f.reopen {
@@ -2044,11 +2298,27 @@ impl Proc {
             // A size the host reports beyond the largest file (2^63 or more) counts as the largest.
             i64::try_from(st.size).unwrap_or(i64::MAX).saturating_sub(f.pos.get())
         } else {
-            return self.limit("ioctl", "FIONREAD of a standard stream", "");
+            // A standard stream or a file of the layer's own: the layer does not know how many bytes it has.
+            return err(ARMU_ERRNO_ENOTTY);
         };
         if self.put(addr, &(count as i32).to_le_bytes()).is_none() {
             return err(ARMU_ERRNO_EFAULT);
         }
+        0
+    }
+
+    // FIOASYNC: a file has no way to signal, so only the state it is in succeeds, and what a kernel would signal for stops the run.
+    fn ioctl_async(&mut self, f: &File, addr: u64) -> i64 {
+        let Some(on) = self.mem.read_u32(addr) else { return err(ARMU_ERRNO_EFAULT) };
+        let now = f.status.get() as u64;
+        let want = if on != 0 { O_ASYNC } else { 0 };
+        if want & !now != 0 && signals(f) {
+            return self.limit("ioctl", ASYNC_REQUEST, "");
+        }
+        if now & O_ASYNC != want && !signals(f) {
+            return err(ARMU_ERRNO_ENOTTY);
+        }
+        f.status.set(((now & !O_ASYNC) | want) as u32);
         0
     }
 
@@ -2161,6 +2431,7 @@ impl Proc {
         if let Some(slot) = self.fds.get_mut(to) {
             *slot = Fd { file: Some(f), cloexec: flags & O_CLOEXEC != 0 };
         }
+        self.h.state().flight.loosen();
         to as i64
     }
 
@@ -2177,6 +2448,7 @@ impl Proc {
             return err(ARMU_ERRNO_ENOMEM);
         }
         let pipe = Rc::new(Pipe {
+            ino: self.h.state().new_ino(),
             buf: RefCell::new(VecDeque::new()),
             readers: Cell::new(0),
             writers: Cell::new(0),
@@ -2266,7 +2538,7 @@ impl Proc {
     fn chdir(&mut self, path_addr: u64) -> i64 {
         match self.string(path_addr).and_then(|rel| self.chdir_target(&rel)) {
             Ok(real) => {
-                self.cwd = real;
+                self.cwd = Place::new(self.h, real, true, false);
                 0
             }
             Err(e) => e,
@@ -2281,7 +2553,7 @@ impl Proc {
         let path = self.resolve_name(AT_FDCWD as i64, rel)?;
         self.follows(&path, true)?;
         let mut s = ArmuHostStat::default();
-        let r = self.h.stat(&path, 0, &mut s);
+        let r = self.stat_path(&path, 0, &mut s);
         if r < 0 {
             return Err(r as i64);
         }
@@ -2301,29 +2573,32 @@ impl Proc {
         if !f.dir {
             return err(ARMU_ERRNO_ENOTDIR);
         }
-        let handle = f.named_handle();
-        if handle < 0 {
-            return i64::from(handle);
-        }
-        // A descriptor of a directory that was opened without search permission (O_PATH) does not make it the working directory.
-        if self.stat_of(&f.path, true).is_some_and(|s| !self.permits_fs(&s, 1)) {
-            return err(ARMU_ERRNO_EACCES);
-        }
-        match self.canonical(&f.path) {
-            Ok(real) => {
-                self.cwd = if real.is_empty() { b"/".to_vec() } else { real };
-                0
+        let Some(place) = f.name.clone() else { return err(ARMU_ERRNO_ENOTDIR) };
+        if place.state() == State::Named {
+            if !matches!(f.special, Some(Special::Proc(_))) {
+                let handle = f.named_handle();
+                if handle < 0 {
+                    return i64::from(handle);
+                }
             }
-            Err(e) => e,
+            // A descriptor of a directory that was opened without search permission (O_PATH) does not make it the working directory.
+            if self.stat_of(&place.path(), true).is_some_and(|s| !self.permits_fs(&s, 1)) {
+                return err(ARMU_ERRNO_EACCES);
+            }
+            if let Err(e) = self.settle_name(&place) {
+                return e;
+            }
         }
+        self.cwd = place;
+        0
     }
 
     fn getcwd(&mut self, addr: u64, n: u64) -> i64 {
-        let len = self.cwd.len() as u64 + 1;
+        let Some(mut z) = self.cwd.named() else { return err(ARMU_ERRNO_ENOENT) };
+        let len = z.len() as u64 + 1;
         if len > n {
             return err(ARMU_ERRNO_ERANGE);
         }
-        let mut z = self.cwd.clone();
         z.push(0);
         if self.put(addr, &z).is_some() {
             len as i64
@@ -2352,6 +2627,7 @@ impl Proc {
                 if let Some(slot) = self.fds.get_mut(fd as usize) {
                     *slot = Fd::default();
                 }
+                self.h.state().flight.loosen();
             }
         }
         0
@@ -2368,15 +2644,20 @@ impl Proc {
             1 => (self.th.cpu_ns, self.mem.peak_bytes()),
             _ => return err(ARMU_ERRNO_EINVAL),
         };
-        let mut k = [0u8; 144];
-        put_u64(&mut k, 32, peak / 1024);
-        put_u64(&mut k, 0, ns / 1_000_000_000);
-        put_u64(&mut k, 8, ns % 1_000_000_000 / 1000);
-        if crate::abi!(self, self.put_arm_longs::<72>(addr, &k), self.put(addr, &k)).is_some() {
+        if self.put_rusage(addr, ns, peak) {
             0
         } else {
             err(ARMU_ERRNO_EFAULT)
         }
+    }
+
+    // struct rusage with the times and the peak the layer has: the other counters are zero.
+    pub(crate) fn put_rusage(&mut self, addr: u64, ns: u64, peak: u64) -> bool {
+        let mut k = [0u8; 144];
+        put_u64(&mut k, 32, peak / 1024);
+        put_u64(&mut k, 0, ns / 1_000_000_000);
+        put_u64(&mut k, 8, ns % 1_000_000_000 / 1000);
+        crate::abi!(self, self.put_arm_longs::<72>(addr, &k), self.put(addr, &k)).is_some()
     }
 
     // times: the ticks (AT_CLKTCK, 100 a second) of the monotonic clock, and the time of the process and of its waited-for children in ticks too.
@@ -2395,7 +2676,9 @@ impl Proc {
 
     fn uname(&mut self, addr: u64) -> i64 {
         // struct utsname: sysname, nodename, release, version, machine, domainname
-        let fields: [&[u8]; 6] = [b"Linux", b"armuser", table::BASELINE_RELEASE, b"#1", b"aarch64", b"(none)"];
+        // A 32-bit program is named the machine a kernel names under the personality of a 32-bit system (PER_LINUX32), as AT_PLATFORM is "v8l".
+        let machine: &[u8] = crate::abi!(self, b"armv8l", b"aarch64");
+        let fields: [&[u8]; 6] = [b"Linux", b"armuser", table::BASELINE_RELEASE, b"#1", machine, b"(none)"];
         let mut u = [0u8; 6 * 65];
         for (i, f) in fields.iter().enumerate() {
             if let Some(d) = u.get_mut(i * 65..i * 65 + f.len()) {
@@ -2565,6 +2848,12 @@ impl Proc {
                 Some(b) => next = b,
                 None => return err(ARMU_ERRNO_EFAULT),
             }
+            // A kernel keeps the flags it knows and clears the others, which are read back so. glibc sign-extends its int sa_flags.
+            let known = crate::table::arg("rt_sigaction", "sa_flags").map_or(0, |a| a.mask());
+            if let Some(flags) = next.get_mut(8..16) {
+                let asked = <[u8; 8]>::try_from(&*flags).map_or(0, u64::from_le_bytes);
+                flags.copy_from_slice(&(asked & known).to_le_bytes());
+            }
             if sig == 9 || sig == 19 {
                 return err(ARMU_ERRNO_EINVAL); // SIGKILL and SIGSTOP
             }
@@ -2647,9 +2936,14 @@ impl Proc {
             Err(e) => return e,
         };
         let mut s = ArmuHostStat::default();
-        let r = self.h.stat(&path, 0, &mut s);
+        let r = self.stat_path(&path, 0, &mut s);
         if r < 0 {
             return r as i64;
+        }
+        if let Some(node) = self.node_at(&path) {
+            let magic = if node.sysfs() { crate::procfs::SYSFS_MAGIC } else { crate::procfs::PROC_SUPER_MAGIC };
+            let s = ArmuHostStatfs { bsize: PAGE, namelen: 255, frsize: PAGE as u32, ..ArmuHostStatfs::default() };
+            return self.put_statfs(buf, magic, &s);
         }
         let mut out = ArmuHostStatfs::default();
         let r = self.h.statfs(&path, &mut out);
@@ -2679,7 +2973,7 @@ impl Proc {
                 return i64::from(handle);
             }
         }
-        let mut path = if f.reopen { f.path.clone() } else { vec![b'/'] };
+        let mut path = Some(f.path()).filter(|p| f.reopen && !p.is_empty()).unwrap_or_else(|| vec![b'/']);
         let mut out = ArmuHostStatfs::default();
         loop {
             let r = self.h.statfs(&path, &mut out);
@@ -2741,6 +3035,13 @@ impl Proc {
                     Ok(())
                 }
             }
+        }
+    }
+
+    fn setxattr(&mut self, path_addr: u64, fd: Option<u64>) -> i64 {
+        match self.xattr_target(path_addr, fd) {
+            Ok(()) => err(ARMU_ERRNO_EOPNOTSUPP),
+            Err(e) => e,
         }
     }
 
@@ -2812,10 +3113,13 @@ impl Proc {
         if !self.takes("unlinkat", "flags", flags) {
             return 0;
         }
-        let (path, tail) = match self.resolve_entry(dirfd, path_addr) {
+        let (mut path, tail, rel) = match self.resolve_named_entry(dirfd, path_addr) {
             Ok(p) => p,
             Err(e) => return e,
         };
+        if self.may_be_tracked(&path) {
+            path = self.real_name(dirfd, &rel, path);
+        }
         if let Some(e) = self.entry_refusal(&path, tail, if flags & AT_REMOVEDIR != 0 { Entry::Remove } else { Entry::Unlink }) {
             return e;
         }
@@ -2829,7 +3133,16 @@ impl Proc {
             && self.h.state().sockets.try_borrow().is_ok_and(|g| g.has_paths())
             && self.h.stat(&path, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut named) >= 0
             && self.names_socket(&named);
+        if flags & AT_REMOVEDIR != 0 && tree_root(&path) {
+            return err(EBUSY);
+        }
+        let places = self.settled_places();
         let r = self.h.unlink(&path, if flags & AT_REMOVEDIR != 0 { ARMU_HOST_AT_REMOVEDIR } else { 0 }) as i64;
+        if r == 0 {
+            for place in &places {
+                place.removed(&path);
+            }
+        }
         if r == 0 && socket {
             if named.nlink <= 1 {
                 self.forget_socket(&named);
@@ -2857,14 +3170,18 @@ impl Proc {
         if !self.takes("renameat2", "flags", flags) {
             return 0;
         }
-        let (from, from_tail) = match self.resolve_entry(from_fd, from_addr) {
+        let (mut from, from_tail, from_rel) = match self.resolve_named_entry(from_fd, from_addr) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let (to, to_tail) = match self.resolve_entry(to_fd, to_addr) {
+        let (mut to, to_tail, to_rel) = match self.resolve_named_entry(to_fd, to_addr) {
             Ok(p) => p,
             Err(e) => return e,
         };
+        // Both or neither: a tracked name that moves takes the new path.
+        if self.may_be_tracked(&from) || self.may_be_tracked(&to) {
+            (from, to) = (self.real_name(from_fd, &from_rel, from), self.real_name(to_fd, &to_rel, to));
+        }
         if let Some(e) = self.entry_refusal(&from, from_tail, Entry::Move) {
             return e;
         }
@@ -2883,6 +3200,11 @@ impl Proc {
             return err(ARMU_ERRNO_ENOTDIR);
         }
         if flags & RENAME_NOREPLACE != 0 {
+            // A missing source is ENOENT before the target is looked at.
+            let source = self.h.stat(&from, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut moved);
+            if source < 0 {
+                return source as i64;
+            }
             // The target must not exist, a link that dangles included. The layer runs one call at a time, so nothing creates it between the test and the move.
             let mut s = ArmuHostStat::default();
             if self.h.stat(&to, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut s) >= 0 {
@@ -2898,12 +3220,33 @@ impl Proc {
             && replaced.nlink <= 1
             && self.names_socket(&replaced);
         // The names of sockets that move with the file or the directory are the new path: a restore looks them up there. A longer path costs more.
-        let extra = self.h.state().sockets.try_borrow().map_or(0, |g| g.moved_cost(&from, &to, flags & 2 != 0));
+        let mut places = self.settled_places();
+        // Two names of one file: the kernel answers 0 and changes nothing.
+        if from == to || places.iter().any(|p| p.named().is_some_and(|n| n == from || n == to)) && self.one_file(&from, &to) {
+            places.clear();
+        }
+        // RENAME_EXCHANGE: no host table has it.
+        if flags & 2 != 0 {
+            places.clear();
+        }
+        // EBUSY, as for a mount point: the trees are the layer's own.
+        if tree_root(&from) || tree_root(&to) {
+            let source = self.lstat_path(&from, &mut moved);
+            if source < 0 {
+                return source as i64;
+            }
+            return err(EBUSY);
+        }
+        let growth: u64 = places.iter().map(|p| p.growth(&from, &to)).sum();
+        let extra = growth + self.h.state().sockets.try_borrow().map_or(0, |g| g.moved_cost(&from, &to, flags & 2 != 0));
         if extra != 0 && !self.charge(extra) {
             return err(ARMU_ERRNO_ENOMEM);
         }
         let r = self.h.rename(&from, &to) as i64;
         if r == 0 {
+            for place in &places {
+                place.renamed(&from, &to);
+            }
             if socket {
                 self.forget_socket(&replaced);
             }
@@ -2911,10 +3254,17 @@ impl Proc {
                 global.moved(&from, &to, flags & 2 != 0, self.h.state());
             }
         }
-        if (r != 0 || self.h.state().sockets.try_borrow().is_err()) && extra != 0 {
+        if r != 0 {
             self.h.state().release(extra);
+        } else if self.h.state().sockets.try_borrow().is_err() {
+            self.h.state().release(extra - growth);
         }
         r
+    }
+    // Whether two paths name one file, no link followed.
+    fn one_file(&self, a: &[u8], b: &[u8]) -> bool {
+        let number = |path: &[u8]| self.stat_of(path, false).map(|s| s.ino).filter(|&ino| ino != 0);
+        number(a).is_some_and(|ino| number(b) == Some(ino))
     }
 
     // utimensat: times is two struct timespec (access, modification), or null for both set to the current time. A path of null (futimens) names the file
@@ -2979,6 +3329,14 @@ impl Proc {
             if f.socket().is_some() || f.pipe.is_some() {
                 return 0;
             }
+            // The times of a file of the tree are those of the run: who may set them is told so, and they stay.
+            if let Some(Special::Proc(_)) = f.special {
+                return match self.file_stat(&f) {
+                    Ok(s) if allowed(self, &s) => 0,
+                    Ok(_) => err(if given { ARMU_ERRNO_EPERM } else { ARMU_ERRNO_EACCES }),
+                    Err(e) => e,
+                };
+            }
             if !f.reopen {
                 return self.limit("utimensat", "of a descriptor that is a standard stream", "");
             }
@@ -2988,7 +3346,8 @@ impl Proc {
             }
             // The host sets times by path. Keep the verified descriptor open and check that its name still refers to it.
             let mut named = ArmuHostStat::default();
-            let r = self.h.stat(&f.path, 0, &mut named);
+            let path = f.path();
+            let r = self.h.stat(&path, 0, &mut named);
             if r < 0 {
                 return r as i64;
             }
@@ -2998,7 +3357,7 @@ impl Proc {
             if !self.fs_privileged() && !allowed(self, &named) {
                 return err(if given { ARMU_ERRNO_EPERM } else { ARMU_ERRNO_EACCES });
             }
-            return self.h.utimens(&f.path, 0, ns[0], ns[1]) as i64;
+            return self.h.utimens(&path, 0, ns[0], ns[1]) as i64;
         }
         if !self.fs_privileged() {
             let found = self
@@ -3019,12 +3378,14 @@ impl Proc {
         if size == 0 || crate::abi!(self, (size as i64) < 0, false) {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let path = match self.resolve(dirfd, path_addr) {
+        // An empty name asks for the link that the descriptor is.
+        let link = self.file(dirfd as u64).filter(|f| f.link && self.mem.read_u8(path_addr) == Some(0)).map(|f| f.path());
+        let path = match link.map_or_else(|| self.resolve(dirfd, path_addr), Ok) {
             Ok(p) => p,
             Err(e) => return e,
         };
         let mut out = vec![0u8; size.min(PATH_MAX) as usize]; // a link target never exceeds PATH_MAX
-        let r = self.h.readlink(&path, &mut out);
+        let r = self.readlink_path(&path, &mut out);
         if r < 0 {
             return r as i64;
         }
@@ -3103,11 +3464,19 @@ impl Proc {
         }
         let Some(first) = self.mem.read_u8(path_addr) else { return err(ARMU_ERRNO_EFAULT) };
         let empty = first == 0 && flags & AT_EMPTY_PATH != 0;
-        if empty && dirfd as i32 != AT_FDCWD {
+        // A descriptor of a link itself has no file open on the host: its path names it, and the link is not followed.
+        let link = self.file(dirfd as u64).filter(|f| empty && f.link).map(|f| f.path());
+        if empty && dirfd as i32 != AT_FDCWD && link.is_none() {
             return self.fchown(dirfd as u64, uid, gid);
         }
+        let flags = if link.is_some() { flags | AT_SYMLINK_NOFOLLOW } else { flags };
         // The working directory, which AT_FDCWD names, is the file of an empty path.
-        match if empty { Ok(self.cwd.clone()) } else { self.resolve_following(dirfd, path_addr, flags & AT_SYMLINK_NOFOLLOW == 0) } {
+        let named = match link {
+            Some(path) => Ok(path),
+            None if empty => self.cwd.named().ok_or(err(ARMU_ERRNO_ENOENT)),
+            None => self.resolve_following(dirfd, path_addr, flags & AT_SYMLINK_NOFOLLOW == 0),
+        };
+        match named {
             Ok(path) => {
                 let before = self.stat_of(&path, flags & AT_SYMLINK_NOFOLLOW == 0);
                 if let Some(s) = &before {
@@ -3163,11 +3532,11 @@ impl Proc {
     }
 
     // The path a symbolic link at path leads to, as the last link in a chain of at most 40 (or path itself when it is none).
-    fn follow_last(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
+    pub(crate) fn follow_last(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
         let mut p = path.to_vec();
         for _ in 0..40 {
             let mut s = ArmuHostStat::default();
-            let r = self.h.stat(&p, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut s);
+            let r = self.lstat_path(&p, &mut s);
             if r < 0 {
                 return Err(r as i64);
             }
@@ -3175,7 +3544,7 @@ impl Proc {
                 return Ok(p);
             }
             let mut target = vec![0u8; PATH_MAX as usize];
-            let n = self.h.readlink(&p, &mut target);
+            let n = self.readlink_path(&p, &mut target);
             if n < 0 {
                 return Err(n as i64);
             }
@@ -3210,16 +3579,6 @@ impl Proc {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let (to, to_tail) = match self.resolve_entry(to_fd, to_addr) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        if let Some(e) = self.create_refusal(&to, to_tail) {
-            return e;
-        }
-        if let Err(e) = self.may_create(&to, false) {
-            return e;
-        }
         let from = if flags & AT_SYMLINK_FOLLOW != 0 {
             // A process without the privilege walks the link with the search permission of every directory checked.
             let followed = if self.fs_privileged() { self.follow_last(&from) } else { self.follow_end(&from) };
@@ -3230,6 +3589,22 @@ impl Proc {
         } else {
             from
         };
+        // The source is looked up first: what is wrong with it is the answer, whatever the new name is.
+        let mut source = ArmuHostStat::default();
+        let r = self.h.stat(&from, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut source);
+        if r < 0 {
+            return r as i64;
+        }
+        let (to, to_tail) = match self.resolve_entry(to_fd, to_addr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if let Some(e) = self.create_refusal(&to, to_tail) {
+            return e;
+        }
+        if let Err(e) = self.may_create(&to, false) {
+            return e;
+        }
         // The new name of the file of a socket is a name of the socket too: a restore finds the file by it (calls/sockets_state.rs, add_link).
         let mut named = ArmuHostStat::default();
         let socket = self.h.state().sockets.try_borrow().is_ok_and(|g| g.has_paths())
@@ -3283,6 +3658,9 @@ impl Proc {
         if self.stat_of(&path, true).is_some_and(|s| s.mode & 0o170000 != 0o040000 && !self.permits_fs(&s, 2)) {
             return err(ARMU_ERRNO_EACCES);
         }
+        if self.runs(&path, true) {
+            return err(ETXTBSY);
+        }
         // The call is made again after a fetch: the fd it was asked with is used again, as execve's read of the program does (proc.rs).
         let (fetch, epoch) = (&self.h.state().source.fetch, self.h.state().epoch.get());
         let hfd = match fetch.take_held(&path, epoch) {
@@ -3320,7 +3698,7 @@ impl Proc {
             Err(e) => return e,
         };
         let mut s = ArmuHostStat::default();
-        let r = self.h.stat(&path, if flags & AT_SYMLINK_NOFOLLOW != 0 { ARMU_HOST_AT_SYMLINK_NOFOLLOW } else { 0 }, &mut s);
+        let r = self.stat_path(&path, if flags & AT_SYMLINK_NOFOLLOW != 0 { ARMU_HOST_AT_SYMLINK_NOFOLLOW } else { 0 }, &mut s);
         if r < 0 {
             return r as i64;
         }
@@ -3379,11 +3757,13 @@ impl Proc {
         if up < 0 {
             return up;
         }
+        let up = up.saturating_sub(self.h.state().start_ns.get()).max(0); // since the run began, as /proc/uptime
+        let threads: usize = self.processes().map(|p| p.threads()).sum();
         let mut k = [0u8; 112]; // struct sysinfo of a 64-bit kernel
         put_u64(&mut k, 0, up as u64 / 1_000_000_000); // uptime
         put_u64(&mut k, 32, self.size); // totalram
         put_u64(&mut k, 40, self.mem.free_bytes()); // freeram: the pages of the process's memory that nothing holds
-        put_u64(&mut k, 80, 1); // procs (16 bits at byte 80)
+        put_u64(&mut k, 80, threads as u64); // procs (16 bits at byte 80)
         put_u64(&mut k, 104, 1); // mem_unit (32 bits at byte 104)
         if crate::abi!(self, self.put(addr, &crate::a32::layout::sysinfo(&k)), self.put(addr, &k)).is_some() {
             0
@@ -3411,24 +3791,61 @@ impl Proc {
 
     // prctl: the no_new_privs bit, which only ever goes from 0 to 1 and which exec keeps. The layer has no privileges to give or to take away.
     fn prctl(&mut self, option: u64, a: [u64; 4]) -> i64 {
-        if !self.takes("prctl", "option", option) {
-            return 0;
-        }
-        match option {
+        // The default timer slack of a kernel, 50 us.
+        const TIMER_SLACK: u64 = 50_000;
+        let einval = err(ARMU_ERRNO_EINVAL);
+        match option as i32 {
+            3 => !self.identity.undumpable as i64,
+            4 if a[0] <= 1 => {
+                self.identity.undumpable = a[0] == 0;
+                0
+            }
+            7 => self.identity.keepcaps as i64,
+            // Kept for the guest to read: the capabilities capget reports follow the user ids alone.
+            8 if a[0] <= 1 => {
+                self.identity.keepcaps = a[0] != 0;
+                0
+            }
             38 if a[0] == 1 && a[1..].iter().all(|&v| v == 0) => {
                 self.no_new_privs = true;
                 0
             }
             39 if a.iter().all(|&v| v == 0) => self.no_new_privs as i64,
-            // The bounding set of a process the layer starts holds every capability: 1 for a capability number up to the last one of the pinned kernel,
-            // and EINVAL beyond it. libcap probes the numbers until the kernel refuses one.
-            23 => {
-                if a[0] <= CAP_LAST_CAP {
-                    1
+            // The bounding set starts with every capability up to the last one of the pinned kernel: libcap probes the numbers until the kernel refuses one.
+            23 if a[0] <= CAP_LAST_CAP => 1,
+            // No capability leaves the set: the next program would have it all the same.
+            24 if a[0] > CAP_LAST_CAP && calls::identity_state::capabilities(self).0 >> CAP_SETPCAP & 1 != 0 => einval,
+            24 => err(ARMU_ERRNO_EPERM),
+            // The ambient set: no process has an inheritable capability, so none can be raised and none is set.
+            47 => match a[0] {
+                4 if a[1..].iter().all(|&v| v == 0) => 0,
+                1..=3 if a[1] <= CAP_LAST_CAP && a[2] == 0 && a[3] == 0 => {
+                    if a[0] == 2 {
+                        err(ARMU_ERRNO_EPERM)
+                    } else {
+                        0
+                    }
+                }
+                _ => einval,
+            },
+            29 => {
+                self.identity.timer_slack = (a[0] as i64 > 0).then_some(a[0]);
+                0
+            }
+            30 => self.identity.timer_slack.unwrap_or(TIMER_SLACK) as i64,
+            36 => {
+                self.identity.subreaper = a[0] != 0;
+                0
+            }
+            37 => {
+                if self.put(a[0], &(self.identity.subreaper as u32).to_le_bytes()).is_some() {
+                    0
                 } else {
-                    err(ARMU_ERRNO_EINVAL)
+                    err(ARMU_ERRNO_EFAULT)
                 }
             }
+            // PR_SET_PTRACER of Yama, whatever process it names: no process of the run can be traced.
+            0x5961_6d61 => 0,
             // The name of the thread: at most 15 bytes of the string, and the 16 bytes of the field as they are.
             15 => {
                 let mut name = [0u8; 16];
@@ -3454,9 +3871,9 @@ impl Proc {
                 0
             }
             42 if a.iter().all(|&v| v == 0) => self.thp_disable as i64,
-            // Names of anonymous memory need a kernel built for them, and the pinned one is not: the call answers EINVAL, as a runtime expects of an old kernel.
-            PR_SET_VMA => err(ARMU_ERRNO_EINVAL),
-            _ => err(ARMU_ERRNO_EINVAL),
+            // Every other option, and a value an option does not take, is what a kernel built without the feature answers: names of anonymous
+            // memory (PR_SET_VMA), seccomp and MDWE among them.
+            _ => einval,
         }
     }
 
@@ -3498,6 +3915,35 @@ impl Proc {
         }
     }
 
+    // capset: a set that is the one the process has succeeds; any other would have to be kept and enforced, and is EPERM.
+    pub(crate) fn capset(&mut self, header: u64, data: u64) -> i64 {
+        let (Some(version), Some(pid)) = (self.mem.read_u32(header), header.checked_add(4).and_then(|at| self.mem.read_u32(at))) else {
+            return err(ARMU_ERRNO_EFAULT);
+        };
+        let groups = match version {
+            CAP_V1 => 1,
+            CAP_V2 | CAP_V3 => 2,
+            _ => {
+                let _ = self.put(header, &CAP_V3.to_le_bytes());
+                return err(ARMU_ERRNO_EINVAL);
+            }
+        };
+        if pid != 0 && pid as i64 != self.th.tid {
+            return err(ARMU_ERRNO_EPERM);
+        }
+        let Some(raw) = self.mem.read_vec(data, 12 * groups) else { return err(ARMU_ERRNO_EFAULT) };
+        let (effective, permitted) = calls::identity_state::capabilities(self);
+        let same = raw.as_slice().as_chunks::<12>().0.iter().enumerate().all(|(i, c)| {
+            let word = |at: usize| u32::from_le_bytes([c[at], c[at + 1], c[at + 2], c[at + 3]]);
+            word(0) == (effective >> (32 * i)) as u32 && word(4) == (permitted >> (32 * i)) as u32 && word(8) == 0
+        });
+        if same {
+            0
+        } else {
+            err(ARMU_ERRNO_EPERM)
+        }
+    }
+
     // Whether the layer takes the value v of the argument arg of a call, as the row of the call says. If not, the run stops and names what was asked.
     pub(crate) fn takes(&mut self, call: &str, arg: &str, v: u64) -> bool {
         let refused = match table::arg(call, arg) {
@@ -3521,9 +3967,7 @@ impl Proc {
     pub(crate) fn dispatch<#[cfg(feature = "aarch32")] const ARM: bool>(&mut self, nr: u64, a: [u64; 6]) -> i64 {
         match crate::arm_only!(if ARM { self.th.call.and_then(|c| c.row.map(|row| row.name)) } else { syscall_name(nr) }, syscall_name(nr)) {
             Some(name) => match crate::arm_only!(if ARM { self.th.call.and_then(|c| c.row) } else { table::call(name) }, table::call(name)) {
-                Some(call) if matches!(call.class, Class::OutOfScope | Class::Todo) => {
-                    self.stop(ARMU_STOP_UNIMPLEMENTED, &format!("unimplemented system call {} ({})", name, nr))
-                }
+                Some(&Call { class: Class::OutOfScope { errno } | Class::Todo { errno }, .. }) => err(errno),
                 Some(call) => {
                     let brk_was = self.brk;
                     // The descriptors a call reads from or writes to. What the guest does to one may change what its file is ready for where the
@@ -3569,7 +4013,7 @@ impl Proc {
                 }
                 None => self.stop(ARMU_STOP_UNIMPLEMENTED, &format!("unimplemented system call {} ({})", name, nr)),
             },
-            None => self.stop(ARMU_STOP_UNIMPLEMENTED, &format!("unknown system call number {}", nr)),
+            None => err(ARMU_ERRNO_ENOSYS), // a number no call has
         }
     }
 }
@@ -3596,11 +4040,16 @@ fn enosys(_: &mut Proc, _: [u64; 6]) -> i64 {
 const fn absent(name: &'static str, major: u8, minor: u8) -> Call {
     Call { class: Class::Absent { since: (major, minor) }, name, host: "", args: &[], limits: &[], names: &[], run: enosys }
 }
-const fn out_of_scope(name: &'static str) -> Call {
-    Call { class: Class::OutOfScope, name, host: "", args: &[], limits: &[], names: &[], run: enosys }
+const fn out_of_scope(name: &'static str, errno: i32) -> Call {
+    Call { class: Class::OutOfScope { errno }, name, host: "", args: &[], limits: &[], names: &[], run: enosys }
 }
-const fn todo(name: &'static str) -> Call {
-    Call { class: Class::Todo, name, host: "", args: &[], limits: &[], names: &[], run: enosys }
+const fn todo(name: &'static str, errno: i32) -> Call {
+    Call { class: Class::Todo { errno }, name, host: "", args: &[], limits: &[], names: &[], run: enosys }
+}
+
+// The root of a tree the layer answers itself, which no call removes or moves.
+fn tree_root(path: &[u8]) -> bool {
+    path == b"/proc" || path == b"/sys"
 }
 
 // One name of a path that a walk goes through (walk_from).
@@ -3648,12 +4097,43 @@ pub(crate) fn tail_of(rel: &[u8]) -> Tail {
     }
 }
 
+// One record of getdents64 at out[*pos..]: linux_dirent64 (d_ino (8), d_off (8), d_reclen (2), d_type (1), d_name with its NUL, padded to a multiple
+// of 8), or with old linux_dirent (d_ino (4), d_off (4), d_reclen (2), d_name with its NUL, and d_type in the last byte, padded to a multiple of 4).
+// False when it does not fit.
+pub(crate) fn record(f: &File, out: &mut [u8], pos: &mut usize, old: bool, ino: u64, kind: u8, name: &[u8]) -> bool {
+    let reclen = if old { (10 + name.len() + 2 + 3) & !3 } else { (19 + name.len() + 1 + 7) & !7 };
+    let Some(rec) = pos.checked_add(reclen).and_then(|e| out.get_mut(*pos..e)) else { return false };
+    let cookie = f.cookie.get().wrapping_add(1);
+    f.cookie.set(cookie);
+    rec.fill(0);
+    let mut put = |at: usize, d: &[u8]| {
+        if let Some(x) = rec.get_mut(at..at + d.len()) {
+            x.copy_from_slice(d);
+        }
+    };
+    if old {
+        put(0, &(ino as u32).to_le_bytes());
+        put(4, &(cookie as u32).to_le_bytes());
+        put(8, &(reclen as u16).to_le_bytes());
+        put(10, name);
+        put(reclen - 1, &[kind]);
+    } else {
+        put(0, &ino.to_le_bytes());
+        put(8, &cookie.to_le_bytes());
+        put(16, &(reclen as u16).to_le_bytes());
+        put(18, &[kind]);
+        put(19, name);
+    }
+    *pos += reclen;
+    true
+}
+
 // Whether two host files are one file: the same inode, or without one the same path. A stream the host redirected has neither, and is no other file's twin.
 fn same_file(a: &File, b: &File) -> bool {
     if a.ino != 0 && b.ino != 0 {
         return a.ino == b.ino;
     }
-    a.reopen && b.reopen && a.path == b.path
+    a.reopen && b.reopen && a.path() == b.path()
 }
 
 // What names a file for the record locks: its inode number, or without one its path (lock.rs).
@@ -3661,7 +4141,7 @@ fn lock_key(f: &File) -> Key {
     if f.ino != 0 {
         (f.ino, Vec::new())
     } else {
-        (0, f.path.clone())
+        (0, f.path())
     }
 }
 
@@ -3678,50 +4158,11 @@ const READ_CLOCKS: &[(&str, u64)] = &[
     ("CLOCK_MONOTONIC_COARSE", 6),
     ("CLOCK_BOOTTIME", 7),
 ];
-// The advice of madvise that changes nothing a program can see, and MADV_DONTNEED, which clears private memory.
-const MADVICE: &[(&str, u64)] = &[
-    ("MADV_NORMAL", 0),
-    ("MADV_RANDOM", 1),
-    ("MADV_SEQUENTIAL", 2),
-    ("MADV_WILLNEED", 3),
-    ("MADV_DONTNEED", 4),
-    ("MADV_FREE", 8),
-    ("MADV_MERGEABLE", 12),
-    ("MADV_UNMERGEABLE", 13),
-    ("MADV_HUGEPAGE", 14),
-    ("MADV_NOHUGEPAGE", 15),
-    ("MADV_DONTDUMP", 16),
-    ("MADV_DODUMP", 17),
-    ("MADV_COLD", 20),
-    ("MADV_PAGEOUT", 21),
-    ("MADV_POPULATE_READ", 22),
-    ("MADV_POPULATE_WRITE", 23),
-    ("MADV_DONTFORK", 10),
-    ("MADV_DOFORK", 11),
-    ("MADV_WIPEONFORK", 18),
-    ("MADV_KEEPONFORK", 19),
-];
 const OTHER_CLOCKS: &[(&str, u64)] = &[("CLOCK_PROCESS_CPUTIME_ID", 2), ("CLOCK_REALTIME_ALARM", 8), ("CLOCK_BOOTTIME_ALARM", 9), ("CLOCK_TAI", 11)];
-// The status flags of AArch64 Linux the layer does not implement.
-const OTHER_STATUS: &[(&str, u64)] = &[("O_DSYNC", 0o10000), ("O_ASYNC", 0o20000), ("O_DIRECT", 0o200000), ("O_SYNC", 0o4010000)];
 const AT_NOFOLLOW: &[(&str, u64)] = &[("AT_SYMLINK_NOFOLLOW", AT_SYMLINK_NOFOLLOW)];
-const WAIT_STOPS: &[(&str, u64)] = &[("WCONTINUED", 8), ("__WNOTHREAD", 0x2000_0000), ("__WALL", 0x4000_0000), ("__WCLONE", 0x8000_0000)];
 // The flags of preadv2 and pwritev2 (the pwritev2 row is the same shape).
 const RWF: Arg =
     bits("flags", 16, &[("RWF_NOAPPEND", 0x20)], &[("RWF_HIPRI", 1), ("RWF_DSYNC", 2), ("RWF_SYNC", 4), ("RWF_NOWAIT", 8), ("RWF_APPEND", 0x10)]);
-// The flags of sending and of receiving (the MSG_* values of send(2) and recv(2), as in the uapi headers): the ones that wait or do not wait, and the one that keeps SIGPIPE away, are taken.
-const SEND_FLAGS: Arg = bits(
-    "flags",
-    16,
-    &[("MSG_DONTWAIT", MSG_DONTWAIT), ("MSG_NOSIGNAL", MSG_NOSIGNAL)],
-    &[("MSG_OOB", 1), ("MSG_DONTROUTE", 4), ("MSG_EOR", 0x80), ("MSG_MORE", 0x8000), ("MSG_CONFIRM", 0x800)],
-);
-const RECEIVE_FLAGS: Arg = bits(
-    "flags",
-    16,
-    &[("MSG_DONTWAIT", MSG_DONTWAIT)],
-    &[("MSG_OOB", 1), ("MSG_PEEK", 2), ("MSG_TRUNC", 0x20), ("MSG_WAITALL", 0x100), ("MSG_ERRQUEUE", 0x2000)],
-);
 const IDS: fn(&mut Proc, [u64; 6]) -> i64 = |p, _| p.uid as i64;
 
 // The highest or lowest priority of a policy: the real-time policies 1 and 2 have 1 to 99 and the others 0 (SCHED_OTHER 0, BATCH 3, IDLE 5, DEADLINE 6,

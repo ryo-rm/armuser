@@ -2710,12 +2710,13 @@ impl Engine {
 pub(crate) const DEFAULT_JIT_THRESHOLD: u32 = 30_000;
 
 /// The settings of compiled code for an engine ([`Engine::jit_enable`], `armu_jit_config`).
-/// The default allows 30000 page entries before compilation and sets no limit on emitted code.
+/// The default allows 30000 page entries before the first compilations and sets no limit on emitted code.
 #[cfg(feature = "jit")]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JitConfig {
-    /// The entries of the run loop into a decoded page before the page is compiled: 0 compiles it at the first.
+    /// The entries of the run loop into a decoded page before the page is compiled: 0 compiles it at the first. A page needs more once the
+    /// engine has compiled many, except while it records and with shared memory (`armu_jit_config.threshold`, include/armuser/jit.h).
     pub threshold: u32,
     /// The emitted bytes of the live compiled pages past which no page is compiled; 0 is no limit.
     pub max_code_bytes: u64,

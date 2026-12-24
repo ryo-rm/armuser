@@ -40,11 +40,23 @@ TEST_CASE("test_the_65th_process_is_refused_with_eagain_until_a_child_is_waited_
 }
 #endif
 
-TEST_CASE("test_sched_setscheduler_stops_on_a_policy_or_a_flag_the_layer_would_not_keep") {
-  stops_at(NR_sched_setscheduler, {0, 1, kBuf}, 5, "unimplemented sched_setscheduler to a policy other than SCHED_OTHER");        // FIFO, priority 5
-  stops_at(NR_sched_setscheduler, {0, 3, kBuf}, 0, "unimplemented sched_setscheduler to a policy other than SCHED_OTHER");        // BATCH
-  stops_at(NR_sched_setscheduler, {0, 0x40000000, kBuf}, 0, "unimplemented sched_setscheduler with SCHED_RESET_ON_FORK");
-  stops_at(NR_sched_setscheduler, {1, 0, kBuf}, 0, "unimplemented sched_setscheduler of another process");                        // pid 1 is no thread of the run
+// One call with the arguments given, and its result.
+int64_t answer(uint64_t nr, std::initializer_list<uint64_t> args, uint32_t word = 0) {
+  Proc g;
+  Guest c;
+  c.sys(nr, args, 20).finish();
+  g.start(c);
+  g.put(kBuf, &word, 4);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  return g.x(20);
+}
+
+TEST_CASE("test_sched_setscheduler_to_a_policy_that_needs_privilege_or_would_not_be_kept_is_eperm") {
+  CHECK_EQ(answer(NR_sched_setscheduler, {0, 1, kBuf}, 5), -1);            // FIFO, priority 5
+  CHECK_EQ(answer(NR_sched_setscheduler, {0, 3, kBuf}), -1);               // BATCH
+  CHECK_EQ(answer(NR_sched_setscheduler, {0, 0x40000000, kBuf}), -1);      // SCHED_RESET_ON_FORK
+  CHECK_EQ(answer(NR_sched_setscheduler, {1, 0, kBuf}), -3);               // pid 1 is no thread of the run
 }
 
 // Policy 7 is SCHED_EXT, which only a kernel built with sched_ext has: the layer is a kernel without it, so the policy does not exist.
@@ -60,42 +72,63 @@ TEST_CASE("test_sched_setscheduler_to_policy_7_is_einval") {
   CHECK_EQ(g.x(20), -kEinval);
 }
 
-TEST_CASE("test_sched_setattr_stops_on_what_the_layer_would_not_keep_and_refuses_what_a_kernel_refuses") {
+TEST_CASE("test_sched_setattr_to_what_would_not_be_kept_is_eperm") {
   struct { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t rest[4]; } attr = {56, 0, 0, 0, 0, {}};
-  auto run = [&](const char *message) {
+  auto run = [&] {
     Proc g;
     Guest c;
-    c.sys(NR_sched_setattr, {0, kBuf, 0}, 0).finish();
+    c.sys(NR_sched_setattr, {0, kBuf, 0}, 20).finish();
     g.start(c);
     g.put(kBuf, &attr, sizeof attr);
     g.run();
-    CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), message);
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    return g.x(20);
   };
   attr.nice = 5;
-  run("unimplemented sched_setattr with a nice value");
+  CHECK_EQ(run(), -1);
   attr.nice = 0;
   attr.flags = 1;   // SCHED_FLAG_RESET_ON_FORK
-  run("unimplemented sched_setattr with scheduling flags");
+  CHECK_EQ(run(), -1);
   attr.flags = 0;
   attr.policy = 2;
   attr.priority = 3;
-  run("unimplemented sched_setattr to a policy other than SCHED_OTHER");
+  CHECK_EQ(run(), -1);
 }
 
-TEST_CASE("test_ioprio_and_personality_stop_on_a_value_that_would_have_to_be_remembered") {
-  stops_at(NR_ioprio_set, {1, 0, (2 << 13) | 4}, 0, "unimplemented ioprio_set to a value other than the default");
-  stops_at(NR_ioprio_set, {3, 0, 3 << 13}, 0, "unimplemented ioprio_set to a value other than the default");
-  stops_at(NR_ioprio_set, {1, 1, 0}, 0, "unimplemented ioprio_set of another process");
-  stops_at(NR_ioprio_get, {2, 7, 0}, 0, "unimplemented ioprio_get of a process group or a user that is not this process's");
-  stops_at(NR_personality, {0x40000}, 0, "unimplemented personality persona 0x40000 (ADDR_NO_RANDOMIZE)");
+TEST_CASE("test_ioprio_of_another_value_is_eperm_and_of_no_process_esrch") {
+  CHECK_EQ(answer(NR_ioprio_set, {1, 0, (2 << 13) | 4}), -1);
+  CHECK_EQ(answer(NR_ioprio_set, {3, 0, 3 << 13}), -1);
+  CHECK_EQ(answer(NR_ioprio_set, {1, 1, 0}), -3);
+  CHECK_EQ(answer(NR_ioprio_get, {2, 7, 0}), -3);
 }
 
-TEST_CASE("test_calls_on_another_thread_stop_by_name") {
-  stops_at(NR_get_robust_list, {1, kBuf, kBuf + 8}, 0, "unimplemented get_robust_list of another thread");
-  stops_at(NR_sched_getattr, {1, kBuf, 56, 0}, 0, "unimplemented sched_getattr of another process");
-  stops_at(NR_sched_setaffinity, {1, 8, kBuf}, 1, "unimplemented sched_setaffinity of another process");
-  stops_at(NR_sched_rr_get_interval, {1, kBuf}, 0, "unimplemented sched_rr_get_interval of another process");
+TEST_CASE("test_calls_about_another_thread_or_no_process_answer_an_errno") {
+  CHECK_EQ(answer(NR_get_robust_list, {1, kBuf, kBuf + 8}), -1);
+  CHECK_EQ(answer(NR_sched_getattr, {1, kBuf, 56, 0}), -3);
+  CHECK_EQ(answer(NR_sched_setaffinity, {1, 8, kBuf}, 1), -3);
+  CHECK_EQ(answer(NR_sched_rr_get_interval, {1, kBuf}), -3);
+}
+
+// A child of a subreaper's child stays a descendant it can wait for.
+TEST_CASE("test_a_child_subreaper_waits_for_the_orphans_of_its_descendants") {
+  Proc g;
+  Guest c;
+  c.sys(NR_prctl, {36, 1, 0, 0, 0}, 19)
+      .fork()
+      .fork()
+      .sys(NR_exit_group, {7})
+      .parent()
+      .sys(NR_exit_group, {3})
+      .parent()
+      .sys(NR_wait4, {~0ull, kBuf, 0, 0}, 0)
+      .sys(NR_wait4, {~0ull, kBuf + 4, 0, 0}, 0)
+      .sys(NR_wait4, {~0ull, kBuf + 8, 0, 0}, 20)
+      .finish();
+  g.start(c, kSmallMem);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.get32(kBuf) + g.get32(kBuf + 4), (7 + 3) << 8);
+  CHECK_EQ(g.x(20), -10);
 }
 
 TEST_CASE("test_execveat_stops_on_flags_and_directories_it_does_not_resolve") {
@@ -179,7 +212,7 @@ TEST_CASE("test_a_refused_program_leaves_none_of_its_bytes_in_the_stack_of_the_n
   CHECK_EQ(std::all_of(low.begin(), low.end(), [](uint8_t b) { return b == 0; }), true);
 }
 
-// The files of /proc and /sys that the layer answers itself (crates/linux/src/procfs.rs): their layout is the kernel's, which tests/e2e/linux/procfs.c records;
+// The files of /proc and /sys that the layer answers itself (crates/linux/src/procfs/): their layout is the kernel's, which tests/e2e/linux/procfs.c records;
 // what that program cannot show is what depends on the process, and what the layer knows only after a call has changed it.
 std::string text_at(const Proc &g, uint64_t addr, size_t n) {
   const std::vector<uint8_t> v = g.get(addr, n);
@@ -204,9 +237,9 @@ TEST_CASE("test_proc_self_status_reports_the_ids_the_name_and_the_threads_of_the
   const int64_t n = g.x(22);
   CHECK_EQ(n > 0, true);
   const std::string status = text_at(g, kBuf, size_t(n));
-  CHECK_EQ(status.rfind("Name:\trenamed\nUmask:\t0022\nState:\tR (running)\nTgid:\t100\nPid:\t100\nPPid:\t1\nTracerPid:\t0\nUid:\t1\t2\t3\t2\n", 0), size_t(0));
-  CHECK_EQ(status.find("\nGid:\t0\t0\t0\t0\nVmSize:\t") != std::string::npos, true);
-  CHECK_EQ(status.size() >= 12 && status.compare(status.size() - 12, 12, "\nThreads:\t1\n") == 0, true);
+  CHECK_EQ(status.rfind("Name:\trenamed\nUmask:\t0022\nState:\tR (running)\nTgid:\t100\nNgid:\t0\nPid:\t100\nPPid:\t1\nTracerPid:\t0\nUid:\t1\t2\t3\t2\n", 0), size_t(0));
+  CHECK_EQ(status.find("\nGid:\t0\t0\t0\t0\nFDSize:\t") != std::string::npos, true);
+  CHECK_EQ(status.find("\nThreads:\t1\n") != std::string::npos, true);
 }
 
 TEST_CASE("test_proc_stat_has_one_cpu_whose_times_follow_the_clock_of_the_run") {
@@ -580,4 +613,83 @@ TEST_CASE("test_the_parent_of_a_vfork_that_is_killed_is_waited_for_with_the_sign
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(21), 101);
   CHECK_EQ(g.get32(kBuf + 0x400), 9);
+}
+
+// A zombie that passes to a subreaper is one of its children that exited: it is told. 100 is the subreaper, 101 its child, 102 the grandchild that
+// exits over a zombie, 103.
+TEST_CASE("test_a_child_subreaper_gets_sigchld_for_a_zombie_it_adopts") {
+  Proc g;
+  Guest c;
+  c.sys(NR_prctl, {36, 1, 0, 0, 0}).sys(NR_rt_sigprocmask, {0, kBuf, 0, 8}).sys(NR_pipe2, {kBuf + 0x100, 0});   // 3 and 4
+  c.fork();
+  c.fork();
+  c.fork();
+  c.sys(NR_exit_group, {0}).parent();
+  c.sys(NR_waitid, {0, 0, 0, 0x01000004, 0}).finish().parent();   // WEXITED | WNOWAIT: the zombie stays
+  c.sys(NR_read, {3, kBuf + 0x200, 1}).finish().parent();         // 101 lives until the subreaper has been told
+  c.sys(NR_rt_sigtimedwait, {kBuf, kBuf + 0x300, 0, 8}, 19).sys(NR_write, {4, kBuf, 1}).finish();
+  g.start(c, kSmallMem);
+  const uint64_t sigchld = 1ull << 16;
+  g.put(kBuf, &sigchld, 8);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 17);
+  CHECK_EQ(g.get32(kBuf + 0x310), 103u);   // si_pid
+}
+
+// A subreaper that ignores SIGCHLD keeps no zombie, an adopted one included.
+TEST_CASE("test_a_child_subreaper_that_ignores_sigchld_does_not_keep_an_adopted_zombie") {
+  Proc g;
+  Guest c;
+  c.sys(NR_prctl, {36, 1, 0, 0, 0}).sys(NR_rt_sigaction, {17, kBuf, 0, 8});
+  c.fork();
+  c.sys(NR_rt_sigaction, {17, kBuf + 0x40, 0, 8});     // the default again, so that the zombie below stays
+  c.fork();
+  c.fork();
+  c.sys(NR_exit_group, {0}).parent();
+  c.sys(NR_waitid, {0, 0, 0, 0x01000004, 0}).finish().parent();
+  c.sys(NR_wait4, {~0ull, 0, 0, 0}).finish().parent();
+  c.sys(NR_wait4, {~0ull, 0, 0, 0}, 19).finish();
+  g.start(c, kSmallMem);
+  const uint64_t ignore = 1;                           // SIG_IGN, in an action of zeros
+  g.put(kBuf, &ignore, 8);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -10);
+}
+
+// A pidfd that does not block makes waitid answer EAGAIN where a child still runs, and 0 with WNOHANG.
+TEST_CASE("test_waitid_on_a_pidfd_that_does_not_block_is_eagain_while_the_child_runs") {
+  Proc g;
+  Guest c;
+  c.sys(NR_pipe2, {kBuf + 0x100, 0});                  // 3 and 4
+  c.fork();
+  c.sys(NR_read, {3, kBuf + 0x200, 1}).finish().parent();
+  c.sys(NR_pidfd_open, {101, 04000})                   // 5, PIDFD_NONBLOCK
+      .sys(NR_waitid, {3, 5, kBuf + 0x300, 4, 0}, 19)
+      .sys(NR_waitid, {3, 5, kBuf + 0x300, 5, 0}, 20)  // with WNOHANG
+      .sys(NR_write, {4, kBuf, 1})
+      .sys(NR_wait4, {101, 0, 0, 0})
+      .finish();
+  g.start(c, kSmallMem);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -11);
+  CHECK_EQ(g.x(20), 0);
+}
+
+// The options of wait4 and the arguments of waitid are ints: the upper half of a register does not count.
+TEST_CASE("test_wait_arguments_are_taken_as_32_bits") {
+  Proc g;
+  Guest c;
+  c.fork();
+  c.sys(NR_exit_group, {0}).parent();
+  c.sys(NR_waitid, {0xffffffff00000000ull, 0, 0, 0xffffffff01000004ull, 0}, 19)
+      .sys(NR_wait4, {~0ull, 0, 0xffffffff40000000ull, 0}, 20)
+      .finish();
+  g.start(c, kSmallMem);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 101);
 }

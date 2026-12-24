@@ -1,0 +1,13 @@
+execve = ETXTBSY
+status = 256
+execve = ETXTBSY
+status = 256
+open a running program to write = ETXTBSY
+open it to read and write = ETXTBSY
+open it to truncate = ETXTBSY
+truncate it = ETXTBSY
+open it to read = yes
+open it to write in a forked child = ETXTBSY
+status = 0
+open it to write when it has ended = yes
+exit 0

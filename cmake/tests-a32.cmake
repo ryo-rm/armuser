@@ -73,8 +73,15 @@ if(TARGET armuser_linux_unit)
     COMMAND "${ARMU_ARM_CLANG}" --target=arm-linux-gnueabi -march=armv7-a -c "${PROJECT_SOURCE_DIR}/tests/e2e/a32/hello.S" -o "${a32_dir}/hello-low.o"
     COMMAND "${ARMU_ARM_LLD}" -flavor gnu -m armelf_linux_eabi -T "${PROJECT_SOURCE_DIR}/tests/e2e/a32/hello-low.ld" "${a32_dir}/hello-low.o" -o "${a32_dir}/hello-low"
     DEPENDS "tests/e2e/a32/hello.S" "tests/e2e/a32/hello-low.ld" VERBATIM)
+  # Two segments with a gap between them.
+  list(APPEND arm_programs "${a32_dir}/hint-gap")
+  add_custom_command(OUTPUT "${a32_dir}/hint-gap"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${a32_dir}"
+    COMMAND "${ARMU_ARM_CLANG}" --target=arm-linux-gnueabi -march=armv7-a -c "${PROJECT_SOURCE_DIR}/tests/e2e/a32/hint-gap.S" -o "${a32_dir}/hint-gap.o"
+    COMMAND "${ARMU_ARM_LLD}" -flavor gnu -m armelf_linux_eabi -T "${PROJECT_SOURCE_DIR}/tests/e2e/a32/hint-gap.ld" "${a32_dir}/hint-gap.o" -o "${a32_dir}/hint-gap"
+    DEPENDS "tests/e2e/a32/hint-gap.S" "tests/e2e/a32/hint-gap.ld" VERBATIM)
   set(probes "${PROJECT_SOURCE_DIR}/tests/e2e/a32/syscalls")
-  foreach(name files signals polling time sockets process ipc)
+  foreach(name files signals polling time sockets process ipc passing)
     set(binary "${a32_dir}/probe-${name}")
     list(APPEND arm_programs "${binary}")
     add_custom_command(OUTPUT "${binary}"

@@ -1,6 +1,6 @@
 {
   "name": "@armuser/core",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "The Arm CPU core of armuser alone, as WebAssembly: decode and run AArch64, ARM and Thumb instructions in guest memory you map, with no operating system",
   "keywords": ["aarch64", "arm64", "emulator", "webassembly", "wasm", "cpu", "interpreter"],
   "license": "MIT",

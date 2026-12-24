@@ -35,7 +35,7 @@ export default async function setup() {
   for (const dir of ['bin', 'usr/bin', 'lib', 'srv', 'www', 'tmp']) fs.mkdirSync(path.join(root, dir), { recursive: true });
   await runChild('tar', ['-xzf', pinned(BUSYBOX_STATIC), '-C', work, 'bin/busybox.static']);
   fs.copyFileSync(path.join(work, 'bin', 'busybox.static'), path.join(root, 'bin', 'busybox'));
-  await runChild('tar', ['-xzf', pinned('alpine-busybox-1.37.0-r32.apk'), '-C', work, 'bin/busybox']);
+  await runChild('tar', ['-xzf', pinned('alpine-busybox-1.37.0-r35.apk'), '-C', work, 'bin/busybox']);
   fs.copyFileSync(path.join(work, 'bin', 'busybox'), path.join(root, 'usr', 'bin', 'busybox'));
   await runChild('tar', ['-xzf', pinned(MUSL), '-C', root, 'lib/ld-musl-aarch64.so.1']);
   // Exercise an interpreter reached through a guest symlink, as in a root whose libraries are in /usr.

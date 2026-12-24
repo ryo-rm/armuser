@@ -6,9 +6,9 @@ import type { CpuState, JitStats } from '@armuser/core';
 import { Compiled, checkCompiledOptions, compiledFeatures, type CompiledCodeOptions } from './compiled.js';
 export type { AotHeader, AotPage, JitStats } from '@armuser/core';
 export type { CompiledCodeOptions } from './compiled.js';
-import type { DriveHooks, Host } from './host.js';
+import type { DriveHooks, Host, IoctlCall } from './host.js';
 import type { ArmuserErrorCode } from './error.js';
-export type { DriveHooks, Host } from './host.js';
+export type { DriveHooks, Host, IoctlCall } from './host.js';
 /** The plain module (`armuser_linux.wasm`) as the loader takes it: its bytes, a URL to fetch (a string or a URL), a Response, or a compiled module. */
 export type ModuleSource = ArrayBuffer | ArrayBufferView | string | URL | Response | WebAssembly.Module;
 
@@ -285,6 +285,17 @@ export type FetchRequest =
   /** `length` bytes at `offset` of the file the host opened by `path` as the host fd `fd`; the range may reach past the end of the file. */
   | { kind: 'file'; fd: number; path: string; offset: number; length: number; pid: number };
 
+/** A mapping of a device of the host that the layer made as `Host.mappable` granted (linux.h, `armu_device_mapping`): `length` bytes at `addr` of the process `pid` map the device `rdev`, `ino` from `offset`. `prot` is the PROT_* of the mapping now. */
+export interface DeviceMapping {
+  pid: number;
+  addr: bigint;
+  length: bigint;
+  offset: bigint;
+  rdev: bigint;
+  ino: bigint;
+  prot: number;
+}
+
 /**
  * The page source of an embedder whose pages are not in memory: resolves to the `count * 4096` bytes of the pages `[page, page + count)` of
  * block `block`, as they were stored, for 1 to 16 pages. `drive` awaits it for every request of pages after a fetch outcome, at most 16 requests
@@ -465,23 +476,25 @@ export interface Session extends Disposable {
    */
   charged(): number;
   /**
-   * Tells the run that the host has something new for a thread that waits for it. Needed only from a host function that supplies it while a step
-   * runs (a write of the guest that the embedder answers on standard input at once): between two steps, the next step asks again by itself.
+   * Tells the run that the host has something new for a thread that waits for it: from a host function while a step runs (a write of the guest that
+   * the embedder answers on standard input at once), or between two steps, where it ends a `wait` or a drive that waits for the host. A `wait` that
+   * starts after it and before the next step returns at once.
    */
   notify(): void;
   /**
    * Sends a signal to the run, as a process outside the pid namespace of the guest does (linux.h, armu_linux_send_signal): a handler sees si_pid 0 and
    * si_uid 0. `signal` is a whole number from 0 to 64 or a name as `Outcome` gives it ('SIGTERM', 'SIGRTMIN+3', 'SIG32'); 0 sends nothing and tells whether the
    * target exists. `target.pid` names a process of the run (0 or absent: the initial one) and `target.tid` one of its threads (0 or absent: the process).
+   * `target.pgid`, alone, names a process group of the run and the signal goes to every process of it, as kill(2) with a negative pid does; a group is named as getpgid(2) names it. A group whose processes all exited and were not waited for exists.
    * Returns true when the signal was sent, or, for 0, when the target exists: a real-time signal dropped at a full queue and a signal to a process that
    * exited and was not waited for also return true, as kill(2) succeeds. Returns false when the run has ended or the target does not exist.
    * The guest acts on it in the next step, before the target's next instruction; a drive that waits for the host steps again. It ends no wait that blocks
    * inside a step (a host whose sleep blocks, and a `hostcall` function of `drive` whose promise has not settled).
    * Between two steps. Throws a RangeError for a signal that is no whole number from 0 to 64, a pid or tid that is no whole
-   * number from 0 to 2147483647, a TypeError for a name that is none or a value of another type, and an ArmuserError: ERR_ARMUSER_STATE when the session is not running, ERR_ARMUSER_UNIMPL for a signal that would stop
+   * number from 0 to 2147483647 and a pgid that is none from 1 to 2147483647, a TypeError for a name that is none or a value of another type, and for a pgid with a pid or tid, and an ArmuserError: ERR_ARMUSER_STATE when the session is not running, ERR_ARMUSER_UNIMPL for a signal that would stop
    * the process (SIGSTOP, and SIGTSTP, SIGTTIN and SIGTTOU while their action is the default) and for a module without the entry.
    */
-  sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number }): boolean;
+  sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number; pgid?: number }): boolean;
   /**
    * Connects to the socket the guest listens at, at the wildcard address or a loopback address, as a client on the guest's own machine: the guest
    * accepts a connection from 127.0.0.1 (or ::1) and a port the layer chooses. Resolves once the connection is in the queue of the listener, waiting
@@ -627,6 +640,8 @@ export interface Session extends Disposable {
   jitStats(): JitStats;
   /** After an outcome of kind 'fetch': what the step wants, 1 to 16 requests; an empty list after any other result. Between two steps. Throws an ArmuserError (ERR_ARMUSER_UNIMPL) where the module does not fetch. */
   fetchRequests(): FetchRequest[];
+  /** armu_linux_device_mappings: the mappings of devices of the host that the processes hold, in the order of the process list and by address within a process. Between two steps; read the pages with `memRead` and change them with `memWrite`. Throws an ArmuserError (ERR_ARMUSER_UNIMPL) where the module has no devices of the host. */
+  deviceMappings(): DeviceMapping[];
 }
 
 
@@ -641,7 +656,7 @@ interface Exports {
   free(ptr: Pointer): void;
   armu_version(): number;
   // processors is a parameter of the module over a shared memory alone; another module drops it, as WebAssembly drops an argument a function does not declare.
-  armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, profilePeriod: bigint, profileLimit: bigint, processors: number): Pointer;
+  armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, profilePeriod: bigint, profileLimit: bigint, hostDevices: number, processors: number): Pointer;
   armu_wasm_linux_exec(p: Pointer, elf: Pointer, elfLen: Pointer, strings: Pointer, argc: number, envc: number): number;
   armu_wasm_linux_step(p: Pointer, budget: number, out: Pointer): number;
   armu_wasm_linux_charged(p: Pointer): bigint;
@@ -674,12 +689,15 @@ interface Exports {
   armu_wasm_linux_first_touch_chain(p: Pointer, index: number, out: Pointer, addresses: Pointer, cap: number): number;
   armu_wasm_linux_fetch_requests(p: Pointer, first: number, out: Pointer, cap: number, total: Pointer): number;
   armu_wasm_linux_fetch_path(p: Pointer, index: number, buf: Pointer, n: number): number;
+  armu_wasm_linux_device_mappings(p: Pointer, first: number, out: Pointer, cap: number, total: Pointer): number;
   armu_wasm_linux_hostcall(p: Pointer, out: Pointer): Pointer;
   armu_wasm_linux_hostcall_state_ptr(p: Pointer, tid: number): Pointer;
   armu_wasm_linux_hostcall_hold(p: Pointer, tid: number): number;
   armu_wasm_linux_hostcall_resume(p: Pointer, tid: number): number;
   armu_wasm_linux_mem_read(p: Pointer, pid: number, addr: bigint, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_mem_write(p: Pointer, pid: number, addr: bigint, buf: Pointer, n: Pointer): number;
+  armu_wasm_linux_ioctl_read(p: Pointer, addr: bigint, buf: Pointer, n: Pointer): number;
+  armu_wasm_linux_ioctl_write(p: Pointer, addr: bigint, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_core_write(p: Pointer, pid: number, size: Pointer): number;
   armu_wasm_linux_profile_write(p: Pointer, size: Pointer): number;
   armu_wasm_linux_profile_clear(p: Pointer): number;
@@ -701,6 +719,8 @@ interface ModBase extends Underscored<Exports> {
   coreSource?: ((offset: bigint, dst: Uint8Array) => number) | null;
   // Whether a connection from outside is open (Session.holdsConnection): the host does not sleep inside a step then, and drive decides in waitForHost.
   holdsConnection?: (() => boolean) | null;
+  // What the session makes of the 48 bytes of armu_host_ioctl_call that the module hands over: the IoctlCall of Host.ioctl.
+  ioctlCall?: ((raw: Uint8Array) => IoctlCall) | null;
   readonly HEAPU8: Uint8Array;
   _malloc(n: number): number;
   _free(ptr: number): void;
@@ -745,6 +765,10 @@ const idNumber = (id: unknown, what: string): number => {
   if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > 0x7fffffff) throw new RangeError(`${what} is a whole number from 0 to 2147483647`);
   return id;
 };
+const groupNumber = (id: number): number => {
+  if (typeof id !== 'number' || !Number.isInteger(id) || id < 1 || id > 0x7fffffff) throw new RangeError('pgid is a whole number from 1 to 2147483647');
+  return id;
+};
 /** ARMU_LINUX_HOSTCALL_REGION_LO, 2^47: the first address of the hostcall region of a run started with `hostcallRegionSize`. */
 // ARMU_LINUX_HOSTCALL_REGION_LO: the first address of the hostcall region of a run started with hostcallRegionSize (linux.h, "Host calls"). 2 ** 47, written out for the literal type.
 export const HOSTCALL_REGION_LO = 140737488355328 as const;
@@ -754,6 +778,9 @@ export const HOSTCALL_REGION_LO = 140737488355328 as const;
  */
 // ARMU_HOST_FETCH_FIRST (host.h, "Fetch first"): what read, write and ftruncate of a host, and a page source, return when the contents are not at hand.
 export const FETCH_FIRST: -65536 = -65536;
+/** ARMU_HOST_NOT_NOW of host.h: what `Host.ioctl` returns when the answer is not ready: the thread waits and the call is made again at its next turn. */
+// ARMU_HOST_NOT_NOW (host.h): ioctl only. Like FETCH_FIRST it is negative and no errno.
+export const NOT_NOW: -65537 = -65537;
 // How many rounds in a row may ask for exactly what the one before them was given, before the run is stopped by name: the layer counts no attempts (linux.h,
 // "Fetch"), so a loop of the embedder that gives the wrong bytes, or a layer that does not take them, would otherwise go on for ever.
 const FETCH_REPEATS_MAX = 8;
@@ -867,6 +894,9 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
     armu_host_open_datagram: (kind: number) => (host.openDatagram ? host.openDatagram(kind) : -38),
     armu_host_sendto: (fd: number, name: Pointer, nameLen: Pointer, buf: Pointer, n: Pointer) => (host.sendto ? host.sendto(fd, view(name, nameLen), view(buf, n)) : -38),
     armu_host_recvfrom: (fd: number, name: Pointer, nameLen: Pointer, buf: Pointer, n: Pointer) => (host.recvfrom ? host.recvfrom(fd, view(name, nameLen), view(buf, n)) : -38),
+    // The devices of the host: -25 is ARMU_ERRNO_ENOTTY and -19 ARMU_ERRNO_ENODEV, what the layer answers for a table without the function.
+    armu_host_ioctl: (fd: number, call: Pointer) => (host.ioctl && m.ioctlCall ? host.ioctl(fd, m.ioctlCall(view(call, 48))) : -25),
+    armu_host_mappable: (fd: number, offset: bigint, len: bigint, prot: number) => (host.mappable ? host.mappable(fd, offset, len, prot) : -19),
     // Not of the host table: the page source of a run that has one (linux.h, "Compact snapshot and the page source"; armu_page_source_fn without its
     // user argument). The pages [page, page + count) of the block go to dst. A session without a page source answers a failure, which stops the run
     // by name; a source that throws ends the step as a host function that throws does, and one that returns another number of bytes is a TypeError.
@@ -1006,6 +1036,7 @@ const REPORT = ['memory_run', 'memory_process', 'memory_mappings', 'memory_mappi
 // The entry points of the compact snapshot and of the page source (linux.h, "Compact snapshot and the page source"; crates/wasm/src/lib.rs): only the plain module has them.
 // The entry points of the list of what a step wants (linux.h, "Fetch"): both modules have them.
 const FETCH = ['fetch_requests', 'fetch_path'];
+const DEVICE_MAPPINGS_PAGE = 64, DEVICE_MAPPING_BYTES = 64;
 const FETCH_REQUESTS_MAX = 16, FETCH_REQUEST_BYTES = 48, FETCH_PAGES = 1;
 const PAGE_SOURCE = ['compact_reserve', 'kept_end', 'linux_block_read', 'linux_set_page_source', 'linux_set_resident_limit', 'linux_set_swap_out', 'linux_page_source_totals'];
 // The errors of cpu.h that the entry points of the compact snapshot return, by name; what an entry refuses with is an ArmuserError that says which entry and why.
@@ -1016,9 +1047,9 @@ const ERR_WORDS: Record<string, string> = { '-4097': 'bad argument', '-4099': 'n
 const ERR_CODES: Record<string, ArmuserErrorCode> = { '-4097': 'ERR_ARMUSER_STATE', '-4099': 'ERR_ARMUSER_NOMEM', '-4100': 'ERR_ARMUSER_BUSY', '-4101': 'ERR_ARMUSER_UNIMPL', '-4105': 'ERR_ARMUSER_STATE', '-4106': 'ERR_ARMUSER_HOST' };
 // What an entry of the module refuses with: the code of its status; a status without a code is a defect.
 const refused = (entry: string, r: number, more = ''): ArmuserError => new ArmuserError(ERR_CODES[r] ?? 'ERR_ARMUSER_INTERNAL', `${entry}: ${ERR_WORDS[r] ?? 'failed'} (${ERR_NAMES[r] ?? r})${more}`);
-const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'core_write', 'exec_core', 'profile_write', 'profile_clear'];
+const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'ioctl_read', 'ioctl_write', 'device_mappings', 'core_write', 'exec_core', 'profile_write', 'profile_clear'];
 const INBOUND = ['conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close'];
-const EAGAIN = 11, SHUT_RD = 0, SHUT_WR = 1, SHUT_RESET = 3;
+const EAGAIN = 11, EIO = 5, SHUT_RD = 0, SHUT_WR = 1, SHUT_RESET = 3;
 const ERRNO: Record<number, string> = { 9: 'EBADF', 12: 'ENOMEM', 24: 'EMFILE', 32: 'EPIPE', 104: 'ECONNRESET', 111: 'ECONNREFUSED' };
 const CHUNK = 65536;   // what one direction of a connection holds, and the most one call moves
 const failure = (r: number, what: string): ArmuserError & { errno: number } => {
@@ -1131,7 +1162,7 @@ class SessionImpl implements Session {
   turned: number | undefined;
   waitNs: number | null;
   stepNo: number;
-  pokedInStep: boolean;
+  pokedSinceStep: boolean;
   scratchAt: number;
   parked: HostcallStateImpl | null;
   parkedAt: number;
@@ -1158,7 +1189,7 @@ class SessionImpl implements Session {
     this.driving = false;   // drive is stepping the session: a second drive would step it as well, and the two would take each other's outcomes
     this.waitNs = null;   // after a step that returned a wait: its timeoutNs
     this.stepNo = 0;   // the steps that returned anything but a fetch: the system call or page fault that is being fetched for, which DriveHooks.supplyFile is told
-    this.pokedInStep = false;   // a connection was used from a host function during the last step: what it holds moves after that step, which drive must not wait through
+    this.pokedSinceStep = false;   // something new has come that the next step must see: a connection used during the last step (what it holds moves after that step), a notify or a signal
     this.scratchAt = 0;     // a block inside the module for what the host-call entries copy; a snapshot gives it back first, so that it holds none
     this.parked = null;     // the CpuState handed out last, kept while it is still the same registers
     this.parkedAt = 0;
@@ -1167,6 +1198,7 @@ class SessionImpl implements Session {
     this.heap = null;
     this.words = null;
     m.holdsConnection = () => this.holdsConnection();
+    m.ioctlCall = (raw) => this.ioctlCall(raw);
     // What attaching workers needs (shared.ts): a pointer of the module over a shared memory is a Number, since that module is wasm32. A worker that
     // damaged the memory of the run fails the session as a host failure does: nothing enters the module again, free() included.
     if (m.shared) {
@@ -1278,6 +1310,40 @@ class SessionImpl implements Session {
     } while (done < bytes.length);
     return done;
   }
+  // The IoctlCall of the 48 bytes of armu_host_ioctl_call (host.h). Its read and write are armu_linux_ioctl_read and armu_linux_ioctl_write: they copy through the
+  // scratch block, which step has allocated, since the module is not entered for an allocation from inside a step.
+  ioctlCall(raw: Uint8Array): IoctlCall {
+    const v = new DataView(raw.buffer, raw.byteOffset, 48);
+    return {
+      pid: Number(v.getBigInt64(0, true)),
+      tid: Number(v.getBigInt64(8, true)),
+      request: Number(v.getBigUint64(16, true)),
+      arg: v.getBigUint64(24, true),
+      bits: v.getUint32(32, true) === 32 ? 32 : 64,
+      status: v.getUint32(36, true),
+      read: (addr, bytes) => this.ioctlCopy(addr, bytes, false),
+      write: (addr, bytes) => this.ioctlCopy(addr, bytes, true),
+    };
+  }
+  ioctlCopy(addr: bigint, bytes: Uint8Array, write: boolean): number {
+    const m = this.m, at = this.scratchAt, big = typeof this.p === 'bigint' ? BigInt : Number;
+    if (at === 0 || !this.stepping || this.state !== 'running' || this.hostFailed) return -EIO;
+    for (let done = 0; done < bytes.length;) {
+      const n = Math.min(CHUNK, bytes.length - done);
+      if (write) {
+        this.views();
+        this.heap!.set(bytes.subarray(done, done + n), at);
+      }
+      const r = (write ? m._armu_wasm_linux_ioctl_write : m._armu_wasm_linux_ioctl_read)(this.p, addr + BigInt(done), big(at), big(n));
+      if (r !== 0) return r;
+      if (!write) {
+        this.views();
+        bytes.set(this.heap!.subarray(at, at + n), done);
+      }
+      done += n;
+    }
+    return 0;
+  }
   // armu_linux_core_write: the sink is the import armu_core_sink, which calls the function put on the module for the call. A sink that throws ends the
   // file with ARMU_ERR_HOST, and the call throws what it threw. The session counts as stepping meanwhile: the sink is called from inside the module.
   writeCore(pid: number, sink: (offset: bigint, bytes: Uint8Array) => void): bigint {
@@ -1374,8 +1440,9 @@ class SessionImpl implements Session {
     this.idle('step');
     if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: it does not run`);
     this.pump();
+    if (this.host.ioctl) this.scratch();
     const m = this.m, big = typeof this.p === 'bigint' ? BigInt : Number, ptr = allocate(m, OUTCOME_BYTES);
-    this.pokedInStep = false;
+    this.pokedSinceStep = false;
     this.stepping = true;
     try {
       let r: number;
@@ -1437,8 +1504,8 @@ class SessionImpl implements Session {
     this.idle('wait');
     if (typeof this.host?.wait !== 'function') throw new ArmuserError('ERR_ARMUSER_HOST', 'the host has no wait()');
     if (signal?.aborted) throw signal.reason;
-    // What a host function gave a connection during the step reached the guest after the step (Session.step), which nothing wakes: step again.
-    if (!this.pokedInStep) await waitForHost(this, this.waitNs, signal);
+    // What came since the step began may have no wake of its own left (a host function gave a connection bytes, which moved after the step): step again.
+    if (!this.pokedSinceStep) await waitForHost(this, this.waitNs, signal);
     if (signal?.aborted) throw signal.reason;
   }
   // After a step that returned a fetch: brings what the step asked, all requests together: the pages through fetchPages of restore and the files through
@@ -1465,7 +1532,7 @@ class SessionImpl implements Session {
   // A connection has something for the layer, or wants something of it: it is moved now unless a step is running (a stream used from a host
   // function), and whoever waits for the guest steps again.
   poke(): void {
-    if (this.stepping) this.pokedInStep = true;
+    if (this.stepping) this.pokedSinceStep = true;
     this.pump();
     for (const wake of [...this.wakers]) wake();
   }
@@ -1567,19 +1634,28 @@ class SessionImpl implements Session {
   charged(): number {
     return this.state === 'running' ? Number(this.m._armu_wasm_linux_charged(this.p)) : 0;
   }
-  // armu_linux_notify: the host has something new for a thread that waits for it. For a host function that supplies it while a step runs; between two
-  // steps the next step asks again by itself.
+  // armu_linux_notify: the host has something new for a thread that waits for it. Between two steps the next step asks again by itself, and only whoever
+  // waits for that step has to be woken.
   notify(): void {
-    if (this.state === 'running') this.m._armu_wasm_linux_notify(this.p);
+    if (this.state !== 'running') return;
+    this.m._armu_wasm_linux_notify(this.p);
+    if (!this.stepping) this.wake();
   }
-  sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number }): boolean {
-    const sig = signalNumberFrom(signal), pid = idNumber(target?.pid, 'pid'), tid = idNumber(target?.tid, 'tid');
+  // Something new between two steps: a wait in progress ends, and one that has not started is not entered.
+  wake(): void {
+    this.pokedSinceStep = true;
+    this.poke();
+  }
+  sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number; pgid?: number }): boolean {
+    if (target?.pgid !== undefined && (target.pid !== undefined || target.tid !== undefined)) throw new TypeError('pgid cannot be combined with pid or tid');
+    const sig = signalNumberFrom(signal), tid = idNumber(target?.tid, 'tid');
+    const pid = target?.pgid === undefined ? idNumber(target?.pid, 'pid') : -groupNumber(target.pgid);
     this.idle('sendSignal');
     if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: it takes no signal`);
     if (!this.m._armu_wasm_linux_send_signal) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module cannot send a signal from outside');
     const r = this.m._armu_wasm_linux_send_signal(this.p, pid, tid, sig);
     if (r === 0) {
-      this.poke();
+      this.wake();
       return true;
     }
     if (r === ARMU_ERR_ARG || r === ARMU_ERR_STATE) return false;
@@ -1926,6 +2002,30 @@ class SessionImpl implements Session {
       m._free(ptr);
     }
   }
+  // armu_linux_device_mappings, all of the list: 64 bytes each (linux.h), read a page of them at a time.
+  deviceMappings(): DeviceMapping[] {
+    const m = this.m, p = this.p, big = typeof p === 'bigint' ? BigInt : Number;
+    this.idle('deviceMappings');
+    if (!m._armu_wasm_linux_device_mappings) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module has no devices of the host');
+    if (this.state === 'freed' || this.state === 'failed') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}`);
+    const ptr = allocate(m, DEVICE_MAPPINGS_PAGE * DEVICE_MAPPING_BYTES + 8), total = ptr + DEVICE_MAPPINGS_PAGE * DEVICE_MAPPING_BYTES, list: DeviceMapping[] = [];
+    try {
+      for (let count = DEVICE_MAPPINGS_PAGE; list.length < count; ) {
+        const r = m._armu_wasm_linux_device_mappings(p, list.length, big(ptr), DEVICE_MAPPINGS_PAGE, big(total));
+        if (r < 0) throw refused('armu_wasm_linux_device_mappings', r);
+        count = Number(new DataView(m.HEAPU8.buffer, total, 8).getBigUint64(0, true));
+        const got = Math.min(DEVICE_MAPPINGS_PAGE, count - list.length);
+        if (got <= 0) break;
+        for (let i = 0; i < got; i++) {
+          const v = new DataView(m.HEAPU8.buffer, ptr + i * DEVICE_MAPPING_BYTES, DEVICE_MAPPING_BYTES);
+          list.push({ pid: Number(v.getBigInt64(0, true)), addr: v.getBigUint64(8, true), length: v.getBigUint64(16, true), offset: v.getBigUint64(24, true), rdev: v.getBigUint64(32, true), ino: v.getBigUint64(40, true), prot: v.getUint32(48, true) });
+        }
+      }
+      return list;
+    } finally {
+      m._free(ptr);
+    }
+  }
   // What the page source of the run has done (linux.h, armu_page_source_totals), or null for a run without one. Between two steps.
   // armu_linux_jit_stats (compiled.ts).
   jitStats(): JitStats {
@@ -2008,7 +2108,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   // The entry points of the Linux layer take and return pointers and sizes as BigInt in a memory64 module and as Number in a wasm32 module. Emscripten's own
   // malloc, free and UTF8ToString take Numbers in both. The process handle is opaque: it only goes back to the module. At the boundary, wide says which module
   // this is, big converts what goes in, and Number converts a pointer that comes out.
-  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), BigInt(profilePeriod), BigInt(profileLimitBytes), processors);
+  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), BigInt(profilePeriod), BigInt(profileLimitBytes), host.ioctl ? 1 : 0, processors);
   const big = typeof p === 'bigint' ? BigInt : Number;
   const s = new SessionImpl(m, p, print, why, host);
   if (core === undefined) s.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };

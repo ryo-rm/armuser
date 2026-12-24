@@ -1,0 +1,220 @@
+send the write end of a pipe = 1
+the pipe while the end is in flight = EAGAIN
+receive it: a flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 6 to 6
+its close-on-exec = 0
+write through it = 2
+read at the other end = xy
+the pipe after it is closed = 0
+receive with MSG_CMSG_CLOEXEC: b flags 0x40000000 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+its close-on-exec = 1
+receive a file: f flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 5 to 5
+its position = 5
+its bytes = ello
+receive a socket: s flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 5 to 5
+write into its peer = 7
+read from it = through
+its peer after it is closed = 
+receive from a child that exited: c flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 5 to 5
+what it put in its pipe = child
+a pipe end in a queue nobody read = EAGAIN
+after the receiver closed = 0
+room 64: t flags 0x0 control 32
+  cmsg len 28 level 1 type 1 fds 3 from 6 to 9
+  the first pipe = 0
+  the second pipe = 0
+room 32: t flags 0x0 control 32
+  cmsg len 28 level 1 type 1 fds 3 from 6 to 9
+  the first pipe = 0
+  the second pipe = 0
+room 24: t flags 0x8 control 24
+  cmsg len 24 level 1 type 1 fds 2 from 6 to 8
+  the first pipe = 0
+  the second pipe = 0
+room 23: t flags 0x8 control 23
+  cmsg len 20 level 1 type 1 fds 1 from 6 to 6
+  the first pipe = 0
+  the second pipe = 0
+room 20: t flags 0x8 control 20
+  cmsg len 20 level 1 type 1 fds 1 from 6 to 6
+  the first pipe = 0
+  the second pipe = 0
+room 19: t flags 0x8 control 0
+  the first pipe = 0
+  the second pipe = 0
+room 16: t flags 0x8 control 0
+  the first pipe = 0
+  the second pipe = 0
+room 8: t flags 0x8 control 0
+  the first pipe = 0
+  the second pipe = 0
+room 0: t flags 0x8 control 0
+  the first pipe = 0
+  the second pipe = 0
+no control buffer: t flags 0x8 control 0
+  the first pipe = 0
+  the second pipe = 0
+read takes the byte = 1
+  and drops the descriptor = 0
+a table with room for one: m flags 0x8 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+a full table: m flags 0x8 control 0
+a read of no bytes = 0
+a peek of no bytes:  flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+a receive of no bytes:  flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+the bytes after it: zz flags 0x0 control 0
+no bytes of a message without a descriptor:  flags 0x0 control 0
+the first message: abcd flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+a read of the queue: abcd flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+a read of the queue: ef flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+a read of the queue: ghij flags 0x0 control 0
+one byte of a message with a descriptor: w flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+the rest of it and what follows: xyz12 flags 0x0 control 0
+peek: prepeek flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+peek again: prepe flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+the receive: prepeek flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+recvmmsg = 1
+its control = 24
+its descriptor = 7
+sendmmsg = 1
+receive what it sent: v flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+253 descriptors = 1
+receive them: m flags 0x0 control 1032
+  cmsg len 1028 level 1 type 1 fds 253 from 7 to 259
+254 descriptors = EINVAL
+254 in two headers = EINVAL
+a descriptor that is not open = EBADF
+no descriptor in the header = 1
+what came with it: n flags 0x0 control 0
+a length shorter than a header = EINVAL
+a length past the buffer = EINVAL
+an unknown type = EINVAL
+a header of another level = 1
+what came with it: o flags 0x0 control 0
+a buffer shorter than a header = 1
+what came with it: h flags 0x0 control 0
+a control buffer outside memory = EFAULT
+a control buffer of 1 MiB = -105
+a control buffer of 131064 bytes = 1
+a control buffer of 131071 bytes = 1
+a control buffer of 131072 bytes = -105
+what came with them: hh flags 0x0 control 0
+a descriptor to a control buffer outside memory: 1 flags 0x8 control 0
+two descriptors in two headers = 1
+receive them: 2 flags 0x0 control 24
+  cmsg len 24 level 1 type 1 fds 2 from 7 to 8
+no byte on a stream = 0
+what came with it: EAGAIN
+  the pipe = 0
+to a closed peer = EPIPE
+over an internet socket = 1
+what came with it: i flags 0x0 control 0
+descriptors a user may have in flight = 17
+the next one = -109
+SO_PASSCRED = 0
+  is = 0
+SO_PEERCRED = 0
+  is the process itself = yes
+credentials to a receiver that does not ask = 1
+it receives: n flags 0x0 control 0
+SO_PASSCRED after the set = 1
+a message from before the option: early flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid 0 uid 65534 gid 65534
+a message from after it: later flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+write = 1
+what a write carries: w flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+credentials and a descriptor: r flags 0x0 control 56
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+room 48: r flags 0x8 control 32
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+room 36: r flags 0x8 control 32
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+room 32: r flags 0x8 control 32
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+room 28: r flags 0x8 control 28
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+room 20: r flags 0x8 control 20
+  cmsg len 20 level 1 type 2
+room 16: r flags 0x8 control 16
+  cmsg len 16 level 1 type 2
+room 8: r flags 0x8 control 0
+room 0: r flags 0x8 control 0
+no control buffer: z flags 0x8 control 0
+no room for the bytes:  flags 0x0 control 56
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+the byte after it: n flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+credentials to a control buffer outside memory: 1 flags 0x0 control 0
+credentials and a descriptor to a control buffer outside memory: 1 flags 0x8 control 0
+messages of two writers: one flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+messages of two writers: two flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid other uid 0 gid 0
+messages of two writers: sixten flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+root names another process = 1
+it receives: p flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid other uid 0 gid 0
+root names a process that is gone = ESRCH
+root names a process id nobody has = ESRCH
+root names the process id 0 = ESRCH
+root names another user = 1
+it receives: u flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid self uid 7 gid 8
+credentials of 8 bytes = EINVAL
+credentials of 16 bytes = EINVAL
+a user names itself = 1
+a user names root = EPERM
+a user names another process = EPERM
+a user names another group = EPERM
+what the user sent: k flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid other uid 7 gid 0
+the end of the stream:  flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid 0 uid 0 gid 0
+send before the accept = 5
+the option of the accepted socket = 1
+it receives: early flags 0x0 control 56
+  cmsg len 28 level 1 type 2 pid self uid 0 gid 0
+  cmsg len 20 level 1 type 1 fds 1 from 8 to 8
+the length of the name of a client with SO_PASSCRED = 8
+a connect to a name nobody has = ECONNREFUSED
+the length of the name after it = 8
+a pipe end sent to a connection nobody accepted = EAGAIN
+after the listener closed = 0
+netlink: a descriptor = EINVAL
+netlink: a descriptor that is not open = EINVAL
+netlink: no descriptor in the header = EINVAL
+netlink: credentials of 8 bytes = EINVAL
+netlink: its own credentials = 16
+netlink: a process id nobody has = ESRCH
+netlink: an unknown type = EINVAL
+netlink: a header of another level = 16
+a socket in its own queue, still held = EAGAIN
+after its last descriptor is closed = 0
+two sockets in each other, one still held = EAGAIN
+it receives: a flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 3 to 3
+and from what it received: b flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 5 to 5
+and the pipe end: c flags 0x0 control 24
+  cmsg len 20 level 1 type 1 fds 1 from 7 to 7
+after all are closed = 0
+exit 0

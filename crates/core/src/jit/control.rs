@@ -179,6 +179,8 @@ fn filter(e: &RawEngine, g: &mut MuGuard) -> Result<(), i32> {
 // instance never had them and the map of the slots goes whole (after_restore).
 fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
     Worker::each(|w| w.of(&e.jit.retry).store(0, Relaxed));
+    #[cfg(all(feature = "jit", not(armuser_shared_memory)))]
+    e.jit.forget_heat();
     #[cfg(armuser_shared_memory)]
     g.each_page(|p, charges| {
         #[cfg(armuser_jit_trace)]

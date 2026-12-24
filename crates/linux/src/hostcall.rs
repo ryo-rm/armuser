@@ -79,7 +79,7 @@ impl Proc {
 
     // The same into guest memory. A page of a lazy area gets memory as a store of the guest gives it; when none is free the copy ends before that
     // page, and the mark that would end the process after a system call (GuestMem::take_short) is taken back: the embedder's write kills nothing.
-    fn copy_in_pages(&mut self, addr: u64, data: &[u8]) -> usize {
+    fn copy_in_pages(&mut self, addr: u64, data: &[u8], embedder: bool) -> usize {
         let mut done = 0;
         if self.put(addr, data).is_some() {
             done = data.len();
@@ -93,16 +93,19 @@ impl Proc {
                 done += step;
             }
         }
-        self.mem.take_short();
-        // With first touches recorded, the pages are those of no thread of the guest, as the loader's are.
-        self.record_loader_touches();
+        // A system call that asks for the copy keeps the mark: the process that asked is to be ended, as when a handler's own store came up short.
+        if embedder {
+            self.mem.take_short();
+            // With first touches recorded, the pages are those of no thread of the guest, as the loader's are.
+            self.record_loader_touches();
+        }
         done
     }
 
     // In a run with a page source a page the copy reaches may be in the source. The source is called as from a lenient call (fetch.rs): it
     // gives the page at once, or the copy is refused whole (ARMU_ERR_UNIMPL), since a short count would say that the page is no memory of the
     // process and the layer makes up no page. A failure of the source is recorded as in a step, and the run stops at its next step.
-    fn copy_out(&self, addr: u64, out: &mut [u8]) -> i64 {
+    pub(crate) fn copy_out(&self, addr: u64, out: &mut [u8]) -> i64 {
         if !self.mem.framed() {
             return self.copy_out_pages(addr, out) as i64;
         }
@@ -115,9 +118,9 @@ impl Proc {
     }
 
     // The write brings the pages it reaches in before it writes a byte, so that a page the source does not give leaves nothing written.
-    fn copy_in(&mut self, addr: u64, data: &[u8]) -> i64 {
+    pub(crate) fn copy_in(&mut self, addr: u64, data: &[u8], embedder: bool) -> i64 {
         if !self.mem.framed() {
-            return self.copy_in_pages(addr, data) as i64;
+            return self.copy_in_pages(addr, data, embedder) as i64;
         }
         let source = &self.h.state().source;
         let (_, met) = source.fetch.lenient_for(|| {
@@ -134,7 +137,7 @@ impl Proc {
             return ARMU_ERR_UNIMPL as i64;
         }
         let h = self.h;
-        let (n, met) = h.state().source.fetch.lenient_for(|| self.copy_in_pages(addr, data));
+        let (n, met) = h.state().source.fetch.lenient_for(|| self.copy_in_pages(addr, data, embedder));
         if met || h.state().source.failure().is_some() {
             return ARMU_ERR_UNIMPL as i64;
         }
@@ -286,7 +289,7 @@ pub unsafe extern "C" fn armu_linux_mem_write(
     }
     let Some(q) = run.procs.iter_mut().find(|q| q.pid == pid) else { return ARMU_ERR_ARG };
     shared_of(p).running.set(true);
-    let r = q.copy_in(addr, core::slice::from_raw_parts(buf as *const u8, n));
+    let r = q.copy_in(addr, core::slice::from_raw_parts(buf as *const u8, n), true);
     shared_of(p).running.set(false);
     store_count(r, len)
 }

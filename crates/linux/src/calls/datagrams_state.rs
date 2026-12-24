@@ -46,7 +46,6 @@ pub(crate) const TO_OUTSIDE: &str = "of a datagram to an address outside the run
 pub(crate) const NOTHING_SENT: &str = "that waits on a datagram socket that has no name and has sent nothing outside the run";
 pub(crate) const BIND_LOCAL: &str = "of a datagram socket of the local family";
 pub(crate) const TO_HOST_SOCKET: &str = "to a socket of the host";
-pub(crate) const RECVERR_STREAM: &str = "of IP_RECVERR on a stream socket";
 pub(crate) const IP_RECVERR: u64 = 11;
 pub(crate) const IPV6_RECVERR: u64 = 25;
 
@@ -389,7 +388,7 @@ impl Proc {
     // call names the call for a stop (a write is told as a sendto).
     pub(crate) fn datagram_send(&mut self, s: &Rc<Sock>, parts: &[(u64, u64)], name: Option<(u64, u64)>, nonblock: bool, call: &str) -> i64 {
         if s.netlink().is_some() {
-            return self.netlink_send(s, parts, name, call);
+            return self.netlink_send(s, parts, name);
         }
         if s.local() {
             let Some((addr, len)) = name else { return err(ENOTCONN) };
@@ -641,7 +640,7 @@ impl Proc {
     // setsockopt and getsockopt of IP_RECVERR and IPV6_RECVERR, which a resolver sets on its datagram socket. at is the value of a setsockopt
     // of n bytes, or the buffer of a getsockopt whose length is at n.
     pub(crate) fn receive_errors(&mut self, s: &Rc<Sock>, call: &str, at: u64, n: u64) -> i64 {
-        let Some(d) = &s.datagram else { return self.limit(call, RECVERR_STREAM, "") };
+        let Some(d) = &s.datagram else { return err(ARMU_ERRNO_ENOPROTOOPT) };
         if call == "setsockopt" {
             if (n as i32) < 4 {
                 return err(ARMU_ERRNO_EINVAL);
@@ -668,7 +667,7 @@ impl Proc {
         const IPPROTO_TCP: u64 = 6;
         match level {
             IPPROTO_TCP => Some(err(if call == "setsockopt" { ARMU_ERRNO_ENOPROTOOPT } else { ARMU_ERRNO_EOPNOTSUPP })),
-            IPPROTO_UDP if !super::options_state::has_rule(level, option) => Some(self.limit(call, "of an option of IPPROTO_UDP", "")),
+            IPPROTO_UDP if !super::options_state::has_rule(level, option) => Some(err(ARMU_ERRNO_ENOPROTOOPT)),
             _ => None,
         }
     }

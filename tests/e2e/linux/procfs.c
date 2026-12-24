@@ -173,6 +173,70 @@ static void stat_file(void) {
   sys(NR_close, fd);
 }
 
+// The links of /proc/self that name the working directory and a descriptor, through renames and removals.
+static void link_of(const char *what, const char *path) {
+  static char to[256];
+  show_text(what, to, sys(NR_readlinkat, AT_FDCWD, path, to, sizeof to));
+}
+static void names(void) {
+  // The descriptor is 9, so that its link is known by name.
+  sys(NR_mkdirat, AT_FDCWD, "/work/m", 0755);
+  long fd = open("/work/m", O_DIRECTORY);
+  sys(NR_dup3, fd, 9, 0);
+  sys(NR_close, fd);
+  sys(NR_chdir, "/work/m");
+  sys(NR_renameat, AT_FDCWD, "/work/m", AT_FDCWD, "/work/m2");
+  link_of("cwd of a renamed directory", "/proc/self/cwd");
+  link_of("descriptor of a renamed directory", "/proc/self/fd/9");
+  sys(NR_unlinkat, AT_FDCWD, "/work/m2", AT_REMOVEDIR);
+  link_of("cwd of a removed directory", "/proc/self/cwd");
+  link_of("descriptor of a removed directory", "/proc/self/fd/9");
+  show("open through the cwd link", open("/proc/self/cwd/x", 0));
+  sys(NR_chdir, "/");
+  sys(NR_close, 9);
+  long f = sys(NR_openat, AT_FDCWD, "/work/kept", O_CREAT | O_WRONLY, 0644);
+  sys(NR_dup3, f, 9, 0);
+  sys(NR_close, f);
+  sys(NR_renameat, AT_FDCWD, "/work/kept", AT_FDCWD, "/work/kept2");
+  link_of("descriptor of a renamed file", "/proc/self/fd/9");
+  sys(NR_unlinkat, AT_FDCWD, "/work/kept2", 0);
+  link_of("descriptor of a removed file", "/proc/self/fd/9");
+  sys(NR_close, 9);
+  show("rmdir /proc", sys(NR_unlinkat, AT_FDCWD, "/proc", AT_REMOVEDIR));
+  show("rename /proc", sys(NR_renameat, AT_FDCWD, "/proc", AT_FDCWD, "/work/proc"));
+  show("rename over /sys", sys(NR_renameat, AT_FDCWD, "/work", AT_FDCWD, "/sys"));
+}
+
+// A file opened through symbolic links is the file they lead to, under whatever name it has after.
+static void through_links(void) {
+  sys(NR_mkdirat, AT_FDCWD, "/work/t", 0755);
+  sys(NR_close, sys(NR_openat, AT_FDCWD, "/work/t/b", O_CREAT | O_WRONLY, 0644));
+  sys(36 /* symlinkat */, "t", AT_FDCWD, "/work/tv");
+  long f = open("/work/tv/b", O_RDWR);
+  sys(NR_dup3, f, 9, 0);
+  sys(NR_close, f);
+  sys(NR_renameat, AT_FDCWD, "/work/t", AT_FDCWD, "/work/t2");
+  link_of("a file opened through a link, after its directory was renamed", "/proc/self/fd/9");
+  show("set its times", sys(NR_utimensat, 9, 0, 0, 0));
+  sys(NR_renameat, AT_FDCWD, "/work/t2/b", AT_FDCWD, "/work/t2/c");
+  link_of("after it was renamed", "/proc/self/fd/9");
+  show("set its times", sys(NR_utimensat, 9, 0, 0, 0));
+  sys(36, "c", AT_FDCWD, "/work/t2/last");
+  f = open("/work/t2/last", O_RDWR);
+  sys(NR_dup3, f, 9, 0);
+  sys(NR_close, f);
+  sys(NR_renameat, AT_FDCWD, "/work/t2/c", AT_FDCWD, "/work/t2/d");
+  link_of("a file opened by a link, after it was renamed", "/proc/self/fd/9");
+  f = open("/proc/self/status", 0);
+  sys(NR_dup3, f, 9, 0);
+  sys(NR_close, f);
+  char to[64];
+  long n = sys(NR_readlinkat, AT_FDCWD, "/proc/self/fd/9", to, sizeof to);
+  yes("a file of /proc is named by its process", n > 6 && to[6] >= '0' && to[6] <= '9');
+  sys(NR_close, 9);
+  show("rename a missing name over /proc", sys(NR_renameat, AT_FDCWD, "/work/none", AT_FDCWD, "/proc"));
+}
+
 int main(int argc, char **argv, char **envp) {
   status();
   stat_file();
@@ -183,5 +247,7 @@ int main(int argc, char **argv, char **envp) {
   u64 mask[16] = { 0 };
   show("sched_getaffinity", sys(NR_sched_getaffinity, 0, sizeof mask, mask));
   show_hex("   first word", mask[0]);
+  names();
+  through_links();
   return 0;
 }

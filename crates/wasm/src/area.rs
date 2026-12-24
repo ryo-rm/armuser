@@ -15,7 +15,7 @@ use armuser_core::ffi::{ARMU_ERR_ARG, ARMU_ERR_BUSY, ARMU_ERR_NOMEM, ARMU_OK};
 pub const UNIT: usize = 65536;
 // What an area grows by when it has no room left: at least this much. Small enough that the unused end of the last piece does not weigh on an
 // instance of a few tens of MiB, large enough that the frames and the pieces of the other area rarely come between two blocks.
-pub const PIECE: usize = 1 << 20;
+pub const PIECE: usize = 1 << 19;
 
 const WORD: usize = core::mem::size_of::<usize>();
 // Every block is aligned to this, the alignment the core expects of calloc.

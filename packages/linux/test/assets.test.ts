@@ -48,7 +48,7 @@ const test = base
   });
 
 test('spawn loads the dynamic interpreter from the assets without a preload', async ({ hostRoot, tempDir, runChild, musl, armuser, module }) => {
-  for (const archive of [musl, pinned('alpine-busybox-1.37.0-r32.apk')]) {
+  for (const archive of [musl, pinned('alpine-busybox-1.37.0-r35.apk')]) {
     await runChild('tar', ['-xzf', archive, '-C', hostRoot, '--exclude', '.*']);
   }
   const out = path.join(tempDir, 'assets');

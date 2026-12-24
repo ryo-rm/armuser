@@ -39,7 +39,11 @@ Bytes file(const std::string &name) {
 // whose first half holds the functions the test supplies and whose second half is the unresolved range.
 constexpr uint64_t kPage = 4096, kLoadLo = 0x10000000, kLoadHi = 0x30000000, kStack = 0x60000000, kStackSize = 0x40000, kTls = 0x61000000, kStub = 0x62000000;
 constexpr uint64_t kHost = 0x70000000, kUnresolved = 0x70100000, kUnresolvedSize = 0x100000, kExit = 0x7fff0000;
+constexpr uint64_t kTls2 = kTls + 0x10000;   // the block of a second thread
 constexpr uint32_t kRwx = ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X;
+
+// The thread-local members of the configuration.
+struct Room { uint64_t reserved = 0, block = 0, align = 0; uint32_t size = sizeof(armu_so_config); };
 
 struct Machine {
   armu_engine *e = nullptr;
@@ -52,7 +56,7 @@ struct Machine {
   std::string stopped;                    // the unresolved symbol a call reached
   uint64_t tls_size = 0;
 
-  explicit Machine(uint64_t unresolved_size = kUnresolvedSize, uint32_t max_objects = 0, uint64_t tlsdesc = kStub) {
+  explicit Machine(uint64_t unresolved_size = kUnresolvedSize, uint32_t max_objects = 0, uint64_t tlsdesc = kStub, Room room = {}) {
     armu_config cfg = ARMU_CONFIG_INIT;
     REQUIRE_EQ(armu_engine_new(&cfg, &e), ARMU_OK);
     REQUIRE_EQ(armu_cpu_new(e, &cpu), ARMU_OK);
@@ -70,6 +74,10 @@ struct Machine {
     so_cfg.unresolved_lo = kUnresolved;
     so_cfg.unresolved_size = unresolved_size;
     so_cfg.tlsdesc = tlsdesc;
+    so_cfg.tls_reserved = room.reserved;
+    so_cfg.tls_block = room.block;
+    so_cfg.tls_block_align = room.align;
+    so_cfg.size = room.size;
     REQUIRE_EQ(armu_so_new(&so_cfg, &so), ARMU_OK);
   }
   ~Machine() {
@@ -180,6 +188,18 @@ struct Machine {
     REQUIRE_EQ(armu_mem_map(e, kTls, (tls_size + kPage - 1) & ~(kPage - 1), ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
     REQUIRE_EQ(armu_so_tls_init(so, e, kTls), ARMU_OK);
     armu_cpu_state_ptr(cpu)->tpidr_el0 = kTls;
+  }
+  // The block of one more guest thread in a set with tls_block: a page holding a pattern, then filled by the loader.
+  void block(uint64_t at) {
+    const Bytes pattern(kPage, 0xa5);
+    REQUIRE_EQ(armu_mem_map(e, at, kPage, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+    REQUIRE_EQ(armu_mem_write(e, at, pattern.data(), pattern.size()), ARMU_OK);
+    REQUIRE_EQ(armu_so_tls_init(so, e, at), ARMU_OK);
+  }
+  armu_so_info info(uint32_t object) {
+    armu_so_info i = {};
+    REQUIRE_EQ(armu_so_object(so, object, &i), ARMU_OK);
+    return i;
   }
   std::vector<uint64_t> inits() {
     size_t n = 0;
@@ -457,7 +477,9 @@ TEST_CASE("test_a_configuration_is_read_by_its_size") {
     CHECK_EQ(so, nullptr);
   }
   // A size at the end of each member is one.
-  for (size_t size : {offsetof(armu_so_config, max_objects), offsetof(armu_so_config, user), offsetof(armu_so_config, unresolved_size), offsetof(armu_so_config, tlsdesc)}) {
+  for (size_t size : {offsetof(armu_so_config, max_objects), offsetof(armu_so_config, user), offsetof(armu_so_config, unresolved_size), offsetof(armu_so_config, tlsdesc),
+      offsetof(armu_so_config, tls_reserved),
+      offsetof(armu_so_config, tls_block), offsetof(armu_so_config, tls_block_align)}) {
     cfg.size = static_cast<uint32_t>(size);
     CHECK_EQ(armu_so_new(&cfg, &so), ARMU_OK);
     armu_so_free(so);
@@ -485,6 +507,306 @@ TEST_CASE("test_a_configuration_is_read_by_its_size") {
   cfg = ARMU_SO_CONFIG_INIT;
   cfg.unresolved_lo = 2;
   CHECK_EQ(armu_so_new(&cfg, &so), ARMU_ERR_ARG);
+}
+
+TEST_CASE("test_the_first_thread_local_block_starts_above_the_bytes_reserved_for_the_platform") {
+  Machine m(kUnresolvedSize, 0, kStub, {64});
+  const uint32_t b = m.add("libb.so");
+  armu_so_info info;
+  REQUIRE_EQ(armu_so_object(m.so, b, &info), ARMU_OK);
+  CHECK_EQ(info.tls_offset, 64);
+  uint64_t size = 0, align = 0;
+  REQUIRE_EQ(armu_so_tls_layout(m.so, &size, &align), ARMU_OK);
+  CHECK_EQ(size, 64 + info.tls_size);
+  CHECK_EQ(align, 16);
+  // Below the control block of the ABI, or beyond what a block is for.
+  armu_so_set *so = nullptr;
+  armu_so_config cfg = ARMU_SO_CONFIG_INIT;
+  for (uint64_t reserved : {uint64_t{1}, uint64_t{15}, uint64_t{65537}, ~uint64_t{0}}) {
+    cfg.tls_reserved = reserved;
+    CHECK_EQ(armu_so_new(&cfg, &so), ARMU_ERR_ARG);
+    CHECK_EQ(so, nullptr);
+  }
+  for (uint64_t reserved : {uint64_t{16}, uint64_t{65536}}) {
+    cfg.tls_reserved = reserved;
+    CHECK_EQ(armu_so_new(&cfg, &so), ARMU_OK);
+    armu_so_free(so);
+  }
+  // A caller whose structure ends at tlsdesc: the member is not read.
+  cfg.tls_reserved = 8;
+  cfg.size = offsetof(armu_so_config, tls_reserved);
+  CHECK_EQ(armu_so_new(&cfg, &so), ARMU_OK);
+  armu_so_free(so);
+}
+
+// A platform that reserves 64 bytes and gives every thread a block of one page.
+const Room kLate = {64, 4096, 64};
+
+// The call an embedder makes before it gives the first thread its block: with tls_block it closes nothing.
+void sizes_the_blocks(Machine &m) {
+  uint64_t size = 0, align = 0;
+  REQUIRE_EQ(armu_so_tls_layout(m.so, &size, &align), ARMU_OK);
+  CHECK_EQ(size, 4096);
+  CHECK_EQ(align, 64);
+}
+
+// libb.so alone, two threads with their blocks, each with words of the platform's and a value of its own in b_tls; then liba.so.
+uint32_t add_liba_under_two_threads(Machine &m, const Bytes &liba) {
+  m.host["main_add"] = [](Machine &, const uint64_t *x) { return x[0] + x[1]; };
+  m.add("libb.so");
+  m.relocate();
+  armu_so_symbol s = {};
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "b_tls", &s), ARMU_OK);
+  sizes_the_blocks(m);
+  const Bytes words(64, 0x55);
+  const uint32_t own = 1000;
+  for (uint64_t block : {kTls, kTls2}) {
+    m.block(block);
+    REQUIRE_EQ(armu_mem_write(m.e, block, words.data(), words.size()), ARMU_OK);
+    REQUIRE_EQ(armu_mem_write(m.e, block + s.addr, &own, sizeof own), ARMU_OK);
+  }
+  uint32_t a = ~0u;
+  REQUIRE_EQ(m.try_add(liba, "liba.so", &a), ARMU_OK);
+  m.relocate();
+  for (uint64_t block : {kTls, kTls2}) REQUIRE_EQ(armu_so_tls_init_object(m.so, m.e, a, block + m.info(a).tls_offset), ARMU_OK);
+  return a;
+}
+
+// Every accessor of liba.so with the thread pointer at block: the variable is inside the block and holds its initial value, and what the block
+// held before liba.so was added is as it was.
+void sees_initial_values(Machine &m, uint32_t a, uint64_t block) {
+  armu_cpu_state_ptr(m.cpu)->tpidr_el0 = block;
+  const auto inside = [&](const char *accessor) {
+    const uint64_t at = m.call(accessor);
+    CHECK_GE(at, block + 64);
+    CHECK_LT(at, block + 4096);
+    return at;
+  };
+  CHECK_EQ(m.word32(inside("a_tls_general")), 5);
+  CHECK_EQ(m.word32(inside("a_tls_initial")), 8);
+  CHECK_EQ(m.word32(inside("a_tls_zero")), 0);
+  CHECK_EQ(m.word32(inside("a_tls_local")), 6);
+  const uint64_t big = inside("a_tls_aligned");
+  CHECK_EQ(big % 64, 0);
+  CHECK_EQ(m.text(big), "aligned");
+  CHECK_EQ(m.word(big + 56), 0);
+  CHECK_EQ(m.word(inside("a_tls_pointer")), m.sym("a_value"));
+  CHECK_EQ(m.call("a_tls_general_b"), m.call("b_tls_address"));
+  CHECK_EQ(m.word32(inside("b_tls_address")), 1000);
+  CHECK_EQ(m.word(block), 0x5555555555555555);
+  CHECK_EQ(m.word(block + 56), 0x5555555555555555);
+  CHECK_EQ(m.word(block + 4088), 0xa5a5a5a5a5a5a5a5);
+  CHECK_GE(m.info(a).tls_offset, 64);
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+}
+
+TEST_CASE("test_a_library_with_thread_local_storage_is_added_while_threads_run") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  const uint32_t a = add_liba_under_two_threads(m, file("liba.so"));
+  sees_initial_values(m, a, kTls);
+  sees_initial_values(m, a, kTls2);
+  // The layout is what every thread got, before and after.
+  uint64_t size = 0, align = 0;
+  REQUIRE_EQ(armu_so_tls_layout(m.so, &size, &align), ARMU_OK);
+  CHECK_EQ(size, 4096);
+  CHECK_EQ(align, 64);
+  // A thread made after the load gets the variables from armu_so_tls_init.
+  m.block(kTls + 0x20000);
+  armu_cpu_state_ptr(m.cpu)->tpidr_el0 = kTls + 0x20000;
+  CHECK_EQ(m.word32(m.call("a_tls_general")), 5);
+  CHECK_EQ(m.word32(m.call("b_tls_address")), 9);
+}
+
+// Two threads of one engine. The first is inside a guest function that has the embedder load liba.so: the embedder adds it, fills its block in both
+// threads and runs its initialisers. Each thread then has variables of its own, and the second reads the initial values after the first wrote its.
+TEST_CASE("test_a_library_loaded_from_a_guest_call_has_its_variables_in_every_thread") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  const Bytes liba = file("liba.so");
+  m.host["main_add"] = [](Machine &, const uint64_t *x) { return x[0] + x[1]; };
+  uint32_t a = ~0u;
+  m.host["so_host_load"] = [&](Machine &m, const uint64_t *) {
+    REQUIRE_EQ(m.try_add(liba, "liba.so", &a), ARMU_OK);
+    m.relocate();
+    for (uint64_t block : {kTls, kTls2}) REQUIRE_EQ(armu_so_tls_init_object(m.so, m.e, a, block + m.info(a).tls_offset), ARMU_OK);
+    for (uint64_t f : m.inits()) m.call(f);
+    return uint64_t{100};
+  };
+  m.add("libb.so");
+  m.add("libload.so");
+  m.relocate();
+  armu_cpu *first = m.cpu, *second = nullptr;
+  REQUIRE_EQ(armu_cpu_new(m.e, &second), ARMU_OK);
+  armu_cpu_state_ptr(second)->sp = kStack + kStackSize;
+  armu_cpu_state_ptr(second)->tpidr_el0 = kTls2;
+  sizes_the_blocks(m);
+  m.block(kTls);
+  m.block(kTls2);
+  armu_cpu_state_ptr(first)->tpidr_el0 = kTls;
+  for (uint64_t f : m.inits()) m.call(f);
+  CHECK_EQ(m.call("load_then_add", {1}), 101);
+  CHECK_EQ(join(m.log()), "20 10 12");
+
+  const char *const accessors[] = {"a_tls_general", "a_tls_initial", "a_tls_zero", "a_tls_local"};
+  const uint32_t initial[] = {5, 8, 0, 6};
+  for (size_t i = 0; i < std::size(accessors); i++) {
+    const uint64_t at = m.call(accessors[i]);
+    CHECK_EQ(m.word32(at), initial[i]);
+    const uint32_t written = 70;
+    REQUIRE_EQ(armu_mem_write(m.e, at, &written, sizeof written), ARMU_OK);
+  }
+  m.cpu = second;
+  for (size_t i = 0; i < std::size(accessors); i++) CHECK_EQ(m.word32(m.call(accessors[i])), initial[i]);
+  CHECK_EQ(m.text(m.call("a_tls_aligned")), "aligned");
+  CHECK_EQ(m.word(m.call("a_tls_pointer")), m.sym("a_value"));
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+  m.cpu = first;
+  armu_cpu_free(second);
+}
+
+// The module number and the offset in the block of a library added late, made as in the test of the two relocations above.
+TEST_CASE("test_a_module_number_and_an_offset_of_a_library_added_while_threads_run") {
+  Bytes a = file("liba.so");
+  const Elf elf(a);
+  uint64_t at = 0, got = 0;
+  for (const Elf::Rel &r : elf.relocations())
+    if (r.type == 1030) { at = r.at; got = r.offset; }
+  CHECK_EQ(at != 0, 1);
+  const uint32_t module = 1028, offset = 1029;
+  memcpy(a.data() + at + 8, &module, 4);
+  Machine by_module(kUnresolvedSize, 0, kStub, kLate);
+  const uint32_t first = add_liba_under_two_threads(by_module, a);
+  CHECK_EQ(by_module.word(by_module.info(first).bias + got), 2);
+  memcpy(a.data() + at + 8, &offset, 4);
+  Machine by_offset(kUnresolvedSize, 0, kStub, kLate);
+  const uint32_t second = add_liba_under_two_threads(by_offset, a);
+  const armu_so_info info = by_offset.info(second);
+  const uint64_t within = by_offset.word(info.bias + got);
+  CHECK_LT(within, info.tls_size);
+  CHECK_EQ(by_offset.word32(kTls + info.tls_offset + within), 8);
+  CHECK_EQ(by_offset.word32(kTls2 + info.tls_offset + within), 8);
+}
+
+TEST_CASE("test_a_library_whose_thread_local_storage_does_not_fit_the_block_is_refused_by_name") {
+  const Bytes a = file("liba.so"), b = file("libb.so");
+  Machine probe(kUnresolvedSize, 0, kStub, kLate);
+  probe.add("libb.so");
+  const armu_so_info info = probe.info(probe.add("liba.so"));
+  const uint64_t end = info.tls_offset + info.tls_size;
+  Machine exact(kUnresolvedSize, 0, kStub, {64, end, 64});
+  exact.add("libb.so");
+  CHECK_EQ(exact.try_add(a, "liba.so"), ARMU_OK);
+
+  Machine m(kUnresolvedSize, 0, kStub, {64, end - 1, 64});
+  m.add("libb.so");
+  CHECK_EQ(m.try_add(a, "liba.so"), ARMU_ERR_STATE);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the object's PT_TLS segment does not fit the thread-local block (armu_so_config.tls_block)");
+  // Nothing of the set changed: the next object gets the module number and the offset the refused one would have had.
+  CHECK_EQ(armu_so_count(m.so), 1);
+  CHECK_EQ(armu_so_find(m.so, "liba.so", nullptr), ARMU_SO_NONE);
+  uint32_t again = ~0u;
+  REQUIRE_EQ(m.try_add(b, "again", &again), ARMU_OK);
+  CHECK_EQ(m.info(again).tls_module, 2);
+  CHECK_EQ(m.info(again).tls_offset, 68);
+
+  // liba.so asks for 64 bytes of alignment; a block of the default 16 cannot give it.
+  for (uint64_t align : {uint64_t{0}, uint64_t{32}}) {
+    Machine low(kUnresolvedSize, 0, kStub, {64, 4096, align});
+    low.add("libb.so");
+    CHECK_EQ(low.try_add(a, "liba.so"), ARMU_ERR_STATE);
+    CHECK_EQ(std::string(armu_so_message(low.so)),
+             "the alignment of the object's PT_TLS segment is above that of the thread-local block (armu_so_config.tls_block_align)");
+    CHECK_EQ(armu_so_count(low.so), 1);
+  }
+}
+
+// The block of a removed object stays in the layout: the same library does not fit a second time.
+TEST_CASE("test_the_thread_local_block_of_a_removed_library_is_not_used_again") {
+  const Bytes a = file("liba.so");
+  Machine probe(kUnresolvedSize, 0, kStub, kLate);
+  const armu_so_info info = probe.info(probe.add("liba.so"));
+  Machine m(kUnresolvedSize, 0, kStub, {64, info.tls_offset + info.tls_size, 64});
+  const uint32_t first = m.add("liba.so");
+  REQUIRE_EQ(armu_so_remove(m.so, first, nullptr, nullptr), ARMU_OK);
+  CHECK_EQ(m.try_add(a, "liba.so"), ARMU_ERR_STATE);
+
+  // With room for both, the module number of the removed object is not given again either.
+  Machine roomy(kUnresolvedSize, 0, kStub, kLate);
+  const uint32_t removed = roomy.add("liba.so");
+  REQUIRE_EQ(armu_so_remove(roomy.so, removed, nullptr, nullptr), ARMU_OK);
+  const armu_so_info next = roomy.info(roomy.add("libb.so"));
+  CHECK_EQ(next.tls_module, 2);
+  CHECK_GE(next.tls_offset, info.tls_offset + info.tls_size);
+}
+
+// p_align of libb.so's PT_TLS raised to 16, which its p_vaddr is 4 above a multiple of: a block is where that remainder is, not at a multiple of 16.
+TEST_CASE("test_the_block_of_a_segment_at_no_multiple_of_its_alignment_is_congruent_to_it") {
+  Bytes b = file("libb.so");
+  const Elf elf(b);
+  for (size_t i = 0; i < elf.ph.size(); i++) {
+    const uint64_t align = 16;
+    if (elf.ph[i].type == 7) memcpy(b.data() + elf.phoff + 56 * i + 48, &align, sizeof align);
+  }
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  uint32_t object = ~0u;
+  REQUIRE_EQ(m.try_add(b, "libb.so", &object), ARMU_OK);
+  m.relocate();
+  CHECK_EQ(m.info(object).tls_offset, 68);
+  m.block(kTls);
+  CHECK_EQ(armu_so_tls_init_object(m.so, m.e, object, kTls + 68), ARMU_OK);
+  CHECK_EQ(m.word32(kTls + 68), 9);
+  CHECK_EQ(armu_so_tls_init_object(m.so, m.e, object, kTls + 64), ARMU_ERR_ARG);
+}
+
+TEST_CASE("test_the_block_of_one_object_is_filled_or_refused_by_name") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  const uint32_t b = m.add("libb.so"), without = m.add("libifunc.so");
+  m.relocate();
+  REQUIRE_EQ(armu_mem_map(m.e, kTls, kPage, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+  CHECK_EQ(armu_so_tls_init_object(m.so, m.e, b, kTls + 128), ARMU_OK);   // any address with the alignment of the segment
+  CHECK_EQ(m.word32(kTls + 128), 9);
+  CHECK_EQ(armu_so_tls_init_object(m.so, m.e, without, kTls), ARMU_SO_NONE);
+  CHECK_EQ(armu_so_tls_init_object(m.so, m.e, 99, kTls), ARMU_ERR_ARG);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "no such object");
+  for (uint64_t at : {kTls + 2, ~uint64_t{0} - 3}) {
+    CHECK_EQ(armu_so_tls_init_object(m.so, m.e, b, at), ARMU_ERR_ARG);
+    CHECK_EQ(std::string(armu_so_message(m.so)), "the address of the object's thread-local block is not congruent to p_vaddr or wraps the address space");
+  }
+  CHECK_EQ(armu_so_tls_init_object(m.so, m.e, b, kTls + kPage), ARMU_ERR_UNMAPPED);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the thread-local block or an initial image is outside mapped guest memory");
+  CHECK_EQ(armu_so_tls_init_object(nullptr, m.e, b, kTls), ARMU_ERR_ARG);
+  CHECK_EQ(armu_so_tls_init_object(m.so, nullptr, b, kTls), ARMU_ERR_ARG);
+}
+
+TEST_CASE("test_the_size_and_alignment_of_the_thread_local_block_are_checked") {
+  armu_so_set *so = nullptr;
+  const auto with = [&](uint64_t reserved, uint64_t block, uint64_t align) {
+    armu_so_config cfg = ARMU_SO_CONFIG_INIT;
+    cfg.tls_reserved = reserved;
+    cfg.tls_block = block;
+    cfg.tls_block_align = align;
+    const int32_t r = armu_so_new(&cfg, &so);
+    armu_so_free(so);
+    return r;
+  };
+  CHECK_EQ(with(0, 16, 0), ARMU_OK);
+  CHECK_EQ(with(64, 64, 16), ARMU_OK);
+  CHECK_EQ(with(0, 4096, 65536), ARMU_OK);
+  CHECK_EQ(with(0, 0, 48), ARMU_OK);   // not read without a block
+  CHECK_EQ(with(0, 15, 0), ARMU_ERR_ARG);
+  CHECK_EQ(with(64, 63, 0), ARMU_ERR_ARG);
+  for (uint64_t align : {uint64_t{8}, uint64_t{48}, uint64_t{131072}}) CHECK_EQ(with(0, 4096, align), ARMU_ERR_ARG);
+}
+
+// A caller whose structure ends at tlsdesc: the layout closes, and the control block is the ABI's.
+TEST_CASE("test_a_configuration_without_the_thread_local_members_closes_the_layout") {
+  Machine m(kUnresolvedSize, 0, kStub, {64, 4096, 64, offsetof(armu_so_config, tls_reserved)});
+  const uint32_t b = m.add("libb.so");
+  CHECK_EQ(m.info(b).tls_offset, 16);
+  uint64_t size = 0, align = 0;
+  REQUIRE_EQ(armu_so_tls_layout(m.so, &size, &align), ARMU_OK);
+  CHECK_EQ(size, 20);
+  CHECK_EQ(m.try_add(file("liba.so"), "liba.so"), ARMU_ERR_STATE);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the object has a PT_TLS segment and the thread-local layout is closed (armu_so_tls_layout)");
 }
 
 TEST_CASE("test_without_an_unresolved_range_a_declined_symbol_fails_by_name") {
@@ -978,6 +1300,7 @@ const armu_host kFiles = {
   [](void *, int32_t, uint32_t events) -> int32_t { return (int32_t) (events & ARMU_HOST_POLL_OUT); },
   nullptr, nullptr, nullptr,   // no streams
   nullptr, nullptr, nullptr,   // no datagrams
+  nullptr, nullptr,            // no devices of the host
 };
 
 // The names the program's objects go by, in the order both linkers load them: the program, then what it needs, object after object.

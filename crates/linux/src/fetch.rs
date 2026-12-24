@@ -97,6 +97,7 @@ pub(crate) struct Wants {
     any: Cell<bool>,              // step is not empty: read by the run loop at every turn, so a flag and no borrow
     listed: RefCell<Vec<Want>>,   // the list of the last return of ARMU_LINUX_FETCH
     missed: Cell<bool>,           // lenient: an access failed because its page was not at hand
+    restart: Cell<bool>,          // an ioctl of a device of the host answered ARMU_HOST_FETCH_FIRST with pages on the list: the call is made again
     file: Cell<Option<FileWant>>, // a host function answered ARMU_HOST_FETCH_FIRST in the call under way
     path: RefCell<Vec<u8>>,       // the path of that file, when the handler knows it and no descriptor of the process has it
     // A host fd that the layer opened for a call and keeps open while the embedder fetches its file (execve): the request names an fd the
@@ -121,6 +122,7 @@ impl Default for Wants {
             any: Cell::new(false),
             listed: RefCell::new(Vec::new()),
             missed: Cell::new(false),
+            restart: Cell::new(false),
             file: Cell::new(None),
             path: RefCell::new(Vec::new()),
             held: Cell::new(None),
@@ -186,6 +188,19 @@ impl Wants {
         self.who.set(who);
         (r, met)
     }
+    // Runs f, which names pages for the call under way, as the naming before a call does: the pages that are not at hand go on the list of the step.
+    pub(crate) fn listing<R>(&self, pid: i64, f: impl FnOnce() -> R) -> R {
+        let (mode, pid_before) = (self.mode.get(), self.pid.replace(pid));
+        self.mode.set(Mode::Naming);
+        let r = f();
+        self.mode.set(mode);
+        self.pid.set(pid_before);
+        r
+    }
+    // The ioctl under way is to be made again once the pages on the list are fetched (file_fetch).
+    pub(crate) fn again_ioctl(&self) {
+        self.restart.set(true);
+    }
     // Whether the step under way wants something: the run returns ARMU_LINUX_FETCH before anything else happens.
     pub(crate) fn wanting(&self) -> bool {
         self.any.get()
@@ -250,7 +265,7 @@ impl Wants {
     // Whether a host function answered ARMU_HOST_FETCH_FIRST since the last take_file, or an fd is held for a call to be made again: two loads,
     // for every system call of every run.
     pub(crate) fn file_wanted(&self) -> bool {
-        self.file.get().is_some() || self.held.get().is_some()
+        self.file.get().is_some() || self.held.get().is_some() || self.restart.get()
     }
     // Keeps hfd, opened by path for the call under way, open until the call is made again. Returns an fd held before, for the caller to close.
     pub(crate) fn hold(&self, hfd: i32, epoch: u32, path: &[u8]) -> Option<(i32, u32)> {
@@ -453,17 +468,21 @@ impl Proc {
     // known to have left everything as it was.
     pub(crate) fn file_fetch(&self, _nr: u64, r: i64, returned: bool) -> Result<bool, String> {
         let fetch = &self.h.state().source.fetch;
+        if fetch.restart.replace(false) {
+            // The flag is set only by an ioctl that returned AGAIN with pages on the list: any other state is a layer fault, stopped by name.
+            return if returned && r == AGAIN as i64 && fetch.wanting() {
+                Ok(true)
+            } else {
+                Err("ioctl: the host answered ARMU_HOST_FETCH_FIRST where the call cannot be made again (linux.h, \"Devices of the host\")"
+                    .to_string())
+            };
+        }
         let Some((want, path)) = fetch.take_file() else { return Ok(false) };
         let name =
             crate::abi!(self, self.th.call.map_or("a system call", |c| c.name()), crate::syscall::syscall_name(_nr).unwrap_or("a system call"));
         // The file of the descriptor, unless the handler said which file it read (execve).
         let path = if path.is_empty() {
-            self.fds
-                .iter()
-                .filter_map(|fd| fd.file.as_ref())
-                .find(|f| f.reopen && f.hfd.get() == want.hfd)
-                .map(|f| f.path.clone())
-                .unwrap_or_default()
+            self.fds.iter().filter_map(|fd| fd.file.as_ref()).find(|f| f.reopen && f.hfd.get() == want.hfd).map(|f| f.path()).unwrap_or_default()
         } else {
             path
         };
@@ -713,6 +732,8 @@ const NAMED: &[(&str, &[Named])] = &[
     ("getxattr", &[Str(0), Str(1)]),
     ("lgetxattr", &[Str(0), Str(1)]),
     ("fgetxattr", &[Str(1)]),
+    ("setxattr", &[Str(0)]),
+    ("lsetxattr", &[Str(0)]),
     ("removexattr", &[Str(0), Str(1)]),
     ("lremovexattr", &[Str(0), Str(1)]),
     ("fremovexattr", &[Str(1)]),
@@ -793,6 +814,7 @@ const NAMED: &[(&str, &[Named])] = &[
     ("getgroups", &[Sized(1, 0, 4)]),
     ("setgroups", &[Sized(1, 0, 4)]),
     ("capget", &[Bytes(0, 8), Bytes(1, 24)]),
+    ("capset", &[Bytes(0, 8), Bytes(1, 24)]),
     // Memory.
     ("mincore", &[By(|p, a| p.mem.name(a[2], a[1].div_ceil(PAGE)))]),
     // Only the direct region copies what it moves; a lazy area is resized and moved without reading its pages.
@@ -807,20 +829,10 @@ const NAMED: &[(&str, &[Named])] = &[
             By(|p, a| p.name_takes("mremap", a)),
         ],
     ),
-    // The rest of the last page of the heap is zeroed when the break grows.
-    (
-        "brk",
-        &[
-            By(|p, a| {
-                if a[0] > p.brk && p.brk % PAGE != 0 {
-                    p.mem.name(p.brk, 1)
-                }
-            }),
-            By(|p, a| p.name_takes("brk", a)),
-        ],
-    ),
+    ("brk", &[By(|p, a| p.name_takes("brk", a))]),
     ("mmap", &[By(|p, a| p.name_takes("mmap", a))]),
     ("mprotect", &[By(|p, a| p.name_takes("mprotect", a))]),
+    ("pkey_mprotect", &[By(|p, a| p.name_takes("mprotect", a))]),
     // Descriptors with a structure behind an argument.
     ("fcntl", &[By(|p, a| p.name_fcntl(a))]),
     ("ioctl", &[By(|p, a| p.name_ioctl(a))]),

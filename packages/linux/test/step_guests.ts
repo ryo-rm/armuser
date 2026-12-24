@@ -70,8 +70,9 @@ export const sleeper = (seconds: number, milliseconds = 0): Buffer =>
   tinyElf(assemble([SUB_SP_16, movz(9, seconds), ...nanoseconds(10, milliseconds * 1000000), 0xa9002be9, movSp(0), movz(1, 0), ...sys(101), ...EXIT]));
 /** Copies standard input to standard output until its end, 16 bytes at a time. */
 export const CAT = tinyElf(assemble([SUB_SP_16, movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT]));
+const FUTEX_WAIT_SP = [movSp(0), movz(1, 0), movz(2, 0), movz(3, 0), ...sys(98)];
 /** Waits on a futex word that nobody writes, without a timeout: nothing in the run and no host event can end the wait. */
-export const FUTEX_FOR_EVER = tinyElf(assemble([SUB_SP_16, movSp(0), movz(1, 0), movz(2, 0), movz(3, 0), ...sys(98), ...EXIT]));
+export const FUTEX_FOR_EVER = tinyElf(assemble([SUB_SP_16, ...FUTEX_WAIT_SP, ...EXIT]));
 /** Writes "ready" and a newline, then copies standard input to standard output. */
 export const READY_THEN_CAT = tinyElf(assemble([SUB_SP_16, movz(0, 1), ['adr', 1, 0], movz(2, 6), ...sys(64), movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT]), 'ready\n');
 /** Opens "/later" and writes the 6 bytes it reads from it. */
@@ -101,6 +102,19 @@ export const FORKED_CAT = tinyElf(assemble([
   ...FORK, ['cbnz', 0, 'first'], ...FORK, ['cbnz', 0, 'second'],
   SUB_SP_16, movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT,
   'second:', ...WAIT_CHILD, ...EXIT, 'first:', ...WAIT_CHILD, ...EXIT,
+]));
+/**
+ * Forks two children (101 and 102) that wait on a futex nobody writes, puts both in the process group 101, waits for each, and exits with the sum of
+ * their wait statuses: 20 when a signal 10 ended both.
+ */
+export const GROUP_OF_TWO = tinyElf(assemble([
+  SUB_SP_16, ...FORK, ['cbnz', 0, 'first'], ...FUTEX_WAIT_SP, ...EXIT,
+  'first:', mov(19, 0), ...FORK, ['cbnz', 0, 'second'], ...FUTEX_WAIT_SP, ...EXIT,
+  'second:', mov(20, 0),
+  mov(0, 19), mov(1, 19), ...sys(154), mov(0, 20), mov(1, 19), ...sys(154),   // setpgid(101, 101), setpgid(102, 101)
+  mov(0, 19), movSp(1), movz(2, 0), movz(3, 0), ...sys(260), 0xb94003f5,     // wait4(101, sp, 0, 0); ldr w21, [sp]
+  mov(0, 20), movSp(1), movz(2, 0), movz(3, 0), ...sys(260), 0xb94003e0,     // wait4(102, sp, 0, 0); ldr w0, [sp]
+  0x0b150000, ...sys(94),                                                     // add w0, w0, w21; exit(w0)
 ]));
 /** Writes one byte, twice, and exits with 0. */
 export const WRITE_TWICE = tinyElf(assemble([SUB_SP_16, ...WRITE_ONE, ...WRITE_ONE, ...EXIT]));

@@ -40,6 +40,9 @@ const AT_ENTRY: u64 = 9;
 const O_APPEND: u32 = 0o2000;
 const O_NONBLOCK: u32 = 0o4000;
 const O_LARGEFILE: u32 = 0o400000;
+// O_SYNC with its O_DSYNC bit.
+const O_SYNC: u32 = 0o4010000;
+const O_ASYNC: u32 = 0o20000;
 const O_PATH: u32 = 0o10000000;
 
 type FileFn = unsafe extern "C" fn(user: *mut c_void, offset: u64, dst: *mut c_void, n: usize) -> i32;
@@ -482,7 +485,10 @@ fn start(k: &mut ArmuLinux, read: FileFn, user: *mut c_void, size: u64) -> Resul
     let next = q.each_thread().map(|t| t.tid).chain([q.pid]).max().unwrap_or(0).saturating_add(1);
     // Nothing can fail after this: the clock of the note and the status flags of the streams are the guest's only now.
     if let Some(offset) = mono_offset {
-        h.state().mono_offset.set(offset);
+        // The start of the run keeps its place on the guest's clock, which moves here.
+        let state = h.state();
+        state.start_ns.set(state.start_ns.get().saturating_add(offset.saturating_sub(state.mono_offset.get())));
+        state.mono_offset.set(offset);
     }
     for (stream, status) in statuses {
         stream.status.set(status);
@@ -519,6 +525,7 @@ fn check_carried(n: &RunNote, threads: usize) -> Result<(), (i32, String)> {
         (core_note::F_VFORK, "a vfork in progress"),
         (core_note::F_QUEUED, "queued real-time signals"),
         (core_note::F_CHILDREN, "child processes, running or not yet waited for"),
+        (core_note::F_NAMELESS, "a working directory or an open file whose name was removed"),
     ];
     if let Some((_, what)) = named.iter().find(|(bit, _)| n.flags & bit != 0) {
         return Err(limit(format!("the process had {}", what)));
@@ -772,10 +779,11 @@ fn from_note(q: &mut Proc, n: &RunNote) -> Result<(Option<i64>, Statuses), (i32,
     }
     // The root is where every process starts; any other is one chdir would have made, with its checks.
     if n.cwd != b"/" {
-        q.cwd = q.chdir_target(&n.cwd).map_err(|e| match e {
+        let cwd = q.chdir_target(&n.cwd).map_err(|e| match e {
             e if e == -(crate::host::ARMU_ERRNO_ENAMETOOLONG as i64) => bad("the note ARMUSER names a working directory of PATH_MAX bytes or more"),
             _ => bad("the note ARMUSER names a working directory that chdir would refuse the process"),
         })?;
+        q.cwd = crate::place::Place::new(q.h, cwd, true, false);
     }
     q.maps = n.maps.clone();
     for (start, seg) in &n.vm {
@@ -840,6 +848,7 @@ fn files_of(q: &mut Proc, n: &RunNote) -> Result<Statuses, (i32, String)> {
                             return Err(bad("a pipe of the note ARMUSER holds more than a pipe"));
                         }
                         let p = Rc::new(Pipe {
+                            ino: h.state().new_ino(),
                             buf: RefCell::new(f.pipe_bytes.iter().copied().collect::<VecDeque<u8>>()),
                             readers: Cell::new(0),
                             writers: Cell::new(0),
@@ -882,11 +891,11 @@ fn host_file(q: &mut Proc, f: &core_note::FileNote) -> Result<File, (i32, String
     if f.hflags & 3 == 3 || f.hflags & !known != 0 {
         return Err(bad("the note ARMUSER names open flags that the layer never passes to a host"));
     }
-    // The status flags of openat: O_PATH alone, or the access mode and O_APPEND of the open with O_NONBLOCK and O_LARGEFILE.
+    // The status flags of openat: O_PATH alone, or the access mode and O_APPEND of the open with O_NONBLOCK, O_LARGEFILE, O_SYNC and O_ASYNC.
     let path_only = f.status == O_PATH && f.hflags & (3 | ARMU_HOST_O_APPEND) == 0;
     let opened = f.status & 3 == f.hflags & 3
         && (f.status & O_APPEND != 0) == (f.hflags & ARMU_HOST_O_APPEND != 0)
-        && f.status & !(3 | O_APPEND | O_NONBLOCK | O_LARGEFILE) == 0;
+        && f.status & !(3 | O_APPEND | O_NONBLOCK | O_LARGEFILE | O_SYNC | O_ASYNC) == 0;
     if !(path_only || opened) {
         return Err(bad("the note ARMUSER names status flags for a file that its open does not give"));
     }
@@ -1002,7 +1011,7 @@ fn from_standard(
         if name.is_some() {
             q.filed.push((s.start, end));
         }
-        q.vm.map(s.start, end, Seg { end, prot: s.prot as u8, shared: false, offset, name });
+        q.vm.map(s.start, end, Seg { end, prot: s.prot as u8, shared: false, offset, name, dev: None });
     }
     q.maps.sort_unstable();
     q.stack_lo = stack.map_or(hi, |s| s.start);

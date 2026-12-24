@@ -836,15 +836,16 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
       if (!f.dir) return -ERRNO.ENOTDIR;
       const dir = dirPath(f);
       if (dir === null) return -ERRNO.ENOENT;
+      const isDev = f.names!.length === 1 && String(f.names![0]) === 'dev';
       if (!f.entries) {
-        f.entries = fs.readdirSync(dir);
+        f.entries = isDev ? dev.namedWithDevices(fs.readdirSync(dir)) : fs.readdirSync(dir);
         f.index = 0;
       }
       const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
       let used = 0;
       for (; f.index! < f.entries.length; f.index!++) {
         const name = encoder.encode(f.entries[f.index!]);
-        const st = fs.lstatSync(path.join(dir, f.entries[f.index!]), { bigint: true, throwIfNoEntry: false });
+        const st = (isDev ? dev.listedDevice(f.entries[f.index!]) : null) ?? fs.lstatSync(path.join(dir, f.entries[f.index!]), { bigint: true, throwIfNoEntry: false });
         if (!st) continue;   // removed since the directory was read
         if (used + 11 + name.length > bytes.length) return used || -ERRNO.EINVAL;
         v.setBigUint64(used, st.ino, true);
@@ -867,6 +868,7 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
     unlink: (guestPath, flags) => errnoOf(() => {
       const at = locate(guestPath, false);
       if (typeof at === 'number') return at;
+      if (flags & AT_REMOVEDIR && decoder.decode(guestPath.slice()) === '/dev') return dev.EBUSY;   // it holds the devices
       if (at.claimed) return refused(at.claimed);
       const { full, st } = at;
       if (!st) return -ERRNO.ENOENT;
@@ -877,8 +879,11 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
       return 0;
     }),
     rename: (fromPath, toPath) => errnoOf(() => {
+      const isDev = (p: Uint8Array) => decoder.decode(p.slice()) === '/dev';
       const from = locate(fromPath, false), to = locate(toPath, false);
       if (typeof from === 'number') return from;
+      // /dev holds the devices. A missing source is answered first.
+      if (isDev(fromPath) || isDev(toPath)) return isDev(fromPath) || from.claimed || from.st ? dev.EBUSY : -ERRNO.ENOENT;
       if (typeof to === 'number') return to;
       if (from.claimed ?? to.claimed) return refused((from.claimed ?? to.claimed)!);
       if (!from.st) return -ERRNO.ENOENT;

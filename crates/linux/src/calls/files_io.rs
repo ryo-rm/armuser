@@ -184,19 +184,19 @@ impl Proc {
             return err(ARMU_ERRNO_EINVAL);
         }
         if resolve != 0 {
-            return self.limit("openat2", "with a resolve flag", "");
+            return err(ARMU_ERRNO_ENOSYS);
         }
         self.openat(dirfd, path_addr, flags, mode)
     }
 
-    // mknodat: a regular file is a file created empty. The other kinds need the host to make them (a named pipe, a device, a socket): they stop.
+    // mknodat: a regular file is a file created empty. The other kinds (a named pipe, a device, a socket) are EPERM, as on a file system without them.
     pub(crate) fn mknodat(&mut self, dirfd: i64, path_addr: u64, mode: u64) -> i64 {
-        match mode & S_IFMT {
-            S_IFREG | 0 => {}
+        let special = match mode & S_IFMT {
+            S_IFREG | 0 => false,
             S_IFDIR => return err(ARMU_ERRNO_EPERM),
-            0o020000 | 0o060000 | 0o010000 | 0o140000 => return self.limit("mknodat", "of a device, a named pipe or a socket", ""),
+            0o020000 | 0o060000 | 0o010000 | 0o140000 => true,
             _ => return err(ARMU_ERRNO_EINVAL),
-        }
+        };
         let (path, tail) = match self.resolve_entry(dirfd, path_addr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -206,6 +206,10 @@ impl Proc {
         }
         if let Err(e) = self.may_create(&path, false) {
             return e;
+        }
+        if special {
+            let taken = self.h.stat(&path, ARMU_HOST_AT_SYMLINK_NOFOLLOW, &mut ArmuHostStat::default()) >= 0;
+            return err(if taken { ARMU_ERRNO_EEXIST } else { ARMU_ERRNO_EPERM });
         }
         let born = self.birth(&path);
         let fd = self.h.open(&path, ARMU_HOST_O_WRONLY | ARMU_HOST_O_CREAT | ARMU_HOST_O_EXCL, (mode as u32) & 0o7777 & !self.umask);

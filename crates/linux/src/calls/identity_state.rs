@@ -23,14 +23,18 @@ pub(crate) const RLIMIT_NPROC: usize = 6;
 pub(crate) const RLIMIT_NOFILE: usize = 7;
 pub(crate) const RLIMIT_MEMLOCK: usize = 8;
 pub(crate) const RLIMIT_AS: usize = 9;
+pub(crate) const RLIMIT_SIGPENDING: usize = 11;
 pub(crate) const RLIMIT_NICE: usize = 13;
 pub(crate) const RLIMIT_MSGQUEUE: usize = 12;
-pub(crate) const RLIMIT_SIGPENDING: usize = 11;
 // The number of groups setgroups takes (NGROUPS_MAX).
 pub(crate) const MAX_GROUPS: u64 = 65536;
 // The id that setuid and its kin take to mean "no change".
 pub(crate) const NO_ID: u32 = u32::MAX;
 const ESRCH: i32 = 3;
+
+pub(crate) fn nice(p: &Proc) -> i32 {
+    p.identity.nice
+}
 
 // The ids of one kind, users or groups, as a kernel keeps them.
 #[derive(Clone, Copy)]
@@ -51,6 +55,12 @@ pub(crate) struct Process {
     nice: i32,
     // None is the default of the resource (default_limit).
     limits: [Option<(u64, u64)>; NLIMITS],
+    // What prctl and personality keep (calls/processes.rs): the zero value is the state a process starts with.
+    pub undumpable: bool,
+    pub keepcaps: bool,
+    pub subreaper: bool,
+    pub timer_slack: Option<u64>,
+    pub persona: u32,
 }
 
 pub(crate) struct Group;
@@ -60,10 +70,12 @@ impl Hooks for Group {
             return Err("unimplemented fork of a process whose supplementary groups do not fit the memory of the guest".to_string());
         }
         child.identity = parent.identity.clone();
+        child.identity.subreaper = false;
         Ok(())
     }
     // A program started by execve has the effective ids as its saved and file-system ids: it cannot come back to an id it gave up before.
     fn exec(p: &mut Proc) {
+        (p.identity.undumpable, p.identity.keepcaps) = (false, false);
         if let Some(mut c) = p.identity.creds {
             for k in &mut c {
                 (k.saved, k.fs) = (k.eff, k.eff);

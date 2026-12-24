@@ -82,9 +82,9 @@ TEST_CASE("a_signal_sent_by_the_guest_to_itself_is_a_signal_outcome") {
 
 TEST_CASE("a_stop_has_a_reason_the_pid_it_concerns_and_the_flag_of_an_ended_run") {
   {
-    Proc g;                                  // a call the table lists as not implemented
+    Proc g;                                  // mremap with an old size of 0, which the layer does not have
     Guest c;
-    c.sys(117, {}, 0).finish();              // ptrace
+    c.sys(216, {0x10000, 0, 4096, 0}, 0).finish();
     g.start(c);
     const armu_linux_outcome o = filled_by_step(g);
     CHECK_EQ(o.kind, ARMU_LINUX_STOP);
@@ -92,7 +92,7 @@ TEST_CASE("a_stop_has_a_reason_the_pid_it_concerns_and_the_flag_of_an_ended_run"
     CHECK_EQ(o.pid, 100);
     CHECK_EQ(o.signal | o.code, 0);
     CHECK_EQ(o.flags, ARMU_LINUX_ENDED);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented system call ptrace (117)");
+    CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mremap with an old size of 0");
   }
   {
     Proc g;                                  // a thread that waits for a word nobody will write

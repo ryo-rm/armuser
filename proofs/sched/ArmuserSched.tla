@@ -87,11 +87,14 @@
      A9  The robust list is guest memory: at the exit of a thread any futex word may be a lock the walk marks and wakes one waiter of, or a
          pending lock it finds free and wakes one waiter of (Proc::robust_walk, with "robust" in Ops). A futex word holds 0 or 1 (any other value).
          The exclusive monitor, which ArmuLinux::run clears when a slice ends, is not modelled.
-     A10 The host has one stream (standard input), which holds bytes or not: a read takes all of them ("hread"), a wait for events sees them
-         ("hpoll"). The host supplies bytes inside a step, from one of its functions, and then calls armu_linux_notify (HostSupply), or between two
-         steps, and then only calls armu_linux_step again (HostResume). After "waiting for the host" the host calls again only when it has something
-         new or a deadline has passed; after a yield it always calls again. A write that the host cannot take waits as a read does and is not
-         modelled apart. A host that does not wait for a deadline itself (armu_host.sleep answers ARMU_ERRNO_EAGAIN) is "hsleep" in Ops.
+     A10 The host has one stream (standard input) or one device, which holds bytes or not: a read takes all of them
+         ("hread"), a wait for events sees them ("hpoll"). The host supplies bytes inside a step, from one of its
+         functions, and then calls armu_linux_notify (HostSupply), or between two steps, and then only calls
+         armu_linux_step again (HostResume). After "waiting for the host" the host calls again only when it has
+         something new or a deadline has passed; after a yield it always calls again. A write that the host cannot take
+         waits as a read does, and an ioctl that the host answers "not now" waits as a read does; neither is modelled
+         apart. A host that does not wait for a deadline itself (armu_host.sleep answers ARMU_ERRNO_EAGAIN) is "hsleep"
+         in Ops.
      A11 A charge is one unit for each iteration of the loop, where the code charges the instructions a thread was given and ARMU_LINUX_CALL_COST
          for a system call, a fault, a signal acted on and the turn of a waiting or held thread: all that matters is that no iteration is free
          but the one that ends the step with a host call. Budget = 0 is armu_linux_step without a budget. A slice of a worker is given SLICE,

@@ -8,7 +8,7 @@
 
 namespace {
 
-constexpr uint64_t kRecvmsg = 212, kSendmmsg = 269;
+constexpr uint64_t kSendmmsg = 269;
 constexpr int64_t kNotNow = 11, kEio = 5;
 
 TEST_CASE("a_datagram_goes_to_the_host_with_its_destination_and_the_answer_comes_with_its_source") {
@@ -278,20 +278,20 @@ TEST_CASE("the_length_of_the_next_datagram_is_told_and_the_datagram_waits_for_th
   CHECK_EQ(g.get32(kIn + 12), 0);
 }
 
-// A resolver asks for the errors of the path on its datagram socket: the option is kept, and stops by name on a stream.
+// A resolver asks for the errors of the path on its datagram socket: the option is kept, and a stream has none.
 TEST_CASE("IP_RECVERR_is_kept_on_a_datagram_socket") {
   Udp g;
   Guest c;
   c.sys(kSocket, {kInet, kDatagram, 0}).sys(kSetsockopt, {3, 0, 11, kOne, 4}, 19).sys(kGetsockopt, {3, 0, 11, kIn, kLength}, 20)
-      .sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {4, 0, 11, kOne, 4}).finish();
+      .sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {4, 0, 11, kOne, 4}, 21).finish();
   g.start(c);
   const int32_t one = 1;
   g.put(kOne, &one, sizeof one);
   const uint32_t length = 4;
   g.put(kLength, &length, 4);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented setsockopt of IP_RECVERR on a stream socket");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(21), -92);
   CHECK_EQ(g.x(19), 0);
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.get32(kIn), 1);

@@ -7,7 +7,9 @@
  *
  * A path is a Uint8Array of the bytes of an absolute, normalized path (no NUL, no empty, "." or ".." component). A buffer (`buf`, `out`) is a view of the
  * memory of the module, valid during the call only: do not keep it. A 64-bit value is a bigint. A host fd is a small non-negative integer the host
- * chooses; 0, 1 and 2 are open at the start.
+ * chooses; 0, 1 and 2 are open at the start. The layer follows the renames and removals the run makes through `rename` and `unlink`: a directory
+ * that a rename moved is closed and opened again by its new path before the layer next uses it, so a host may hold a directory by its path.
+ * An open the host refuses there is what the call answers, and the next use asks again.
  *
  * The table. Hosts the package provides: `nodeHost` (`@armuser/linux/host-node`) and `memoryHost` (`@armuser/linux/host-memory`). A function is required unless it is
  * marked optional here, as in host.h: `start` and `restore` throw a TypeError that names the required functions a host lacks.
@@ -15,14 +17,14 @@
  */
 export interface Host {
   /**
-   * armu_host.read: reads at most `buf.length` bytes at the position of `fd` and advances it. Returns the bytes read, 0 at the end of the file. From fd 0,
+   * armu_host.read: reads at most `buf.length` bytes at the position of `fd` and advances it. Returns the bytes read, 0 at the end of the file. From fd 0, and from a device of the host (see `ioctl`),
    * -11 (EAGAIN) is "not now": the guest waits and the step returns a wait outcome when nothing else can run. From a file opened by its path, -65536
    * (FETCH_FIRST) is "fetch first" (host.h): nothing moved, the step returns a fetch outcome, and the call is made again after `DriveHooks.supplyFile`. `write`
    * and `ftruncate` may answer it too, and no other function.
    */
   read(fd: number, buf: Uint8Array): number;
   /**
-   * Writes `buf` at the position of `fd` and advances it. Returns the bytes written. From fd 1 or 2, -11 (EAGAIN) is "not now", as for read.
+   * Writes `buf` at the position of `fd` and advances it. Returns the bytes written. From fd 1 or 2, and to a device of the host, -11 (EAGAIN) is "not now", as for read.
    * Returning -32 (EPIPE) sends SIGPIPE to the writing guest thread. If the system call returns, it reports the bytes already written by that call, or EPIPE if none were written.
    */
   write(fd: number, buf: Uint8Array): number;
@@ -76,7 +78,7 @@ export interface Host {
   /** armu_host.statfs: `out` is the 96 bytes of armu_host_statfs: a host writes the first 64 and leaves the rest alone. */
   statfs(path: Uint8Array, out: Uint8Array): number;
   /**
-   * armu_host.poll: which of `events` (1 readable, 4 writable) the standard stream `fd` is ready for now, with 16 when the other side is gone and 8 for
+   * armu_host.poll: which of `events` (1 readable, 4 writable) the standard stream or device `fd` is ready for now, with 16 when the other side is gone and 8 for
    * a stream that failed. A host whose streams never answer EAGAIN returns `events`, and so does the loader for a host without the function.
    */
   poll?(fd: number, events: number): number;
@@ -108,6 +110,38 @@ export interface Host {
    * result is its whole length, which may be more than `bytes` holds. -11 (EAGAIN) when none has arrived.
    */
   recvfrom?(fd: number, name: Uint8Array, bytes: Uint8Array): number;
+  /**
+   * armu_host.ioctl: the ioctl of a guest on `fd`, a standard stream or a character device the host opened by path (host.h and linux.h, "Devices of the host"). A host that has it
+   * gets every request but FIOCLEX, FIONCLEX and FIONBIO, which the layer keeps; a host without it leaves the requests as they are for any file. Returns the result of the ioctl (>= 0), a negated errno (-25, ENOTTY, for a request the device does not
+   * know), `NOT_NOW` (-65537) or -65536 (FETCH_FIRST) as `call.read` and `call.write` returned it. Any other value stops the run.
+   * Whether the run has devices of the host is chosen by the host given to `start` or `run`, and a restore keeps that choice whatever its host has.
+   */
+  ioctl?(fd: number, call: IoctlCall): number;
+  /** armu_host.mappable: may the device `fd` be mapped shared at [`offset`, `offset + length`) with the protection `prot`? 0 grants; -22 (EINVAL) and -19 (ENODEV) refuse, any other negated errno is the answer of mmap, and any other value stops the run. Asked only for a host that also has `ioctl`. Without it the answer is -19. */
+  mappable?(fd: number, offset: bigint, length: bigint, prot: number): number;
+}
+
+/**
+ * What a guest's ioctl asks of a host (`armu_host_ioctl_call` of host.h). `read` and `write` copy the guest memory of the call, from inside `Host.ioctl` only:
+ * they return 0, a negated errno (-14 EFAULT when the bytes are not all memory of the process, -5 EIO anywhere else) or -65536 (FETCH_FIRST) for a page that is not at hand, in which case `ioctl` returns it having changed nothing.
+ */
+export interface IoctlCall {
+  /** The calling process. */
+  readonly pid: number;
+  /** The calling thread: it pairs a repeated call with the operation it started. */
+  readonly tid: number;
+  /** The request as the guest passed it, its low 32 bits. */
+  readonly request: number;
+  /** The argument as passed: a value, or a guest address (zero-extended for a 32-bit caller). */
+  readonly arg: bigint;
+  /** The ELF class of the caller. */
+  readonly bits: 32 | 64;
+  /** The O_* status flags of the open file, O_NONBLOCK among them. */
+  readonly status: number;
+  /** Copies `bytes.length` bytes of guest memory at `addr` into `bytes`. */
+  read(addr: bigint, bytes: Uint8Array): number;
+  /** Copies `bytes` into guest memory at `addr`. */
+  write(addr: bigint, bytes: Uint8Array): number;
 }
 
 /**

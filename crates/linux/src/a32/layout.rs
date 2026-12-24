@@ -136,6 +136,16 @@ pub(crate) fn rlimit(soft: u64, hard: u64) -> [u8; 8] {
     out
 }
 
+// A limit of all ones is infinity in either width.
+pub(crate) fn wide_rlimit(raw: [u8; 8]) -> [u8; 16] {
+    let mut out = [0; 16];
+    for (dst, src) in out.as_chunks_mut::<8>().0.iter_mut().zip(raw.as_chunks::<4>().0) {
+        let v = u32::from_le_bytes(*src);
+        *dst = if v == u32::MAX { u64::MAX } else { u64::from(v) }.to_le_bytes();
+    }
+    out
+}
+
 pub(crate) fn sigaction(k: &[u8; 32]) -> [u8; 20] {
     let mut out = [0; 20];
     for i in 0..3 {
@@ -221,19 +231,6 @@ impl Proc {
         };
         result.map_or(err(ARMU_ERRNO_EFAULT), |()| 0)
     }
-    // A compat cmsghdr has three words and four-byte alignment. Check the
-    // whole chain before the shared refusal of ancillary sends.
-    pub(crate) fn arm_control(&self, addr: u64, len: u64) -> Result<(), i64> {
-        if !self.mem.is_arm() {
-            return Ok(());
-        }
-        const ENOBUFS: i32 = 105;
-        if len > 131072 {
-            return Err(err(ENOBUFS));
-        }
-        let raw = self.mem.read_vec(addr, len).ok_or(err(ARMU_ERRNO_EFAULT))?;
-        control_chain(&raw)
-    }
     pub(crate) fn arm_message(&self, addr: u64) -> Option<[u8; 56]> {
         Some(widen_words(&self.mem.read_array::<28>(addr)?))
     }
@@ -298,39 +295,26 @@ impl Proc {
     }
 }
 
-fn control_chain(mut bytes: &[u8]) -> Result<(), i64> {
-    while !bytes.is_empty() {
-        let Some(header) = bytes.first_chunk::<12>() else { return Err(err(ARMU_ERRNO_EINVAL)) };
-        let len = u32::from_le_bytes(header.first_chunk::<4>().copied().unwrap_or_default()) as usize;
-        if len < 12 || len > bytes.len() {
-            return Err(err(ARMU_ERRNO_EINVAL));
-        }
-        bytes = bytes.get(len.saturating_add(3) & !3..).unwrap_or_default();
-        if bytes.len() < 12 {
-            break;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syscall::calls::passing_state::Scan;
 
     #[test]
     fn hostile_control_lengths() {
+        let walk = |raw: &[u8]| Scan::new(raw, 4, true).try_for_each(|item| item.map(|_| ()));
         for len in [0u32, 1, 11, 12, 13, 16, 17, i32::MAX as u32, u32::MAX] {
             let mut raw = [0; 16];
             raw[..4].copy_from_slice(&len.to_le_bytes());
             for available in 1..=16 {
-                assert_eq!(control_chain(&raw[..available]).is_ok(), (12..=available as u32).contains(&len));
+                assert_eq!(walk(&raw[..available]).is_ok(), (12..=available as u32).contains(&len));
             }
         }
         let mut chain = [0; 28];
         chain[0] = 13;
-        assert_eq!(control_chain(&chain), Err(err(ARMU_ERRNO_EINVAL)));
+        assert_eq!(walk(&chain), Err(ARMU_ERRNO_EINVAL));
         chain[16] = 12;
-        assert_eq!(control_chain(&chain), Ok(()));
+        assert_eq!(walk(&chain), Ok(()));
     }
 
     #[test]
@@ -447,6 +431,14 @@ mod tests {
     fn rlimit_infinity() {
         assert_eq!(rlimit(1, u64::MAX), [1, 0, 0, 0, 255, 255, 255, 255]);
         assert_eq!(rlimit(1 << 32, 1 << 40), [255; 8]);
+    }
+
+    #[test]
+    fn rlimit_read_back_as_written() {
+        for (soft, hard) in [(1, u64::MAX), (0, 4096)] {
+            assert_eq!(wide_rlimit(rlimit(soft, hard))[..8], soft.to_le_bytes());
+            assert_eq!(wide_rlimit(rlimit(soft, hard))[8..], hard.to_le_bytes());
+        }
     }
 
     #[test]

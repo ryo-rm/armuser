@@ -9,19 +9,19 @@ constexpr int64_t kEmfile = 24;
 
 }  // namespace
 
-// The limits a process reads are the stack the layer gave it, its descriptor table, and no limit on the rest. Another process's limits stop the run by name.
-TEST_CASE("test_prlimit64_reports_the_stack_and_the_descriptor_table_and_stops_on_a_process_of_another_id") {
+// The limits a process reads are the stack the layer gave it, its descriptor table, and no limit on the rest. Another process's limits are EPERM.
+TEST_CASE("test_prlimit64_reports_the_stack_and_the_descriptor_table_and_refuses_a_process_of_another_id") {
   Proc g;
   Guest c;
   c.sys(NR_prlimit64, {0, 3, 0, kBuf}, 23)              // RLIMIT_STACK
       .sys(NR_prlimit64, {0, 7, 0, kBuf + 16}, 24)      // RLIMIT_NOFILE
       .sys(NR_prlimit64, {0, 16, 0, kBuf + 32}, 25)     // no such resource
-      .sys(NR_prlimit64, {5, 3, 0, kBuf}, 26)           // another process stops the run
+      .sys(NR_prlimit64, {5, 3, 0, kBuf}, 26)           // another process
       .finish();
   g.start(c);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented prlimit64 of another process");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(26), -1);
   CHECK_EQ(g.x(23), 0);
   CHECK_EQ(g.get64(kBuf), 8 << 20);
   CHECK_EQ(g.get64(kBuf + 8), ~0ull);
@@ -106,25 +106,51 @@ TEST_CASE("test_exec_under_an_unlimited_stack_leaves_the_address_space_to_mmap")
   CHECK_EQ(g.x(19) > 0, true);
 }
 
-// A limit the layer only stores would be a wrong answer: lowering one it does not act on, and raising the open files past its table, stop by name.
-TEST_CASE("test_setrlimit_that_the_layer_cannot_enforce_stops_by_name") {
-  const struct { uint64_t resource, soft, hard; const char* message; } cases[] = {
-      {0, 1, ~0ull, "unimplemented prlimit64 that lowers a limit the layer does not enforce"},     // RLIMIT_CPU
-      {1, 0, ~0ull, "unimplemented prlimit64 that lowers a limit the layer does not enforce"},     // RLIMIT_FSIZE
-      {6, 5, ~0ull, "unimplemented prlimit64 that lowers a limit the layer does not enforce"},     // RLIMIT_NPROC
-      {7, 2048, 4096, "unimplemented prlimit64 that raises the open files past the layer's table"},
+// A limit the layer only stores would be a wrong answer: lowering one it does not act on stops by name.
+TEST_CASE("test_setrlimit_that_lowers_a_limit_the_layer_does_not_enforce_stops_by_name") {
+  const struct { uint64_t resource, soft; } cases[] = {
+      {0, 1},       // RLIMIT_CPU
+      {1, 4},       // RLIMIT_FSIZE
+      {2, 4096},    // RLIMIT_DATA
+      {6, 5},       // RLIMIT_NPROC
+      {11, 0},      // RLIMIT_SIGPENDING
   };
   for (const auto& k : cases) {
     Proc g;
     Guest c;
     c.sys(NR_setrlimit, {k.resource, kBuf}, 20).finish();
     g.start(c);
-    const uint64_t value[2] = {k.soft, k.hard};
+    const uint64_t value[2] = {k.soft, ~0ull};
     g.put(kBuf, value, 16);
     g.run();
     CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), k.message);
+    CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented prlimit64 that lowers a limit the layer does not enforce");
   }
+}
+
+TEST_CASE("test_setrlimit_of_open_files_past_the_table_is_eperm") {
+  Proc g;
+  Guest c;
+  c.sys(NR_setrlimit, {7, kBuf}, 20).finish();
+  g.start(c);
+  const uint64_t value[2] = {2048, 4096};
+  g.put(kBuf, value, 16);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), -1);
+}
+
+// A capability cannot leave the bounding set: the next program of the run would still have it.
+TEST_CASE("test_a_drop_from_the_capability_bounding_set_is_eperm") {
+  Proc g;
+  Guest c;
+  c.sys(NR_prctl, {24, 0, 0, 0, 0}, 19).sys(NR_prctl, {23, 0, 0, 0, 0}, 20).sys(NR_prctl, {24, 41, 0, 0, 0}, 21).finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -1);
+  CHECK_EQ(g.x(20), 1);
+  CHECK_EQ(g.x(21), -kEinval);
 }
 
 // A process without the privilege may signal another only if its real or effective user is the target's real or saved user: kill, tgkill, rt_sigqueueinfo and

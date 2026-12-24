@@ -42,7 +42,7 @@ TEST_CASE("test_fallocate_stops_by_name_on_a_hole_punched_in_a_file_opened_to_ap
   CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented fallocate PUNCH_HOLE on a file opened with O_APPEND");
 }
 
-TEST_CASE("test_openat2_stops_by_name_on_a_resolve_flag_and_opens_a_file_without_one") {
+TEST_CASE("test_openat2_with_a_resolve_flag_is_enosys_and_opens_a_file_without_one") {
   Proc g;
   g.host.add("/f", false, "abcd");
   Guest c;
@@ -55,12 +55,12 @@ TEST_CASE("test_openat2_stops_by_name_on_a_resolve_flag_and_opens_a_file_without
   g.put(kBuf, how, sizeof how);
   g.put(kBuf + 0x20, resolving, sizeof resolving);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented openat2 with a resolve flag");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), -38);
   CHECK_EQ(g.x(19), 3);
 }
 
-TEST_CASE("test_mknodat_makes_a_regular_file_and_stops_by_name_on_a_named_pipe") {
+TEST_CASE("test_mknodat_makes_a_regular_file_and_refuses_a_named_pipe") {
   Proc g;
   g.host.add("/", true);
   Guest c;
@@ -71,8 +71,8 @@ TEST_CASE("test_mknodat_makes_a_regular_file_and_stops_by_name_on_a_named_pipe")
   g.put_str(kPath, "/n");
   g.put_str(kPath2, "/p");
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mknodat of a device, a named pipe or a socket");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), -1);
   CHECK_EQ(g.x(19), 0);
   CHECK_EQ(g.host.files.count("/n"), 1);
   CHECK_EQ(g.host.files.count("/p"), 0);
@@ -261,21 +261,23 @@ TEST_CASE("test_fionread_of_a_file_whose_size_the_host_reports_beyond_the_larges
   CHECK_EQ(g.x(19), 0);
 }
 
-// The identity of the file system (FS_IOC_GETFSUUID, FS_IOC_GETFSSYSFSPATH) is answered for every file by a kernel's file system layer: it stops by name.
-TEST_CASE("test_the_file_system_identity_requests_stop_by_name") {
-  for (const uint64_t request : {0x80111500ull, 0x80811501ull}) {
-    Proc g;
-    g.host.add("/f", false, "abcd");
-    Guest c;
-    c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 12).sys(NR_ioctl, {3, request, kBuf}, 19).finish();
-    g.start(c);
-    g.put_str(kPath, "/f");
-    g.run();
-    CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    char want[64];
-    snprintf(want, sizeof want, "unimplemented ioctl request 0x%llx", (unsigned long long) request);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), want);
-  }
+// No file of the layer has a file system identity (FS_IOC_GETFSUUID, FS_IOC_GETFSSYSFSPATH) or takes an extended attribute.
+TEST_CASE("test_the_file_system_identity_requests_are_enotty_and_setting_an_attribute_eopnotsupp") {
+  Proc g;
+  g.host.add("/f", false, "abcd");
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 12)
+      .sys(NR_ioctl, {3, 0x80111500, kBuf}, 19)
+      .sys(NR_ioctl, {3, 0x80811501, kBuf}, 20)
+      .sys(7, {3, kPath, kBuf, 1, 0}, 21)          // fsetxattr
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -25);
+  CHECK_EQ(g.x(20), -25);
+  CHECK_EQ(g.x(21), -95);
 }
 
 // The host takes times from the year 1678 to 2262 (nanoseconds in an int64_t, with the smallest value for "keep"): a time beyond them stops by name
@@ -1145,4 +1147,46 @@ TEST_CASE("test_an_lseek_that_the_host_answers_with_no_errno_is_eio") {
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), -5);
+}
+
+// The layer sends no SIGIO: a descriptor that a kernel would signal for cannot be asked to.
+TEST_CASE("test_o_async_on_a_pipe_a_socket_or_a_stream_stops_by_name") {
+  constexpr uint64_t kOAsync = 020000, kFioasync = 0x5452;
+  const char *set = "unimplemented fcntl F_SETFL that turns on O_ASYNC, which sends no SIGIO";
+  const char *request = "unimplemented ioctl FIOASYNC that turns on O_ASYNC, which sends no SIGIO";
+  const struct { uint64_t nr, a0, a1, a2; const char *message; } cases[] = {
+      {NR_fcntl, 3, 4, kOAsync, set},           // a pipe
+      {NR_fcntl, 5, 4, kOAsync, set},           // a socket
+      {NR_fcntl, 1, 4, kOAsync | 1, set},       // a standard stream
+      {NR_ioctl, 5, kFioasync, kBuf, request},
+  };
+  for (const auto &k : cases) {
+    Proc g;
+    Guest c;
+    c.sys(NR_pipe2, {kBuf + 0x100, 0}).sys(NR_socketpair, {1, 1, 0, kBuf + 0x200}).sys(k.nr, {k.a0, k.a1, k.a2}).finish();
+    g.start(c);
+    const uint32_t on = 1;
+    g.put(kBuf, &on, 4);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    CHECK_EQ(std::string(armu_linux_message(g.p)), k.message);
+  }
+}
+
+// fchownat with an empty path on a descriptor of a link itself changes the owner of the link.
+TEST_CASE("test_fchownat_of_a_descriptor_of_a_link_changes_the_link") {
+  Proc g;
+  g.host.add("/l", false, "/f");
+  g.host.files.at("/l").link = true;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 010000000 | 0100000, 0})   // O_PATH | O_NOFOLLOW
+      .sys(NR_fchownat, {3, kPath + 0x40, 5, 6, 0x1000}, 19)    // AT_EMPTY_PATH
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/l");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.host.files.at("/l").uid, 5u);
+  CHECK_EQ(g.host.files.at("/l").gid, 6u);
 }

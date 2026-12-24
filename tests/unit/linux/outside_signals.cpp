@@ -5,7 +5,7 @@
 
 namespace {
 
-constexpr uint64_t kSigusr1 = 10, kSigkill = 9;
+constexpr uint64_t kSigusr1 = 10, kSigkill = 9, kSigtstp = 20;
 constexpr uint64_t kFirst = kBuf, kSecond = kBuf + 8;   // the words the two threads of a test wait on
 constexpr uint64_t kSaRestart = 0x10000000;
 constexpr uint64_t kSeen = kRec;   // what a handler of seen_by_handler stores: signo, si_code, si_pid, si_uid, tid, count; 8 bytes each
@@ -584,7 +584,6 @@ TEST_CASE("test_the_entry_refuses_bad_arguments_an_ended_run_and_a_call_from_a_h
     with_a_waiting_child(g);
     CHECK_EQ(armu_linux_send_signal(nullptr, 0, 0, kSigusr1), ARMU_ERR_ARG);
     CHECK_EQ(armu_linux_send_signal(g.p, 0, 0, 65), ARMU_ERR_ARG);
-    CHECK_EQ(armu_linux_send_signal(g.p, -1, 0, kSigusr1), ARMU_ERR_ARG);
     CHECK_EQ(armu_linux_send_signal(g.p, 0, -1, kSigusr1), ARMU_ERR_ARG);
     CHECK_EQ(armu_linux_send_signal(g.p, 999, 0, kSigusr1), ARMU_ERR_ARG);
     CHECK_EQ(armu_linux_send_signal(g.p, 0, 999, kSigusr1), ARMU_ERR_ARG);
@@ -650,6 +649,92 @@ TEST_CASE("test_a_process_that_exited_and_was_not_waited_for_takes_a_signal_with
   CHECK_EQ(g.x(21), -kEintr);
   CHECK_EQ(g.x(20), 101);
   CHECK_EQ(g.get32(kBuf + 0x500), 0);   // exited with 0, not killed by SIGKILL
+}
+
+// Three children (101, 102, 103) of the initial process (group 100) wait for a word nobody writes; 101 and 102 are moved to the group 101, so that 103
+// stays in the group 100 with its parent. The parent then waits for 101 and 102 and asks about 103 without waiting (x(22), x(23), x(24)).
+void with_a_group_of_two(Proc &g) {
+  Guest c;
+  for (int i = 0; i < 3; i++) {
+    c.fork(19 + i);
+    c.sys(NR_futex, {kSecond, kFutexWait, 0, 0}).finish();
+    c.parent();
+  }
+  c.sys(NR_setpgid, {101, 101}).sys(NR_setpgid, {102, 101});
+  c.sys(NR_wait4, {101, kBuf + 0x500, 0, 0}, 22).sys(NR_wait4, {102, kBuf + 0x600, 0, 0}, 23).sys(NR_wait4, {103, kBuf + 0x700, 1, 0}, 24).finish();
+  g.start(c);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+}
+
+TEST_CASE("test_a_negative_pid_sends_to_every_process_of_that_group_and_to_no_other") {
+  Proc g;
+  with_a_group_of_two(g);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, -101, 0, kSigusr1), ARMU_OK);
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(22), 101);
+  CHECK_EQ(g.x(23), 102);
+  CHECK_EQ(g.x(24), 0);                  // 103 is in another group and still waits
+  CHECK_EQ(g.get32(kBuf + 0x500), kSigusr1);
+  CHECK_EQ(g.get32(kBuf + 0x600), kSigusr1);
+}
+
+TEST_CASE("test_the_group_of_the_initial_process_is_the_group_100") {
+  Proc g;
+  with_a_group_of_two(g);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, -100, 0, 15), ARMU_OK);   // the parent and 103
+  CHECK_EQ(g.step(0), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 15);
+}
+
+TEST_CASE("test_a_negative_pid_that_names_no_group_or_no_process_to_signal_is_refused") {
+  Proc g;
+  with_a_group_of_two(g);
+  CHECK_EQ(armu_linux_send_signal(g.p, -999, 0, kSigusr1), ARMU_ERR_ARG);   // no such group
+  CHECK_EQ(armu_linux_send_signal(g.p, -1, 0, kSigusr1), ARMU_ERR_ARG);     // every process: not offered
+  CHECK_EQ(armu_linux_send_signal(g.p, INT64_MIN, 0, kSigusr1), ARMU_ERR_ARG);
+  CHECK_EQ(armu_linux_send_signal(g.p, -101, 101, kSigusr1), ARMU_ERR_ARG); // a thread names a process, not a group
+  CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, 65), ARMU_ERR_ARG);
+  CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, 0), ARMU_OK);               // 0 tells whether the group exists
+  CHECK_EQ(armu_linux_send_signal(g.p, -999, 0, 0), ARMU_ERR_ARG);
+  CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, 19), ARMU_ERR_UNIMPL);      // SIGSTOP: nothing is sent to any member
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+}
+
+// The initial process takes SIGTSTP in a handler and its child, in the same group, resets it to the default action, which is not implemented: the signal is
+// refused for the group, and the initial process does not take it either.
+TEST_CASE("test_a_group_signal_that_one_member_would_refuse_is_sent_to_no_member") {
+  Proc g;
+  Guest c;
+  c.sys(NR_rt_sigaction, {kSigtstp, kBuf + 0x100, 0, 8});
+  c.fork(19);
+  c.sys(NR_rt_sigaction, {kSigtstp, kBuf + 0x200, 0, 8}).sys(NR_futex, {kSecond, kFutexWait, 0, 0}).finish();   // the zeroed action at kBuf + 0x200 is SIG_DFL
+  c.parent();
+  c.sys(NR_futex, {kFirst, kFutexWait, 0, 0}, 21).finish();
+  const std::vector<uint64_t> act = seen_by_handler(c, 0);
+  g.start(c);
+  g.put(kBuf + 0x100, act.data(), 32);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(armu_linux_send_signal(g.p, -100, 0, kSigtstp), ARMU_ERR_UNIMPL);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.get64(kSeen + 40), 0);
+}
+
+// kill(2) to a group whose members have all exited and were not waited for succeeds and does nothing.
+TEST_CASE("test_a_group_whose_processes_all_exited_and_were_not_waited_for_takes_a_signal_without_effect") {
+  Proc g;
+  Guest c;
+  c.fork(19);
+  c.sys(NR_setpgid, {0, 0}).sys(NR_exit, {0});
+  c.parent();
+  c.sys(NR_sched_yield, {}).sys(NR_futex, {kFirst, kFutexWait, 0, 0}, 21).finish();
+  g.start(c);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, kSigkill), ARMU_OK);
+  CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, 0), ARMU_OK);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
 }
 
 }  // namespace

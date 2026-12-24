@@ -2,7 +2,7 @@
 // /dev/urandom, /dev/random and /dev/tty. What each does is what tests/e2e/linux/expected/dev.txt records from a Linux kernel. The hosts overlay them on the
 // paths of their files, so this module holds the part that does not depend on where the files live. It uses nothing of Node.
 const S_IFCHR = 0o020000, S_IFDIR = 0o040000;
-const ERRNO = { EPERM: 1, ENXIO: 6, EEXIST: 17, ENOTDIR: 20, ENOSPC: 28 };
+const ERRNO = { EPERM: 1, ENXIO: 6, EBUSY: 16, EEXIST: 17, ENOTDIR: 20, ENOSPC: 28 };
 const O_RDONLY = 0, O_WRONLY = 1, O_ACCMODE = 3, O_CREAT = 0o100, O_EXCL = 0o200, O_DIRECTORY = 0o40000;
 
 // The device numbers of Linux (Documentation/admin-guide/devices.txt) in the encoding of the stat structure: (major << 8) | minor.
@@ -111,4 +111,11 @@ export function listing(bytes: Uint8Array, index: number): { used: number; index
   }
   return { used, index };
 }
-export const EPERM: number = -ERRNO.EPERM, EEXIST: number = -ERRNO.EEXIST, ENOTDIR: number = -ERRNO.ENOTDIR;
+// A listing of a directory /dev of the files names the devices too, and a device wins over a file of its name, as for every other call.
+export const namedWithDevices = (names: readonly string[]): string[] => [...names, ...NAMES.filter((name) => !names.includes(name))];
+// What such a listing says of a name that is a device: the inode number and the type bits of its stat; null for a name that is the files'.
+export function listedDevice(name: string): { ino: bigint; mode: bigint } | null {
+  const at = NAMES.indexOf(name);
+  return at < 0 ? null : { ino: INO_DEV + BigInt(at + 1), mode: BigInt(S_IFCHR) };
+}
+export const EBUSY: number = -ERRNO.EBUSY, EPERM: number = -ERRNO.EPERM, EEXIST: number = -ERRNO.EEXIST, ENOTDIR: number = -ERRNO.ENOTDIR;

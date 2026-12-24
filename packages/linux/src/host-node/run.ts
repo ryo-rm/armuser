@@ -17,8 +17,11 @@
 // is over, or when it fails, in pprof's format (Session.profile; diagnostics.h, "Profile"), with the functions named from the symbol tables of the ELF files
 // the guest mapped, so `go tool pprof -top FILE` and Perfetto show the names with no tool installed. --profile-raw leaves the addresses alone, for a
 // symbolizer of debug information: `go tool pprof` built with one, with PPROF_BINARY_PATH set to the root (DIR).
-// Compiled code needs a module built with it (--module; linux.h, "Compiled code"). --jit THRESHOLD compiles a page into WebAssembly after THRESHOLD entries
-// (0 at the first, --jit default after 30000 entries), and --jit-max-code-bytes N stops compiling once the live compiled pages of a process hold N bytes. --aot-record FILE writes the pages
+// Compiled code needs a module built with it (--module; linux.h, "Compiled code").
+// --jit THRESHOLD sets the initial entry count before compilation (--jit default uses 30000, 0 compiles on the first entry). Except while
+// recording ahead-of-time bundles or on shared-memory builds, the count doubles for every 32 pages the engine compiles since it last forgot its
+// compiled code, up to 256 times THRESHOLD or 4294967295, whichever comes first.
+// --jit-max-code-bytes N stops compiling once the live compiled pages of a process hold N bytes. --aot-record FILE writes the pages
 // compiled, when the run is over, to FILE as one bundle module (packAot of @armuser/core); it needs --jit. --aot-max-pages N and --aot-max-bytes N bound each
 // module; when that makes more than one, they are the files FILE with -0, -1, ... before the extension. --aot FILE runs the code of the bundle module FILE,
 // with or without --jit, and may be repeated; a file that is no bundle, or one made for another build, is refused. A page that two files hold runs from the

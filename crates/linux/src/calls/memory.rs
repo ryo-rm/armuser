@@ -35,8 +35,8 @@ impl Proc {
         }
     }
 
-    // Locking keeps pages in memory, and all guest memory stays in memory, so a lock changes no answer a program can read except one: msync
-    // MS_INVALIDATE of a locked page is EBUSY, which is why that flag stops by name (the layer keeps no lock). RLIMIT_MEMLOCK is 8 MiB, as
+    // Locking keeps pages in memory, and all guest memory stays in memory, so a lock changes no answer a program can read but one, which the layer
+    // does not give since it keeps no lock: msync MS_INVALIDATE of a locked page is EBUSY in a kernel and 0 here. RLIMIT_MEMLOCK is 8 MiB, as
     // prlimit64 reports it: a privileged process (effective user id 0) is not held to it, and for the others see lock_range.
     pub(crate) fn sys_mlock(&mut self, addr: u64, len: u64) -> i64 {
         self.lock_range(addr, len, true)
@@ -65,9 +65,6 @@ impl Proc {
         if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 || (flags & MS_ASYNC != 0 && flags & MS_SYNC != 0) || !addr.is_multiple_of(PAGE) {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
-        if !self.takes("msync", "flags", flags) {
-            return 0;
-        }
         let grown = len.wrapping_add(PAGE - 1) & !(PAGE - 1);
         if grown == 0 {
             return 0;
@@ -81,72 +78,39 @@ impl Proc {
 }
 
 pub(crate) const ROWS: &[Call] = &[
-    call(
-        "madvise",
-        "",
-        &[value("advice", 10, MADVICE, &[("MADV_DONTNEED_LOCKED", 24)])],
-        &["MADV_DONTNEED of a mapping of a file, of the program or of its interpreter"],
-        |p, a| p.sys_madvise(a[0], a[1], a[2]),
-    ),
+    call("madvise", "", &[], &["MADV_DONTNEED of a mapping of a file, of the program or of its interpreter"], |p, a| p.sys_madvise(a[0], a[1], a[2])),
     call("mincore", "", &[], &[], |p, a| p.mincore(a[0], a[1], a[2])),
     call("brk", "", &[], &[], |p, a| p.sys_brk(a[0])),
     call("munmap", "", &[], &["outside the mmap areas"], |p, a| p.sys_munmap(a[0], a[1])),
     call(
         "mremap",
         "",
-        &[bits("flags", 16, &[("MREMAP_MAYMOVE", 1)], &[("MREMAP_FIXED", 2), ("MREMAP_DONTUNMAP", 4)])],
+        // MREMAP_DONTUNMAP, and a flag that does not exist, is EINVAL.
+        &[bits("flags", 16, &[("MREMAP_MAYMOVE", 1)], &[("MREMAP_FIXED", 2)])],
         &["with an old size of 0", "of a shared mapping of a file that moves", "that grows a mapping of a file"],
         |p, a| p.sys_mremap(a[0], a[1], a[2], a[3]),
     ),
     call(
         "mmap",
         "seek read",
-        &[
-            // The protection is taken and not enforced (mm.rs).
-            bits(
-                "protection",
-                16,
-                &[("PROT_READ", 1), ("PROT_WRITE", 2), ("PROT_EXEC", 4)],
-                &[("PROT_BTI", 0x10), ("PROT_MTE", 0x20), ("PROT_GROWSDOWN", 0x0100_0000), ("PROT_GROWSUP", 0x0200_0000)],
-            ),
-            bits(
-                "flags",
-                16,
-                &[
-                    ("MAP_SHARED", 1),
-                    ("MAP_PRIVATE", 2),
-                    ("MAP_FIXED", 0x10),
-                    ("MAP_ANONYMOUS", 0x20),
-                    ("MAP_DENYWRITE", 0x800),
-                    ("MAP_EXECUTABLE", 0x1000),
-                    ("MAP_NORESERVE", 0x4000),
-                    ("MAP_STACK", 0x20000),
-                    ("MAP_HUGETLB", 0x40000),
-                    ("MAP_HUGE_MASK", 0x3f << 26),
-                    ("MAP_FIXED_NOREPLACE", 0x10_0000),
-                ],
-                &[("MAP_GROWSDOWN", 0x100), ("MAP_LOCKED", 0x2000), ("MAP_POPULATE", 0x8000), ("MAP_NONBLOCK", 0x10000), ("MAP_SYNC", 0x80000)],
-            ),
-        ],
+        // A flag and a protection bit that change nothing here are ignored, as a kernel ignores the ones it does not know: the protection is not
+        // enforced (mm.rs), every page is at hand (MAP_POPULATE, MAP_LOCKED, MAP_NONBLOCK) and a MAP_GROWSDOWN area does not grow.
+        &[],
         &[
             "over the image or the stack",
             "a shared mapping of a file that can be written",
             "a shared mapping of a memory file",
+            "a private mapping of a device of the host",
             "at a fixed address outside the direct region and the lazy areas",
-            "MAP_HUGETLB with MAP_NORESERVE",
         ],
         |p, a| p.sys_mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
     ),
     call(
         "mprotect",
         "",
-        &[bits(
-            "protection",
-            16,
-            &[("PROT_READ", 1), ("PROT_WRITE", 2), ("PROT_EXEC", 4)],
-            &[("PROT_BTI", 0x10), ("PROT_MTE", 0x20), ("PROT_GROWSDOWN", 0x0100_0000), ("PROT_GROWSUP", 0x0200_0000)],
-        )],
-        &["PROT_WRITE over a shared mapping of a file"],
+        // Any other bit (PROT_BTI, PROT_MTE, PROT_GROWSDOWN, PROT_GROWSUP) is EINVAL.
+        &[],
+        &["PROT_WRITE over a shared mapping of a file", "PROT_WRITE over a device mapping that the host granted read-only"],
         |p, a| p.sys_mprotect(a[0], a[1], a[2]),
     ),
     // Calls added to Linux after the baseline (BASELINE in table.rs). A kernel of the baseline answers ENOSYS, and so does the layer.
@@ -155,30 +119,25 @@ pub(crate) const ROWS: &[Call] = &[
     absent("cachestat", 6, 5),
     absent("map_shadow_stack", 6, 6),
     absent("mseal", 6, 10),
-    call(
-        "msync",
-        "",
-        &[bits("flags", 16, &[("MS_ASYNC", MS_ASYNC), ("MS_SYNC", MS_SYNC)], &[("MS_INVALIDATE", MS_INVALIDATE)])],
-        &["MS_INVALIDATE, which fails over a locked page"],
-        |p, a| p.sys_msync(a[0], a[1], a[2]),
-    ),
+    call("msync", "", &[], &[], |p, a| p.sys_msync(a[0], a[1], a[2])),
     call("mlock", "", &[], &[], |p, a| p.sys_mlock(a[0], a[1])),
     call("munlock", "", &[], &[], |p, a| p.lock_range(a[0], a[1], false)),
     call("mlock2", "", &[], &[], |p, a| p.sys_mlock2(a[0], a[1], a[2])),
     call("mlockall", "", &[], &[], |p, a| p.sys_mlockall(a[0])),
     call("munlockall", "", &[], &[], |_, _| 0),
-    // Administration and privilege: out of scope, the run stops and names the call.
-    out_of_scope("remap_file_pages"),
-    out_of_scope("mbind"),
-    out_of_scope("get_mempolicy"),
-    out_of_scope("set_mempolicy"),
-    out_of_scope("migrate_pages"),
-    out_of_scope("move_pages"),
-    out_of_scope("process_vm_readv"),
-    out_of_scope("process_vm_writev"),
-    out_of_scope("userfaultfd"),
-    out_of_scope("pkey_mprotect"),
-    out_of_scope("pkey_alloc"),
-    out_of_scope("pkey_free"),
-    out_of_scope("process_madvise"),
+    // Administration and privilege: out of scope, each answers the errno given.
+    out_of_scope("remap_file_pages", ARMU_ERRNO_EINVAL),
+    out_of_scope("mbind", ARMU_ERRNO_ENOSYS),
+    out_of_scope("get_mempolicy", ARMU_ERRNO_ENOSYS),
+    out_of_scope("set_mempolicy", ARMU_ERRNO_ENOSYS),
+    out_of_scope("migrate_pages", ARMU_ERRNO_ENOSYS),
+    out_of_scope("move_pages", ARMU_ERRNO_ENOSYS),
+    out_of_scope("process_vm_readv", ARMU_ERRNO_EPERM),
+    out_of_scope("process_vm_writev", ARMU_ERRNO_EPERM),
+    out_of_scope("userfaultfd", ARMU_ERRNO_EPERM),
+    // No processor key exists: -1, which is no key, is mprotect.
+    call("pkey_mprotect", "", &[], &[], |p, a| if a[3] as i32 == -1 { p.sys_mprotect(a[0], a[1], a[2]) } else { err(ARMU_ERRNO_EINVAL) }),
+    out_of_scope("pkey_alloc", ARMU_ERRNO_ENOSPC),
+    out_of_scope("pkey_free", ARMU_ERRNO_EINVAL),
+    out_of_scope("process_madvise", ARMU_ERRNO_ENOSYS),
 ];

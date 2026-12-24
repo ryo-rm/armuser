@@ -78,15 +78,15 @@ pub(crate) const ROWS: &[Call] = &[
     ),
     // Calls added to Linux after the baseline (BASELINE in table.rs). A kernel of the baseline answers ENOSYS, and so does the layer.
     absent("epoll_pwait2", 5, 11),
-    // Administration and privilege: out of scope, the run stops and names the call.
-    out_of_scope("clock_settime"),
-    out_of_scope("settimeofday"),
-    out_of_scope("adjtimex"),
-    out_of_scope("fanotify_init"),
-    out_of_scope("fanotify_mark"),
-    out_of_scope("clock_adjtime"),
-    out_of_scope("io_uring_enter"),
-    out_of_scope("io_uring_register"),
+    // Administration and privilege: out of scope, each answers the errno given.
+    out_of_scope("clock_settime", ARMU_ERRNO_EPERM),
+    out_of_scope("settimeofday", ARMU_ERRNO_EPERM),
+    out_of_scope("adjtimex", ARMU_ERRNO_EPERM),
+    out_of_scope("fanotify_init", ARMU_ERRNO_EPERM),
+    out_of_scope("fanotify_mark", ARMU_ERRNO_EPERM),
+    out_of_scope("clock_adjtime", ARMU_ERRNO_EPERM),
+    out_of_scope("io_uring_enter", ARMU_ERRNO_ENOSYS),
+    out_of_scope("io_uring_register", ARMU_ERRNO_ENOSYS),
     // timerfd and POSIX timers (timers_state.rs). The clocks of real time, monotonic time and boot time; the clocks of CPU time and the alarm clocks stop the run.
     call(
         "timerfd_create",

@@ -377,7 +377,7 @@ test('runtime pages grow to admit successive indirect destinations and recording
       run(dest);
       if (mode === 'runtime') {
         expect(e.jitStats().misses).toBe(before.misses + 1);
-        const batch = Math.min((i + 1) * 16, 64);
+        const batch = Math.min((i + 1) * 256, 1024);
         for (let n = 1; n < batch - 1; n++) run(dest);
         expect(e.jitStats().pagesCompiled).toBe(i + 1);
         run(dest);
@@ -412,8 +412,8 @@ test('an indirect destination that loops to itself converges within one run', ({
   cpu.state.pc = BigInt(CODE);
   cpu.state.setX(0, BigInt(CODE + 4));
   expect(cpu.run({ budget: 10000 })).toMatchObject({ kind: 'yield', reason: 'budget' });
-  expect(e.jitStats()).toMatchObject({ misses: 16, pagesCompiled: 2 });
-  expect(e.jitStats().insns).toBeGreaterThan(9900);
+  expect(e.jitStats()).toMatchObject({ misses: 256, pagesCompiled: 2 });
+  expect(e.jitStats().insns).toBeGreaterThan(9700);
 });
 
 test('installed static and explicitly recorded entries survive replacement and promotion', ({ core }) => {
@@ -436,15 +436,35 @@ test('installed static and explicitly recorded entries survive replacement and p
       for (const word of [0, 1, 4]) run(CODE + 4 * word);
       expect(e.jitStats()).toMatchObject({ pagesCompiled: 3, misses: 0 });
     } else {
-      for (let i = 0; i < 16; i++) run(CODE + 8);
-      expect(e.jitStats()).toMatchObject({ aotMatches: 1, pagesCompiled: 1, misses: 16 });
+      for (let i = 0; i < 256; i++) run(CODE + 8);
+      expect(e.jitStats()).toMatchObject({ aotMatches: 1, pagesCompiled: 1, misses: 256 });
       for (const promoted of [false, true]) {
         if (promoted) run(P1);
         for (const word of [0, 1, 2, 4]) run(CODE + 4 * word);
-        expect(e.jitStats()).toMatchObject({ misses: 16, pagesCompiled: promoted ? 3 : 1 });
+        expect(e.jitStats()).toMatchObject({ misses: 256, pagesCompiled: promoted ? 3 : 1 });
       }
     }
   }
+});
+
+test('a recording recompiles for an indirect destination after 16 misses', ({ core }) => {
+  const pages: AotPage[] = [];
+  using e = core.newEngine({ jit: { threshold: 0 }, aotRecord: (p) => pages.push(p) });
+  using cpu = e.newCpu();
+  e.map(CODE, 4096, RWX);
+  // br x0; nop; add x1, x1, #1; brk: the add is no static entry.
+  e.write(CODE, new Uint8Array(new Uint32Array([0xd61f0000, 0xd503201f, 0x91000421, 0xd4200000]).buffer));
+  const run = (times: number): void => {
+    for (let i = 0; i < times; i++) {
+      cpu.state.pc = BigInt(CODE);
+      cpu.state.setX(0, BigInt(CODE + 8));
+      expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    }
+  };
+  run(15);
+  expect(pages).toHaveLength(1);
+  run(1);
+  expect(pages).toHaveLength(2);
 });
 
 test('a dense suffix is charged only when requested', ({ core }) => {
@@ -454,11 +474,11 @@ test('a dense suffix is charged only when requested', ({ core }) => {
   words[0] = words[511] = 0xd4200000;
   e.map(CODE, 4096, RWX);
   e.write(CODE, new Uint8Array(words.buffer));
-  for (let i = 0; i <= 16; i++) {
+  for (let i = 0; i <= 256; i++) {
     cpu.state.pc = BigInt(i === 0 ? CODE : CODE + 4);
     expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
   }
-  expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, pagesOverBudget: 1, livePages: 1, misses: 16 });
+  expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, pagesOverBudget: 1, livePages: 1, misses: 256 });
 });
 
 test.for(['slot', 'bytes'])('a refused extension retains the old entry and retries after freeing %s', async (resource, { module }) => {
@@ -486,10 +506,10 @@ test.for(['slot', 'bytes'])('a refused extension retains the old entry and retri
   run(CODE);
   run(P1);
   const refused = resource === 'slot' ? 'pagesNoSlot' : 'pagesOverBudget';
-  for (let i = 0; i < 16; i++) run(CODE + 4);
+  for (let i = 0; i < 256; i++) run(CODE + 4);
   expect(e.jitStats()).toMatchObject({ [refused]: 1, pagesCompiled: 2 });
   run(CODE);
-  expect(e.jitStats().misses).toBe(16);
+  expect(e.jitStats().misses).toBe(256);
   if (resource === 'bytes') {
     for (let i = 0; i < 65536; i++) run(CODE + 4);
     expect(e.jitStats().pagesOverBudget).toBe(1);
@@ -522,13 +542,13 @@ test.for([false, true])('a miss recompiles only the page needing an entry (insta
   using cpu = e.newCpu();
   expect(loop(e)).toBe(WANT);
   const before = e.jitStats();
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 260; i++) {
     cpu.state.pc = BigInt(P1 + 4);
     cpu.state.setX(21, 1n);
     expect(cpu.run().kind).toBe('fault');
   }
   const after = e.jitStats();
-  expect(after.misses - before.misses).toBe(16);
+  expect(after.misses - before.misses).toBe(256);
   expect(after.pagesCompiled - before.pagesCompiled).toBe(1);
   expect(after.pagesReleased - before.pagesReleased).toBe(installed ? 0 : 1);
   e.jitDisable();
@@ -810,6 +830,104 @@ test('a page is compiled after threshold entries, those of all cpus together', (
   expect(e.jitStats().pagesCompiled, 'the fourth').toBe(2);
 });
 
+// Each of 33 pages is a brk, so that a run enters one page once. The first 32 are compiled at the entry after the threshold.
+test.for<[string, EngineOptions, number, number]>([
+  ['twice the threshold of entries', { jit: { threshold: 2 } }, 3, 5],
+  ['the threshold of entries while it records', { jit: { threshold: 2 }, aotRecord: () => {} }, 3, 3],
+  ['one entry at threshold 0', { jit: { threshold: 0 } }, 1, 1],
+])('after 32 compiled pages the next needs %s', ([, options, first, next], { core }) => {
+  using e = core.newEngine(options);
+  using cpu = e.newCpu();
+  e.map(CODE, 33 * 4096, RWX);
+  for (let i = 0; i < 33; i++) e.write(CODE + 4096 * i, new Uint8Array(new Uint32Array([0xd4200000]).buffer));
+  const enter = (page: number, times: number): void => {
+    for (let i = 0; i < times; i++) {
+      cpu.state.pc = BigInt(CODE + 4096 * page);
+      expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    }
+  };
+  for (let page = 0; page < 32; page++) enter(page, first);
+  expect(e.jitStats().pagesCompiled).toBe(32);
+  enter(32, next - 1);
+  expect(e.jitStats().pagesCompiled, 'one entry short').toBe(32);
+  enter(32, 1);
+  expect(e.jitStats().pagesCompiled).toBe(33);
+});
+
+test.for<[string, (e: Engine) => void]>([
+  ['jitEnable', (e) => e.jitEnable({ threshold: 2 })],
+  ['jitDisable and jitEnable', (e) => { e.jitDisable(); e.jitEnable({ threshold: 2 }); }],
+])('after %s a page needs the threshold again', ([, forget], { core }) => {
+  using e = core.newEngine({ jit: { threshold: 2 } });
+  using cpu = e.newCpu();
+  e.map(CODE, 33 * 4096, RWX);
+  for (let i = 0; i < 33; i++) e.write(CODE + 4096 * i, new Uint8Array(new Uint32Array([0xd4200000]).buffer));
+  const enter = (page: number, times: number): void => {
+    for (let i = 0; i < times; i++) {
+      cpu.state.pc = BigInt(CODE + 4096 * page);
+      expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    }
+  };
+  for (let page = 0; page < 32; page++) enter(page, 3);
+  expect(e.jitStats().pagesCompiled).toBe(32);
+  forget(e);
+  enter(32, 3);
+  expect(e.jitStats().pagesCompiled).toBe(33);
+});
+
+test('after armu_jit_after_restore in a fresh instance a page needs the threshold again', async ({ module, onTestFinished }) => {
+  const a = await loadCore({ module, jitSlots: 32 });
+  using e = a.newEngine({ jit: { threshold: 2 } });
+  using cpu = e.newCpu();
+  e.map(CODE, 33 * 4096, RWX);
+  for (let i = 0; i < 33; i++) e.write(CODE + 4096 * i, new Uint8Array(new Uint32Array([0xd4200000]).buffer));
+  for (let page = 0; page < 32; page++) {
+    for (let i = 0; i < 3; i++) {
+      cpu.state.pc = BigInt(CODE + 4096 * page);
+      expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    }
+  }
+  expect(e.jitStats().pagesCompiled).toBe(32);
+  // The runs after the restore start at the last page, and its brk leaves the pc there.
+  cpu.state.pc = BigInt(CODE + 4096 * 32);
+  const out = raw(a).malloc(176);
+  onTestFinished(() => raw(a).release(out));
+  const bytes = new Uint8Array(raw(a).memory.buffer).slice();
+  const b = await loadCore({ module, jitSlots: 0 });
+  const t = raw(b).x.__indirect_function_table, wide = raw(b).wide, mem = raw(b).memory;
+  const first = Number(t.grow((wide ? 8n : 8) as number));
+  const grow = (bytes.length - mem.buffer.byteLength) / 65536;
+  if (grow > 0) mem.grow((wide ? BigInt(grow) : grow) as number);
+  new Uint8Array(mem.buffer).set(bytes);
+  expect(call(b, 'armu_jit_after_restore', ptr(e))).toBe(0);
+  expect(call(b, 'armu_jit_slots', first, 8)).toBe(0);
+  const ev = (cpu as unknown as { event: number }).event;
+  for (let i = 0; i < 3; i++) expect(call(b, 'armu_cpu_run', ptr(cpu), 0n, 0, raw(b).big(ev))).toBe(0);
+  const v = new DataView(mem.buffer);
+  v.setUint32(out, 176, true);
+  expect(call(b, 'armu_jit_stats', ptr(e), raw(b).big(out))).toBe(0);
+  expect(v.getBigUint64(out + 8, true), 'pages_compiled').toBe(33n);
+});
+
+test('a page needs at most 256 times the threshold', ({ core }) => {
+  using e = core.newEngine({ jit: { threshold: 1 } });
+  using cpu = e.newCpu();
+  e.map(CODE, 289 * 4096, RWX);
+  for (let i = 0; i < 289; i++) e.write(CODE + 4096 * i, new Uint8Array(new Uint32Array([0xd4200000]).buffer));
+  const enter = (page: number, times: number): void => {
+    for (let i = 0; i < times; i++) {
+      cpu.state.pc = BigInt(CODE + 4096 * page);
+      expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    }
+  };
+  for (let page = 0; page < 288; page++) enter(page, 257);
+  expect(e.jitStats().pagesCompiled).toBe(288);
+  enter(288, 256);
+  expect(e.jitStats().pagesCompiled, 'one entry short').toBe(288);
+  enter(288, 1);
+  expect(e.jitStats().pagesCompiled).toBe(289);
+});
+
 // The entries of the table, each as null or the function it holds.
 const entries = (t: WebAssembly.Table, wide: boolean, from: number, to: number): unknown[] =>
   Array.from({ length: to - from }, (_, k) => t.get((wide ? BigInt(from + k) : from + k) as number));
@@ -1022,7 +1140,7 @@ test('a linked miss discards its request when the destination is replaced', asyn
   put(P1, [0xd4200000, 0xd4200000]);
   put(P1 + 4096, [0xb9000001, 0xd50b7520, 0xd4200000]); // str w1, [x0]; ic ivau, x0; brk
   run(P1);
-  for (let i = 0; i < 15; i++) run(P1 + 4);
+  for (let i = 0; i < 255; i++) run(P1 + 4);
   cpu.state.setX(0, BigInt(P1));
   run(CODE);
   const slot = raw(core).big(Number(table.length) - 8) as number;
@@ -1076,25 +1194,25 @@ test.for([false, true])('promotion resets the miss batch and refused size (retry
       cap = e.jitStats().codeBytes;
       continue;
     }
-    for (let i = 0; i < 19; i++) run(CODE + 4);
+    for (let i = 0; i < 259; i++) run(CODE + 4);
     expect(e.jitStats()).toMatchObject({ pagesOverBudget: 1, pagesCompiled: 2 });
     e.unmap(distant, 4096);
     run(P1);
     run(CODE + 4);
-    expect(e.jitStats()).toMatchObject({ pagesCompiled: 4, misses: 19 });
+    expect(e.jitStats()).toMatchObject({ pagesCompiled: 4, misses: 259 });
     if (retryOld) {
       table.set(at(2), old);
     } else {
       e.unmap(P1, 4096);
     }
     const pc = CODE + (retryOld ? 4 : 8);
-    for (let i = 0; i < 15; i++) run(pc);
+    for (let i = 0; i < 255; i++) run(pc);
     expect(e.jitStats()).toMatchObject({ pagesCompiled: 4, pagesOverBudget: 1 });
     run(pc);
-    expect(e.jitStats()).toMatchObject({ pagesCompiled: retryOld ? 4 : 5, pagesOverBudget: retryOld ? 2 : 1, misses: 35 });
+    expect(e.jitStats()).toMatchObject({ pagesCompiled: retryOld ? 4 : 5, pagesOverBudget: retryOld ? 2 : 1, misses: 515 });
     if (!retryOld) {
       run(pc);
-      expect(e.jitStats().misses).toBe(35);
+      expect(e.jitStats().misses).toBe(515);
     }
   }
 });
@@ -1115,7 +1233,7 @@ test('extension size follows the decoded ADR after a guest store of MOVZ', ({ co
       cpu.state.setX(2, 0xd2a00020n); // movz x0, #1, lsl #16
       run(P1, true);
     }
-    for (let i = 0; i < 17; i++) run(CODE + 4);
+    for (let i = 0; i < 257; i++) run(CODE + 4);
     expect(cpu.state.x(0)).toBe(BigInt(CODE));
     expect(e.jitStats().pagesCompiled).toBe(2);
     return e.jitStats().codeBytes;
@@ -1141,14 +1259,14 @@ test.for(['move', 'shrink'])('a hostcall hole keeps a refused size until the ran
       cap = e.jitStats().codeBytes;
       continue;
     }
-    for (let i = 0; i < 16 + 32767; i++) run(CODE + 4);
-    expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, pagesOverBudget: 1, misses: 16 + 32767 });
+    for (let i = 0; i < 256 + 32767; i++) run(CODE + 4);
+    expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, pagesOverBudget: 1, misses: 256 + 32767 });
     if (change === 'move') e.setHostcallRegion(P1 + 4096 - 1, 9);
     else e.setHostcallRegion(P1, 4);
     cpu.state.pc = BigInt(hole);
     expect(cpu.run({ exact: true })).toMatchObject({ kind: 'fault', fault: 'brk', addr: BigInt(hole) });
     for (let i = 0; i < 32767; i++) run(CODE + 4);
-    expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, pagesOverBudget: 2, misses: 16 + 2 * 32767 });
+    expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, pagesOverBudget: 2, misses: 256 + 2 * 32767 });
   }
 });
 
@@ -1171,11 +1289,11 @@ test('an unrecordable page remembers the refused size of its decoded entries', (
     cpu.state.setX(2, 0xd2a00020n);
     cpu.state.pc = BigInt(P1);
     cpu.run({ exact: true });
-    for (let i = 0; i < 16 + 32767; i++) {
+    for (let i = 0; i < 256 + 32767; i++) {
       cpu.state.pc = BigInt(CODE + 4);
       cpu.run();
     }
-    expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, pagesOverBudget: 1, misses: 16 + 32767 });
+    expect(e.jitStats()).toMatchObject({ pagesCompiled: 1, pagesOverBudget: 1, misses: 256 + 32767 });
     expect(cpu.state.x(0)).toBe(BigInt(CODE));
   }
 });

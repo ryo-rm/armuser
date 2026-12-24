@@ -79,6 +79,8 @@ struct Fake {
   armu_linux *notify = nullptr;   // the run to tell of them, if any
   bool reenter = false;          // the next write to standard error calls the layer on that run, as a host function must not: the answers are kept
   int32_t reentered_run = 0, reentered_connect = 0;
+  std::function<int32_t(int32_t, const armu_host_ioctl_call &)> ioctl;   // the ioctl of a device of the host (linux/device.cpp); without it ENOTTY
+  std::function<int32_t(int32_t, uint64_t, uint64_t, uint32_t)> mappable;   // may a device be mapped shared (linux/device_mapping.cpp); without it ENODEV
   void *outside = nullptr;       // the world outside the run that the stream functions of linux/sockets.cpp play
   void *datagrams = nullptr;     // the same for the datagram functions of linux/datagrams.cpp
 
@@ -377,6 +379,8 @@ const armu_host kTable = {
   },
   nullptr, nullptr, nullptr,   // no streams: the tests of linux/sockets.cpp that have an outside fill connect, status and shutdown
   nullptr, nullptr, nullptr,   // no datagrams: the tests of linux/datagrams.cpp fill datagram, send and receive
+  [](void *u, int32_t fd, const armu_host_ioctl_call *call) -> int32_t { Fake &f = fk(u); return f.ioctl ? f.ioctl(fd, *call) : -ARMU_ERRNO_ENOTTY; },
+  [](void *u, int32_t fd, uint64_t offset, uint64_t len, uint32_t prot) -> int32_t { Fake &f = fk(u); return f.mappable ? f.mappable(fd, offset, len, prot) : -ARMU_ERRNO_ENODEV; },
 };
 
 // The assembler: just enough instructions to move values into registers and call the kernel.
@@ -453,6 +457,7 @@ struct Proc {
   uint32_t uid = 0;                  // armu_linux_config.uid
   uint32_t exact_budget = 0;         // armu_linux_config.exact_budget
   uint64_t hostcall_region_size = 0; // armu_linux_config.hostcall_region_size
+  uint32_t host_devices = 0;         // armu_linux_config.host_devices
 
   Proc() { table.user = &host; }
   ~Proc() { armu_linux_free(p); }
@@ -464,6 +469,7 @@ struct Proc {
     cfg.exact_budget = exact_budget;
     cfg.direct_mmap = direct_mmap;
     cfg.hostcall_region_size = hostcall_region_size;
+    cfg.host_devices = host_devices;
     REQUIRE_EQ(armu_linux_new(&cfg, &p), ARMU_OK);
     const char *argv[] = {"guest", nullptr};
     return armu_linux_exec(p, file.data(), file.size(), argv, argv + 1);

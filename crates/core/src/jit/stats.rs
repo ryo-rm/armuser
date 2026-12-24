@@ -29,6 +29,12 @@ pub(super) const WORKER_REFUSALS: usize = 13;
 pub(super) const LOAD_FAILURES: usize = 14;
 const COUNTS: usize = 15;
 static FAILURES: AtomicU64 = AtomicU64::new(0);
+// A program that keeps reaching new pages asks for more compiling than the host gets done while it runs, and a page that waits for its code
+// is interpreted anyway: the more an engine has compiled, the more likely a page must be to run long enough to repay its compiling.
+#[cfg(all(feature = "jit", not(armuser_shared_memory)))]
+const HEAT_STEP: u64 = 32;
+#[cfg(all(feature = "jit", not(armuser_shared_memory)))]
+const HEAT_DOUBLINGS: u64 = 8;
 #[cfg(armuser_shared_memory)]
 const LINE: usize = 8;
 
@@ -53,6 +59,9 @@ pub struct EngineJit {
     pub(super) max_code_bytes: AtomicU64,
     #[cfg(feature = "jit")]
     pub(super) record: AtomicBool,
+    // counts[COMPILED] when the engine last forgot its compiled code: what it compiled before asks for no more entries.
+    #[cfg(all(feature = "jit", not(armuser_shared_memory)))]
+    forgotten: AtomicU64,
     // With shared memory: the serial of the last decoded page made (engine.rs, PageHead::jit_serial), under mu.
     #[cfg(all(feature = "jit", armuser_shared_memory))]
     pages: AtomicU32,
@@ -101,6 +110,8 @@ impl EngineJit {
             max_code_bytes: AtomicU64::new(0),
             #[cfg(feature = "jit")]
             record: AtomicBool::new(false),
+            #[cfg(all(feature = "jit", not(armuser_shared_memory)))]
+            forgotten: AtomicU64::new(0),
             #[cfg(all(feature = "jit", armuser_shared_memory))]
             pages: AtomicU32::new(0),
             filter: AtomicUsize::new(0),
@@ -128,6 +139,24 @@ impl EngineJit {
         };
         self.pages.store(s, Relaxed);
         s
+    }
+    // The entries a page needs before it is compiled (jit.h, threshold). A recording keeps the threshold, so that what it covers does not
+    // depend on how much was compiled before. With shared memory every worker compiles its own copy of a page and each cpu counts its own
+    // entries, while the count of pages compiled adds the workers up: the threshold stays (mod.rs, enter).
+    #[cfg(all(feature = "jit", not(armuser_shared_memory)))]
+    #[inline(always)]
+    pub(super) fn heat_needed(&self) -> u32 {
+        let threshold = self.threshold.load(Relaxed);
+        if self.record.load(Relaxed) {
+            return threshold;
+        }
+        let made = self.counts[COMPILED].load(Relaxed).wrapping_sub(self.forgotten.load(Relaxed));
+        threshold.saturating_mul(1 << (made / HEAT_STEP).min(HEAT_DOUBLINGS))
+    }
+    // The engine forgot its compiled code (control.rs, sweep).
+    #[cfg(all(feature = "jit", not(armuser_shared_memory)))]
+    pub(super) fn forget_heat(&self) {
+        self.forgotten.store(self.counts[COMPILED].load(Relaxed), Relaxed);
     }
     pub(crate) fn try_load(&self, w: Worker, load: impl FnOnce() -> i32) -> Load {
         let retry = w.of(&self.retry);

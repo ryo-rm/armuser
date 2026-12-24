@@ -219,11 +219,12 @@ int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn 
    (linux.h, "Snapshot and restore"), a pipe with its bytes. The monotonic clock goes on from where the core was written, as after a restore, and with it the interval
    timers. A thread that waited in a system call runs the call again: the layer leaves pc at the svc of a call that waits. A core is of one
    process, whose ppid then names no process of the run. Not carried, and refused with ARMU_ERR_UNIMPL by name: child processes (running, or
-   exited and not waited for), POSIX timers, a shared mapping, a vfork in progress, queued real-time signals, an eventfd, epoll set,
-   socket or other file of a kind of its own, and a thread waiting in a host call, a vfork, a write it had begun or with the result of a wait to
+   exited and not waited for), a working directory or an open file whose name was removed, POSIX timers, a shared mapping, a vfork in progress, queued real-time signals, an eventfd, epoll set,
+   socket or other file of a kind of its own, a descriptor of a symbolic link itself, and a thread waiting in a host call, a vfork, a write it had begun or with the result of a wait to
    return. The user and group of the note must be those of the configuration, the access mode of a stream the one the run gave it, and the status flags of
    each file those its open or pipe2 gave as F_SETFL changes them, else ARMU_ERR_FORMAT: a core gives the run nothing that a guest could not have reached by running. Credentials beyond the effective user and group, the
-   supplementary groups and resource limits start anew.
+   supplementary groups, resource limits, what prctl and personality keep, F_SETOWN and F_SETSIG, and which programs and written files
+   ETXTBSY protects start anew.
    A core without the note, as Linux writes it (gcore, core(5)), gives what it holds: the registers of each thread (pstate kept as elf.h says),
    its tid and its blocked and pending signals (with no information of the sender), the ids and the name of NT_PRPSINFO, the auxiliary vector
    of NT_AUXV, and the segments as mappings with their protection and the files NT_FILE names. memory_bytes of the configuration is the memory
@@ -235,8 +236,8 @@ int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn 
    the run's file system when they are touched, and read as zeros where the file system has no such regular file; a file the process may not
    read is refused with ARMU_ERR_FORMAT, and a path that names another file when a page is touched, or a file whose identity fstat of the host
    does not give (host.h), fails the read (ARMU_STOP_HOST). The descriptors are the
-   standard streams of the host, the signal actions are the defaults, and nothing else of the process is known. What the program then needs
-   that the layer lacks, an instruction or a system call, stops the run as for any program.
+   standard streams of the host, the signal actions are the defaults, and nothing else of the process is known. A system call or an instruction
+   that the layer lacks is answered as for any program (linux.h).
    Returns ARMU_OK; ARMU_ERR_ARG for NULL p or read; ARMU_ERR_BUSY from a function of the host table; ARMU_ERR_STATE for a run that has its
    program, has ended or has a page source; ARMU_ERR_UNIMPL and ARMU_ERR_FORMAT as elf.h says for the file, and ARMU_ERR_FORMAT for a note of
    armuser that does not parse and for an id (pid, parent, group, session, tid) that is negative or 2^22, the largest pid_max of Linux, or more; ARMU_ERR_UNIMPL for what the layer does not carry (above), for registers no cpu of the engine holds (as elf.h says), for more than 256 threads, more segments than a

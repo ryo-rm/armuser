@@ -16,7 +16,7 @@ struct SigInfo {
 };
 
 // What the layer does not keep of a siginfo, and the calls that have no source of events, stop the run and name themselves.
-TEST_CASE("test_the_sigqueue_calls_stop_by_name_for_what_they_do_not_keep_and_inotify_stops_by_name") {
+TEST_CASE("test_the_sigqueue_calls_stop_by_name_for_what_they_do_not_keep") {
   SigInfo errno_set, tail_set, fault_code;
   errno_set.error = 5;
   tail_set.rest[8] = 1;
@@ -41,20 +41,6 @@ TEST_CASE("test_the_sigqueue_calls_stop_by_name_for_what_they_do_not_keep_and_in
     CHECK_EQ(g.result, ARMU_LINUX_STOP);
     const std::string want = std::string("unimplemented ") + (k.thread ? "rt_tgsigqueueinfo " : "rt_sigqueueinfo ") + k.why;
     CHECK_EQ(std::string(armu_linux_message(g.p)), want.c_str());
-  }
-  const struct { uint64_t nr; const char *message; } todo[] = {
-    {NR_inotify_init1, "unimplemented system call inotify_init1 (26)"},
-    {NR_inotify_add_watch, "unimplemented system call inotify_add_watch (27)"},
-    {NR_inotify_rm_watch, "unimplemented system call inotify_rm_watch (28)"},
-  };
-  for (const auto &k : todo) {
-    Proc g;
-    Guest c;
-    c.sys(k.nr, {}, 19).finish();
-    g.start(c);
-    g.run();
-    CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), k.message);
   }
 }
 

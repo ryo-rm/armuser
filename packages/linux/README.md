@@ -6,7 +6,7 @@
 
 Run unmodified arm64 and 32-bit Arm Linux programs, static or dynamically linked, from JavaScript. This is the Linux user-mode layer of [armuser](https://github.com/ryo-rm/armuser), as one WebAssembly module (32-bit memory). The guest reaches files, time and randomness only through a host object: the package has a Node host (one directory of this machine is the guest's `/`) and an in-memory host (no Node API, virtual time).
 
-Install [@armuser/linux from npm](https://www.npmjs.com/package/@armuser/linux) with `npm install @armuser/linux`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The default module interprets the instructions; two others also run guest code compiled to WebAssembly. It is not a whole Linux system: there is no kernel, and a system call it does not implement stops the run and names itself.
+Install [@armuser/linux from npm](https://www.npmjs.com/package/@armuser/linux) with `npm install @armuser/linux`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The default module interprets the instructions; two others also run guest code compiled to WebAssembly. It is not a whole Linux system: there is no kernel. A system call it does not have, and most options it does not have, fail with the errno a kernel without them gives. The run stops with a name where going on would compute something wrong.
 
 ## ARM EABI
 
@@ -167,13 +167,13 @@ Two more modules in each package run guest code compiled to WebAssembly. The mod
 
 | Module | Import specifiers | Holds | Size (wasm32) |
 |---|---|---|---|
-| default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter | 459.4 KiB, 1519.9 KiB |
-| jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code | 921.1 KiB, 1982.1 KiB |
-| aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code | 545.4 KiB, 1604.9 KiB |
+| default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter | 458.4 KiB, 1666.3 KiB |
+| jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code | 920.5 KiB, 2127.7 KiB |
+| aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code | 544.5 KiB, 1750.3 KiB |
 
 To check these sizes, build the wasm32 preset with `-DARMUSER_COMPILED_MODULES=ON` and run `wc -c packages/core/dist/armuser_core{,_jit,_aot}.wasm packages/linux/dist/armuser_linux{,_jit,_aot}.wasm` from the repository root. Divide each byte count by 1024.
 
-The run loop counts entries into each decoded 4 KiB guest page at block boundaries, including branches within the page. The default threshold is 30000 page entries. Compilation starts on the following entry. A threshold of 0 compiles on the first entry. A low threshold compiles cold pages and can make a workload slower than the interpreter. With shared memory each CPU counts locally for up to 1024 pages. Pages competing for the same table position also use a shared count. Displacing a page discards its local count, so it can take additional entries to warm up.
+The run loop counts entries into each decoded 4 KiB guest page at block boundaries, including branches within the page. `threshold` sets the initial number of entries into a page at block boundaries before compilation (30000 by default, 0 to compile on the first entry). Except while recording ahead-of-time bundles or on shared-memory builds, the count doubles for every 32 pages the engine compiles since it last forgot its compiled code, up to 256 times `threshold` or 4294967295, whichever comes first. A low threshold compiles cold pages and can make a workload slower than the interpreter. With shared memory each CPU counts locally for up to 1024 pages. Pages competing for the same table position also use a shared count. Displacing a page discards its local count, so it can take additional entries to warm up.
 
 Use `jit: {}` or `--jit default` to enable the compiler at the default threshold. Set an explicit threshold and live code byte limit with `jit: { threshold, maxCodeBytes }` or the command-line options `--jit` and `--jit-max-code-bytes`. The byte limit is per engine (per process in `@armuser/linux`), with 0 for unlimited. If a page's first compilation exceeds the available budget, that worker interprets it until the page is decoded again or its slot is reset, for example by calling `jitEnable` again. A refused extension keeps its previous compiled entries. The compiler remembers the size of an over-budget extension and can retry when its inputs change or enough bytes become available. jit needs a runtime that lets a program compile WebAssembly, such as Node; elsewhere `loadCore` refuses the core's jit module, and the Linux layer the option `jit`, with `ERR_ARMUSER_NO_COMPILE`; use the aot module there.
 
@@ -267,17 +267,47 @@ CTest runs the browser suite in Chromium, Firefox and WebKit on wasm32 and wasm6
 ## Limits
 
 - No kernel: the Linux layer implements what is internal to guest processes (memory, threads, signals, descriptors, system calls) and reaches the outside only through the host table in `include/armuser/host.h`. No devices beyond what a host serves.
-- `/proc` and `/sys` hold only the few files about the process and the processor that the layer answers itself (`crates/linux/src/procfs.rs`); every other path goes to the host.
-- Network: loopback sockets between the processes of one run; TCP connections and datagrams to addresses outside it that the host carries for the guest (none unless the embedder lists them; a guest resolves names through the name server of its `/etc/resolv.conf` this way); the connect of a guest to a local socket path that the host answers (`ARMU_HOST_STREAM_UNIX`; none unless the embedder serves it); and the connections the embedder makes to a server of the guest (`armu_linux_conn_open`, `Session.connect`).
+- `/proc` and `/sys` hold the files about the processes of the run, the memory and the processors that the layer answers itself (`include/armuser/linux.h`, "Files the layer answers"); every other path goes to the host.
+- A working directory and a directory descriptor follow the renames and removals the run makes, not those made from outside it. After a restore, a descriptor of a directory that had been removed stops the run at the first call that needs the host. On a host file system that folds case or normalizes names, a directory the guest reached by another spelling than the one it renames is not followed.
+- Network: loopback sockets between the processes of one run; TCP connections and datagrams to addresses outside it that the host carries for the guest (none unless the embedder lists them; a guest resolves names through the name server of its `/etc/resolv.conf` this way); the connect of a guest to a local socket path that the host answers (`ARMU_HOST_STREAM_UNIX`; none unless the embedder serves it); and the connections the embedder makes to a server of the guest (`armu_linux_conn_open`, `Session.connect`). Local stream sockets of the run pass descriptors and credentials (`SCM_RIGHTS`, `SCM_CREDENTIALS`).
 - No EL1, EL2 or EL3 (no translation tables), and no PAC, BTI, SVE, SME or MTE.
 - The JIT and AOT modules in `@armuser/linux` use private memory. The shared-memory module `armuser_linux_threads.wasm` and the native libraries run the interpreter.
-- A system call the layer does not implement stops the run and names itself, except the few it answers with ENOSYS as a kernel does; none is answered with a guess.
+- A system call the layer does not have fails with an errno, and so do most options it does not have. Where going on would compute something wrong, the run stops and names what it met.
 
 ## What is supported
 
-- Instructions: ARMv8.0-A with AdvSIMD, and the features listed in `crates/core/src/features.rs`. A feature appears in the ID registers and the hwcaps only when every instruction form of it is implemented and was compared with hardware (CI runs a smoke corpus only; the full hardware gate is run by hand before a release); other instructions stop by name. In a checkout of the repository, `grep -h 'pub const REPORTS' crates/core/src/classes/*.rs` lists the features reported.
-- System calls: in a checkout of the repository, `cargo run -q -p armuser-linux --example syscalls` prints, for every AArch64 Linux system call, whether the layer answers it, routes it to the host, or stops at it, and ends with the count.
+- Instructions: ARMv8.0-A with AdvSIMD, and the features listed in `crates/core/src/features.rs`. A feature appears in the ID registers and the hwcaps only when every instruction form of it is implemented and was compared with hardware (CI runs a smoke corpus only; the full hardware gate is run by hand before a release); an instruction of any other feature is `SIGILL`. In a checkout of the repository, `grep -h 'pub const REPORTS' crates/core/src/classes/*.rs` lists the features reported.
+- System calls: in a checkout of the repository, `cargo run -q -p armuser-linux --example syscalls` prints, for every AArch64 Linux system call, whether the layer answers it, routes it to the host, or fails it with an errno, and ends with the count.
 - Programs that run in the tests (`examples/node-program/test/`, and `tests/e2e/linux/cxx.cpp`): static busybox; dynamically linked busybox, xz and a C++ program with exceptions on musl; coreutils, grep, sed, gawk, dash, xz, tar and gzip on glibc; Lua, Perl, Python, Ruby, PHP, Node, SQLite and git. All are packages pinned by URL and SHA-256 (`cmake/tests.cmake`, `tests/e2e/inputs.cmake`); processes, threads, signals, `dlopen` and TLS are among what they exercise.
+
+## Devices
+
+A host that has `ioctl` answers the ioctl of a guest on its standard streams and on the character devices it opens by path (`/dev/tty`, a framebuffer); the guest gets `ENOTTY` for what the host does not know. `Host.ioctl(fd, call)` returns the result, a negated errno or `NOT_NOW` (the guest thread waits and the call is made again), and `call.read(addr, bytes)` and `call.write(addr, bytes)` copy guest memory of the call. The request and the argument are as the guest passed them, and `call.bits` says whether the guest is 32-bit or 64-bit, because structures differ in size between the two.
+
+Whether a run has devices is chosen by the host given to `start` or `run`, and a restore keeps that choice: a run started with a host without `ioctl` gets no device from the host it is restored with, and `/dev/tty` there answers `ENOTTY` and never waits.
+
+`withDevices` of `@armuser/linux/devices` lays devices over any host by path, and over the standard streams with `streams`, and returns the type of the host it wraps. A key that is neither `streams` nor an absolute normalized path is a `TypeError`. A `Device` has `rdev` (as `stat` reports it) and the functions it answers: `open`, `read`, `write`, `poll`, `ioctl`, `mappable` and `close`. Its files get host fds from 0x40000000 upward, clear of the ones the reference hosts hand out, and no two overlays give out the same one at a time. The paths and streams it does not claim go to the host. The wrapped host receives every ioctl of the guest, on the standard streams too, and a host without `ioctl` answers `ENOTTY`.
+
+A guest maps a device with `MAP_SHARED` when the host's `mappable` grants it. The mapping is pages of the process: `session.deviceMappings()` lists them, and between two steps `session.memRead` reads them and `session.memWrite` changes them.
+
+`terminal` is a device for a terminal. It holds the termios settings (`TCGETS` and `TCSETS`), the line discipline (canonical editing with erase, kill, word erase and end of file, echo, `ISIG` for `^C` and `^\`, input and output mapping, `VMIN` and `VTIME` in raw mode), the window size and the foreground process group. At most 4095 bytes wait for a reader; more are lost, except the newline that ends a line when no complete line is waiting. The settings, unread input, window size and foreground group belong to the `terminal` object, not to a snapshot: keep that object for the restored run. `output` receives what the guest writes and what the terminal echoes. `group` is the foreground process group to start with, the group of the run's first process; until one is known (from `group`, `TIOCSPGRP` or `TIOCSCTTY`) no signal is raised and `TIOCGPGRP` answers `ENOTTY`. `signal(signal, pgid)` receives SIGINT and SIGQUIT for the typed characters and SIGWINCH for a new size (after `resize`, or in a microtask after a step in which the guest set the size), and `changed()` is called when a read or a poll may answer differently. `advance(ms)` tells the terminal how much time has passed on the clock of the run; a read with `VTIME` set ends when that time has passed. A read with no input ready answers `EAGAIN`.
+
+```js
+import { terminal, withDevices } from '@armuser/linux/devices';
+import { memoryHost } from '@armuser/linux/host-memory';
+let session;                                    // the Session that start() gives for the run
+const tty = terminal({
+  output: (bytes) => process.stdout.write(bytes),
+  group: 100,
+  signal: (signal, pgid) => { if (session?.state === 'running') session.sendSignal(signal, { pgid }); },
+  changed: () => session?.notify(),   // ends the wait of a guest that reads or polls the terminal
+});
+const host = withDevices(memoryHost({ fs }), { streams: tty, '/dev/tty': tty });
+tty.input(new TextEncoder().encode('ls\n'));   // typed by the user
+tty.resize(120, 40);                            // columns, rows
+```
+
+`session.sendSignal(signal, { pgid })` sends a signal to every process of a group of the run.
 
 ## Entry points
 
@@ -286,11 +316,12 @@ CTest runs the browser suite in Chromium, Firefox and WebKit on wasm32 and wasm6
 - `@armuser/linux/diagnostics`: the memory report and the record of first touches as text (smaps layout, folded stacks, symbol names).
 - `@armuser/linux/host-node`: `nodeHost`, `moduleOptions` (the module this package ships) and `coreOptions` (the module of `@armuser/core`, a dependency of this package). To resume a regular file or directory kept open across a snapshot, supply `nodeHost({ root, fileIdentity })` on both runs. The callback receives the open OS descriptor and returns the file's persistent generation or `undefined`. Without that identity, the first operation that needs the restored handle stops the guest. A run can resume with fresh standard streams, and files opened after resume use the current root.
 - `@armuser/linux/host-memory`: `memoryHost` and `MemoryFs`, files in memory and virtual time, so that a run is reproducible; and `spawn`, a command started in a new guest with its standard streams as web streams and how it ended as a promise.
+- `@armuser/linux/devices`: `withDevices` and `terminal`, devices for a guest laid over a host. See [Devices](#devices).
 - `@armuser/linux/assets`: `readRoot`, the root that `armuser --root DIR --write-assets OUT` stored as static assets, as `spawn` and `memoryHost` take it (a Worker's assets binding, or any `fetch`).
 - `@armuser/linux/worker`: the one-line script of a worker that runs guest threads (`import '@armuser/linux/worker';`), and `answerAttach` for a `MessagePort`. See [Threads on workers](#threads-on-workers).
 - `@armuser/linux/ffi`: functions of an arm64 Linux shared library called from JavaScript, through the stand-in program `@armuser/linux/armuser_ffi_musl.elf`.
 - `@armuser/linux/armuser_linux.wasm`: the module, for a bundler or a worker that imports it.
-- `@armuser/linux/armuser_linux_jit.wasm`: the module with the compiler (the options `jit`, `aot` and `aotRecord` of `start`, `run` and `restore`, `session.jitStats()`, the command's `--jit` and `--aot-record`), for a runtime that lets a program compile WebAssembly. Use `jit: {}` or `--jit default` for the default threshold of 30000 page entries at block boundaries.
+- `@armuser/linux/armuser_linux_jit.wasm`: the module with the compiler (the options `jit`, `aot` and `aotRecord` of `start`, `run` and `restore`, `session.jitStats()`, the command's `--jit` and `--aot-record`), for a runtime that lets a program compile WebAssembly. Use `jit: {}` or `--jit default` for an initial threshold of 30000 page entries at block boundaries.
 - `@armuser/linux/armuser_linux_aot.wasm`: the module that runs code compiled ahead of time alone (the option `aot`, the command's `--aot`), for a runtime that does not, such as a worker.
 - `@armuser/linux/armuser_linux_threads.wasm`: the interpreter over a shared memory, for guest threads on workers (`processors`, `session.attachWorkers`, `session.detachWorkers`).
 - `@armuser/linux/fingerprint`: the fingerprint of each module, which a snapshot records (`moduleFingerprint`, `jitModuleFingerprint`, `aotModuleFingerprint`, `threadsModuleFingerprint`).

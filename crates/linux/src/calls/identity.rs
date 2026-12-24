@@ -31,19 +31,13 @@ pub(crate) const ROWS: &[Call] = &[
     call("getpriority", "", &[], &[], kernel!("getpriority")),
     // The limits of the process, as prlimit64 gives and sets them.
     call("getrlimit", "", &[], &[], |p, a| p.prlimit64(0, a[0], 0, a[1])),
-    call("setrlimit", "", &[], &[], |p, a| p.prlimit64(0, a[0], a[1], 0)),
-    call(
-        "prlimit64",
-        "",
-        &[],
-        &["of another process", "that lowers a limit the layer does not enforce", "that raises the open files past the layer's table"],
-        |p, a| p.prlimit64(a[0], a[1], a[2], a[3]),
-    ),
-    // Administration and privilege: out of scope, the run stops and names the call.
-    out_of_scope("capset"),
-    out_of_scope("add_key"),
-    out_of_scope("request_key"),
-    out_of_scope("keyctl"),
+    call("setrlimit", "", &[], &[UNENFORCED], |p, a| p.prlimit64(0, a[0], a[1], 0)),
+    call("prlimit64", "", &[], &[UNENFORCED], |p, a| p.prlimit64(a[0], a[1], a[2], a[3])),
+    call("capset", "", &[], &[], |p, a| p.capset(a[0], a[1])),
+    // Administration and privilege: a kernel built without keys.
+    out_of_scope("add_key", ARMU_ERRNO_ENOSYS),
+    out_of_scope("request_key", ARMU_ERRNO_ENOSYS),
+    out_of_scope("keyctl", ARMU_ERRNO_ENOSYS),
 ];
 
 // Who owns what a process creates, and whether a directory it creates keeps the set-group-id bit. The kernel's rule: the file-system ids of the creator, except
@@ -232,14 +226,14 @@ impl Proc {
     // prlimit64 of this process, which getrlimit and setrlimit are too. The new limit is read first (a bad address is EFAULT before a bad resource is
     // EINVAL), then checked as a kernel does: the soft limit does not pass the hard one, the hard limit of the descriptors stays within the 1 << 20 a kernel
     // allows by default, and only a privileged process raises a hard limit. The old limit is written last, after a new one took effect.
-    // The limits the layer acts on are the descriptors, the stack of the next program and the address space (identity_state.rs), the bytes of the message queues (mq_open) and the locked bytes of one call (memory.rs, lock_range); lowering RLIMIT_CPU, FSIZE, DATA,
-    // NPROC or SIGPENDING below its default stops the run (below), and the others are kept for the guest to read back.
+    // The limits the layer acts on are the descriptors, the stack of the next program and the address space (identity_state.rs), the bytes of the message queues (mq_open) and the locked bytes of one call (memory.rs, lock_range).
+    // Lowering RLIMIT_CPU, FSIZE, DATA, NPROC or SIGPENDING below its default stops the run, and the others are kept for the guest to read back.
     pub(crate) fn prlimit64(&mut self, pid: u64, resource: u64, new: u64, old: u64) -> i64 {
         if pid != 0 && pid != self.pid as u64 {
-            return self.limit("prlimit64", "of another process", "");
+            return err(ARMU_ERRNO_EPERM);
         }
         let wanted = if new != 0 {
-            match self.mem.read_array::<16>(new) {
+            match crate::abi!(self, self.arm_rlimit(new), self.mem.read_array::<16>(new)) {
                 Some(k) => Some((
                     u64::from_le_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]]),
                     u64::from_le_bytes([k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15]]),
@@ -258,11 +252,11 @@ impl Proc {
             if cur > max {
                 return err(ARMU_ERRNO_EINVAL);
             }
-            if (resource == identity_state::RLIMIT_NOFILE && max > MAX_OPEN_LIMIT) || (max > hard && !privileged(self)) {
+            // The layer's table of descriptors is its fs.nr_open: a soft limit past it is refused as one past that is.
+            if (resource == identity_state::RLIMIT_NOFILE && (max > MAX_OPEN_LIMIT || cur > MAX_FDS as u64)) || (max > hard && !privileged(self)) {
                 return err(ARMU_ERRNO_EPERM);
             }
-            // A limit that is only stored would be a wrong answer for a program that relies on it, so lowering one the layer never acts on stops the run.
-            // (The limit of message queues is enforced by mq_open.)
+            // A limit that is only stored would be a wrong answer for a program that relies on it.
             if matches!(
                 resource,
                 identity_state::RLIMIT_CPU
@@ -272,10 +266,7 @@ impl Proc {
                     | identity_state::RLIMIT_SIGPENDING
             ) && cur < identity_state::default_limit(self, resource).0
             {
-                return self.limit("prlimit64", "that lowers a limit the layer does not enforce", "");
-            }
-            if resource == identity_state::RLIMIT_NOFILE && cur > MAX_FDS as u64 {
-                return self.limit("prlimit64", "that raises the open files past the layer's table", "");
+                return self.limit("prlimit64", UNENFORCED, "");
             }
             set_limit(self, resource, (cur, max));
         }
@@ -290,6 +281,8 @@ impl Proc {
         0
     }
 }
+
+const UNENFORCED: &str = "that lowers a limit the layer does not enforce";
 
 // The most a hard limit of open files may be: the default of fs.nr_open of a kernel.
 const MAX_OPEN_LIMIT: u64 = 1 << 20;

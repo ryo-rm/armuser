@@ -14,7 +14,8 @@ const USAGE = /^(armuser: [^\n]*\n)?usage: /;
 
 // write(1, "hi\n", 3); exit_group(7). The adr at word 1 points 28 bytes ahead, at the text after word 7.
 const HELLO_EXIT_7 = tinyElf([movz(0, 1), 0x100000e1, movz(2, 3), movz(8, 64), SVC, movz(0, 7), movz(8, 94), SVC], 'hi\n');
-const PTRACE = tinyElf([movz(8, 117), SVC]);
+// mremap(0x10000, 0, 4096, 0): an old size of 0, which the layer does not have.
+const UNSUPPORTED = tinyElf([movz(0, 0), movk(0, 1, 1), movz(1, 0), movz(2, 4096), movz(3, 0), movz(8, 216), SVC]);
 const KILL_SELF_WITH_SIGTERM = tinyElf([movz(8, 172), SVC, movz(1, 15), movz(8, 129), SVC]);   // kill(getpid(), SIGTERM)
 const STORE_TO_8 = tinyElf([movz(20, 0x1234), movz(9, 8), 0xf900013f]);   // x20 = 0x1234; str xzr, [x9]: SIGSEGV, whose default action dumps core
 const EXIT_GROUP_0 = [movz(0, 0), movz(8, 94), SVC];
@@ -108,7 +109,7 @@ describe('the command line', () => {
     const root = file('root');
     fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'file.txt'), 'one\ntwo\n');
-    const guests: Record<string, Uint8Array> = { hello: HELLO_EXIT_7, ptrace: PTRACE, kill: KILL_SELF_WITH_SIGTERM, fault: STORE_TO_8, argv: strings(false), env: strings(true), cat: CAT_FILE, touch: TOUCH_100_MIB };
+    const guests: Record<string, Uint8Array> = { hello: HELLO_EXIT_7, unsupported: UNSUPPORTED, kill: KILL_SELF_WITH_SIGTERM, fault: STORE_TO_8, argv: strings(false), env: strings(true), cat: CAT_FILE, touch: TOUCH_100_MIB };
     for (const [name, elf] of Object.entries(guests)) fs.writeFileSync(file(name), elf);
     fs.writeFileSync(file('not-an-elf'), 'hello\n');
     return { file, root };
@@ -136,7 +137,7 @@ describe('the command line', () => {
     });
 
     test('that a stop ended with status 125 and the reason on stderr', async ({ armuser, files: { file } }) => {
-      expect(await armuser([file('ptrace')])).toEqual({ status: 125, stdout: '', stderr: 'armuser: unimplemented system call ptrace (117)\n' });
+      expect(await armuser([file('unsupported')])).toEqual({ status: 125, stdout: '', stderr: 'armuser: unimplemented mremap with an old size of 0\n' });
     });
 
     test('that a signal killed with 128 plus the number of the signal', async ({ armuser, files: { file } }) => {

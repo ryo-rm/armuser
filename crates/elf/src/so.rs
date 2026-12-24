@@ -706,6 +706,9 @@ pub struct Config {
     pub unresolved_lo: u64,
     pub unresolved_size: u64,
     pub tlsdesc: u64,
+    pub tls_reserved: u64,    // 0 = TLS_CONTROL
+    pub tls_block: u64,       // 0 = the layout grows until it is given out
+    pub tls_block_align: u64, // with tls_block
 }
 
 // The embedder's answer for a symbol no object defines. name_z is the name with its NUL; info is the st_info of the reference.
@@ -730,6 +733,41 @@ impl Unresolved {
 }
 
 pub const TLS_CONTROL: u64 = 16; // the two words at the thread pointer that the AArch64 ABI reserves
+
+// The offset of a thread-local block of memsz bytes for a segment at file address vaddr: the lowest at or above end that is congruent to vaddr
+// modulo align, a power of two, such that the block ends at or below limit. None if there is none.
+fn place(end: u64, vaddr: u64, align: u64, memsz: u64, limit: u64) -> Option<u64> {
+    let offset = end.checked_add(vaddr.wrapping_sub(end) & (align - 1))?;
+    offset.checked_add(memsz).filter(|&e| e <= limit)?;
+    Some(offset)
+}
+
+const TLS_UNMAPPED: Fail = range("the thread-local block or an initial image is outside mapped guest memory");
+
+// Copy the initial image of an object to guest address to, which the caller has checked does not wrap.
+fn copy_image(mem: &EngineMem, o: &Object, t: Tls, to: u64) -> Result<(), Fail> {
+    let mut buf = [0u8; 256];
+    let mut done = 0;
+    while done < t.filesz {
+        let n = (t.filesz - done).min(buf.len() as u64) as usize;
+        let chunk = buf.get_mut(..n).unwrap_or(&mut []);
+        mem.read(o.bias.wrapping_add(t.vaddr).wrapping_add(done), chunk).map_err(|_| TLS_UNMAPPED)?;
+        mem.write(to.wrapping_add(done), chunk).map_err(|_| TLS_UNMAPPED)?;
+        done += n as u64;
+    }
+    Ok(())
+}
+
+fn zero(mem: &EngineMem, at: u64, len: u64) -> Result<(), Fail> {
+    let zeros = [0u8; 256];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(zeros.len() as u64) as usize;
+        mem.write(at.wrapping_add(done), zeros.get(..n).unwrap_or(&[])).map_err(|_| TLS_UNMAPPED)?;
+        done += n as u64;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub struct Info {
@@ -823,13 +861,15 @@ pub struct Set<'a> {
 impl<'a> Set<'a> {
     // objs is the room for the objects, every slot None.
     pub fn new(objs: &'a mut [Option<Object>], cfg: Config) -> Set<'a> {
+        let tls_end = cfg.tls_reserved.max(TLS_CONTROL);
+        let tls_align = if cfg.tls_block == 0 { TLS_CONTROL } else { cfg.tls_block_align };
         Set {
             objs,
             cfg,
             unresolved: Unresolved { entries: Grow::new(), pool: Grow::new() },
             ifuncs: Grow::new(),
-            tls_end: TLS_CONTROL,
-            tls_align: TLS_CONTROL,
+            tls_end,
+            tls_align,
             tls_modules: 0,
             tls_closed: false,
             next_seq: 0,
@@ -913,14 +953,23 @@ impl<'a> Set<'a> {
         o.lo = addr;
         o.hi = end;
         if let Some(t) = o.tls.as_mut() {
+            let fixed = self.cfg.tls_block != 0;
             if self.tls_closed {
                 return Err(stale("the object has a PT_TLS segment and the thread-local layout is closed (armu_so_tls_layout)"));
             }
-            // The lowest offset at or above the end of the last block that is congruent to the segment's address modulo its alignment: the block of
-            // a thread is aligned to the largest alignment, so the variables then have in every thread the alignment the linker gave them.
-            let offset =
-                self.tls_end.checked_add(t.vaddr.wrapping_sub(self.tls_end) & (t.align - 1)).ok_or(bad("the thread-local blocks are too large"))?;
-            t.offset = offset;
+            if fixed && t.align > self.tls_align {
+                return Err(stale(
+                    "the alignment of the object's PT_TLS segment is above that of the thread-local block (armu_so_config.tls_block_align)",
+                ));
+            }
+            // Congruent to the segment's address modulo its alignment: the block of a thread is aligned to the largest alignment, so the variables
+            // then have in every thread the alignment the linker gave them.
+            let (limit, full) = if fixed {
+                (self.cfg.tls_block, stale("the object's PT_TLS segment does not fit the thread-local block (armu_so_config.tls_block)"))
+            } else {
+                (u64::MAX, bad("the thread-local blocks are too large"))
+            };
+            t.offset = place(self.tls_end, t.vaddr, t.align, t.memsz, limit).ok_or(full)?;
             t.module = self.tls_modules.checked_add(1).ok_or(bad("too many objects with thread-local storage"))?;
         }
         static ZEROS: [u8; PAGE as usize] = [0; PAGE as usize];
@@ -957,6 +1006,9 @@ impl<'a> Set<'a> {
     }
 
     pub fn tls_layout(&mut self) -> (u64, u64) {
+        if self.cfg.tls_block != 0 {
+            return (self.cfg.tls_block, self.tls_align);
+        }
         self.tls_closed = true;
         (self.tls_end, self.tls_align)
     }
@@ -964,30 +1016,31 @@ impl<'a> Set<'a> {
         self.tls_fill(mem, block).map_err(|f| self.fail(f))
     }
     fn tls_fill(&self, mem: &EngineMem, block: u64) -> Result<(), Fail> {
-        const UNMAPPED: Fail = range("the thread-local block or an initial image is outside mapped guest memory");
         if !block.is_multiple_of(self.tls_align) || block.checked_add(self.tls_end).is_none() {
             return Err(bad("the thread-local block is not aligned or wraps the address space"));
         }
-        let mut buf = [0u8; 256];
-        let mut done = 0;
-        while done < self.tls_end {
-            let n = (self.tls_end - done).min(buf.len() as u64) as usize;
-            mem.write(block + done, buf.get(..n).unwrap_or(&[])).map_err(|_| UNMAPPED)?;
-            done += n as u64;
-        }
+        zero(mem, block, self.tls_end)?;
         for o in self.objs.iter().flatten() {
             let Some(t) = o.tls else { continue };
-            let mut done = 0;
-            while done < t.filesz {
-                let n = (t.filesz - done).min(buf.len() as u64) as usize;
-                let chunk = buf.get_mut(..n).unwrap_or(&mut []);
-                mem.read(o.bias.wrapping_add(t.vaddr).wrapping_add(done), chunk).map_err(|_| UNMAPPED)?;
-                // add_object placed the block inside [TLS_CONTROL, tls_end), and filesz is at most memsz.
-                mem.write(block.wrapping_add(t.offset).wrapping_add(done), chunk).map_err(|_| UNMAPPED)?;
-                done += n as u64;
-            }
+            // add_object placed the block inside [TLS_CONTROL, tls_end), and filesz is at most memsz.
+            copy_image(mem, o, t, block.wrapping_add(t.offset))?;
         }
         Ok(())
+    }
+    // false: the object has no PT_TLS segment.
+    pub fn tls_init_object(&mut self, mem: &EngineMem, object: u32, at: u64) -> Result<bool, i32> {
+        self.tls_fill_object(mem, object, at).map_err(|f| self.fail(f))
+    }
+    fn tls_fill_object(&self, mem: &EngineMem, object: u32, at: u64) -> Result<bool, Fail> {
+        let o = self.object(object)?;
+        let Some(t) = o.tls else { return Ok(false) };
+        if at & (t.align - 1) != t.vaddr & (t.align - 1) || at.checked_add(t.memsz).is_none() {
+            return Err(bad("the address of the object's thread-local block is not congruent to p_vaddr or wraps the address space"));
+        }
+        copy_image(mem, o, t, at)?;
+        // parse checked that filesz is at most memsz.
+        zero(mem, at.wrapping_add(t.filesz), t.memsz - t.filesz)?;
+        Ok(true)
     }
 
     // The objects in the order their initialisers run: each after the objects it needs. out receives object indexes; the result is how many.
@@ -1175,5 +1228,43 @@ impl<'a> Set<'a> {
             *slot = None;
         }
         Ok(range)
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::place;
+
+    // Any power of two an object's PT_TLS segment or the block may have.
+    fn alignment() -> u64 {
+        let shift: u32 = kani::any();
+        kani::assume(shift <= 16);
+        1 << shift
+    }
+
+    // The placement of a thread-local block for any p_vaddr, p_memsz and p_align of a file and any limit: what it gives is inside the limit, at
+    // the lowest congruent offset, and apart from the next; what it refuses has no place.
+    #[kani::proof]
+    fn a_thread_local_block_is_placed_without_wrapping_or_refused() {
+        let (end, vaddr, memsz, limit): (u64, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any());
+        let align = alignment();
+        let congruent = |o: u64| o & (align - 1) == vaddr & (align - 1);
+        match place(end, vaddr, align, memsz, limit) {
+            Some(offset) => {
+                assert!(offset >= end && offset - end < align && congruent(offset));
+                assert!(offset.checked_add(memsz).is_some_and(|e| e <= limit));
+                let (next_vaddr, next_memsz): (u64, u64) = (kani::any(), kani::any());
+                if let Some(next) = place(offset + memsz, next_vaddr, alignment(), next_memsz, limit) {
+                    assert!(next >= offset + memsz);
+                }
+                kani::cover!(offset > end && memsz > 0);
+            }
+            None => {
+                let other: u64 = kani::any();
+                kani::assume(other >= end && congruent(other));
+                assert!(!other.checked_add(memsz).is_some_and(|e| e <= limit));
+                kani::cover!(other.checked_add(memsz).is_some());
+            }
+        }
     }
 }

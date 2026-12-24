@@ -2,7 +2,7 @@
 #pragma once
 #include "../linux_fixture.h"
 
-constexpr uint64_t kSocket = 198, kSocketpair = 199, kBind = 200, kListen = 201, kAccept = 202, kConnect = 203, kSendto = 206, kRecvfrom = 207, kSetsockopt = 208, kShutdown = 210, kSendmsg = 211,
+constexpr uint64_t kSocket = 198, kSocketpair = 199, kBind = 200, kListen = 201, kAccept = 202, kConnect = 203, kSendto = 206, kRecvfrom = 207, kSetsockopt = 208, kShutdown = 210, kSendmsg = 211, kRecvmsg = 212,
     kRecvmmsg = 243;
 constexpr uint64_t kUnix = 1, kInet = 2, kInet6 = 10, kStream = 1, kDatagram = 2;
 // Where the tests keep their addresses: one of the internet family outside the loopback network, the same of the other family, a loopback one.
@@ -17,6 +17,13 @@ inline void put_addresses(Proc &g) {
   // A message of no bytes with 16 bytes of ancillary data.
   const uint64_t message[7] = {0, 0, 0, 0, kBuf + 0x200, 16, 0};
   g.put(kMessage, message, sizeof message);
+}
+// Puts one control message at the control buffer of kMessage: the length its header says, its level, its type and 4 bytes of data.
+inline void put_control(Proc &g, uint64_t length, uint32_t level, uint32_t type, uint32_t data) {
+  const uint32_t words[5] = {(uint32_t) length, 0, level, type, data};
+  g.put(kBuf + 0x200, words, sizeof words);
+  const uint64_t controllen = (length + 7) & ~7ull;
+  g.put(kMessage + 40, &controllen, sizeof controllen);
 }
 // The connections outside the run (host.h, "Streams"): the host table plays the outside, and counts every call the layer makes for a stream.
 constexpr uint64_t kPollfd = kBuf + 0x500, kLinger = kBuf + 0x510, kOne = kBuf + 0x520, kIn = kBuf + 0x600, kLength = kBuf + 0x700, kName = kBuf + 0x710, kAny = kBuf + 0x7a0;

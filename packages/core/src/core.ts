@@ -57,8 +57,11 @@ export interface Core {
    * chunk of decoded code, 32, 64, 128, 256 or 512, or 1024 for whole pages, which is also the default (0); a RangeError for any other number. (`@armuser/linux` takes the same
    * option name with 0 meaning 32, the least memory: its layer runs many small processes.)
    * The other options need a module built with compiled code (include/armuser/jit.h); another module throws an ArmuserError with code ERR_ARMUSER_UNIMPL for them.
-   * `jit` compiles the pages the engine runs often (armu_jit_enable, a module with the feature jit): `threshold` counts entries into a page at block boundaries before compilation
-   * (30000 by default, 0 to compile on the first entry), `maxCodeBytes` the emitted bytes of the live compiled pages past which no page is compiled (0, the default, no limit).
+   * `jit` compiles the pages the engine runs often (armu_jit_enable, a module with the feature jit).
+   * `threshold` sets the initial number of entries into a page at block boundaries before compilation (30000 by default, 0 to compile on the
+   * first entry). Except while recording ahead-of-time bundles or on shared-memory builds, the count doubles for every 32 pages the engine
+   * compiles since it last forgot its compiled code, up to 256 times `threshold` or 4294967295, whichever comes first.
+   * `maxCodeBytes` limits the emitted bytes of the engine's live compiled pages (0 by default for no limit).
    * `groupPages` shares a module among nearby compiled pages on a worker. It defaults to false.
    * ARM and Thumb share a compiled page. Grouped compilation is unavailable on 32-bit Arm.
    * `aot` installs code compiled ahead of time (armu_aot_install, a module with the feature jit or aot): the bundle modules `packAot` made, compiled by

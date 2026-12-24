@@ -6,6 +6,9 @@
 //   turns: a child and its parent each write a letter after each of 8 rounds of a counting loop, of different lengths (rounds longer than the time slice of a
 //     process, so that the letters of the two interleave).
 //   write: opens /file.txt, announces it and waits long enough for a snapshot before writing two bytes.
+//   file-moved: reads a line of /file.txt, renames the file, announces it and reads the next line through the same descriptor.
+//   dir-moved: lists one entry of /d, renames /d, announces it, lists the rest through the same descriptor and opens /d/a relative to it.
+//   dir-removed: opens /d/empty, removes it, announces it, and then lists it, closes it and, given a second argument, asks fstat of it first.
 #include "../../../../tests/e2e/linux/sys.h"
 
 enum { PROT_RW = 3, MAP_PRIVATE_ANONYMOUS = 0x22, PAGES = 768, PAGE = 4096 };
@@ -80,6 +83,55 @@ static int turns(void) {
   return 0;
 }
 
+static void announce(const char *text) {
+  out(text);
+  count(20000);
+}
+
+static int file_moved(void) {
+  long fd = sys(NR_openat, AT_FDCWD, "/file.txt", 0, 0);
+  char text[4];
+  sys(NR_read, fd, text, 4);
+  show("rename", sys(NR_renameat, AT_FDCWD, "/file.txt", AT_FDCWD, "/moved.txt"));
+  announce("announced\n");
+  show_text("next", text, sys(NR_read, fd, text, 4));
+  return 0;
+}
+
+// The entries of one getdents64 call, one line each, without "." and "..". The count of bytes the call returned.
+static long list(long fd, u64 cap) {
+  static char buf[1024];
+  long n = sys(NR_getdents64, fd, buf, cap);
+  for (long at = 0; at < n; at += *(u16 *)(buf + at + 16)) {
+    if (!same(buf + at + 19, ".") && !same(buf + at + 19, "..")) show_text("entry", buf + at + 19, (long)len(buf + at + 19));
+  }
+  return n;
+}
+
+static int dir_moved(void) {
+  long fd = sys(NR_openat, AT_FDCWD, "/d", O_DIRECTORY, 0);
+  // Room for one record of a one-letter name at a time: ".", ".." and the first entry.
+  for (int i = 0; i < 3; i++) list(fd, 24);
+  show("rename", sys(NR_renameat, AT_FDCWD, "/d", AT_FDCWD, "/e"));
+  announce("announced\n");
+  while (list(fd, 1024) > 0) {}
+  show("openat a", sys(NR_openat, fd, "a", 0, 0) >= 0);
+  return 0;
+}
+
+static int dir_removed(int ask) {
+  sys(NR_mkdirat, AT_FDCWD, "/d/empty", 0755);
+  long fd = sys(NR_openat, AT_FDCWD, "/d/empty", O_DIRECTORY, 0);
+  show("rmdir", sys(NR_unlinkat, AT_FDCWD, "/d/empty", AT_REMOVEDIR));
+  announce("announced\n");
+  struct stat s;
+  if (ask) show("fstat", sys(NR_fstat, fd, &s));
+  show("getdents64", list(fd, 1024));
+  show("openat", sys(NR_openat, fd, "a", 0, 0));
+  show("close", sys(NR_close, fd));
+  return 0;
+}
+
 int main(int argc, char **argv, char **envp) {
   (void)envp;
   if (argc > 1 && same(argv[1], "store")) return store();
@@ -91,5 +143,8 @@ int main(int argc, char **argv, char **envp) {
     count(20000);
     return sys(NR_write, fd, "OK", 2) == 2 ? 0 : 1;
   }
+  if (argc > 1 && same(argv[1], "file-moved")) return file_moved();
+  if (argc > 1 && same(argv[1], "dir-moved")) return dir_moved();
+  if (argc > 1 && same(argv[1], "dir-removed")) return dir_removed(argc > 2);
   return lines();
 }

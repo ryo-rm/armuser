@@ -132,6 +132,7 @@ static const armu_host host = {
   host_statfs, host_poll,
   NULL, NULL, NULL,   /* connect, connect_status, shutdown: this host has no streams, and a connect to an address outside the run stops the run by name */
   NULL, NULL, NULL,   /* open_datagram, sendto, recvfrom: nor datagrams, and the first one a guest sends outside the run stops the run by name */
+  NULL, NULL,         /* ioctl, mappable: no devices of the host */
 };
 
 int main(int argc, char **argv) {
@@ -165,7 +166,7 @@ int main(int argc, char **argv) {
   const int32_t stepped = armu_linux_step(run, 0, &outcome);
   fflush(stdout);
   if (stepped != ARMU_OK || outcome.kind != ARMU_LINUX_EXIT) {
-    /* The layer never guesses: a system call it does not implement stops the run and names itself. */
+    /* A run that cannot go on without computing something wrong stops, and the message names why. */
     fprintf(stderr, "stopped: %s\n", armu_linux_message(run));
     armu_linux_free(run);
     return 70;

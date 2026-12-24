@@ -2,7 +2,7 @@
 use crate::host::*;
 use crate::syscall::calls::ipc::SEGMENTS_OVER;
 use crate::syscall::calls::{hooks, identity_state, sigevents_state};
-use crate::syscall::{err, AT_FDCWD, E2BIG, EINTR, ESRCH};
+use crate::syscall::{err, AT_FDCWD, E2BIG, EINTR, ESRCH, ETXTBSY};
 use crate::table;
 use crate::thread::{Wait, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_THREAD, SS_DISABLE, SS_ONSTACK};
 use crate::{After, ArmuLinux, Fd, File, Proc, Vforked, Zombie, ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL, CALLS_PER_TURN, GUEST_LO, PAGE};
@@ -37,6 +37,10 @@ const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
 const WNOHANG: u64 = 1;
 const WSTOPPED: u64 = 2;
+const WNOWAIT: u64 = 0x0100_0000;
+const WNOTHREAD: u64 = 0x2000_0000;
+const WALL: u64 = 0x4000_0000;
+const WCLONE: u64 = 0x8000_0000;
 const WEXITED: u64 = 4;
 const WCONTINUED: u64 = 8;
 const MAX_ARG_STRLEN: u64 = 131072;
@@ -171,10 +175,6 @@ impl Proc {
 
     pub(crate) fn enter_handler(&mut self, sig: u64, info: &SigInfo) -> Result<bool, String> {
         let [handler, flags, restorer, mask] = self.sigaction(sig);
-        let known = table::arg("rt_sigaction", "sa_flags").map_or(0, |a| a.mask());
-        if flags & !known != 0 {
-            return Err(format!("unimplemented sigaction flags 0x{:x} of the handler of signal {}", flags, sig));
-        }
         let mut r = crate::arm_only!((!self.mem.is_arm()).then(|| self.core.frame_registers()), self.core.frame_registers());
         let wait = self.th.wait;
         // Linux runs a call again only when it can start over: a sleep and a wait with a timeout have used part of their time.
@@ -393,6 +393,8 @@ impl Proc {
         p.no_new_privs = self.no_new_privs;
         p.thp_disable = self.thp_disable;
         (p.auxv, p.psargs) = (self.auxv.clone(), self.psargs.clone());
+        (p.args, p.env, p.exe) = (self.args.clone(), self.env.clone(), self.exe.clone());
+        p.started_ns = self.uptime_ns();
         p.th.comm = self.th.comm;
         (p.pgid, p.sid) = (self.pgid, self.sid);
         if memory {
@@ -437,6 +439,7 @@ impl Proc {
         }
         p.fds = self.fds.clone();
         p.cwd = self.cwd.clone();
+        p.program = self.program.clone();
         p.sigactions = self.sigactions;
         // The child has one thread, a copy of the calling one.
         p.th.sigmask = self.th.sigmask;
@@ -502,6 +505,9 @@ impl Proc {
         // and for the privileged any execute bit; no one may execute what is not a regular file.
         if st.mode & 0o170000 != 0o100000 || !self.permits_fs(&st, 1) {
             return Err(err(ARMU_ERRNO_EACCES));
+        }
+        if self.h.state().busy.borrow().written(st.ino) {
+            return Err(err(ETXTBSY));
         }
         let Some(len) = usize::try_from(st.size).ok().filter(|_| st.size <= self.size) else { return Err(err(ENOEXEC)) };
         let (fetch, epoch) = (&self.h.state().source.fetch, self.h.state().epoch.get());
@@ -676,6 +682,7 @@ impl Proc {
         for fd in self.fds.iter_mut().filter(|fd| fd.cloexec) {
             *fd = Fd::default();
         }
+        self.h.state().flight.loosen();
         for action in self.sigactions.iter_mut() {
             // A handler does not survive its program: the signal goes back to its default. An ignored signal stays ignored.
             if action.get(..8) != Some(&1u64.to_le_bytes()[..]) {
@@ -704,6 +711,9 @@ impl Proc {
             return self.stop(reason, &format!("execve of {}: {}", String::from_utf8_lossy(&path), why));
         }
         self.execed = true;
+        self.exe = self.real_file(&path).map_or_else(|| Rc::from(&path[..]), Rc::from);
+        let mut st = ArmuHostStat::default();
+        self.program = (self.stat_path(&path, 0, &mut st) >= 0).then(|| self.h.state().busy.borrow_mut().execute(st.ino, st.mtime_ns));
         // The parent of a vfork goes on once the call is over.
         if self.vforked != Vforked::No {
             self.vforked = Vforked::No;
@@ -711,6 +721,22 @@ impl Proc {
         }
         0
     }
+}
+
+// Sends the parent the SIGCHLD of a child that exited, and returns whether it keeps the zombie: a parent that ignores SIGCHLD, or set
+// SA_NOCLDWAIT, does not wait for its children.
+fn tell(parent: &mut Proc, z: &Zombie) -> bool {
+    let killed = z.wstatus & 0x7f != 0;
+    // si_code is CLD_KILLED or CLD_EXITED.
+    // The siginfo of a child: its pid, its real user and its status, as si_pid, si_uid and si_status.
+    let (code, status) = if killed { (2, (z.wstatus & 0x7f) as u32) } else { (1, ((z.wstatus >> 8) & 0xff) as u32) };
+    let mut tail = [0u8; 16];
+    tail[0..4].copy_from_slice(&(z.pid as u32).to_le_bytes());
+    tail[4..8].copy_from_slice(&z.ids[0].real.to_le_bytes());
+    tail[8..12].copy_from_slice(&status.to_le_bytes());
+    parent.post_tail(SIGCHLD, code, tail);
+    let [handler, flags, ..] = parent.sigaction(SIGCHLD);
+    handler != 1 && flags & SA_NOCLDWAIT == 0
 }
 
 impl ArmuLinux {
@@ -748,12 +774,15 @@ impl ArmuLinux {
             return;
         }
         let mut gone = self.procs.remove(i);
+        gone.h.state().flight.loosen();
         hooks::exit(&mut gone, wstatus);
         if !gone.detach_all() {
             self.stop(ARMU_STOP_UNIMPLEMENTED, &table::limit("shmdt", SEGMENTS_OVER, ""));
         }
         let (pid, ppid, pgid, sid, ran) = (gone.pid, gone.ppid, gone.pgid, gone.sid, gone.cpu_ns.saturating_add(gone.children_cpu_ns));
-        let uid = identity_state::creds(&gone)[0].real;
+        let ids = identity_state::creds(&gone);
+        let comm = gone.th.comm;
+        let (started_ns, children_cpu_ns) = (gone.started_ns, gone.children_cpu_ns);
         let peak = gone.mem.peak_bytes().max(gone.children_peak);
         let freed = gone.h.state().locks.borrow_mut().release_process(pid);
         gone.h.state().release(freed);
@@ -773,24 +802,33 @@ impl ArmuLinux {
             self.cur = 0;
         }
         self.calls = 0;
+        // The children go to the nearest ancestor that is a child subreaper (PR_SET_CHILD_SUBREAPER), or lose their parent.
+        let mut reaper = ppid;
+        let heir = loop {
+            let Some(p) = self.procs.iter().find(|p| p.pid == reaper) else { break NO_PARENT };
+            if p.identity.subreaper {
+                break p.pid;
+            }
+            reaper = p.ppid;
+        };
         for p in self.procs.iter_mut().filter(|p| p.ppid == pid) {
-            p.ppid = NO_PARENT;
+            p.ppid = heir;
         }
-        self.zombies.retain(|z| z.ppid != pid);
+        self.zombies.retain(|z| z.ppid != pid || heir != NO_PARENT);
+        // A zombie that passes to a subreaper is a child of it that exited.
+        if let Some(p) = self.procs.iter_mut().find(|p| p.pid == heir) {
+            self.zombies.retain_mut(|z| {
+                if z.ppid != pid {
+                    return true;
+                }
+                z.ppid = heir;
+                tell(p, z)
+            });
+        }
         let Some(parent) = self.procs.iter_mut().find(|p| p.pid == ppid) else { return };
-        let killed = wstatus & 0x7f != 0;
-        // si_code is CLD_KILLED or CLD_EXITED.
-        // The siginfo of a child: its pid, its real user and its status, as si_pid, si_uid and si_status.
-        let (code, status) = if killed { (2, (wstatus & 0x7f) as u32) } else { (1, ((wstatus >> 8) & 0xff) as u32) };
-        let mut tail = [0u8; 16];
-        tail[0..4].copy_from_slice(&(pid as u32).to_le_bytes());
-        tail[4..8].copy_from_slice(&uid.to_le_bytes());
-        tail[8..12].copy_from_slice(&status.to_le_bytes());
-        parent.post_tail(SIGCHLD, code, tail);
-        // A parent that ignores SIGCHLD, or set SA_NOCLDWAIT, does not wait for its children.
-        let [handler, flags, ..] = parent.sigaction(SIGCHLD);
-        if handler != 1 && flags & SA_NOCLDWAIT == 0 {
-            self.zombies.push(Zombie { pid, ppid, pgid, sid, wstatus, uid, cpu_ns: ran, peak });
+        let zombie = Zombie { pid, ppid, pgid, sid, wstatus, ids, started_ns, cpu_ns: ran, children_cpu_ns, peak, comm };
+        if tell(parent, &zombie) {
+            self.zombies.push(zombie);
         }
         // A zombie has a live parent and is no live process, and the initial process stays the first.
         debug_assert!(self.zombies.iter().all(|z| self.procs.iter().any(|p| p.pid == z.ppid) && self.procs.iter().all(|p| p.pid != z.pid)));
@@ -1041,44 +1079,53 @@ impl ArmuLinux {
             }
             "wait4" => {
                 let pid = a[0] as i32 as i64; // pid_t is an int: the upper half of the register does not count
+                let a = [a[0], a[1], u64::from(a[2] as u32), a[3], a[4], a[5]];
+                if a[2] & !(WNOHANG | WSTOPPED | WCONTINUED | WNOTHREAD | WALL | WCLONE) != 0 {
+                    return (err(ARMU_ERRNO_EINVAL), After::Return);
+                }
                 if let Some(why) = table::arg("wait4", "options").and_then(|o| o.refuse("wait4", a[2])) {
                     return stop(self, why);
                 }
-                if a[3] != 0 {
-                    return stop(self, table::limit("wait4", "with a resource usage pointer", ""));
-                }
-                if pid < -1 {
-                    return stop(self, table::limit("wait4", "for a process group", ""));
-                }
-                // 0 is any child in the caller's process group, which setpgid and setsid may have left.
-                let group = if pid == 0 { self.procs.get(self.cur).map(|p| p.pgid) } else { None };
-                self.wait(me, if pid > 0 { pid } else { -1 }, group, a[2] & WNOHANG != 0, |p, z| {
-                    p.put(a[1], &z.wstatus.to_le_bytes()).is_some() || a[1] == 0
+                // 0 is any child in the caller's process group, which setpgid and setsid may have left, and a number below -1 the group of that number.
+                let group = match pid {
+                    0 => self.procs.get(self.cur).map(|p| p.pgid),
+                    p if p < -1 => Some(-p),
+                    _ => None,
+                };
+                let asked = Waited { pid: if pid > 0 { pid } else { -1 }, group, options: a[2] | WEXITED };
+                self.wait(me, asked, |p, z| {
+                    (a[1] == 0 || p.put(a[1], &z.wstatus.to_le_bytes()).is_some()) && (a[3] == 0 || p.put_rusage(a[3], z.cpu_ns, z.peak))
                 })
             }
             "waitid" => {
+                // idtype and options are ints.
+                let a = [u64::from(a[0] as u32), a[1], a[2], u64::from(a[3] as u32), a[4], a[5]];
                 // An options value with none of WEXITED, WSTOPPED and WCONTINUED waits for nothing (waitid(2)), whatever the other arguments are.
-                if a[3] & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+                if a[3] & (WEXITED | WSTOPPED | WCONTINUED) == 0
+                    || a[3] & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE) != 0
+                    || a[0] > 3
+                {
                     return (err(ARMU_ERRNO_EINVAL), After::Return);
                 }
-                // P_ALL and P_PID, for children that exited.
-                let refused = [("idtype", a[0]), ("options", a[3])]
-                    .into_iter()
-                    .find_map(|(name, v)| table::arg("waitid", name).and_then(|x| x.refuse("waitid", v)));
-                if let Some(why) = refused {
+                if let Some(why) = table::arg("waitid", "options").and_then(|x| x.refuse("waitid", a[3])) {
                     return stop(self, why);
                 }
-                if a[3] & WEXITED == 0 {
-                    return stop(self, table::limit("waitid", "without WEXITED", ""));
-                }
-                if a[4] != 0 {
-                    return stop(self, table::limit("waitid", "with a resource usage pointer", ""));
-                }
-                // P_PID names one child: an id of 0 or less is none (EINVAL, before any wait).
-                let pid = if a[0] == 1 { a[1] as i32 as i64 } else { -1 };
-                if a[0] == 1 && pid <= 0 {
-                    return (err(ARMU_ERRNO_EINVAL), After::Return);
-                }
+                // P_PID names one child (an id of 0 or less is none), P_PGID a process group (0 is the caller's), P_PIDFD the process of a pidfd.
+                let id = a[1] as i32 as i64;
+                let Some(caller) = self.procs.get(self.cur) else { return (err(ESRCH), After::Return) };
+                let nonblock = a[0] == 3 && hooks::pidfd_nonblock(caller, id);
+                let options = if nonblock { a[3] | WNOHANG } else { a[3] };
+                let (pid, group) = match a[0] {
+                    1 if id <= 0 => return (err(ARMU_ERRNO_EINVAL), After::Return),
+                    1 => (id, None),
+                    2 if id < 0 => return (err(ARMU_ERRNO_EINVAL), After::Return),
+                    2 => (-1, Some(if id == 0 { caller.pgid } else { id })),
+                    3 => match hooks::pidfd_pid(caller, id) {
+                        Ok(pid) => (pid, None),
+                        Err(e) => return (e, After::Return),
+                    },
+                    _ => (-1, None),
+                };
                 let info = |_p: &Proc, z: &Zombie| {
                     // siginfo_t: si_signo, si_errno, si_code (CLD_EXITED 1, CLD_KILLED 2), then si_pid, si_uid and si_status at 16.
                     let mut k = [0u8; 128];
@@ -1089,7 +1136,7 @@ impl ArmuLinux {
                         if killed { 2 } else { 1 },
                         0,
                         z.pid as u32,
-                        z.uid,
+                        z.ids[0].real,
                         (if killed { z.wstatus & 0x7f } else { (z.wstatus >> 8) & 0xff }) as u32,
                     ];
                     for (d, w) in k.as_chunks_mut::<4>().0.iter_mut().zip(words) {
@@ -1097,14 +1144,28 @@ impl ArmuLinux {
                     }
                     crate::abi!(_p, crate::a32::layout::wait_info(k), k)
                 };
-                let (r, after) = self.wait(me, pid, None, a[3] & WNOHANG != 0, |p, z| a[2] == 0 || p.put(a[2], &info(p, z)).is_some());
-                if r == 0 && matches!(after, After::Return) && a[2] != 0 {
-                    // WNOHANG with no child to report: Linux zeroes si_signo and si_pid.
-                    let cleared = self.procs.get_mut(self.cur).is_some_and(|p| p.put(a[2], &[0u8; 128]).is_some());
-                    return (if cleared { 0 } else { err(ARMU_ERRNO_EFAULT) }, After::Return);
+                let (r, after) = self.wait(me, Waited { pid, group, options }, |p, z| {
+                    (a[2] == 0 || p.put(a[2], &info(p, z)).is_some()) && (a[4] == 0 || p.put_rusage(a[4], z.cpu_ns, z.peak))
+                });
+                if r == 0 && matches!(after, After::Return) {
+                    // No child to report yet: Linux zeroes si_signo and si_pid, then answers EAGAIN to a pidfd that does not block unless WNOHANG asked.
+                    if a[2] != 0 && !self.procs.get_mut(self.cur).is_some_and(|p| p.put(a[2], &[0u8; 128]).is_some()) {
+                        return (err(ARMU_ERRNO_EFAULT), After::Return);
+                    }
+                    return (if nonblock && a[3] & WNOHANG == 0 { err(ARMU_ERRNO_EAGAIN) } else { 0 }, After::Return);
                 }
                 (if r > 0 { 0 } else { r }, after)
             }
+            "sched_getparam"
+            | "sched_getscheduler"
+            | "sched_getaffinity"
+            | "sched_setparam"
+            | "sched_setscheduler"
+            | "sched_setaffinity"
+            | "sched_rr_get_interval"
+            | "sched_getattr"
+            | "sched_setattr" => self.scheduled(name, a, a[0] as i32 as i64),
+            "ioprio_get" | "ioprio_set" => self.scheduled(name, a, if a[0] as i32 == 1 { a[1] as i32 as i64 } else { 0 }),
             // The ids of the processes and of their threads are the ones a capability query can name.
             "capget" => {
                 let live: Vec<(i64, (u64, u64))> = self
@@ -1198,14 +1259,37 @@ impl ArmuLinux {
         (answer, After::Return)
     }
 
+    // A call about the process target (calls/processes.rs, scheduling): the caller asks as if it asked about itself.
+    fn scheduled(&mut self, name: &str, mut a: [u64; 6], target: i64) -> (i64, After) {
+        if target > 0 {
+            if !self.procs.iter().any(|p| p.pid == target || p.each_thread().any(|t| t.tid == target))
+                && !self.zombies.iter().any(|z| z.pid == target)
+            {
+                return (err(ESRCH), After::Return);
+            }
+            a[usize::from(name.starts_with("ioprio"))] = 0;
+        }
+        match self.procs.get_mut(self.cur) {
+            Some(p) => (hooks::scheduling(p, name, a), After::Return),
+            None => (err(ESRCH), After::Return),
+        }
+    }
+
     // Takes an exited child of the process me: any child (pid -1) or the one with that pid. report writes its status into the caller's memory before
     // the child is forgotten, and false from it is EFAULT. Returns the pid of the child, 0 with nohang when no child has exited yet, or ECHILD.
-    fn wait(&mut self, me: i64, pid: i64, group: Option<i64>, nohang: bool, report: impl FnOnce(&mut Proc, &Zombie) -> bool) -> (i64, After) {
-        let wanted = |p: i64, parent: i64, pgid: i64| parent == me && (pid == -1 || p == pid) && group.is_none_or(|g| g == pgid);
-        if let Some(at) = self.zombies.iter().position(|z| wanted(z.pid, z.ppid, z.pgid)) {
+    fn wait(&mut self, me: i64, asked: Waited, report: impl FnOnce(&mut Proc, &Zombie) -> bool) -> (i64, After) {
+        let Waited { pid, group, options } = asked;
+        // No child of the run is a clone child, one that ends with another signal than SIGCHLD.
+        let wanted = |p: i64, parent: i64, pgid: i64| {
+            options & (WCLONE | WALL) != WCLONE && parent == me && (pid == -1 || p == pid) && group.is_none_or(|g| g == pgid)
+        };
+        if let Some(at) = self.zombies.iter().position(|z| options & WEXITED != 0 && wanted(z.pid, z.ppid, z.pgid)) {
             let (Some(p), Some(z)) = (self.procs.get_mut(self.cur), self.zombies.get(at)) else { return (err(ECHILD), After::Return) };
             if !report(p, z) {
                 return (err(ARMU_ERRNO_EFAULT), After::Return);
+            }
+            if options & WNOWAIT != 0 {
+                return (z.pid, After::Return);
             }
             let z = self.zombies.remove(at);
             if let Some(p) = self.procs.get_mut(self.cur) {
@@ -1217,7 +1301,7 @@ impl ArmuLinux {
         if !self.procs.iter().any(|p| wanted(p.pid, p.ppid, p.pgid)) {
             return (err(ECHILD), After::Return);
         }
-        if nohang {
+        if options & WNOHANG != 0 {
             return (0, After::Return);
         }
         if let Some(p) = self.procs.get_mut(self.cur) {
@@ -1226,6 +1310,14 @@ impl ArmuLinux {
         }
         (0, After::Block)
     }
+}
+
+// What a wait asks for: one child (pid) or any (-1), of one process group or any, with the options of waitid.
+#[derive(Clone, Copy)]
+struct Waited {
+    pid: i64,
+    group: Option<i64>,
+    options: u64,
 }
 
 // The interpreter and the argument that the first line of a script gives: "#!", spaces and tabs, the interpreter, spaces and tabs, and the rest of the
