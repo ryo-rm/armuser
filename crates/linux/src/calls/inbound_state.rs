@@ -120,9 +120,11 @@ pub(crate) fn read(state: &HostState, end: i32, buf: &mut [u8]) -> i32 {
         if n == 0 {
             return if buf.is_empty() || st.fin || st.rd_shut { 0 } else { -ARMU_ERRNO_EAGAIN };
         }
-        for (to, from) in buf.iter_mut().zip(st.rx.drain(..n)) {
+        for (to, from) in buf.iter_mut().zip(st.rx.copy(0, n)) {
             *to = from;
         }
+        // Internet sockets carry no descriptor, so the bytes leave nothing behind.
+        let _ = st.rx.take(n);
         n as i32
     });
     if n > 0 {
@@ -153,7 +155,7 @@ pub(crate) fn write(state: &HostState, size: u64, end: i32, bytes: &[u8]) -> i32
     if !charge(state, size, n as u64) {
         return -ARMU_ERRNO_ENOMEM;
     }
-    peer.with(|st| st.rx.extend(bytes.iter().take(n)));
+    let _ = peer.with(|st| st.rx.push(bytes.get(..n).unwrap_or_default(), None, Vec::new()));
     n as i32
 }
 

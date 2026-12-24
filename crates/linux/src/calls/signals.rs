@@ -15,7 +15,7 @@ pub(crate) const ROWS: &[Call] = &[
     call(
         "rt_sigaction",
         "",
-        // The flags are checked when a handler runs (proc.rs). Without SA_RESTORER the frame returns through the layer's own trampoline.
+        // rt_sigaction keeps these flags and clears the others. Without SA_RESTORER the frame returns through the layer's own trampoline.
         &[bits(
             "sa_flags",
             16,
@@ -57,9 +57,9 @@ pub(crate) const ROWS: &[Call] = &[
         kernel!("rt_tgsigqueueinfo"),
     ),
     // The layer has no source of file-change events (sigevents_state.rs).
-    todo("inotify_init1"),
-    todo("inotify_add_watch"),
-    todo("inotify_rm_watch"),
+    todo("inotify_init1", ARMU_ERRNO_ENOSYS),
+    todo("inotify_add_watch", ARMU_ERRNO_ENOSYS),
+    todo("inotify_rm_watch", ARMU_ERRNO_ENOSYS),
 ];
 
 // SIGKILL and SIGSTOP can be neither blocked nor waited for.

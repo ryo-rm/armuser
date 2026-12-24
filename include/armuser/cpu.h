@@ -49,7 +49,8 @@
    fills grows at its end, and one the library fills has a size that never changes (armu_config says how). A text (armu_event_text, armu_strerror, the err
    of armu_elf_load, armu_so_message) is for people: it may change in any release, and a program tests the codes and the kinds.
    What a guest observes follows the architecture: a release may correct a wrong result and implement what an earlier one refused, and an embedder relies on neither.
-   The costs this header and mem.h give in bytes and in instructions are those of this version: a later one may hold code in another form, and keeps every function, option and value.
+   The costs this header and mem.h give in bytes and in instructions, along with the compile policy in jit.h, are those of this version.
+   A release may change these costs and hold code in another form, and keeps every function, option and value.
    Widths. Guest addresses, sizes and budgets are uint64_t. Host pointers and size_t have the width of the build (32 bits on wasm32, 64 on wasm64).
    WebAssembly builds need WASM_BIGINT because of the 64-bit arguments. A armu_mem_hook_fn must be a C function linked into the module.
    Allocator. The core has none of its own: it calls calloc and free, those of the C library it is linked with, or the embedder's where there is none

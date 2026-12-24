@@ -17,13 +17,29 @@ void socket_stops_with(Guest &c, const char *message) {
   CHECK_EQ(std::string(armu_linux_message(g.p)), message);
 }
 
+// The result of the last call of c, which stored it in x19.
+int64_t socket_answer(Guest &c) {
+  Proc g;
+  g.start(c);
+  put_addresses(g);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  return g.x(19);
+}
+
 // A datagram socket of an internet family is in linux/datagrams.cpp.
-TEST_CASE("a_socket_that_is_no_stream_of_the_run_stops_by_name") {
-  Guest sequenced, packet;
-  sequenced.sys(kSocket, {kUnix, 5, 0}).finish();
-  socket_stops_with(sequenced, "unimplemented socket family 1 type 5: of a kind other than a stream socket of the local family or of an internet family");
-  packet.sys(kSocket, {17, 3, 0}).finish();   // AF_PACKET
-  socket_stops_with(packet, "unimplemented socket family 17 type 3: of a kind other than a stream socket of the local family or of an internet family");
+TEST_CASE("a_socket_of_a_kind_the_layer_does_not_have_is_refused") {
+  const struct { uint64_t family, type; int64_t result; } cases[] = {
+      {kUnix, 5, -94},   // SOCK_SEQPACKET: ESOCKTNOSUPPORT
+      {17, 3, -1},       // AF_PACKET: EPERM
+      {kInet, 3, -1},    // SOCK_RAW
+      {40, 1, -97},      // AF_VSOCK: EAFNOSUPPORT
+  };
+  for (const auto &k : cases) {
+    Guest c;
+    c.sys(kSocket, {k.family, k.type, 0}, 19).finish();
+    CHECK_EQ(socket_answer(c), k.result);
+  }
 }
 
 // An address that is neither a loopback address nor the wildcard address is outside the run. The host table of these tests has no stream functions
@@ -51,34 +67,40 @@ TEST_CASE("every_loopback_address_is_of_the_run") {
   CHECK_EQ(g.x(22), -111);   // ECONNREFUSED: the socket at the address does not listen
 }
 
-TEST_CASE("the_options_the_layer_does_not_take_stop_by_name") {
+TEST_CASE("the_options_the_layer_does_not_take_are_enoprotoopt") {
   Guest membership, options, group;
-  membership.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 35, kBuf, 8}).finish();
-  socket_stops_with(membership, "unimplemented setsockopt IP option 35 (IP_ADD_MEMBERSHIP)");
-  options.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 4, kBuf, 4}).finish();
-  socket_stops_with(options, "unimplemented setsockopt IP option 4 (IP_OPTIONS)");
-  group.sys(kSocket, {kInet6, kStream, 0}).sys(kSetsockopt, {3, 41, 20, kBuf, 20}).finish();
-  socket_stops_with(group, "unimplemented setsockopt IPv6 option 20 (IPV6_JOIN_GROUP)");
+  membership.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 35, kBuf, 8}, 19).finish();   // IP_ADD_MEMBERSHIP
+  CHECK_EQ(socket_answer(membership), -92);
+  options.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 4, kBuf, 4}, 19).finish();      // IP_OPTIONS
+  CHECK_EQ(socket_answer(options), -92);
+  group.sys(kSocket, {kInet6, kStream, 0}).sys(kSetsockopt, {3, 41, 20, kBuf, 20}, 19).finish();    // IPV6_JOIN_GROUP
+  CHECK_EQ(socket_answer(group), -92);
 }
 
-// The size of the send queue (TIOCOUTQ, 0x5411) is answered for a socket by a kernel's own layer, so it stops by name instead of becoming ENOTTY; SO_REUSEPORT lets
-// two sockets bind one port, which the layer does not share.
-TEST_CASE("the_send_queue_request_and_a_shared_port_stop_by_name_on_a_socket") {
+// The size of the send queue (TIOCOUTQ, 0x5411) is not kept. SO_REUSEPORT is kept and read back; the port it would share is still in use for a second bind.
+TEST_CASE("the_send_queue_request_is_enotty_and_a_shared_port_is_kept") {
   Guest datagram, stream, port;
-  datagram.sys(kSocket, {kInet, kDatagram, 0}).sys(NR_ioctl, {3, 0x5411, kIn}).finish();
-  socket_stops_with(datagram, "unimplemented ioctl request 0x5411");
-  stream.sys(kSocket, {kInet, kStream, 0}).sys(NR_ioctl, {3, 0x5411, kIn}).finish();
-  socket_stops_with(stream, "unimplemented ioctl request 0x5411");
-  port.sys(kSocket, {kInet, kDatagram, 0}).sys(kSetsockopt, {3, 1, 15, kBuf, 4}).finish();
-  socket_stops_with(port, "unimplemented setsockopt of an option that changes how datagrams or packets are sent or received");
+  datagram.sys(kSocket, {kInet, kDatagram, 0}).sys(NR_ioctl, {3, 0x5411, kIn}, 19).finish();
+  CHECK_EQ(socket_answer(datagram), -25);
+  stream.sys(kSocket, {kInet, kStream, 0}).sys(NR_ioctl, {3, 0x5411, kIn}, 19).finish();
+  CHECK_EQ(socket_answer(stream), -25);
+  port.sys(kSocket, {kInet, kDatagram, 0}).sys(kSetsockopt, {3, 1, 15, kBuf, 4}, 19).finish();
+  CHECK_EQ(socket_answer(port), 0);
 }
 
 TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {
-  Guest ancillary, listener, unnamed, timed;
-  ancillary.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kSendmsg, {3, kMessage, 0}).finish();
-  socket_stops_with(ancillary, "unimplemented sendmsg with ancillary data");
-  listener.sys(kSocket, {kInet, kStream, 0}).sys(kListen, {3, 1}).sys(kShutdown, {3, 0}).finish();
-  socket_stops_with(listener, "unimplemented shutdown of a socket that listens");
+  Guest ancillary, unnamed, timed, truncated, whole;
+  // A control message of the IP level on an internet socket, which a kernel may act on.
+  ancillary.sys(kSocket, {kInet, kDatagram, 0}).sys(kSendmsg, {3, kMessage, 0}).finish();
+  {
+    Proc g;
+    g.start(ancillary);
+    put_addresses(g);
+    put_control(g, 16, 0, 1, 0);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented sendmsg with ancillary data");
+  }
   unnamed.sys(kSocket, {kUnix, kStream, 0}).sys(kBind, {3, kBuf + 0x400, 2}).finish();
   {
     Proc g;
@@ -91,6 +113,72 @@ TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {
   }
   timed.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvmmsg, {3, kMessage, 1, 0, kBuf}).finish();
   socket_stops_with(timed, "unimplemented recvmmsg with a timeout");
+  truncated.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvfrom, {3, kBuf, 4, 0x20, 0, 0}).finish();
+  socket_stops_with(truncated, "unimplemented recvfrom with MSG_TRUNC on a stream");
+  whole.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvfrom, {3, kBuf, 4, 0x100, 0, 0}).finish();
+  socket_stops_with(whole, "unimplemented recvfrom with MSG_WAITALL that waits for all the bytes");
+}
+
+// MSG_WAITALL asks nothing of a receive that need not wait: the bytes are there, or the peer sends no more.
+TEST_CASE("a_receive_with_msg_waitall_that_need_not_wait_gives_what_is_there") {
+  Proc g;
+  Guest c;
+  c.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300})
+      .sys(NR_write, {4, kBuf, 4})
+      .sys(kRecvfrom, {3, kBuf + 0x10, 4, 0x100, 0, 0}, 19)
+      .sys(NR_write, {4, kBuf, 4})
+      .sys(kShutdown, {4, 1})
+      .sys(kRecvfrom, {3, kBuf + 0x20, 8, 0x100, 0, 0}, 20)
+      .sys(kRecvfrom, {3, kBuf + 0x30, 8, 0x100, 0, 0}, 21)
+      .finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 4);
+  CHECK_EQ(g.x(20), 4);
+  CHECK_EQ(g.x(21), 0);
+}
+
+TEST_CASE("a_peek_leaves_the_bytes_of_a_stream_for_the_next_receive") {
+  Proc g;
+  Guest c;
+  c.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300})
+      .sys(NR_write, {4, kBuf, 4}, 0)
+      .sys(kRecvfrom, {3, kBuf + 0x10, 2, 2, 0, 0}, 19)     // MSG_PEEK
+      .sys(kRecvfrom, {3, kBuf + 0x20, 8, 2, 0, 0}, 20)
+      .sys(kRecvfrom, {3, kBuf + 0x30, 8, 0, 0, 0}, 21)
+      .sys(kRecvfrom, {3, kBuf + 0x40, 8, 0x41, 0, 0}, 22)  // MSG_DONTWAIT | MSG_OOB
+      .finish();
+  g.start(c);
+  g.put(kBuf, "abcd", 4);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 2);
+  CHECK_EQ(g.x(20), 4);
+  CHECK_EQ(g.x(21), 4);
+  CHECK_EQ(g.get32(kBuf + 0x30), g.get32(kBuf));
+  CHECK_EQ(g.x(22), -95);
+}
+
+// The connections that wait in the queue of a listener are reset when its reading side is shut.
+TEST_CASE("a_listener_whose_reading_side_is_shut_accepts_no_more") {
+  Proc g;
+  Guest c;
+  c.sys(kSocket, {kInet, kStream, 0}).sys(kBind, {3, kLoopback, 16}).sys(kListen, {3, 1})
+      .sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {4, kLoopback, 16})   // waits in the queue
+      .sys(kShutdown, {3, 1}, 19)
+      .sys(kShutdown, {3, 0}, 20)
+      .sys(kAccept, {3, 0, 0}, 21)
+      .sys(kRecvfrom, {4, kBuf, 1, 0, 0, 0}, 22)
+      .finish();
+  g.start(c);
+  put_addresses(g);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), -kEinval);
+  CHECK_EQ(g.x(22), -104);   // ECONNRESET
 }
 
 // A socket and the bytes that wait in a connection are charged to the memory budget of the layer (the size of guest memory), and go back when the
@@ -794,14 +882,75 @@ TEST_CASE("a_local_stream_the_host_is_still_making_waits_or_is_in_progress_by_th
   CHECK_EQ(g.x(21), 0);
 }
 
-TEST_CASE("a_local_stream_of_the_host_has_no_ancillary_data_and_does_not_survive_a_snapshot") {
+TEST_CASE("a_descriptor_in_flight_is_part_of_a_snapshot") {
+  Proc g;
+  g.host.in_open = true;
+  Guest c;
+  c.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(NR_pipe2, {kBuf + 0x310, 0}).sys(kSendmsg, {3, kMessage, 0}, 19)
+      .sys(NR_close, {6})
+      .sys(NR_read, {0, kBuf + 0x320, 1}, 20)   // waits for the host: the snapshot is taken here
+      .sys(kRecvmsg, {4, kMessage, 0}, 21).sys(NR_write, {6, kPath, 4}, 22).sys(NR_read, {5, kBuf + 0x330, 8}, 23).finish();
+  g.start(c);
+  put_addresses(g);
+  put_control(g, 20, 1, 1, 6);   // the write end of the pipe
+  // One byte, without which a stream sends nothing.
+  const uint64_t iov[2] = {kPath, 1}, vector[2] = {kIov, 1};
+  g.put(kIov, iov, sizeof iov);
+  g.put(kMessage + 16, vector, sizeof vector);
+  g.put_str(kPath, "ping");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_WAIT);
+  CHECK_EQ(armu_linux_after_restore(g.p), ARMU_OK);
+  g.host.in = "x";
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(22), 4);
+  CHECK_EQ(g.x(23), 4);
+}
+
+// A socket that is in flight in its own queue holds that queue: the host file beside it closes when the run finds that nothing can receive them.
+TEST_CASE("files_in_a_socket_that_holds_itself_are_closed") {
+  for (const bool closes : {true, false}) {
+    Proc g;
+    g.host.add("/f", false, "x");
+    Guest c;
+    c.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(NR_openat, {kAtFdcwd, kPath, 0}, 19).sys(kSendmsg, {3, kMessage, 0}, 20);
+    if (closes) c.sys(NR_close, {3}).sys(NR_close, {4}).sys(NR_close, {5});
+    c.finish();
+    g.start(c);
+    put_addresses(g);
+    g.put_str(kPath, "/f");
+    // One byte with SCM_RIGHTS of the file and of the socket that receives it.
+    const uint64_t iov[2] = {kPath, 1}, vector[2] = {kIov, 1};
+    g.put(kIov, iov, sizeof iov);
+    g.put(kMessage + 16, vector, sizeof vector);
+    put_control(g, 24, 1, 1, 5);
+    const uint32_t receiver = 4;
+    g.put(kBuf + 0x214, &receiver, sizeof receiver);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(20), 1);
+    const std::vector<int32_t> file = {3};
+    if (closes) CHECK_EQ(g.host.closed, file);
+    armu_linux_free(g.p);
+    g.p = nullptr;
+    CHECK_EQ(std::count(g.host.closed.begin(), g.host.closed.end(), 3), 1);
+    CHECK_EQ(g.host.opens.size(), 0);
+  }
+}
+
+TEST_CASE("a_local_stream_of_the_host_carries_no_descriptor_and_does_not_survive_a_snapshot") {
   {
     Unix g;
     Guest c;
-    c.sys(kSocket, {kUnix, kStream, 0}).sys(kConnect, {3, kSun, 10}, 19).sys(kSendmsg, {3, kMessage, 0}).finish();
-    g.go(c);
-    CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented sendmsg with ancillary data");
+    c.sys(kSocket, {kUnix, kStream, 0}).sys(kConnect, {3, kSun, 10}, 19).sys(kSendmsg, {3, kMessage, 0}, 20).finish();
+    g.start(c);
+    put_addresses(g);
+    put_suns(g);
+    put_control(g, 20, 1, 1, 0);   // SCM_RIGHTS with standard input
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(20), -109);       // ETOOMANYREFS
   }
   Unix g;
   Guest c;
@@ -861,8 +1010,13 @@ TEST_CASE("what_an_outside_connection_does_not_have_stops_by_name") {
   Guest bound, count, file;
   bound.sys(kSocket, {kInet, kStream, 0}).sys(kBind, {3, kLoopback, 16}).sys(kConnect, {3, kOutside, 16}).finish();
   stops(bound, "unimplemented connect of a socket bound to a loopback address to an address outside the run");
-  count.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16}).sys(NR_ioctl, {3, 0x541b, kIn}).finish();
-  stops(count, "unimplemented ioctl FIONREAD of a connection outside the run");
+  count.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16}).sys(NR_ioctl, {3, 0x541b, kIn}, 19).finish();
+  {
+    Net g;
+    g.go(count);
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), -25);   // FIONREAD: the host does not say how many bytes wait
+  }
   file.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16}).sys(NR_openat, {kAtFdcwd, kPath2, 0}).sys(NR_sendfile, {3, 4, 0, 4}).finish();
   {
     Net g;
@@ -1114,7 +1268,7 @@ TEST_CASE("a_netlink_socket_answers_the_dumps_of_links_and_addresses_with_the_lo
   CHECK_EQ(g.get32(kLength), 12);
 }
 
-TEST_CASE("a_netlink_socket_has_the_names_and_errors_a_kernel_gives_and_stops_by_name_at_what_it_cannot_answer") {
+TEST_CASE("a_netlink_socket_has_the_names_and_errors_a_kernel_gives_also_for_what_it_cannot_answer") {
   const struct { uint64_t kind, protocol; int64_t answer; } sockets[] = {{1, 0, -94}, {3, 32, -93}, {3, ~0ull, -93}};
   for (const auto &t : sockets) {
     Proc g;
@@ -1127,18 +1281,27 @@ TEST_CASE("a_netlink_socket_has_the_names_and_errors_a_kernel_gives_and_stops_by
   }
   {
     Guest other;
-    other.sys(kSocket, {kNetlink, kRaw, 9}).finish();   // NETLINK_AUDIT
-    socket_stops_with(other, "unimplemented socket netlink protocol 9: of a netlink protocol other than NETLINK_ROUTE");
+    other.sys(kSocket, {kNetlink, kRaw, 9}, 19).finish();   // NETLINK_AUDIT
+    CHECK_EQ(socket_answer(other), -93);
   }
   {
+    // A request the layer cannot answer is answered with an error message: a question with EOPNOTSUPP, a change with EPERM.
     Proc g;
     Guest c;
-    c.sys(kSocket, {kNetlink, kRaw, 0}).sys(kSendto, {3, kAsk, 20, 0, 0, 0}).finish();
+    c.sys(kSocket, {kNetlink, kRaw, 0})
+        .sys(kSendto, {3, kAsk, 20, 0, 0, 0}, 13)
+        .sys(kRecvfrom, {3, kReply, 2048, 0, 0, 0}, 14)
+        .sys(kSendto, {3, kAsk + 0x20, 20, 0, 0, 0}, 15)
+        .sys(kRecvfrom, {3, kReply + 0x100, 2048, 0, 0, 0}, 16)
+        .finish();
     g.start(c);
-    put_dump(g, kAsk, 26, 0, 1);   // RTM_GETROUTE
+    put_dump(g, kAsk, 26, 0, 1);         // RTM_GETROUTE
+    put_dump(g, kAsk + 0x20, 16, 0, 2);  // RTM_NEWLINK
     g.run();
-    CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented sendto type 26 flags 0x301: of a netlink request other than the dump of RTM_GETLINK or RTM_GETADDR");
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(13), 20);
+    CHECK_EQ(g.get32(kReply + 16), static_cast<uint32_t>(-95));
+    CHECK_EQ(g.get32(kReply + 0x100 + 16), static_cast<uint32_t>(-1));
   }
   {
     // Not requests, controls, a header alone and a request for the family byte it lacks get no answer; a datagram with nothing in it is ENODATA; a port nobody has refuses.
@@ -1255,9 +1418,9 @@ TEST_CASE("the_ioctl_requests_that_name_an_interface_answer_for_lo_and_say_no_de
   CHECK_EQ(g.x(27), -25);                                     // ENOTTY
   CHECK_EQ(g.x(28), -9);
   CHECK_EQ(g.x(29), -14);
-  Guest set;                                                  // a request that changes the interface stops by name
-  set.sys(kSocket, {kInet, kDatagram, 0}).sys(NR_ioctl, {3, 0x8914, kIfr}).finish();
-  socket_stops_with(set, "unimplemented ioctl request 0x8914");
+  Guest set;                                                  // a request that changes the interface needs a privilege
+  set.sys(kSocket, {kInet, kDatagram, 0}).sys(NR_ioctl, {3, 0x8914, kIfr}, 19).finish();
+  CHECK_EQ(socket_answer(set), -1);
 }
 
 // The file a bind makes for a name belongs to the process that binds, as the socket of a kernel does.

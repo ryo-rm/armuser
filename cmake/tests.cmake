@@ -251,9 +251,9 @@ if(ARMU_NODE)
 endif()
 
 # The static busybox of Alpine (GPL-2.0-only: a test input), for example_run_static, the e2e tests and the workerd tests.
-set(ARMU_BUSYBOX busybox-static-1.37.0-r32.apk)
+set(ARMU_BUSYBOX busybox-static-1.37.0-r35.apk)
 armu_fetch(busybox_fetched ${ARMU_BUSYBOX} https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/${ARMU_BUSYBOX}
-  677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834)
+  dccb891593802ade9f50584c5f88f1e7f3899e34bb13b4c5d9c56ee37441b0f8)
 
 # The loader of shared objects is tested on libraries built for AArch64 Linux by tests/so/build.cmake against Alpine's musl, libgcc and libstdc++.
 # A native build without Emscripten has no such tests (the test `so` then fails). The libraries are built when the tests run, after the packages are fetched.
@@ -884,6 +884,8 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_safe_api COMMAND ${ARMU_RUST_TEST} test -p armuser-core --test safe_api ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_notify COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --test notify ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_lock COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib lock:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # The names of working directories and open files through renames and removals, against a tree of directories (crates/linux/src/place.rs).
+  add_test(NAME rust_linux_place COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib place:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # The order of a stop request and the end of a run on the board of the workers (crates/linux/src/board.rs).
   add_test(NAME rust_linux_board COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib board:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_report COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib report:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
@@ -895,9 +897,9 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set(ARMU_EMPTY_CARGO "(^|\n)test result: ok[.] 0 passed")
-  set_tests_properties(rust_core_epoch rust_linux_lock rust_linux_board rust_linux_report rust_elf_profile
+  set_tests_properties(rust_core_epoch rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_elf_profile
     PROPERTIES FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_CARGO}")
-  set_tests_properties(rust_core_epoch rust_safe_api rust_linux_notify rust_linux_lock rust_linux_board rust_linux_report rust_elf_profile rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
+  set_tests_properties(rust_core_epoch rust_safe_api rust_linux_notify rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_elf_profile rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
 
 if(ARMUSER_BUILD_PROOFS AND NOT EMSCRIPTEN)

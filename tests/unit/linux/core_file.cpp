@@ -466,3 +466,47 @@ TEST_CASE("test_the_elf_writer_counts_many_segments_with_extended_numbering") {
   CHECK_EQ(c.phnum, 70001u);
   CHECK_EQ(c.segments.back().vaddr, 0x100000 + 69999 * 0x2000ull);
 }
+
+// The status flags an open keeps come back in a run from the core.
+TEST_CASE("test_a_run_from_a_core_takes_a_file_opened_with_o_dsync") {
+  constexpr uint64_t kODsync = 010000;
+  Proc whole;
+  whole.host.add("/f", false, "abcd");
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, kOWronly | kODsync, 0});
+  c.spin();
+  c.sys(NR_fcntl, {3, 3}, 19).finish();   // F_GETFL
+  whole.start(c);
+  whole.put_str(kPath, "/f");
+  to_pause(whole, c);
+  const core_start::Bytes bytes = core_start::core_of(whole);
+
+  core_start::Started s;
+  s.g.host.add("/f", false, "abcd");
+  s.g.host.files.at("/f").ino = whole.host.files.at("/f").ino;
+  { const int32_t r = s.start(bytes); REQUIRE_MESSAGE(r == ARMU_OK, s.message()); }
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.x(19) & kODsync, kODsync);
+}
+
+// A descriptor of a link itself is no file a run can open again: the core does not carry it, and says so.
+TEST_CASE("test_a_core_with_a_descriptor_of_a_link_is_refused_by_that_name") {
+  constexpr uint64_t kOPathNofollow = 010000000 | 0100000;
+  Proc whole;
+  whole.host.add("/l", false, "/f");
+  whole.host.files.at("/l").link = true;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, kOPathNofollow, 0});
+  c.spin();
+  c.finish();
+  whole.start(c);
+  whole.put_str(kPath, "/l");
+  to_pause(whole, c);
+  const core_start::Bytes bytes = core_start::core_of(whole);
+
+  core_start::Started s;
+  CHECK_EQ(s.start(bytes) == ARMU_OK, false);
+  CHECK_EQ(s.message().find("descriptor 3 is an eventfd") != std::string::npos, true);
+}

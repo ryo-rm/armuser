@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 // errno numbers only this file uses (the Linux values).
 const ARMU_ERRNO_ENODEV: i32 = 19;
+use crate::syscall::ARMU_ERRNO_EOPNOTSUPP;
 // Linux mmap constants (include/uapi/asm-generic/mman-common.h values, the ABI of AArch64).
 const MAP_SHARED: u64 = 1;
 const MAP_PRIVATE: u64 = 2;
@@ -22,9 +23,13 @@ const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_NORESERVE: u64 = 0x4000;
 const MAP_HUGETLB: u64 = 0x4_0000;
 const MAP_HUGE_SHIFT: u32 = 26;
+// The flags MAP_SHARED_VALIDATE takes: every MAP_* of Linux but MAP_SYNC.
+const MAP_KNOWN: u64 = 0x3f << 26 | 0x17_f933;
 const MREMAP_MAYMOVE: u64 = 1;
 // No user address space of AArch64 Linux is larger (52 address bits).
 const USER_SPACE: u64 = 1 << 52;
+// The end of the address space of a process on a kernel with 48 bits of it: no fixed mapping passes it.
+const TASK_SIZE: u64 = 1 << 48;
 // A private anonymous mapping of this many bytes or more is a lazy area: a program maps that much to use a part of it (a heap to grow into, a pool
 // of stacks, an arena), and what it does not touch then takes no memory. Below it a mapping is used whole as a rule (a block of malloc, a
 // thread stack of musl) and stays in the direct region, the fast path of every access.
@@ -109,11 +114,8 @@ impl Proc {
         }
         let (old, new) = (page_up(self.brk), page_up(addr));
         if addr > self.brk {
-            // The new pages are taken zeroed, and the rest of the last page is zeroed here: a break that came down left its bytes there.
+            // The new pages are taken zeroed. The rest of the last page keeps its bytes: a kernel keeps the page a break came down into.
             if !identity_state::address_space(self, addr - self.brk) || (new > old && !self.mem.take(old, new - old)) {
-                return self.brk as i64;
-            }
-            if self.mem.fill(self.brk, old.min(addr) - self.brk, 0).is_none() {
                 return self.brk as i64;
             }
         } else if new < old {
@@ -137,9 +139,6 @@ impl Proc {
     // file): with contents the mapping takes its pages whatever its protection. A mapping that has contents is never a reservation, whose pages
     // belong to nobody until mprotect opens them, zeroed.
     pub(crate) fn map(&mut self, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64, contents: bool) -> i64 {
-        if !self.takes("mmap", "flags", flags) || !self.takes("mmap", "protection", prot) {
-            return 0;
-        }
         // In the order of the arm64 kernel: the offset, then the descriptor, then the map type and the length, then what the file allows.
         if !offset.is_multiple_of(PAGE) {
             return -(ARMU_ERRNO_EINVAL as i64);
@@ -159,19 +158,30 @@ impl Proc {
             return -(ARMU_ERRNO_EINVAL as i64); // neither private nor shared
         }
         let shared = flags & MAP_SHARED != 0;
+        // MAP_SHARED_VALIDATE refuses what it cannot honour: a flag the kernel does not know, and MAP_SYNC, which no file system here has.
+        if flags & (MAP_PRIVATE | MAP_SHARED) == MAP_PRIVATE | MAP_SHARED {
+            if file.is_none() {
+                return -(ARMU_ERRNO_EINVAL as i64);
+            }
+            if flags & !MAP_KNOWN != 0 {
+                return -(ARMU_ERRNO_EOPNOTSUPP as i64);
+            }
+        }
         if len == 0 {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
         if flags & MAP_HUGETLB != 0 {
             return self.map_hugetlb(addr, len, flags, file.is_some());
         }
+        // A character device of the host maps as pages of the process that the host reads and writes between steps (device.rs).
+        let device = file.as_ref().is_some_and(|f| self.is_mappable_device(f));
         if let Some(f) = &file {
             // A descriptor of a group's kind maps itself (calls/hooks.rs).
             if let Some(kind) = f.special.as_ref().and_then(|s| s.kind()) {
                 return kind.mmap(self, f, addr, len, prot, flags, offset);
             }
             // Of the devices only /dev/zero maps: as memory of zeros, which is what a fresh anonymous mapping is.
-            if f.pipe.is_some() || f.dir || (f.chr && f.rdev != crate::syscall::RDEV_ZERO) {
+            if f.pipe.is_some() || f.dir || (f.chr && f.rdev != crate::syscall::RDEV_ZERO && !device) {
                 return -(ARMU_ERRNO_ENODEV as i64);
             }
             if f.status.get() & 3 == 1 {
@@ -183,9 +193,13 @@ impl Proc {
             if shared && prot & 2 != 0 && f.status.get() & 3 != 2 {
                 return -(ARMU_ERRNO_EACCES as i64); // a shared mapping that can be written needs a file that is open for reading and writing
             }
+            // The kernel's answer to a private mapping of a device varies by driver, so the layer does not guess one.
+            if device && !shared {
+                return self.limit("mmap", "a private mapping of a device of the host", "");
+            }
             // A shared mapping is the file itself: a write to the file shows in it and a store through it reaches the file. The mapping here is a copy,
             // so one that can be written stops the run, and so does a write to the file while a mapping of it lives (write_stales).
-            if shared && prot & 2 != 0 {
+            if shared && prot & 2 != 0 && !device {
                 return self.limit("mmap", "a shared mapping of a file that can be written", "");
             }
         }
@@ -209,12 +223,17 @@ impl Proc {
         if fd_is_file && self.filed.len() >= MAX_AREAS {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
-        let path = file.as_ref().filter(|f| f.reopen).map(|f| f.path.clone()).unwrap_or_default();
+        let path = file.as_ref().filter(|f| f.reopen).map(|f| f.path()).unwrap_or_default();
         // MAP_FIXED_NOREPLACE is MAP_FIXED that fails with EEXIST where a page is mapped, so that the mapping it makes replaces nothing. An address that is no
         // page is EINVAL first, as for MAP_FIXED.
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         if flags & MAP_FIXED_NOREPLACE != 0 && addr.is_multiple_of(PAGE) && addr.checked_add(len).is_some_and(|end| self.overlaps(addr, end)) {
             return -(ARMU_ERRNO_EEXIST as i64);
+        }
+        if let Some(f) = file.as_ref().filter(|_| device) {
+            if let Err(r) = self.ask_mappable(f, offset, len, prot) {
+                return r;
+            }
         }
         // The first bytes of a file are read before anything is mapped: a host that does not have them at hand says so here ("fetch first",
         // host.h), where the call has changed nothing and can be made again. Any other failure is answered
@@ -224,6 +243,8 @@ impl Proc {
             Some(Err(r)) if r == crate::fetch::AGAIN as i64 => return r,
             other => other,
         };
+        let hint = if fixed { None } else { self.hinted(addr, len, file.is_none() && len >= LAZY_MIN, reserve) };
+        let (addr, fixed) = hint.map_or((addr, fixed), |at| (at, true));
         let prefer_direct = self.h.state().direct_mmap.get()
             && addr == 0
             && !shared
@@ -280,8 +301,12 @@ impl Proc {
         }
         if shared {
             if prot & 2 != 0 { &mut self.shared } else { &mut self.shared_ro }.push((at, at + len));
-            if fd_is_file && !path.is_empty() {
-                self.h.state().shared_maps.borrow_mut().add(&path, self.pid, at, at + len);
+            if let Some(f) = file.as_ref().filter(|f| f.reopen && !device) {
+                // Settled here, so that a later open for O_TRUNC finds it by the path without links. A name that leads nowhere stays.
+                if let Some(name) = f.name.as_ref() {
+                    let _ = self.settle_name(name);
+                }
+                self.h.state().shared_maps.borrow_mut().add(f, self.pid, at, at + len);
             }
         }
         #[cfg(feature = "aarch32")]
@@ -290,13 +315,35 @@ impl Proc {
             self.filed.push((at, at + len));
         }
         let name: Option<std::rc::Rc<[u8]>> = if path.is_empty() { None } else { Some(std::rc::Rc::from(path.as_slice())) };
-        self.vm.map(at, at + len, Seg { end: 0, prot: (prot & 7) as u8, shared, offset: if fd_is_file { offset } else { 0 }, name });
+        let dev = file.as_ref().filter(|_| device).map(|f| crate::report::DevMap {
+            rdev: f.rdev,
+            ino: f.ino,
+            granted: (prot & 7) as u8,
+            writable: f.status.get() & 3 == 2,
+        });
+        self.vm.map(at, at + len, Seg { end: 0, prot: (prot & 7) as u8, shared, offset: if fd_is_file { offset } else { 0 }, name, dev });
         at as i64
+    }
+
+    // The place a hint names for len bytes: its page, not below the lowest address, when the range is free where a mapping of this kind may lie. A
+    // large one (anonymous, LAZY_MIN or more) lies among the lazy areas only. None leaves the choice to the layer, as a kernel ignores a taken hint.
+    fn hinted(&self, addr: u64, len: u64, large: bool, reserve: bool) -> Option<u64> {
+        let page = addr & !(PAGE - 1);
+        if page == 0 {
+            return None;
+        }
+        let at = page.max(self.lo());
+        let end = at.checked_add(len)?;
+        let lazy = self.mem.lazy_range(at, end) && self.mem.lazy_vacant(at, end);
+        // place takes nothing between the start of the image and the break, a gap between two segments included.
+        let outside = end <= self.image.lo || at >= page_up(self.brk);
+        let direct = !large && end <= self.stack_lo && outside && !self.overlaps(at, end) && (reserve || self.mem.free_bytes() >= len);
+        (lazy || direct).then_some(at)
     }
 
     // MAP_HUGETLB answers as a kernel on which no huge page is reserved (the default, and what a program such as PHP's opcache meets before it falls back
     // to ordinary pages): ENOMEM for what the kernel could map, EINVAL for what it never could. The sizes are the ones of an arm64 kernel with 4 KiB pages.
-    // MAP_NORESERVE skips the reservation, so there the kernel maps and a touch of the area is SIGBUS: that is a stop.
+    // With MAP_NORESERVE a kernel maps and a touch of the area is SIGBUS: the layer answers ENOMEM there too.
     fn map_hugetlb(&mut self, addr: u64, len: u64, flags: u64, file: bool) -> i64 {
         let einval = -(ARMU_ERRNO_EINVAL as i64);
         // A file of the process is no file of huge pages.
@@ -308,9 +355,6 @@ impl Proc {
         let size = 1u64 << shift;
         if file || len.checked_add(size - 1).is_none() || (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 && !addr.is_multiple_of(size)) {
             return einval;
-        }
-        if flags & MAP_NORESERVE != 0 {
-            return self.limit("mmap", "MAP_HUGETLB with MAP_NORESERVE", "");
         }
         -(ARMU_ERRNO_ENOMEM as i64)
     }
@@ -333,7 +377,7 @@ impl Proc {
                 return Err(-(ARMU_ERRNO_EPERM as i64)); // Linux: below mmap_min_addr
             }
             // Wraps past 2^64, or ends above every user address.
-            let Some(end) = addr.checked_add(len).filter(|&e| e <= USER_SPACE) else { return Err(-(ARMU_ERRNO_ENOMEM as i64)) };
+            let Some(end) = addr.checked_add(len).filter(|&e| e <= TASK_SIZE) else { return Err(-(ARMU_ERRNO_ENOMEM as i64)) };
             // A kernel maps any range of its address space. The layer has two places for memory, and an errno here would be an answer no kernel
             // gives: the range reaches out of the direct region, and is not wholly where lazy areas can be (sys_mmap took that one).
             if end > GUEST_LO + self.size {
@@ -413,8 +457,9 @@ impl Proc {
                 if fixed && below(self, a[0]) {
                     self.mem.name_lent(a[0], len);
                 } else if !fixed && !reserve && (len < LAZY_MIN || a[3] & MAP_ANONYMOUS == 0) {
-                    if let Some(hi) = self.gap(len) {
-                        self.mem.name_lent(hi - len, len);
+                    let at = self.hinted(a[0], len, false, false).or_else(|| self.gap(len).map(|hi| hi - len));
+                    if let Some(at) = at.filter(|&at| below(self, at)) {
+                        self.mem.name_lent(at, len);
                     }
                 }
             }
@@ -575,6 +620,15 @@ impl Proc {
         reach >= end
     }
 
+    // The mapped parts of a range [addr, end) that is not mapped whole, in address order.
+    fn mapped_parts(&self, addr: u64, end: u64) -> Ranges {
+        let mut parts = Ranges::default();
+        let whole = [(page_up(self.brk_lo), page_up(self.brk)), (self.stack_lo, GUEST_LO + self.size)];
+        parts.extend(self.vm.slice(addr, end).into_iter().map(|(lo, hi, _)| (lo, hi)));
+        parts.extend(whole.map(|(lo, hi)| (lo.max(addr), hi.min(end))));
+        parts
+    }
+
     // Whether a page of [addr, end) belongs to the image, the heap, an mmap area or the stack, or to the lazy areas.
     pub(crate) fn overlaps(&self, addr: u64, end: u64) -> bool {
         if addr >= self.mem.lazy_lo() {
@@ -588,8 +642,8 @@ impl Proc {
 
     // Both ABIs check coverage and open reservations. A32 also enforces the resulting access rights.
     pub(crate) fn sys_mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
-        if !self.takes("mprotect", "protection", prot) {
-            return 0;
+        if prot & !7 != 0 {
+            return -(ARMU_ERRNO_EINVAL as i64);
         }
         if !addr.is_multiple_of(PAGE) {
             return -(ARMU_ERRNO_EINVAL as i64);
@@ -600,8 +654,24 @@ impl Proc {
         let Some(end) = addr.checked_add(len).and_then(|e| e.checked_add(PAGE - 1)).map(|e| e & !(PAGE - 1)) else {
             return -(ARMU_ERRNO_ENOMEM as i64);
         };
-        if !self.mapped(addr, end) {
+        // Over a range with a hole a kernel changes what is mapped before the hole, then answers ENOMEM.
+        let whole = self.mapped(addr, end);
+        let reach = if whole { end } else { self.mapped_parts(addr, end).iter().next().filter(|part| part.0 == addr).map_or(addr, |part| part.1) };
+        if reach == addr {
             return -(ARMU_ERRNO_ENOMEM as i64);
+        }
+        let end = reach;
+        // A device mapping can be written only as far as the descriptor and the host allowed when it was made.
+        if prot & 2 != 0 {
+            for (_, _, s) in self.vm.slice(addr, end) {
+                match s.dev {
+                    Some(d) if !d.writable => return -(ARMU_ERRNO_EACCES as i64),
+                    Some(d) if d.granted & 2 == 0 => {
+                        return self.limit("mprotect", "PROT_WRITE over a device mapping that the host granted read-only", "")
+                    }
+                    _ => {}
+                }
+            }
         }
         // A protection that cuts a mapping makes more of them, and a process has at most MAPPINGS_MOST: a kernel answers ENOMEM to the call that
         // would pass its limit, and the layer keeps a record of each.
@@ -625,7 +695,11 @@ impl Proc {
             self.shared_ro.cut(addr, end);
             self.shared.extend(now);
         }
-        0
+        if whole {
+            0
+        } else {
+            -(ARMU_ERRNO_ENOMEM as i64)
+        }
     }
 
     // Whether [lo, hi) holds a shared mapping of a file.
@@ -639,7 +713,7 @@ impl Proc {
     // A write to a file that a shared mapping holds would not show in the mapping, which is a copy: the run stops there. The family of calls that
     // write is named by "write" (a kernel shows the write in the mapping).
     pub(crate) fn write_stales(&mut self, call: &str, f: &crate::File) -> bool {
-        if f.reopen && !f.path.is_empty() && self.h.state().shared_maps.borrow().holds(&f.path) {
+        if f.reopen && self.h.state().shared_maps.borrow().holds_file(f) {
             self.limit(call, "a write to a file that a shared mapping holds", "");
             return true;
         }
@@ -693,7 +767,6 @@ impl Proc {
     // and MADV_WIPEONFORK are kept for the next fork (snapshot). DONTNEED of pages of a file, of the program or of its interpreter stops the run: the
     // kernel would read the file again (the mapping is a copy made when mmap ran, and the layer keeps no descriptor of the file to read it with).
     pub(crate) fn sys_madvise(&mut self, addr: u64, len: u64, advice: u64) -> i64 {
-        const MADV_DONTNEED: u64 = 4;
         // Linux knows the values 0 to 4, 8, and 10 to 24 here; the others are EINVAL.
         if !matches!(advice, 0..=4 | 8 | 10..=24) {
             return -(ARMU_ERRNO_EINVAL as i64);
@@ -707,12 +780,28 @@ impl Proc {
         if len == 0 {
             return 0;
         }
-        if !self.takes("madvise", "advice", advice) {
-            return 0;
+        // The advice of the reported release and MADV_POPULATE_READ and WRITE. 9 (MADV_REMOVE) needs a shared mapping the layer can write back,
+        // and every other number is EINVAL.
+        if !matches!(advice, 0..=4 | 8 | 10..=23) || advice == 9 {
+            return -(ARMU_ERRNO_EINVAL as i64);
         }
-        if !self.mapped(addr, end) {
-            return -(ARMU_ERRNO_ENOMEM as i64);
+        // Over a range with a hole a kernel takes the advice for every mapped part, then answers ENOMEM.
+        if self.mapped(addr, end) {
+            return self.advise(addr, end, advice);
         }
+        let parts: Vec<(u64, u64)> = self.mapped_parts(addr, end).iter().collect();
+        for (lo, hi) in parts {
+            let r = self.advise(lo, hi, advice);
+            if r != 0 {
+                return r;
+            }
+        }
+        -(ARMU_ERRNO_ENOMEM as i64)
+    }
+
+    // madvise of a mapped range [addr, end).
+    fn advise(&mut self, addr: u64, end: u64, advice: u64) -> i64 {
+        const MADV_DONTNEED: u64 = 4;
         // The advice about a fork is kept per range: the opposite advice takes the range out again. A kernel keeps it per mapping and refuses to
         // split one more when the process has as many as it may (guest.rs, MAX_AREAS).
         if matches!(advice, 10 | 11 | 18 | 19) && if advice < 18 { &self.dontfork } else { &self.wipefork }.len() >= MAX_AREAS {
@@ -764,6 +853,9 @@ impl Proc {
     // moves without a copy: its pages get new addresses. An area of the direct region that moves goes where mmap would put a mapping of the new
     // size, and the pages of zeros are not copied.
     pub(crate) fn sys_mremap(&mut self, addr: u64, old: u64, new: u64, flags: u64) -> i64 {
+        if flags & !3 != 0 {
+            return -(ARMU_ERRNO_EINVAL as i64);
+        }
         if !self.takes("mremap", "flags", flags) {
             return 0;
         }
@@ -792,13 +884,17 @@ impl Proc {
             }
             return addr as i64;
         }
+        // A kernel grows one mapping, not a range that holds several.
+        if self.vm.slice(addr, end).len() > 1 {
+            return -(ARMU_ERRNO_EFAULT as i64);
+        }
         if !identity_state::address_space(self, new - old) {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
         let Some(grown) = addr.checked_add(new) else { return -(ARMU_ERRNO_ENOMEM as i64) };
         // The pages a mapping of a file grows by are the next pages of the file in a kernel. The layer copied the file when mmap ran and does not
         // keep the descriptor, so it has nothing to fill them with.
-        if self.filed.overlaps(end - 1, end) {
+        if self.filed.overlaps(end - 1, end) || self.vm.slice(end - 1, end).iter().any(|s| s.2.dev.is_some()) {
             return self.limit("mremap", "that grows a mapping of a file", "");
         }
         if lazy {

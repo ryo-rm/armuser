@@ -3,8 +3,8 @@
 use crate::generated::syscalls::SYSCALLS;
 use crate::Proc;
 
-// One argument whose flags or values the layer tells apart. Everything outside `done` stops the run; `stop` gives names to the values Linux defines
-// and the layer does not implement, so that the stop can name them.
+// One argument whose flags or values the layer tells apart. `done` lists what the layer takes, and `stop` names the values Linux defines and the
+// layer does not implement, so that the stop can name them. A value in neither list gets what the handler answers: an errno or a stop.
 pub(crate) struct Arg {
     pub name: &'static str,
     pub bits: bool, // flags that combine, or one value out of a list
@@ -56,8 +56,8 @@ pub(crate) fn visible_hwcaps(hwcap: u64, hwcap2: u64) -> (u64, u64) {
 pub(crate) enum Class {
     Done,                       // implemented: the row has the handler, the flags and the limits
     Absent { since: (u8, u8) }, // added to Linux in this release, after the baseline: ENOSYS
-    OutOfScope,                 // administration and privilege: the run stops and names the call
-    Todo,                       // ordinary programs use it and the layer does not implement it: the run stops and names the call
+    OutOfScope { errno: i32 },  // administration and privilege: the errno a process without privilege gets, or a kernel without the call
+    Todo { errno: i32 },        // ordinary programs use it and the layer does not implement it: the errno of a kernel built without it
 }
 
 // One system call of the pinned table. Every call has a row, and the row says which class it is.
@@ -187,7 +187,7 @@ const _: () = {
 /// The coverage of the AArch64 Linux system-call table, as tab-separated text. One `call` line per system call of the pinned table: number, name,
 /// status and, for a call that reaches the host table, the host functions. The status is `layer` (answered inside the layer), `host` (routed to the
 /// host table), `absent` (added to Linux after the baseline release of linux.h, which the line names: ENOSYS), `out-of-scope` (administration and
-/// privilege: the run stops and names the call) or `todo` (the same stop, for a call ordinary programs use). An `arg` line follows for each flag or
+/// privilege: the call fails with the errno the line names) or `todo` (the same, for a call ordinary programs use). An `arg` line follows for each flag or
 /// value the layer tells apart (`done` or `stop`), and a `limit` line for each other use of the call that stops by name. The last lines hold the totals,
 /// and `in scope: implemented N of M`, where M counts the calls that are not absent and not out of scope.
 pub fn coverage() -> String {
@@ -206,14 +206,14 @@ pub fn coverage() -> String {
                 out.push_str(&format!("call\t{}\t{}\tabsent\t{}.{}\n", nr, name, since.0, since.1));
                 continue;
             }
-            Class::OutOfScope => {
+            Class::OutOfScope { errno } => {
                 oos += 1;
-                out.push_str(&format!("call\t{}\t{}\tout-of-scope\n", nr, name));
+                out.push_str(&format!("call\t{}\t{}\tout-of-scope\t{}\n", nr, name, errno));
                 continue;
             }
-            Class::Todo => {
+            Class::Todo { errno } => {
                 todo += 1;
-                out.push_str(&format!("call\t{}\t{}\ttodo\n", nr, name));
+                out.push_str(&format!("call\t{}\t{}\ttodo\t{}\n", nr, name, errno));
                 continue;
             }
             Class::Done => {}
@@ -236,7 +236,6 @@ pub fn coverage() -> String {
                     out.push_str(&format!("arg\t{}\t{}\t{}\t{}\n", name, a.name, v.0, status));
                 }
             }
-            out.push_str(&format!("arg\t{}\t{}\t(any other)\tstop\n", name, a.name));
         }
         for l in c.limits {
             limits += 1;

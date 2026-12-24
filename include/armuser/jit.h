@@ -54,7 +54,8 @@
    no call fails for it. The check runs once for the instance, at the first armu_aot_header or the first page compiled with such a form, and again after
    armu_jit_after_restore or armu_jit_forget_slots, which forget its outcome. armu_aot_header reports the outcome (ARMU_AOT_RELAXED_MADD). The module
    itself then holds relaxed SIMD instructions: an engine without relaxed SIMD refuses to compile it.
-   Versions. As cpu.h says: a release may add and removes or changes nothing. */
+   Versions. As cpu.h says: a release may add and removes or changes nothing.
+   When and how much the engine compiles is a cost that a release may change. Guest results never depend on it. */
 #ifndef ARMUSER_JIT_H
 #define ARMUSER_JIT_H
 #include "armuser/cpu.h"
@@ -86,15 +87,17 @@ int32_t armu_jit_slots(uint32_t first, uint32_t count);
 void armu_jit_forget_slots(void);
 
 /* The settings of compiled code for an engine: a structure the caller fills, which begins with its size and grows only at its end, read as armu_config is
-   (cpu.h; ARMU_ERR_SIZE). threshold: the entries of the run loop into a decoded page, at block boundaries, before the page is compiled; 0 compiles it at
-   the first. ARMU_JIT_CONFIG_INIT and a size that omits threshold use 30000 entries. A low threshold compiles cold pages and can be slower
-   than the interpreter. The entries of all the engine's cpus add up, except with shared memory (Workers, above), where each cpu counts its own, with room for
-   1024 pages.
+   (cpu.h; ARMU_ERR_SIZE). threshold sets the initial number of run-loop entries into a decoded page at block boundaries before compilation.
+   By default this count doubles for every 32 pages the engine compiles since it last forgot its compiled code (Forgetting, above),
+   up to 256 times threshold or UINT32_MAX, whichever comes first. While recording ahead-of-time bundles (armu_jit_record) and on
+   shared-memory builds, the count stays at threshold. ARMU_JIT_CONFIG_INIT and a size that omits
+   threshold use 30000 entries. A low threshold compiles cold pages and can be slower than the interpreter. The entries of all the engine's cpus add up,
+   except with shared memory (Workers, above), where each cpu counts its own, with room for 1024 pages.
    max_code_bytes limits the emitted bytes of the engine's live compiled pages (armu_jit_counters.code_bytes), with 0 for unlimited.
    After a refused first compilation, that worker interprets the page until the page is decoded again or its slot is reset (Forgetting, above). No page is evicted for the limit. */
 typedef struct {
   uint32_t size;            /* sizeof(armu_jit_config) as the caller compiled it: the first member in every version */
-  uint32_t threshold;       /* entries before compilation (default 30000), 0 compiles on the first entry */
+  uint32_t threshold;       /* initial entry count (default 30000), 0 compiles on the first entry */
   uint64_t max_code_bytes;  /* the limit of the emitted bytes of live compiled pages; 0 = none */
 } armu_jit_config;
 #define ARMU_JIT_CONFIG_INIT { sizeof(armu_jit_config), 30000, 0 }

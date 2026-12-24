@@ -4,6 +4,7 @@ import { ArmuserError, HostError, type ArmuserErrorCode, type DriveHooks, type H
 import { MemoryFs, memoryHost, HostError as MemoryHostError } from '@armuser/linux/host-memory';
 import { coreOptions, errnoOf, moduleOptions, nodeHost, type NodeHost } from '@armuser/linux/host-node';
 import { loadCore, type Core } from '@armuser/core';
+import { withDevices } from '@armuser/linux/devices';
 
 declare const host: Host;
 declare const options: StartOptions;
@@ -89,4 +90,12 @@ describe('the errors', () => {
 
 test('supports synchronous disposal', () => {
   expectTypeOf<ReturnType<typeof nodeHost>>().toExtend<Disposable>();
+});
+
+describe('withDevices', () => {
+  test('is the type of the host it wraps', () => {
+    const wrapped = withDevices(memoryHost(), {});
+    expectTypeOf(wrapped).toEqualTypeOf<ReturnType<typeof memoryHost>>();
+    expectTypeOf(wrapped.wait).toBeFunction();
+  });
 });

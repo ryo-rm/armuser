@@ -57,6 +57,13 @@ export default app;
 armuser runs in Node 24.19.0 or later, Cloudflare Workers, Chromium, Firefox and WebKit.
 [Details](packages/linux/README.md#where-it-runs)
 
+## Devices and terminals
+
+A host can answer a guest's ioctl and serve devices such as a terminal or a framebuffer.
+In JavaScript, `withDevices` and `terminal` of `@armuser/linux/devices` lay them over any host.
+
+[Devices](packages/linux/README.md#devices)
+
 ## Small memory
 
 A restored guest loads each page from its snapshot on demand.
@@ -94,12 +101,13 @@ To run AArch64 or AArch32 instructions without an operating system, map guest me
 
 The shipped Rust crates use no third-party crates.
 The npm packages have no runtime dependencies outside armuser.
-The [default wasm32 modules](packages/linux/README.md#compiled-code) are 459.4 KiB for the core and 1519.9 KiB with the Linux layer.
+The [default wasm32 modules](packages/linux/README.md#compiled-code) are 458.4 KiB for the core and 1666.3 KiB with the Linux layer.
 
 ## Limits and what is supported
 
 The host controls access to files, devices and external networks.
-When an unsupported instruction or system call stops the run, armuser names it.
+A system call the Linux layer does not have fails with an errno, and so do most options it does not have.
+Where going on would compute something wrong, the run stops and armuser names what it met.
 
 [Linux limits](packages/linux/README.md#limits) · [CPU features, system calls and programs](packages/linux/README.md#what-is-supported)
 

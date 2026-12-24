@@ -194,9 +194,14 @@ const _: () = assert!(
         && core::mem::offset_of!(JitCtx, fclean) == 188
 );
 #[cfg(feature = "jit")]
-const REDO: u32 = 16;
+const REDO: u32 = 256;
 #[cfg(feature = "jit")]
-const REDO_MAX: u32 = 64;
+const REDO_MAX: u32 = 1024;
+// A recording gets an entry that is not static from a recompile alone: it keeps the batches short, for the entries it covers.
+#[cfg(feature = "jit")]
+const RECORD_REDO: u32 = 16;
+#[cfg(feature = "jit")]
+const RECORD_REDO_MAX: u32 = 64;
 #[cfg(feature = "jit")]
 const REFUSED_REDO: u32 = 1 << 15;
 #[cfg(feature = "jit")]
@@ -723,7 +728,7 @@ pub(crate) fn enter(
             #[cfg(not(armuser_shared_memory))]
             {
                 let h = heat.load(Relaxed);
-                if h < j.threshold.load(Relaxed) {
+                if h < j.heat_needed() {
                     heat.store(h + 1, Relaxed);
                     return None;
                 }
@@ -872,7 +877,8 @@ fn redo(
     let rebuild = page.rebuild(w);
     let h = rebuild.fetch_add(1, Relaxed) + 1;
     let attempts = h >> 16;
-    let threshold = if h & REFUSED_REDO != 0 { 0xffff } else { (REDO * (attempts + 1)).min(REDO_MAX) };
+    let (step, most) = if e.jit.record.load(Relaxed) { (RECORD_REDO, RECORD_REDO_MAX) } else { (REDO, REDO_MAX) };
+    let threshold = if h & REFUSED_REDO != 0 { 0xffff } else { (step * (attempts + 1)).min(most) };
     let again = h & 0xffff >= threshold;
     #[cfg(armuser_jit_trace)]
     trace::put(trace::MISS, &[page.addr() as u32, again as u32]);

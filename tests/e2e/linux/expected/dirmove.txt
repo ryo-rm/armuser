@@ -1,0 +1,82 @@
+-- a renamed working directory
+/work/c2 = 0
+getcwd = /work/c2
+f = of c
+f beside a new directory of the old name = of c
+getcwd = /work/c2
+/work/p2 = 0
+getcwd below a renamed parent = /work/p2/q
+f = of q
+../q/f = of q
+-- a descriptor of a renamed directory
+/work/moved = 0
+openat f = of d
+fstatat f = 0
+listing f = yes
+openat f beside a new directory of the old name = of d
+made in moved = made
+made in the new d = ENOENT
+unlinkat f = 0
+moved/f = ENOENT
+d/f = impostor
+fchdir = 0
+getcwd = /work/moved
+fchdir to the O_PATH one = 0
+getcwd = /work/moved
+/work/r2 = 0
+openat f below a renamed parent = of s
+/work/other/s = 0
+../marker of the new parent = of other
+the listed .. is the new parent = yes
+the listed . is the directory = yes
+fchdir = 0
+getcwd = /work/other/s
+-- a directory opened through a symbolic link
+/work/real2 = 0
+openat f = of real
+f in the working directory = of real
+getcwd = /work/real2/in
+/work/nowhere = ENOENT
+/work/real2/in2 = 0
+getcwd after a rename through a link = /work/real2/in2
+openat f = of real
+-- a rename over an open empty directory
+/work/old = 0
+openat f through the moved one = of new
+openat through the replaced one = ENOENT
+create through the replaced one = ENOENT
+getdents64 of the replaced one = ENOENT
+getcwd in the replaced one = ENOENT
+-- a rename between two names of one file
+/work/two = 0
+set the times of the descriptor = 0
+/work/three = 0
+set the times of the descriptor of a renamed file = 0
+-- a removed working directory
+/work/g = 0
+getcwd = ENOENT
+create = ENOENT
+mkdir = ENOENT
+symlink = ENOENT
+stat of a name = ENOENT
+a file of a new directory of the old name = ENOENT
+../beside = beside
+chdir .. = 0
+getcwd = /work
+/work/h/i = 0
+/work/h2 = 0
+../beside after the parent was renamed = of h2
+-- a descriptor of a removed directory
+/work/k/l = 0
+fstat = 0
+fchmod = 0
+getdents64 = ENOENT
+openat = ENOENT
+create = ENOENT
+mkdirat = ENOENT
+fstatat = ENOENT
+a file of a new directory of the old name = ENOENT
+../y = of k
+fchdir = 0
+getcwd = ENOENT
+exit 0

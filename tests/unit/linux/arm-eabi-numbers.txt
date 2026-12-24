@@ -1,8 +1,9 @@
 # Linux ARM EABI number facts from Go 1.27.5, golang.org/x/sys/unix/zsysnum_linux_arm.go (BSD-3-Clause).
 # Canonical argument order: a..f are unsigned r0..r5, capitals sign extend.
-# ! = AT_FDCWD, H = r1:r2, J = r3:r2, Q = r5:r4, P = r5 in pages, L = AT_SYMLINK_NOFOLLOW.
+# ! = AT_FDCWD, H = r1:r2, J = r3:r2, Q = r5:r4, M = r4:r3, P = r5 in pages, L = AT_SYMLINK_NOFOLLOW.
 # R = AT_REMOVEDIR, 0-5 = the low 16 bits of r0-r5 with 0xffff as -1.
 # K = SIGCHLD, V = SIGCHLD | CLONE_VM | CLONE_VFORK.
+# ARM private calls at __ARM_NR_BASE (0xf0000).
 1 exit A
 2 fork K
 3 read abc
@@ -21,6 +22,7 @@
 23 setuid 0
 24 getuid -
 33 access !aB
+36 sync -
 37 kill AB
 38 rename !a!b
 39 mkdir !ab
@@ -39,8 +41,11 @@
 60 umask a
 63 dup2 ab
 64 getppid -
+65 getpgrp -
+66 setsid -
 70 setreuid 01
 71 setregid 01
+75 setrlimit ab
 77 getrusage Ab
 78 gettimeofday ab
 83 symlink a!b
@@ -50,6 +55,8 @@
 93 ftruncate aB
 94 fchmod ab
 95 fchown a12
+96 getpriority AB
+97 setpriority ABC
 99 statfs ab
 100 fstatfs ab
 104 setitimer Abc
@@ -61,6 +68,7 @@
 120 clone abcde
 122 uname a
 125 mprotect abc
+132 getpgid A
 133 fchdir a
 136 personality a
 138 setfsuid 0
@@ -69,10 +77,23 @@
 141 getdents abc
 142 _newselect Abcde
 143 flock aB
+144 msync abc
 145 readv abc
 146 writev abc
+147 getsid A
 148 fdatasync a
+150 mlock ab
+151 munlock ab
+152 mlockall A
+153 munlockall -
+154 sched_setparam Ab
+155 sched_getparam Ab
+156 sched_setscheduler ABc
+157 sched_getscheduler A
 158 sched_yield -
+159 sched_get_priority_max A
+160 sched_get_priority_min A
+161 sched_rr_get_interval Ab
 162 nanosleep ab
 163 mremap abcde
 164 setresuid 012
@@ -90,6 +111,8 @@
 181 pwrite64 abcQ
 182 chown !a12
 183 getcwd ab
+184 capget ab
+185 capset ab
 186 sigaltstack ab
 190 vfork V
 191 ugetrlimit ab
@@ -119,21 +142,38 @@
 215 setfsuid32 a
 216 setfsgid32 a
 217 getdents64 abc
+219 mincore abc
 220 madvise abC
 221 fcntl64 abc
 224 gettid -
 225 readahead aJe
+226 setxattr abcde
+227 lsetxattr abcde
+228 fsetxattr abcde
 229 getxattr abcd
 230 lgetxattr abcd
+231 fgetxattr abcd
+232 listxattr abc
+233 llistxattr abc
+234 flistxattr abc
+235 removexattr ab
+236 lremovexattr ab
+237 fremovexattr ab
 238 tkill AB
 239 sendfile64 abcd
 240 futex aBcdef
+241 sched_setaffinity Abc
 242 sched_getaffinity Abc
 248 exit_group A
 250 epoll_create -
 251 epoll_ctl aBcd
 252 epoll_wait abCD
 256 set_tid_address a
+257 timer_create Abc
+258 timer_settime ABcd
+259 timer_gettime Ab
+260 timer_getoverrun A
+261 timer_delete A
 263 clock_gettime Ab
 264 clock_getres Ab
 265 clock_nanosleep ABcd
@@ -178,6 +218,8 @@
 307 shmget AbC
 308 shmctl ABc
 312 semtimedop Abcd
+314 ioprio_set ABC
+315 ioprio_get AB
 322 openat AbCd
 323 mkdirat Abc
 324 mknodat Abc
@@ -194,7 +236,11 @@
 336 ppoll abcde
 338 set_robust_list ab
 339 get_robust_list Abc
+340 splice abcdef
 341 sync_file_range2 aJQb
+342 tee abcd
+343 vmsplice abcd
+345 getcpu abc
 346 epoll_pwait abCDef
 348 utimensat AbcD
 349 signalfd Abc
@@ -208,15 +254,25 @@
 357 epoll_create1 a
 358 dup3 abc
 359 pipe2 ab
+361 preadv abcM--
+362 pwritev abcM--
 363 rt_tgsigqueueinfo ABCd
 365 recvmmsg abcde
 366 accept4 abcD
 369 prlimit64 Abcd
+373 syncfs a
 374 sendmmsg abcd
+380 sched_setattr Abc
+381 sched_getattr Abcd
 382 renameat2 AbCde
 384 getrandom abc
 385 memfd_create ab
+387 execveat AbcdE
+389 membarrier AbC
+390 mlock2 abc
 391 copy_file_range abcdef
+392 preadv2 abcM-f
+393 pwritev2 abcM-f
 397 statx AbCde
 398 rseq abcd
 403 clock_gettime64 Ab
@@ -236,7 +292,13 @@
 421 rt_sigtimedwait_time64 abcd
 422 futex_time64 aBcdef
 423 sched_rr_get_interval_time64 Ab
+424 pidfd_send_signal aBcd
+425 io_uring_setup ab
+434 pidfd_open Ab
+436 close_range abc
+437 openat2 Abcd
+438 pidfd_getfd abc
+439 faccessat2 AbCD
 441 epoll_pwait2 abCdef
-# ARM private calls at __ARM_NR_BASE (0xf0000).
 983042 cacheflush abc
 983045 set_tls a

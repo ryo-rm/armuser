@@ -187,6 +187,28 @@ TEST_CASE("test_a_call_on_plain_buffers_that_are_not_at_hand_runs_once_when_they
   ends_as_at_hand(p);
 }
 
+// The calls that take a structure or a name and answer from it: the header and sets of capset, the path of setxattr and the range of
+// pkey_mprotect.
+TEST_CASE("test_capset_setxattr_and_pkey_mprotect_name_what_they_read") {
+  for (const int call : {0, 1, 2, 3}) {
+    Program p;
+    p.code.sys(NR_mmap, {0, 2 * kMiB, 3, 0x22, ~0ull, 0}, 20).spin();
+    if (call == 0) p.code.sys(NR_capset, {kD, kD + 2 * kPage}, 19);
+    if (call == 1) p.code.sys(NR_setxattr, {kD + 4 * kPage, kD + 4 * kPage + 64, kD, 1, 0}, 19);
+    if (call == 2) p.code.sys(NR_lsetxattr, {kD + 4 * kPage, kD + 4 * kPage + 64, kD, 1, 0}, 19);
+    if (call == 3) p.code.sys(NR_pkey_mprotect, {kD, kPage, 3, ~0ull}, 19);
+    p.code.finish();
+    p.host = [](Proc &g) { g.host.add("/f", false); };
+    p.data = [](Proc &g) {
+      pattern(g, kD, 6 * kPage, 4);
+      const uint32_t header[2] = {0x20080522, 0};
+      g.put(kD, header, sizeof header);
+      g.put_str(kD + 4 * kPage, "/f");
+    };
+    ends_as_at_hand(p);
+  }
+}
+
 // Vectors of iovec: the vector lies across two pages, and its buffers in pages of the source far apart; the layer reads the vector to find them.
 TEST_CASE("test_vectors_of_iovec_and_their_buffers_are_brought_before_the_call_begins") {
   Program p;
@@ -743,8 +765,8 @@ TEST_CASE("test_mmap_of_a_file_reads_on_after_a_short_answer_of_the_host") {
   CHECK_EQ(g.host.out == contents.substr(2 * kPage), true);
 }
 
-// brk that grows a heap whose break is in the middle of a page zeroes the rest of that page, so it names the page first.
-TEST_CASE("test_brk_names_the_page_of_an_unaligned_break_it_zeroes") {
+// brk that grows a heap whose break is in the middle of a page keeps the rest of that page, which the source holds.
+TEST_CASE("test_brk_keeps_the_page_of_an_unaligned_break") {
   Program p;
   const uint64_t heap = 0x400000 + kImage;   // the heap begins where the image ends
   p.code.sys(NR_brk, {heap + 0x123}, 18).spin().sys(NR_brk, {heap + 0x3000}, 19).sys(NR_write, {1, heap, 0x1000}, 21).finish();
@@ -753,7 +775,7 @@ TEST_CASE("test_brk_names_the_page_of_an_unaligned_break_it_zeroes") {
   const Outcome want = outcome(p, nullptr);
   CHECK_EQ(want.x.at(0), heap + 0x3000);   // x19: the break grew
   CHECK_EQ(want.out.size(), 0x1000u);
-  CHECK_EQ(want.out.substr(0x123) == std::string(0x1000 - 0x123, 0), true);
+  CHECK_EQ(want.out.find('\0'), std::string::npos);   // every byte of the pattern is non-zero
 }
 
 // truncate and fallocate of a file that is not at hand are made again when it is, and the file ends as it does at hand.

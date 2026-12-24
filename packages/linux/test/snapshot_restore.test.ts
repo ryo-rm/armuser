@@ -232,6 +232,52 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
   });
 });
 
+// The guest renames and removes what it holds open, is snapshotted, and goes on with a new host over the same files.
+describe.each(HOST_KINDS)('a run that moved what it holds open, restored on the %s host', (kind) => {
+  const movedTest = test.extend('runCut', ({ snapshotRoot: root, loaded, snapshotElf: elf, resources }) => async function (held: string, program: string, ...more: string[]) {
+    fs.mkdirSync(path.join(root, 'd'));
+    for (const name of ['a', 'b', 'c']) fs.writeFileSync(path.join(root, 'd', name), name);
+    let hosts: (io: Parameters<ReturnType<typeof hostFactory>>[0]) => Parameters<typeof start>[0]['host'];
+    if (kind === 'node') {
+      const anchor = fs.openSync(path.join(root, held), 'r');
+      resources.defer(() => fs.closeSync(anchor));
+      const fileIdentity = pinnedIdentity(anchor, 1n);
+      hosts = (io) => resources.use(nodeHost({ root, ...io, fileIdentity }));
+    } else {
+      const memory = hostFactory(kind, root);
+      hosts = (io) => memory(io);
+    }
+    const first = sinks();
+    const session = resources.use(await start({ ...guestOptions(loaded, elf, hosts(first.io), program), argv: ['guest', program, ...more] }));
+    expect(stepUntil(session, first.out, 'announced\n').kind).toBe('yield');
+    const snapshot = session.snapshot();
+    session.free();
+    const rest = sinks(first.out);
+    const r = await finish(await restore({ ...loaded, host: hosts(rest.io), snapshot }));
+    return { r, output: text(rest.out) };
+  });
+
+  movedTest('a renamed file is reopened by its new name', async ({ runCut }) => {
+    await expect(runCut('file.txt', 'file-moved')).resolves.toEqual({ r: { kind: 'exit', code: 0 }, output: 'rename = 0\nannounced\nnext = two\\0a\n' });
+  });
+
+  movedTest('a listing of a renamed directory goes on where it was', async ({ runCut }) => {
+    const { r, output } = await runCut('d', 'dir-moved');
+    expect(r).toEqual({ kind: 'exit', code: 0 });
+    expect(output.split('\n').filter((line) => line.startsWith('entry = ')).sort()).toEqual(['entry = a', 'entry = b', 'entry = c']);
+    expect(output).toContain('openat a = 1\n');
+  });
+
+  movedTest('a descriptor of a removed directory is used and closed as far as the layer answers alone', async ({ runCut }) => {
+    await expect(runCut('d', 'dir-removed')).resolves.toEqual({ r: { kind: 'exit', code: 0 }, output: 'rmdir = 0\nannounced\ngetdents64 = ENOENT\nopenat = ENOENT\nclose = 0\n' });
+  });
+
+  movedTest('the first call that needs the host handle of a removed directory stops the run by name', async ({ runCut }) => {
+    const { r } = await runCut('d', 'dir-removed', 'fstat');
+    expect(r).toEqual({ kind: 'stop', reason: 'unimplemented', message: 'unimplemented restore of a directory that was removed while a descriptor held it', pid: 100 });
+  });
+});
+
 // This guest snapshots a writable descriptor before its first write. The restored session runs in a separate Node process.
 describe('an open regular file restored by another Node process', () => {
   test.for([

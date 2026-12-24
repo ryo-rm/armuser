@@ -19,28 +19,33 @@ void handle_stops(const Guest &c, const char *message) {
   CHECK_EQ(std::string(armu_linux_message(g.p)), message);
 }
 
-TEST_CASE("test_pidfd_flags_and_arguments_the_layer_does_not_keep_stop_by_name") {
-  Guest thread;
-  thread.sys(NR_pidfd_open, {kHandleFirstPid, 0x80}, 19).finish();   // PIDFD_THREAD
-  handle_stops(thread, "unimplemented pidfd_open flags 0x80 (PIDFD_THREAD)");
-  Guest group;
-  group.sys(NR_pidfd_open, {kHandleFirstPid, 0}, 19).sys(NR_pidfd_send_signal, {3, 0, 0, 4}).finish();   // PIDFD_SIGNAL_PROCESS_GROUP
-  handle_stops(group, "unimplemented pidfd_send_signal flags 0x4 (PIDFD_SIGNAL_PROCESS_GROUP)");
+TEST_CASE("test_pidfd_flags_the_layer_does_not_have_are_einval_and_a_siginfo_stops_by_name") {
+  Proc g;
+  Guest c;
+  c.sys(NR_pidfd_open, {kHandleFirstPid, 0x80}, 19)         // PIDFD_THREAD
+      .sys(NR_pidfd_open, {kHandleFirstPid, 0}, 20)
+      .sys(NR_pidfd_send_signal, {3, 0, 0, 4}, 21)          // PIDFD_SIGNAL_PROCESS_GROUP
+      .finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -22);
+  CHECK_EQ(g.x(21), -22);
   Guest info;
   info.sys(NR_pidfd_open, {kHandleFirstPid, 0}, 19).sys(NR_pidfd_send_signal, {3, 10, kBuf, 0}).finish();
   handle_stops(info, "unimplemented pidfd_send_signal with a siginfo");
 }
 
-TEST_CASE("test_memfd_flags_for_sealing_and_huge_pages_stop_by_name") {
-  const struct { uint64_t flags; const char *message; } cases[] = {
-    {2, "unimplemented memfd_create flags 0x2 (MFD_ALLOW_SEALING)"},
-    {4, "unimplemented memfd_create flags 0x4 (MFD_HUGETLB)"},
-    {8, "unimplemented memfd_create flags 0x8 (MFD_NOEXEC_SEAL)"},
-  };
-  for (const auto &k : cases) {
+TEST_CASE("test_memfd_flags_for_sealing_and_huge_pages_are_einval") {
+  for (const uint64_t flags : {2, 4, 8}) {
+    Proc g;
     Guest c;
-    c.sys(NR_memfd_create, {kPath, k.flags}, 19).finish();
-    handle_stops(c, k.message);
+    c.sys(NR_memfd_create, {kPath, flags}, 19).finish();
+    g.start(c);
+    g.put_str(kPath, "m");
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), -22);
   }
 }
 

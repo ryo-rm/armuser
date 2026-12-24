@@ -117,7 +117,9 @@ describe('spawn', () => {
     });
 
     t('is a stop, by name, for a system call that is not implemented', async ({ base }) => {
-      expect(await start(base, tinyElf([movz(8, 9999), SVC])).outcome).toMatchObject({ kind: 'stop', reason: 'unimplemented' });
+      // mremap(0x10000, 0, 4096, 0): an old size of 0, which the layer does not have.
+      const unsupported = tinyElf([movz(0, 0), movk(0, 1, 1), movz(1, 0), movz(2, 4096), movz(3, 0), movz(8, 216), SVC]);
+      expect(await start(base, unsupported).outcome).toMatchObject({ kind: 'stop', reason: 'unimplemented' });
     });
 
     t('is a yield when the budget ends a command that writes in many turns', async ({ base }) => {

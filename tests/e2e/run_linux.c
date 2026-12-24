@@ -431,6 +431,7 @@ static const armu_host host = {
   host_statfs, host_poll,
   host_connect, host_connect_status, host_shutdown,
   NULL, NULL, NULL,   /* no datagrams */
+  NULL, NULL,         /* no devices of the host */
 };
 
 static unsigned char *slurp(const char *file, size_t *size) {

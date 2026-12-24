@@ -1694,7 +1694,7 @@ TEST_CASE("test_workers_batch_dispatch_misses_independently" * doctest::skip(kWo
     armu_jit_worker_end();
   });
   ready.pass();
-  for (int i = 0; i < 15; i++) CHECK(enter(0, 1));
+  for (int i = 0; i < 255; i++) CHECK(enter(0, 1));
   missed.pass();
   checked.pass();
   worker.join();
@@ -2246,6 +2246,31 @@ TEST_CASE("test_a_page_is_compiled_after_threshold_entries_of_one_cpu") {
   CHECK_EQ(jit_counters(&b).pages_compiled, 0);
   enter(b.cpus[1]);
   CHECK_EQ(jit_counters(&b).pages_compiled, 2);
+}
+
+// Each of 33 pages is a brk. At threshold 2 the third entry compiles each of them, the last after 32 compiled pages too.
+TEST_CASE("test_a_page_needs_the_threshold_after_32_compiled_pages_with_shared_memory") {
+  Bed b; bed_new(&b, 1, false);
+  const uint32_t brk = 0xd4200000;   // brk #0
+  REQUIRE_EQ(armu_mem_map(b.e, kPm, 33 * kP, ARMU_PROT_R | ARMU_PROT_W | ARMU_PROT_X, NULL), ARMU_OK);
+  for (int i = 0; i < 33; i++) put_words(&b, kPm + i * kP, &brk, 1);
+  armu_jit_config jc = ARMU_JIT_CONFIG_INIT;
+  jc.threshold = 2;
+  REQUIRE_EQ(armu_jit_enable(b.e, &jc), ARMU_OK);
+  const auto enter = [&](int page, int times) {
+    for (int i = 0; i < times; i++) {
+      start_at(b.cpus[0], kPm + page * kP);
+      armu_event ev;
+      REQUIRE_EQ(armu_cpu_run(b.cpus[0], 0, 0, &ev), ARMU_OK);
+      CHECK_EQ(ev.kind, ARMU_EV_FAULT);
+    }
+  };
+  for (int page = 0; page < 32; page++) enter(page, 3);
+  CHECK_EQ(jit_counters(&b).pages_compiled, 32);
+  enter(32, 2);
+  CHECK_EQ(jit_counters(&b).pages_compiled, 32);
+  enter(32, 1);
+  CHECK_EQ(jit_counters(&b).pages_compiled, 33);
 }
 
 TEST_CASE("test_dispatch_misses_do_not_warm_another_workers_page") {

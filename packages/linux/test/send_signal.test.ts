@@ -6,7 +6,7 @@ import { memoryHost } from '@armuser/linux/host-memory';
 import { nodeHost } from '@armuser/linux/host-node';
 import { HOST_KINDS, ending } from '../../../tests/support/hosts.ts';
 import { kernelOutput } from '../../../tests/support/linux_programs.ts';
-import { CAT, FUTEX_FOR_EVER, stepPastYields } from './step_guests.ts';
+import { CAT, FUTEX_FOR_EVER, GROUP_OF_TWO, stepPastYields } from './step_guests.ts';
 
 const SIGOUTSIDE_SIGNALS = [
   ['SIGUSR1'], ['SIGUSR2'], ['SIGUSR1'],
@@ -42,6 +42,24 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
       outcome = stepPastYields(session);
     }
     expect(Buffer.concat(out).toString('latin1') + ending(outcome)).toBe(kernelOutput('sigoutside'));
+  });
+
+  test('sendSignal to a process group reaches every process of it and answers false for a group that does not exist', async ({ module, hosts }) => {
+    using session = await start({ module, elf: GROUP_OF_TWO, argv: ['guest'], host: hosts(), waitForSignal: true });
+    expect(session.step()).toMatchObject({ kind: 'wait' });
+    expect(session.sendSignal('SIGUSR1', { pgid: 999 })).toBe(false);
+    expect(session.sendSignal(0, { pgid: 101 })).toBe(true);
+    expect(session.sendSignal('SIGUSR1', { pgid: 101 })).toBe(true);
+    expect(session.step()).toMatchObject({ kind: 'exit', code: 20 });
+  });
+
+  test('sendSignal takes a group alone and a group that is a whole number from 1 to 2147483647', async ({ module, hosts }) => {
+    using session = await start({ module, elf: FUTEX_FOR_EVER, argv: ['guest'], host: hosts(), waitForSignal: true });
+    expect(session.step()).toMatchObject({ kind: 'wait' });
+    for (const pgid of [0, -1, 1.5, 2 ** 31, Number.NaN]) expect(() => session.sendSignal('SIGUSR1', { pgid })).toThrow(RangeError);
+    expect(() => session.sendSignal('SIGUSR1', { pgid: 100, pid: 100 })).toThrow(TypeError);
+    expect(() => session.sendSignal('SIGUSR1', { pgid: 100, tid: 100 })).toThrow(TypeError);
+    expect(session.sendSignal('SIGUSR1', { pgid: 100 })).toBe(true);
   });
 
   test('sendSignal refuses a stop signal and the guest goes on waiting', async ({ module, hosts }) => {

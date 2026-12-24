@@ -50,10 +50,13 @@ run(${LINK} -shared -soname libcxa.so --hash-style=both --pack-dyn-relocs=androi
 run(${LLVM_BIN}/clang ${TARGET} -fPIE -c ${SRC}/main.c -o ${OUT}/main.o)
 run(${LINK} -pie --dynamic-linker /lib/ld-musl-aarch64.so.1 -o ${OUT}/main ${LIB}/Scrt1.o ${LIB}/crti.o ${OUT}/main.o -la -lb -lcxa -lcxb ${SYSTEM} ${LIB}/crtn.o)
 
-# No C library: an indirect function, which the C library above does not support, and the library of examples/core-c/load_so.c.
+# No C library: an indirect function, which the C library above does not support, a function that asks for a load, and the library of
+# examples/core-c/load_so.c.
 set(BARE --target=aarch64-linux-gnu -O1 -ffreestanding -fno-stack-protector -fPIC -Wall -Wextra -Werror)
 run(${LLVM_BIN}/clang ${BARE} -c ${SRC}/libifunc.c -o ${OUT}/ifunc.o)
 run(${LINK} -shared -soname libifunc.so -o ${OUT}/libifunc.so ${OUT}/ifunc.o)
+run(${LLVM_BIN}/clang ${BARE} -c ${SRC}/libload.c -o ${OUT}/load.o)
+run(${LINK} -shared -soname libload.so -o ${OUT}/libload.so ${OUT}/load.o)
 run(${LLVM_BIN}/clang ${BARE} -c ${EXAMPLE}/load_so_guest.c -o ${OUT}/load_so_guest.o)
 run(${LINK} -shared -soname libguest.so -o ${OUT}/libguest.so ${OUT}/load_so_guest.o)
 

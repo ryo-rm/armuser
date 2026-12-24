@@ -1,0 +1,28 @@
+wait4 with a usage is the child = 1
+status = 768
+usage = filled
+faults and other counters that are not kept are not negative = 1
+wait4 __WALL = 1
+wait4 __WCLONE of an ordinary child = ECHILD
+wait4 WCONTINUED and WUNTRACED = 1
+wait4 of a process group that has no child = ECHILD
+waitid with a usage = 0
+usage = filled
+waitid P_PIDFD = 0
+status = 7
+waitid P_PIDFD of a bad descriptor = EBADF
+waitid P_PIDFD of a file = EBADF
+waitid WCONTINUED with no child = ECHILD
+sched_getscheduler of a child = 0
+sched_getparam of a child = 0
+sched_getattr of a child = 0
+sched_getaffinity of a child is some bytes = 1
+ioprio_get of a child = 0
+sched_getscheduler of no process = ESRCH
+sched_getattr of no process = ESRCH
+sched_setscheduler SCHED_OTHER of a child = 0
+lowering the soft limit = 3 0 kept = yes
+lowering the soft limit = 4 0 kept = yes
+lowering the soft limit = 9 0 kept = yes
+raising the open files past any table = EPERM
+exit 0

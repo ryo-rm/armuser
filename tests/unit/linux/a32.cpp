@@ -126,6 +126,7 @@ TEST_CASE("arm_eabi_probes") {
   SUBCASE("polling") { run_guest(dir / "probe-polling", "select ENOSYS\npipe ready 1\nepoll 2 stride 16\nsignal and timer descriptors ok\n"); }
   SUBCASE("time") { run_guest(dir / "probe-time", "clocks ok invalid timer EINVAL\n"); }
   SUBCASE("sockets") { run_guest(dir / "probe-sockets", "ifreq 32 stream ABC mmsg 2\nudp names queue 221 92 3 refused\noptions kept and refused\n"); }
+  SUBCASE("passing") { run_guest(dir / "probe-passing", "descriptors\ncredentials\n"); }
   SUBCASE("process") { run_guest(dir / "probe-process", "clocks ok invalid timer EINVAL\nclocks ok invalid timer EINVAL\nclone 37 vfork 42 fork exec 0\nget_tls ENOSYS\nids robust 12 random 4 tls 1234\n"); }
   SUBCASE("ipc") { run_guest(dir / "probe-ipc", "mq EBADF sem EINVAL\nqueues semaphore shared memory ok\n"); }
   SUBCASE("files") { run_guest(dir / "probe-files", "size 10\ngetrlimit ENOSYS\nstatfs limits ioctl ok\npaths utimes getdents ioctl ok\n"); }
@@ -142,6 +143,10 @@ TEST_CASE("arm_eabi_assembly") {
   run_guest(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "hello-low", "Hello from A32!\n");
   run_guest(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "thumb-hello", "Hello from Thumb!\n");
   run_guest(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "thumb-preload", "preload\n");
+}
+
+TEST_CASE("arm_eabi_mmap_hint_in_a_gap_of_the_image_does_not_stop_the_run") {
+  run_guest(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "hint-gap", "");
 }
 
 TEST_CASE("arm_eabi_page_source") {
@@ -497,7 +502,7 @@ TEST_CASE("arm_eabi_unknown_syscall") {
 }
 
 TEST_CASE("arm_eabi_syscall_boundaries") {
-  for (const char *mode : {"range", "copyout", "link", "futex", "kernel lock", "open", "timer", "span", "mapping", "year 2038", "inode time"}) {
+  for (const char *mode : {"range", "copyout", "link", "futex", "kernel lock", "open", "timer", "span", "mapping", "year 2038", "inode time", "numbers"}) {
     SUBCASE(mode) {
       run_guest(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "linux-abi", "", true, "", mode);
     }

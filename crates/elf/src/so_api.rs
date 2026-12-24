@@ -1,6 +1,6 @@
 // The C entry of the loader of shared objects (include/armuser/so.h): pointers become slices and references here, and nowhere else.
 #![allow(unsafe_code)]
-use crate::so::{Config, Info, Object, Resolver, Set, Symbol, ARMU_SO_NONE};
+use crate::so::{Config, Info, Object, Resolver, Set, Symbol, ARMU_SO_NONE, TLS_CONTROL};
 use crate::EngineMem;
 use armuser_core::ffi::{RawEngine, ARMU_ERR_ARG, ARMU_ERR_NOMEM, ARMU_ERR_SIZE, ARMU_OK};
 use core::ffi::{c_char, c_void};
@@ -24,23 +24,29 @@ pub struct ArmuSoConfig {
     unresolved_lo: u64,
     unresolved_size: u64,
     tlsdesc: u64,
+    tls_reserved: u64,
+    tls_block: u64,
+    tls_block_align: u64,
 }
 
 // The C structure has these offsets (include/armuser/so.h): a drift would misread every caller's configuration.
 const _: () = assert!(
-    core::mem::size_of::<ArmuSoConfig>() == 8 + 2 * core::mem::size_of::<usize>() + 24
+    core::mem::size_of::<ArmuSoConfig>() == 8 + 2 * core::mem::size_of::<usize>() + 48
         && core::mem::offset_of!(ArmuSoConfig, resolve) == 8
         && core::mem::offset_of!(ArmuSoConfig, unresolved_lo) == 8 + 2 * core::mem::size_of::<usize>()
 );
 
 // Where a member of ArmuSoConfig ends: the only sizes below the whole structure a header can have.
-const CONFIG_MEMBER_ENDS: [usize; 7] = [
+const CONFIG_MEMBER_ENDS: [usize; 10] = [
     core::mem::offset_of!(ArmuSoConfig, max_objects),
     core::mem::offset_of!(ArmuSoConfig, resolve),
     core::mem::offset_of!(ArmuSoConfig, user),
     core::mem::offset_of!(ArmuSoConfig, unresolved_lo),
     core::mem::offset_of!(ArmuSoConfig, unresolved_size),
     core::mem::offset_of!(ArmuSoConfig, tlsdesc),
+    core::mem::offset_of!(ArmuSoConfig, tls_reserved),
+    core::mem::offset_of!(ArmuSoConfig, tls_block),
+    core::mem::offset_of!(ArmuSoConfig, tls_block_align),
     core::mem::size_of::<ArmuSoConfig>(),
 ];
 
@@ -146,6 +152,15 @@ pub unsafe extern "C" fn armu_so_new(cfg: *const ArmuSoConfig, out: *mut *mut Ar
     if !cfg.unresolved_lo.is_multiple_of(4) || cfg.unresolved_lo.checked_add(cfg.unresolved_size).is_none() {
         return ARMU_ERR_ARG;
     }
+    if cfg.tls_reserved != 0 && !(TLS_CONTROL..=65536).contains(&cfg.tls_reserved) {
+        return ARMU_ERR_ARG;
+    }
+    let block_align = if cfg.tls_block_align == 0 { TLS_CONTROL } else { cfg.tls_block_align };
+    if cfg.tls_block != 0
+        && (cfg.tls_block < cfg.tls_reserved.max(TLS_CONTROL) || !block_align.is_power_of_two() || !(TLS_CONTROL..=65536).contains(&block_align))
+    {
+        return ARMU_ERR_ARG;
+    }
     let room = if cfg.max_objects == 0 { 64 } else { cfg.max_objects as usize };
     let slots = calloc(room, core::mem::size_of::<Option<Object>>()) as *mut Option<Object>;
     let handle = calloc(1, core::mem::size_of::<ArmuSo>()) as *mut ArmuSo;
@@ -157,7 +172,14 @@ pub unsafe extern "C" fn armu_so_new(cfg: *const ArmuSoConfig, out: *mut *mut Ar
     for i in 0..room {
         slots.add(i).write(None);
     }
-    let config = Config { unresolved_lo: cfg.unresolved_lo, unresolved_size: cfg.unresolved_size, tlsdesc: cfg.tlsdesc };
+    let config = Config {
+        unresolved_lo: cfg.unresolved_lo,
+        unresolved_size: cfg.unresolved_size,
+        tlsdesc: cfg.tlsdesc,
+        tls_reserved: cfg.tls_reserved,
+        tls_block: cfg.tls_block,
+        tls_block_align: block_align,
+    };
     handle.write(ArmuSo {
         set: Set::new(core::slice::from_raw_parts_mut(slots, room), config),
         slots,
@@ -344,6 +366,18 @@ pub unsafe extern "C" fn armu_so_tls_init(s: *mut ArmuSo, e: *mut RawEngine, blo
         return ARMU_ERR_ARG;
     }
     code((*s).set.tls_init(&EngineMem::new(e), block))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn armu_so_tls_init_object(s: *mut ArmuSo, e: *mut RawEngine, object: u32, at: u64) -> i32 {
+    if s.is_null() || e.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    match (*s).set.tls_init_object(&EngineMem::new(e), object, at) {
+        Ok(true) => ARMU_OK,
+        Ok(false) => ARMU_SO_NONE,
+        Err(code) => code,
+    }
 }
 
 #[no_mangle]

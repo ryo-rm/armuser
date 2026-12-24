@@ -21,6 +21,16 @@ pub(crate) struct Seg {
     pub shared: bool,
     pub offset: u64,
     pub name: Option<Rc<[u8]>>, // the path of a file mapping
+    pub dev: Option<DevMap>,    // the device of the host that the mapping maps (device.rs)
+}
+
+// A device of the host that a mapping maps: its identity as the host stat gave it, the protection mappable granted, and whether the descriptor was open for writing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DevMap {
+    pub rdev: u64,
+    pub ino: u64,
+    pub granted: u8,
+    pub writable: bool,
 }
 
 // The mappings of a process by start address, disjoint. The heap and the stack are not here: brk_lo, brk and stack_lo say where they are.
@@ -148,7 +158,11 @@ impl Vm {
 // Whether the mapping b that starts at b_start, where a (starting at a_start) ends, is one mapping with it: anonymous, or of one file at the next
 // offset, with the same protection.
 fn joins(a_start: u64, a: &Seg, b_start: u64, b: &Seg) -> bool {
-    a.prot == b.prot && a.shared == b.shared && a.name == b.name && (a.name.is_none() || a.offset.saturating_add(b_start - a_start) == b.offset)
+    a.prot == b.prot
+        && a.shared == b.shared
+        && a.name == b.name
+        && a.dev == b.dev
+        && (a.name.is_none() || a.offset.saturating_add(b_start - a_start) == b.offset)
 }
 
 // What the report says of a mapping. kind: 0 a mapping of the guest, 1 the heap, 2 the stack.
@@ -250,12 +264,12 @@ impl Proc {
             let end = crate::page_up(va.saturating_add(s.memsz));
             if s.filesz != 0 {
                 let offset = s.offset & !(PAGE - 1);
-                self.vm.map(lo, file_end.min(end), Seg { end: 0, prot, shared: false, offset, name: name.cloned() });
+                self.vm.map(lo, file_end.min(end), Seg { end: 0, prot, shared: false, offset, name: name.cloned(), dev: None });
             }
             // A segment the file holds nothing of is anonymous from its first page; one it holds some of has the zeros after the last page of the file.
             let zeros = if s.filesz == 0 { lo } else { file_end };
             if end > zeros {
-                self.vm.map(zeros, end, Seg { end: 0, prot, shared: false, offset: 0, name: None });
+                self.vm.map(zeros, end, Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None });
             }
         }
     }
@@ -524,7 +538,7 @@ mod tests {
     use super::*;
 
     fn seg(prot: u8) -> Seg {
-        Seg { end: 0, prot, shared: false, offset: 0, name: None }
+        Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None }
     }
 
     #[test]

@@ -131,7 +131,7 @@ impl Proc {
         self.vm.map(
             USER_TOP,
             USER_TOP + PAGE,
-            report::Seg { end: USER_TOP + PAGE, prot: 5, shared: false, offset: 0, name: Some(Rc::from(&b"[vectors]"[..])) },
+            report::Seg { end: USER_TOP + PAGE, prot: 5, shared: false, offset: 0, name: Some(Rc::from(&b"[vectors]"[..])), dev: None },
         );
         self.map_arm(&main, false)?;
         if let Some(image) = &loader {
@@ -237,6 +237,14 @@ impl Proc {
     pub(crate) fn arm_iovec(&self, iov: u64, i: u64) -> Result<Option<(u64, u64)>, i64> {
         let Some(entry) = iov.checked_add(8 * i).and_then(|at| self.mem.read_array::<8>(at)) else { return Ok(None) };
         layout::iovec(entry).map(Some)
+    }
+    // The limits setrlimit takes are two words; prlimit64 takes the two of 64 bits.
+    pub(crate) fn arm_rlimit(&self, addr: u64) -> Option<[u8; 16]> {
+        if self.layout() == Some(calls::Layout::Rlimit) {
+            Some(layout::wide_rlimit(self.mem.read_array::<8>(addr)?))
+        } else {
+            self.mem.read_array::<16>(addr)
+        }
     }
     pub(crate) fn put_arm_rlimit(&mut self, addr: u64, soft: u64, hard: u64, native: &[u8; 16]) -> Option<()> {
         if self.layout() == Some(calls::Layout::Rlimit) {

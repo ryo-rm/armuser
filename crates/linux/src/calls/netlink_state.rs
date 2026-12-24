@@ -26,6 +26,8 @@ const ENODATA: i32 = 61;
 const ENODEV: i32 = 19;
 const ENOTTY: i32 = 25;
 const EBUSY: i32 = 16;
+const EPERM: i32 = 1;
+const EOPNOTSUPP: i32 = 95;
 const ESOCKTNOSUPPORT: i32 = 94;
 const EMSGSIZE: i32 = 90;
 const ECONNREFUSED: i32 = 111;
@@ -33,14 +35,8 @@ const ENOBUFS: i32 = 105;
 const EADDRINUSE: i32 = 98;
 // The most a request is: what the send buffer of a socket holds, less the 32 bytes the kernel keeps (net.core.wmem_default).
 const SEND_MAX: usize = 212992 - 32;
-// The messages that wait in a socket: more than a program that reads its answers leaves unread stops by name.
+// The messages that wait in a socket: more than a program that reads its answers leaves unread is ENOBUFS.
 const WAITING_MAX: usize = 64;
-pub(crate) const NOT_ROUTE: &str = "of a netlink protocol other than NETLINK_ROUTE";
-pub(crate) const REQUEST_STOP: &str = "of a netlink request other than the dump of RTM_GETLINK or RTM_GETADDR";
-pub(crate) const TO_PORT: &str = "of a netlink message to a port of the run, or to groups";
-pub(crate) const WAITING_STOP: &str = "of netlink requests while 64 answers are not read";
-pub(crate) const OPTION_STOP: &str = "of an option of SOL_NETLINK";
-pub(crate) const CONNECT_STOP: &str = "of a netlink socket to a port or to groups";
 
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
@@ -452,7 +448,7 @@ impl Proc {
             return Err(err(ARMU_ERRNO_EPROTONOSUPPORT));
         }
         if protocol != NETLINK_ROUTE {
-            return Err(self.limit("socket", NOT_ROUTE, &format!("netlink protocol {}", protocol)));
+            return Err(err(ARMU_ERRNO_EPROTONOSUPPORT));
         }
         if !self.charge(SOCKET_COST) {
             return Err(err(ENOBUFS));
@@ -514,14 +510,14 @@ impl Proc {
             return err(ARMU_ERRNO_EINVAL);
         }
         if word_at(raw, 4) != 0 || word_at(raw, 8) != 0 {
-            return self.limit("connect", CONNECT_STOP, "");
+            return err(EPERM);
         }
         self.netlink_autobind(s);
         0
     }
 
     // sendto, sendmsg, write: the requests in the datagram, which the layer answers where it can. name is the address of the message, none for the kernel.
-    pub(crate) fn netlink_send(&mut self, s: &Rc<Sock>, parts: &[(u64, u64)], name: Option<(u64, u64)>, call: &str) -> i64 {
+    pub(crate) fn netlink_send(&mut self, s: &Rc<Sock>, parts: &[(u64, u64)], name: Option<(u64, u64)>) -> i64 {
         if let Some((addr, len)) = name {
             if len > 128 {
                 return err(ARMU_ERRNO_EINVAL);
@@ -533,12 +529,12 @@ impl Proc {
             // A port nobody holds refuses. A port of a socket of the run would receive the message, which the layer does not deliver.
             let (pid, groups) = (word_at(&raw, 4), word_at(&raw, 8));
             if groups != 0 {
-                return self.limit(call, TO_PORT, "");
+                return err(EPERM);
             }
             if pid != 0 {
                 self.netlink_autobind(s);
                 let held = self.h.state().netlink.try_borrow_mut().is_ok_and(|mut g| g.used(pid));
-                return if held { self.limit(call, TO_PORT, "") } else { err(ECONNREFUSED) };
+                return err(if held { EPERM } else { ECONNREFUSED });
             }
         }
         let total = parts.iter().fold(0u64, |t, p| t.saturating_add(p.1));
@@ -557,7 +553,7 @@ impl Proc {
             let Some(part) = self.mem.read_vec(base, len) else { return err(ARMU_ERRNO_EFAULT) };
             data.extend_from_slice(&part);
         }
-        let stopped = self.netlink_requests(s, &data, call);
+        let stopped = self.netlink_requests(s, &data);
         if stopped != 0 {
             return stopped;
         }
@@ -565,8 +561,8 @@ impl Proc {
     }
 
     // The requests in data, one after the other as a kernel reads them: a message that is not a request, a control message, and one too short to name a
-    // family are ignored; a dump of links or of addresses is answered; every other request stops the run by name. Non-zero is the answer of the call.
-    fn netlink_requests(&mut self, s: &Rc<Sock>, data: &[u8], call: &str) -> i64 {
+    // family are ignored; a dump of links or of addresses is answered; every other request gets an error message. Non-zero is the answer of the call.
+    fn netlink_requests(&mut self, s: &Rc<Sock>, data: &[u8]) -> i64 {
         let Some(n) = s.netlink() else { return err(ARMU_ERRNO_EINVAL) };
         let port = n.portid.get();
         let mut at = 0usize;
@@ -581,18 +577,21 @@ impl Proc {
             if flags & NLM_F_REQUEST == 0 || kind < NLMSG_MIN_TYPE || len < 17 {
                 continue;
             }
-            if !matches!(kind, RTM_GETLINK | RTM_GETADDR) || flags & NLM_F_DUMP != NLM_F_DUMP {
-                return self.limit(call, REQUEST_STOP, &format!("type {} flags 0x{:x}", kind, flags));
-            }
             let waiting = n.queue.try_borrow().map_or(0, |q| q.len());
             if waiting >= WAITING_MAX {
-                return self.limit(call, WAITING_STOP, "");
+                return err(ENOBUFS);
             }
             // The kernel serves one dump at a time: a second request is told so.
             let busy = n.queue.try_borrow().is_ok_and(|q| q.iter().any(|w| w.then.is_some()));
             let family = msg.get(16).copied().unwrap_or(0);
-            let answer = if busy {
-                Waiting { bytes: error_message(EBUSY, msg, seq, port), then: None }
+            // A request that changes something is one of a process without privilege; a question the layer cannot answer is one of a kernel without it.
+            let refused = if kind % 4 != 2 {
+                Some(EPERM)
+            } else {
+                (!matches!(kind, RTM_GETLINK | RTM_GETADDR) || flags & NLM_F_DUMP != NLM_F_DUMP).then_some(EOPNOTSUPP)
+            };
+            let answer = if let Some(e) = refused.or(busy.then_some(EBUSY)) {
+                Waiting { bytes: error_message(e, msg, seq, port), then: None }
             } else if kind == RTM_GETLINK {
                 Waiting { bytes: link_message(seq, port), then: Some(done_message(seq, port)) }
             } else if family == AF_INET6 {
@@ -630,11 +629,11 @@ impl Proc {
         Some(first.bytes)
     }
 
-    // setsockopt and getsockopt: the options of the socket level are every socket's, the options of SOL_NETLINK stop by name, and no other level exists.
-    pub(crate) fn netlink_level(&mut self, call: &str, level: u64) -> Option<i64> {
+    // setsockopt and getsockopt: the options of the socket level are every socket's, the options of SOL_NETLINK are ENOPROTOOPT, as those of every other level are.
+    pub(crate) fn netlink_level(&mut self, level: u64) -> Option<i64> {
         match level {
             1 => None,
-            SOL_NETLINK => Some(self.limit(call, OPTION_STOP, "")),
+            SOL_NETLINK => Some(err(ARMU_ERRNO_ENOPROTOOPT)),
             _ => Some(err(ARMU_ERRNO_ENOPROTOOPT)),
         }
     }

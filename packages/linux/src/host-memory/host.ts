@@ -885,16 +885,18 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
       // The names in the order of their bytes, taken once when the listing starts (and again after a seek to 0), so that a listing does not depend on
       // the order the files were made in, costs one sort, and goes on where it was when the guest removes what it has read. A name that has gone since
       // is skipped, and one made since is not listed, as in a directory held open on Linux.
-      h.list ??= [...h.node.entries.keys()].map((n): [string, Uint8Array] => [n, encoder.encode(n)]).sort(([, a], [, b]) => { for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i]; return a.length - b.length; });
+      const isDev = h.node === fs.root.entries.get('dev');
+      h.list ??= (isDev ? dev.namedWithDevices([...h.node.entries.keys()]) : [...h.node.entries.keys()]).map((n): [string, Uint8Array] => [n, encoder.encode(n)]).sort(([, a], [, b]) => { for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i]; return a.length - b.length; });
       const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
       let used = 0;
       for (; h.index! < h.list.length; h.index!++) {
-        const [key, name] = h.list[h.index!], c = h.node.entries.get(key);
+        const [key, name] = h.list[h.index!];
+        const device = isDev ? dev.listedDevice(key) : null, c = device ? null : h.node.entries.get(key);
         if (c === undefined) continue;
         if (used + 11 + name.length > bytes.length) return used || -ERRNO.EINVAL;
-        v.setBigUint64(used, c.ino, true);
+        v.setBigUint64(used, device?.ino ?? c!.ino, true);
         v.setUint16(used + 8, name.length, true);
-        v.setUint8(used + 10, typeBits(c) >> 12);
+        v.setUint8(used + 10, device ? Number(device.mode >> 12n) : typeBits(c!) >> 12);
         bytes.set(name, used + 11);
         used += 11 + name.length;
       }
@@ -911,6 +913,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
     }),
     unlink: (guestPath, flags) => guarded(() => {
       const { parent, name, node, claimed } = walked(guestPath, false);
+      if (flags & AT_REMOVEDIR && text(guestPath) === '/dev') return dev.EBUSY;   // it holds the devices
       if (claimed) return refused(claimed);
       if (!node) fail('ENOENT');
       if (!parent) fail('EBUSY');   // the root
@@ -923,6 +926,11 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
     }),
     rename: (fromPath, toPath) => guarded(() => {
       const from = walked(fromPath, false), to = walked(toPath, false);
+      // /dev holds the devices. A missing source is answered first.
+      if (text(fromPath) === '/dev' || text(toPath) === '/dev') {
+        if (text(fromPath) !== '/dev' && !from.claimed && !from.node) fail('ENOENT');
+        return dev.EBUSY;
+      }
       if (from.claimed ?? to.claimed) return refused(from.claimed ?? to.claimed!);
       if (!from.node) fail('ENOENT');
       if (!from.parent || !to.parent) fail('EBUSY');

@@ -35,18 +35,18 @@ uint64_t free_ram(const Proc &g, uint64_t buf) { return g.get64(buf + 40); }
 
 }  // namespace
 
-// MS_INVALIDATE fails over a locked page and the layer keeps no lock: the run stops by name, after the errors of the other arguments.
-TEST_CASE("test_msync_invalidate_stops_by_name_after_the_errors_of_the_arguments") {
+// The layer keeps no lock, so MS_INVALIDATE has no locked page to fail over.
+TEST_CASE("test_msync_invalidate_succeeds_after_the_errors_of_the_arguments") {
   Proc g;
   Guest c;
-  c.sys(kNrMsync, {0x400000, 0x1000, 2 | 8}, 19)  // an unknown flag: EINVAL, not a stop
+  c.sys(kNrMsync, {0x400000, 0x1000, 2 | 8}, 19)  // an unknown flag
       .sys(kNrMsync, {0x400000, 0x1000, 2}, 20)   // MS_INVALIDATE
       .finish();
   g.start(c);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), (uint64_t)-22);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented msync flags 0x2 (MS_INVALIDATE)");
+  CHECK_EQ(g.x(20), 0);
 }
 
 // A lock is a check of the range and of the flags: the layer keeps none and refuses none for its size.
@@ -98,8 +98,8 @@ TEST_CASE("test_direct_mmap_places_only_eligible_mappings_that_fit") {
   REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), kStackLo - kMiB);
   CHECK_EQ(g.x(20), kLazyHi - 2 * kMemSize);
-  CHECK_EQ(g.x(21), g.x(20) - kMiB);
-  CHECK_EQ(g.x(22), fixed);
+  CHECK_EQ(g.x(21), fixed);             // the address is a hint, which is free
+  CHECK_EQ(g.x(22), -kEexist);
   CHECK_EQ(g.x(23), -kEexist);
 }
 
@@ -538,15 +538,15 @@ TEST_CASE("test_map_hugetlb_with_no_size_or_address_that_a_kernel_takes_is_einva
   CHECK_LE(1, g.x(20));
 }
 
-// The kernel maps what MAP_NORESERVE leaves unreserved, and a touch of it is SIGBUS: the layer has no such page, so it stops.
-TEST_CASE("test_map_hugetlb_with_no_reserve_stops_by_name") {
+// The kernel maps what MAP_NORESERVE leaves unreserved, and a touch of it is SIGBUS: the layer has no such page, so the mapping is refused.
+TEST_CASE("test_map_hugetlb_with_no_reserve_is_enomem") {
   Proc g;
   Guest c;
   c.sys(NR_mmap, {0, 2 * kMiB, 3, 0x22 | 0x40000 | 0x4000, ~0ull, 0}, 19).finish();
   g.start(c);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mmap MAP_HUGETLB with MAP_NORESERVE");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (uint64_t)-12);
 }
 
 // ---- pages of the direct region that no mapping has taken ----

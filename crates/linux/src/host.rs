@@ -1,6 +1,6 @@
 //! The host table of `include/armuser/host.h`: the functions through which the Linux layer reaches files, clocks, random numbers and the network,
 //! with the constants they take and return. The header holds the contract of every function.
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 
 use crate::guest::{GuestSpan, GuestSpanMut};
@@ -26,6 +26,8 @@ pub const ARMU_ERRNO_EACCES: i32 = 13;
 pub const ARMU_ERRNO_EFAULT: i32 = 14;
 /// The Linux errno `EEXIST`, as a host function returns it negated.
 pub const ARMU_ERRNO_EEXIST: i32 = 17;
+/// The Linux errno `ENODEV`, as a host function returns it negated.
+pub const ARMU_ERRNO_ENODEV: i32 = 19;
 /// The Linux errno `ENOTDIR`, as a host function returns it negated.
 pub const ARMU_ERRNO_ENOTDIR: i32 = 20;
 /// The Linux errno `EISDIR`, as a host function returns it negated.
@@ -113,6 +115,30 @@ pub const ARMU_HOST_SHUT_RESET: u32 = 3;
 pub const ARMU_HOST_DATAGRAM_UDP: u32 = 1;
 /// The Linux errno `EMSGSIZE`, as a host function returns it negated.
 pub const ARMU_ERRNO_EMSGSIZE: i32 = 90;
+
+/// `ioctl` only: the answer is not ready (`ARMU_HOST_NOT_NOW`).
+pub const ARMU_HOST_NOT_NOW: i32 = -65537;
+
+/// What a guest's `ioctl` asks of a host (`armu_host_ioctl_call`, 48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ArmuHostIoctlCall {
+    /// The calling process.
+    pub pid: i64,
+    /// The calling thread.
+    pub tid: i64,
+    /// The request as the guest passed it, its low 32 bits.
+    pub request: u64,
+    /// The argument as passed: a value, or a guest address.
+    pub arg: u64,
+    /// The ELF class of the caller: 32 or 64.
+    pub bits: u32,
+    /// The `O_*` status flags of the open file.
+    pub status: u32,
+    /// Zero.
+    pub reserved: u64,
+}
+const _: () = assert!(core::mem::size_of::<ArmuHostIoctlCall>() == 48);
 
 /// What a host says about a file (`armu_host_stat`, 96 bytes).
 #[repr(C)]
@@ -249,6 +275,11 @@ pub struct ArmuHost {
     pub sendto: Option<unsafe extern "C" fn(user: *mut c_void, fd: i32, name: *const u8, name_len: usize, buf: *const c_void, n: usize) -> i32>,
     /// Receives one datagram and its source.
     pub recvfrom: Option<unsafe extern "C" fn(user: *mut c_void, fd: i32, name: *mut u8, name_len: usize, buf: *mut c_void, n: usize) -> i32>,
+    // The devices of the host: null in the table of a host that has none.
+    /// The `ioctl` of a guest on a device of the host (with `ArmuLinuxConfig::host_devices`).
+    pub ioctl: Option<unsafe extern "C" fn(user: *mut c_void, fd: i32, call: *const ArmuHostIoctlCall) -> i32>,
+    /// Whether a device may be mapped shared.
+    pub mappable: Option<unsafe extern "C" fn(user: *mut c_void, fd: i32, offset: u64, len: u64, prot: u32) -> i32>,
 }
 
 impl ArmuHost {
@@ -288,6 +319,8 @@ impl ArmuHost {
         open_datagram: None,
         sendto: None,
         recvfrom: None,
+        ioctl: None,
+        mappable: None,
     };
     // Whether the table has every function a host must have (host.h says which may be null, and what the layer answers for each).
     pub(crate) fn complete(&self) -> bool {
@@ -338,10 +371,14 @@ pub(crate) struct HostState {
     pub ran_ns: Cell<u64>,      // the host time every thread of every process has run since the run began (the user time of /proc/stat)
     pub(crate) locks: std::cell::RefCell<crate::lock::Locks>, // the record locks of every process
     pub(crate) shared_maps: std::cell::RefCell<crate::lock::SharedMaps>, // the files that processes map MAP_SHARED
+    pub(crate) places: std::cell::RefCell<crate::place::Places>, // the names of the working directories and open files, which renames rewrite
+    pub(crate) busy: std::cell::RefCell<crate::lock::Busy>, // the files that are written or executed
     pub(crate) ipc: std::cell::RefCell<crate::syscall::calls::ipc::Ipc>, // the System V objects of every process
     // What the processes share of the handles and of the queues (calls/handles_state.rs, calls/queues_state.rs).
     pub(crate) handles: std::cell::RefCell<crate::syscall::calls::handles_state::Global>,
     pub(crate) queues: std::cell::RefCell<crate::syscall::calls::queues_state::Global>,
+    // The descriptors in flight (calls/passing_state.rs).
+    pub(crate) flight: crate::syscall::calls::passing_state::Flight,
     // The names of the sockets (calls/sockets_state.rs).
     pub(crate) sockets: std::cell::RefCell<crate::syscall::calls::sockets_state::Global>,
     pub(crate) charged: Cell<u64>,         // the bytes charged to the budget of host memory (calls/hooks.rs)
@@ -364,7 +401,21 @@ pub(crate) struct HostState {
     pub(crate) hostcall_region_size: Cell<u64>, // armu_linux_config.hostcall_region_size: every engine is made with the region (hostcall.rs)
     pub(crate) direct_mmap: Cell<bool>,
     pub(crate) processors: Cell<u32>,
+    pub(crate) start_ns: Cell<i64>,     // the monotonic clock of the guest when the run began
+    pub(crate) boot_id: Cell<[u8; 16]>, // /proc/sys/kernel/random/boot_id, zeros until it is first read
+    pub(crate) inos: Cell<u64>,         // the inode numbers given to files without a handle of the host
+    pub(crate) node_inos: RefCell<(std::collections::BTreeMap<crate::procfs::Node, u32>, u32)>, // those of the files of /proc, and the last one given
     pub(crate) jit: crate::jit::Session,
+    pub(crate) host_devices: Cell<bool>, // armu_linux_config.host_devices: the layer forwards the calls of the devices of the host (device.rs)
+    // The process whose ioctl is inside armu_host.ioctl, for armu_linux_ioctl_read and _write, which the host calls on the run while the step holds it (device.rs).
+    pub(crate) device_call: Cell<Option<core::ptr::NonNull<crate::Proc>>>,
+}
+
+impl HostState {
+    pub(crate) fn new_ino(&self) -> u64 {
+        self.inos.set(self.inos.get() + 1);
+        self.inos.get()
+    }
 }
 
 // The one owner of the HostState of a run. It is a raw pointer and not a Box, because the state is shared for as long as it lives: every Host of the
@@ -686,6 +737,30 @@ impl Host {
             self.state().host_wait.set(true);
         }
         ready
+    }
+    // The ioctl of the host (host.h): a result, or a negated errno, ARMU_HOST_NOT_NOW or ARMU_HOST_FETCH_FIRST as the host answered. A value that is none of
+    // those is Err with the number, and the caller stops the run. A table without the function answers ENOTTY, as a file that has no such request does.
+    pub fn ioctl(&self, fd: i32, call: &ArmuHostIoctlCall) -> Result<i32, i32> {
+        let t = self.t();
+        let Some(f) = t.ioctl else { return Ok(-ARMU_ERRNO_ENOTTY) };
+        let r = unsafe { f(t.user, fd, call) };
+        if r >= -4095 || r == crate::fetch::ARMU_HOST_FETCH_FIRST || r == ARMU_HOST_NOT_NOW {
+            Ok(r)
+        } else {
+            Err(r)
+        }
+    }
+    // Whether the host lets the device fd be mapped (host.h): Ok(0) grants, Ok(negated errno) refuses, and Err is an answer that is none of them. A table without the
+    // function refuses with ENODEV.
+    pub fn mappable(&self, fd: i32, offset: u64, len: u64, prot: u32) -> Result<i32, i32> {
+        let t = self.t();
+        let Some(f) = t.mappable else { return Ok(-ARMU_ERRNO_ENODEV) };
+        let r = unsafe { f(t.user, fd, offset, len, prot) };
+        if (-4095..=0).contains(&r) {
+            Ok(r)
+        } else {
+            Err(r)
+        }
     }
     // Whether the table has all three stream functions, which come together (host.h, "Streams").
     pub fn has_streams(&self) -> bool {

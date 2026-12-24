@@ -1,5 +1,5 @@
 // The character devices every program expects in /dev: null, zero, full, urandom, random and tty. Their stat, their reads and writes, their positions,
-// and what a mapping of them does. The directory /dev holds only these.
+// and what a mapping of them does. The directory /dev holds these and the four links to the descriptors.
 #include "sys.h"
 
 static long open(const char *path, long flags, long mode) { return sys(NR_openat, AT_FDCWD, path, flags, mode); }

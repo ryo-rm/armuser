@@ -111,13 +111,15 @@ TEST_CASE("test_futex_checks_the_value_the_alignment_the_pointers_and_the_operat
       .sys(NR_futex, {kBuf, kFutexWake | 256, 1}, 16)                // FUTEX_CLOCK_REALTIME on a wake
       .sys(NR_futex, {kBuf, 77, 1}, 15)                              // no such operation
       .sys(NR_futex, {kBuf, 6 | 128, 0}, 13)                         // FUTEX_LOCK_PI
+      .sys(NR_futex, {kBuf, 5, 1}, 0)                                // FUTEX_WAKE_OP
       .finish();
   g.start(c);
   const uint64_t bad[2] = {0, 1000000000};
   g.put(kBuf + 0x40, bad, 16);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented futex operation 6 (FUTEX_LOCK_PI)");
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented futex operation 5 (FUTEX_WAKE_OP)");
+  CHECK_EQ(g.x(13), -38);
   CHECK_EQ(g.x(19), -kEagain);
   CHECK_EQ(g.x(20), -kEinval);
   CHECK_EQ(g.x(21), -kEfault);

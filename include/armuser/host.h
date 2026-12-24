@@ -11,6 +11,9 @@
    host has no handle but 0, 1 and 2, and the layer calls open again for each file it uses, with the flags of the first open less ARMU_HOST_O_CREAT,
    ARMU_HOST_O_EXCL and ARMU_HOST_O_TRUNC and with mode 0, then seek to the position it kept. So the only state a host has to keep for a run is its files,
    its handle table, and its clocks; the layer never closes a handle of the host that served the snapshotted run.
+   The path of an open file is the one it has after the renames of the run. A directory that a rename moved is closed and opened again by its new
+   path before the layer next uses its handle, and keeps the position of its listing, so a host may hold a directory by its path. An open the host
+   refuses there is what the call answers, and the next use asks again.
    The files include what the host keeps for them: a host made over the same files reports the same owner (chown), and the same ino for every file, and
    no two files have one ino.
    Permissions. A host keeps the owner and the mode of a file and checks nothing against them: the layer checks them for the ids of the guest process (a process
@@ -22,10 +25,11 @@
    says "not now, I will tell you". A guest descriptor without O_NONBLOCK then waits inside the layer: the call is made again at each turn of its
    thread, and when nothing else can run armu_linux_step returns ARMU_LINUX_WAIT (linux.h). The host tells by armu_linux_notify, or by calling
    armu_linux_step again. poll says the same without moving bytes, for ppoll, pselect6 and epoll of the guest. A file opened by its path never waits:
-   ARMU_ERRNO_EAGAIN from it goes to the guest as the error it is. The layer keeps nothing of a "not now" but the waiting thread, which is in the snapshot,
-   and the host keeps no promise: after a restore the host of the restored run is asked again for every such wait before the run reports
-   ARMU_LINUX_WAIT, and re-signals nothing. What it must hold is the stream itself: bytes the old host had queued and the guest had not read are not
-   in the snapshot.
+   ARMU_ERRNO_EAGAIN from it goes to the guest as the error it is, unless it is a device of the host (linux.h, "Devices of the host"): read, write and
+   poll of such a device say "not now" as a standard stream does, and so does ioctl with ARMU_HOST_NOT_NOW. The layer keeps nothing of a "not now" but
+   the waiting thread, which is in the snapshot, and the host keeps no promise: after a restore the host of the restored run is asked again for every
+   such wait before the run reports ARMU_LINUX_WAIT, and re-signals nothing. What it must hold is the stream itself: bytes the old host had queued and
+   the guest had not read are not in the snapshot.
 
    Streams. A connection to the world outside the run is a host fd too: connect makes it, read, write, poll and close are the functions above,
    and connect_status and shutdown are its own. The layer keeps the guest's socket (its options, its state, the errors it has told) and no byte of the
@@ -85,7 +89,8 @@
    A snapshot holds nothing of it: which contents a host has at hand is the host's state, and a restored run asks the new host.
 
    Paths. A path is path_len bytes, not NUL-terminated, absolute, and normalized by the layer: it starts with "/", and has no empty, "." or ".." component.
-   The host maps it into the file system it shows to the guest. The layer keeps the working directory and resolves relative paths and directory fds itself. */
+   The host maps it into the file system it shows to the guest. The layer keeps the working directory and resolves relative paths and directory fds itself, and follows the renames and removals the run makes
+   through rename and unlink; nothing is promised for a change from outside the run. */
 #ifndef ARMUSER_LINUX_HOST_H
 #define ARMUSER_LINUX_HOST_H
 #include <stddef.h>
@@ -96,7 +101,7 @@ extern "C" {
 #endif
 
 enum {
-  ARMU_ERRNO_EPERM = 1, ARMU_ERRNO_ENOENT = 2, ARMU_ERRNO_EIO = 5, ARMU_ERRNO_ENXIO = 6, ARMU_ERRNO_EBADF = 9, ARMU_ERRNO_EAGAIN = 11, ARMU_ERRNO_ENOMEM = 12, ARMU_ERRNO_EACCES = 13, ARMU_ERRNO_EFAULT = 14, ARMU_ERRNO_EEXIST = 17, ARMU_ERRNO_ENOTDIR = 20,
+  ARMU_ERRNO_EPERM = 1, ARMU_ERRNO_ENOENT = 2, ARMU_ERRNO_EIO = 5, ARMU_ERRNO_ENXIO = 6, ARMU_ERRNO_EBADF = 9, ARMU_ERRNO_EAGAIN = 11, ARMU_ERRNO_ENOMEM = 12, ARMU_ERRNO_EACCES = 13, ARMU_ERRNO_EFAULT = 14, ARMU_ERRNO_EEXIST = 17, ARMU_ERRNO_ENODEV = 19, ARMU_ERRNO_ENOTDIR = 20,
   ARMU_ERRNO_EISDIR = 21, ARMU_ERRNO_EINVAL = 22, ARMU_ERRNO_EMFILE = 24, ARMU_ERRNO_ENOTTY = 25, ARMU_ERRNO_EFBIG = 27, ARMU_ERRNO_ENOSPC = 28, ARMU_ERRNO_ESPIPE = 29, ARMU_ERRNO_EROFS = 30, ARMU_ERRNO_EPIPE = 32, ARMU_ERRNO_ERANGE = 34,
   ARMU_ERRNO_ENAMETOOLONG = 36, ARMU_ERRNO_ENOSYS = 38, ARMU_ERRNO_ENOTEMPTY = 39, ARMU_ERRNO_ELOOP = 40, ARMU_ERRNO_EOVERFLOW = 75,
   /* What a stream fails with. */
@@ -106,6 +111,12 @@ enum {
 /* "Fetch first" (above): what read, write and ftruncate of a file, and a page source (linux.h), return when the contents are not at hand. It is
    returned as it is (it is negative already, and is no errno: the Linux errno numbers end at 4095, so no errno and no count is taken for it). */
 #define ARMU_HOST_FETCH_FIRST (-65536)
+
+/* ioctl only: the answer is not ready. The thread waits as for "not now" (above), whether or not the descriptor has O_NONBLOCK, and the call is made
+   again at each turn of the thread with the same arguments: tid pairs it with the operation it started. A signal ends the wait as it ends the wait of
+   a stream: the call fails with EINTR, or under SA_RESTART is made again after the handler, and the host keeps no promise for a call it is not asked
+   again. Like ARMU_HOST_FETCH_FIRST it is negative and no errno. */
+#define ARMU_HOST_NOT_NOW (-65537)
 
 /* open flags: the values of Linux for arm64. The access mode is a value under ARMU_HOST_O_ACCMODE, not a bit: a host tests
    (flags & ARMU_HOST_O_ACCMODE) != ARMU_HOST_O_WRONLY for "may read". The layer passes ARMU_HOST_O_RDONLY, _WRONLY or _RDWR and never 3. */
@@ -141,7 +152,8 @@ enum { ARMU_HOST_STREAM_TCP = 1 };
    "not now", and the same rule for a snapshot (the guest sees a reset). A connect_status that is not final when the guest does not wait is EINPROGRESS (a
    kernel's local connect is made at once: a host that can answers at once). The guest sees the path it gave as the name of its peer (getpeername), an unnamed
    socket of its own (getsockname), and as SO_PEERCRED a process id 0, the user 65534 and the group 65534, on every host: the other end is no process of the run.
-   Ancillary data over the stream (SCM_RIGHTS, SCM_CREDENTIALS) stops the run by name, as on every socket of the layer. */
+   The stream carries bytes alone: a send of a descriptor (SCM_RIGHTS) on it is ETOOMANYREFS, and the credentials of
+   SCM_CREDENTIALS are checked and not sent (linux.h, "Ancillary data"). */
 enum { ARMU_HOST_STREAM_UNIX = 2 };
 /* datagram: the kinds of endpoint. ARMU_HOST_DATAGRAM_UDP: a destination and a source are 18 bytes, in the form of ARMU_HOST_STREAM_TCP. The other values are reserved. */
 enum { ARMU_HOST_DATAGRAM_UDP = 1 };
@@ -178,13 +190,25 @@ typedef struct {
   uint32_t namelen, frsize;
   uint64_t reserved[4];
 } armu_host_statfs;
+/* What a guest's ioctl asks of a host (armu_host.ioctl). */
+typedef struct {
+  int64_t pid, tid;       /* the caller: tid pairs a repeated call with the operation it started */
+  uint64_t request;       /* as the guest passed it, the low 32 bits */
+  uint64_t arg;           /* as passed: a value, or a guest address (zero-extended for an ELF32 caller) */
+  uint32_t bits;          /* 32 or 64: the ELF class of the caller */
+  uint32_t status;        /* the O_* status flags of the open file, O_NONBLOCK among them */
+  uint64_t reserved;      /* 0 */
+} armu_host_ioctl_call;
+
 /* The sizes are fixed, as the layout is checked where the language can (cpu.h). */
 #if defined(__cplusplus) && __cplusplus >= 201103L
 static_assert(sizeof(armu_host_stat) == 96, "armu_host_stat is 96 bytes for good");
 static_assert(sizeof(armu_host_statfs) == 96, "armu_host_statfs is 96 bytes for good");
+static_assert(sizeof(armu_host_ioctl_call) == 48, "armu_host_ioctl_call is 48 bytes for good");
 #elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(armu_host_stat) == 96, "armu_host_stat is 96 bytes for good");
 _Static_assert(sizeof(armu_host_statfs) == 96, "armu_host_statfs is 96 bytes for good");
+_Static_assert(sizeof(armu_host_ioctl_call) == 48, "armu_host_ioctl_call is 48 bytes for good");
 #endif
 
 /* The table. Start from ARMU_HOST_INIT, which sets size, and fill the functions; armu_linux_new (linux.h) copies the table: it reads size first
@@ -197,7 +221,9 @@ _Static_assert(sizeof(armu_host_statfs) == 96, "armu_host_statfs is 96 bytes for
      poll                                as a host whose streams never say "not now": every event asked is ready.
      link                                as a host that answers ARMU_ERRNO_ENOSYS: the layer stops by name at a guest's link.
      connect, connect_status, shutdown   no streams ("Streams" above): the three come together, and one of them NULL is all of them NULL.
-     open_datagram, sendto, recvfrom     no datagrams ("Datagrams" above), likewise. */
+     open_datagram, sendto, recvfrom     no datagrams ("Datagrams" above), likewise.
+     ioctl, mappable                     no devices of the host ("Devices of the host" in linux.h): with armu_linux_config.host_devices 1, ioctl NULL is
+                                         ARMU_ERR_ARG from armu_linux_new; mappable NULL answers ARMU_ERRNO_ENODEV. */
 typedef struct armu_host {
   uint32_t size;      /* sizeof(armu_host) as the host compiled it: the first member in every version */
   uint32_t reserved;  /* 0, else ARMU_ERR_ARG */
@@ -306,9 +332,21 @@ typedef struct armu_host {
      18), and return its whole length, which may be more than n: the bytes beyond n are dropped with the datagram. ARMU_ERRNO_EAGAIN when none has
      arrived. The layer takes a length above 65535 as 65535. It does not wait. */
   int32_t (*recvfrom)(void *user, int32_t fd, void *name, size_t name_len, void *buf, size_t n);
+  /* Optional, and called only with armu_linux_config.host_devices 1 ("Devices of the host" in linux.h). The ioctl of a guest on fd, a standard stream
+     or a character device that the host opened by path. Returns the result of the ioctl (>= 0), a negated errno (ARMU_ERRNO_ENOTTY for a request the
+     device does not know), ARMU_HOST_NOT_NOW (above), or ARMU_HOST_FETCH_FIRST exactly as armu_linux_ioctl_read or _write returned it, having changed
+     nothing: the host reads its inputs and touches its output range before it acts, and the call is made again after the fetch (linux.h, "Devices of the
+     host"). Any other value stops the run with ARMU_STOP_HOST. FIOCLEX, FIONCLEX and FIONBIO are the layer's and never come here. The guest memory of
+     the call is reached by those two functions, from inside this one only. */
+  int32_t (*ioctl)(void *user, int32_t fd, const armu_host_ioctl_call *call);
+  /* Optional (NULL: ARMU_ERRNO_ENODEV), and called only with armu_linux_config.host_devices 1, for MAP_SHARED of a character device that the host opened by path. May the
+     device fd be mapped at [offset, offset + len) with the protection prot (PROT_* of Linux)? 0 grants; ARMU_ERRNO_EINVAL or ARMU_ERRNO_ENODEV refuse, and any other
+     negated errno is the answer of mmap. Any other value stops the run with ARMU_STOP_HOST. The host maps nothing: the pages are the process's own ("Devices of the host"
+     in linux.h). */
+  int32_t (*mappable)(void *user, int32_t fd, uint64_t offset, uint64_t len, uint32_t prot);
 } armu_host;
 #ifdef __cplusplus
-/* As ARMU_LINUX_CONFIG_INIT (linux.h): the table has 34 members, and the braces `{ sizeof(armu_host) }` draw -Wmissing-field-initializers. */
+/* As ARMU_LINUX_CONFIG_INIT (linux.h): the table has 36 members, and the braces `{ sizeof(armu_host) }` draw -Wmissing-field-initializers. */
 static inline armu_host armu_host_init_(void) { armu_host h = {}; h.size = sizeof h; return h; }
 #define ARMU_HOST_INIT armu_host_init_()
 #else

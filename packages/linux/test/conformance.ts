@@ -16,7 +16,7 @@ export interface Io {
 export type MakeHost = (io?: Io) => Host & DriveHooks;
 
 const enc = (s: string) => new TextEncoder().encode(s), dec = (b: Uint8Array) => new TextDecoder().decode(b);
-const E = { EAGAIN: 11, ENETUNREACH: 101, EPERM: 1, ENOENT: 2, ENXIO: 6, EBADF: 9, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENOSPC: 28, ESPIPE: 29, ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40, EFBIG: 27 };
+const E = { EAGAIN: 11, ENETUNREACH: 101, EPERM: 1, ENOENT: 2, ENXIO: 6, EBADF: 9, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENOSPC: 28, ESPIPE: 29, ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40, EFBIG: 27, EBUSY: 16 };
 const O = { RDONLY: 0, WRONLY: 1, RDWR: 2, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o40000, NOFOLLOW: 0o100000 };
 const RW = O.RDWR, NOFOLLOW = 0x100, REMOVEDIR = 0x200, KEEP = 0xffffffff, OMIT = -(1n << 63n);
 const S_IFMT = 0o170000, REG = 0o100000, DIR = 0o040000, LNK = 0o120000, CHR = 0o020000, FIFO = 0o010000;
@@ -1079,6 +1079,10 @@ export function conformance(areaTest: ReturnType<typeof hostArea>, { linkOfLink 
       ['rename of /dev/null', 'EPERM', (h: Wrapped) => h.rename('/dev/null', '/x')],
       ['ftruncate of /dev/null', 'EINVAL', (h: Wrapped) => h.ftruncate(open5(h).n, 0)],
       ['mkdir of /dev/null', 'EEXIST', (h: Wrapped) => h.mkdir('/dev/null')],
+      ['rmdir of /dev', 'EBUSY', (h: Wrapped) => h.unlink('/dev', REMOVEDIR)],
+      ['rename of /dev', 'EBUSY', (h: Wrapped) => h.rename('/dev', '/x')],
+      ['rename onto /dev', 'EBUSY', (h: Wrapped) => h.rename('/dev/null', '/dev')],
+      ['rename of a missing path onto /dev', 'ENOENT', (h: Wrapped) => h.rename('/x', '/dev')],
     ] as const)('%s is %s', ([_, name, call], { h }) => { expect(call(h)).toBe(-E[name]); });
     test('/dev/null opens with TRUNC', ({ h }) => { expect(h.open('/dev/null', O.WRONLY | O.TRUNC)).toBeGreaterThanOrEqual(3); });
   });

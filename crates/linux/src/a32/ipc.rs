@@ -116,7 +116,7 @@ mod tests {
         assert!(p.arm_mq_attr(end - 32).is_some());
         assert!(p.arm_mq_attr(end - 31).is_none());
         assert!(p.arm_sigevent(end - 63).is_none());
-        assert!(p.arm_control(end - 1, 12).is_err());
-        assert!(p.arm_control(end - 1, u64::from(u32::MAX)).is_err());
+        assert!(p.read_control(end - 1, 12).is_err());
+        assert!(p.read_control(end - 1, u64::from(u32::MAX)).is_err());
     }
 }

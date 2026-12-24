@@ -142,7 +142,7 @@ TEST_CASE("test_newfstatat_reports_a_file_a_directory_and_a_missing_path") {
   CHECK_EQ(g.get32(kBuf + 256 + 16), 040755);
 }
 
-TEST_CASE("test_openat_passes_the_flags_to_the_host_and_stops_on_unknown_ones") {
+TEST_CASE("test_openat_passes_the_flags_to_the_host_and_refuses_an_unnamed_file") {
   Proc g;
   g.host.add("/f", false, "data");
   Guest c;
@@ -157,8 +157,8 @@ TEST_CASE("test_openat_passes_the_flags_to_the_host_and_stops_on_unknown_ones") 
   g.put_str(kPath2, "/new");
   g.put_str(kPath + 0x80, "/missing");
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented openat flags 020000000 (O_TMPFILE)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(23), -kEinval);                                              // O_TMPFILE without write access
   CHECK_EQ(g.x(19), -kEexist);
   CHECK_EQ(g.x(20), -kEnotdir);
   CHECK_EQ(g.x(21), 3);
@@ -223,13 +223,13 @@ TEST_CASE("test_dup3_and_fcntl_share_the_file_and_set_close_on_exec") {
       .sys(NR_fcntl, {3, 3, 0}, 27)                   // F_GETFL
       .sys(NR_close, {3}, 28)
       .sys(NR_read, {10, kBuf + 16, 8}, 29)            // still open through the copy
-      .sys(NR_fcntl, {10, 8, 0}, 0)                    // F_SETOWN: not implemented, stops by name
+      .sys(NR_fcntl, {10, 36, 0}, 18)                  // F_OFD_GETLK: no locks of an open file
       .finish();
   g.start(c);
   g.put_str(kPath, "/f");
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented fcntl command 8 (F_SETOWN)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(18), -kEinval);
   CHECK_EQ(g.x(20), 10);
   CHECK_EQ(g.x(21), 1);
   CHECK_EQ(g.x(22), 0);
@@ -628,9 +628,10 @@ TEST_CASE("test_sysinfo_reports_the_guest_memory") {
   Guest c;
   c.sys(NR_sysinfo, {kBuf}, 19).finish();
   g.start(c);
+  g.host.now_ns += 3000000000ll;
   g.run();
   CHECK_EQ(g.x(19), 0);
-  CHECK_EQ(g.get64(kBuf), 5);                 // uptime: the monotonic clock in seconds
+  CHECK_EQ(g.get64(kBuf), 3);                 // uptime: the seconds of the monotonic clock since the run began
   CHECK_EQ(g.get64(kBuf + 32), kMemSize);     // totalram
   CHECK_LE(g.get64(kBuf + 40), kMemSize);     // freeram
   CHECK_EQ(g.get(kBuf + 80, 2)[0], 1);        // procs
@@ -823,15 +824,15 @@ TEST_CASE("test_sleeps_of_times_that_overflow_do_not_trap") {
   CHECK_EQ(g.x(22), -kEfault);
 }
 
-TEST_CASE("test_an_unknown_system_call_number_stops_by_name") {
+TEST_CASE("test_an_unknown_system_call_number_is_enosys") {
   Proc g;
   Guest c;
-  c.sys(~0ull, {}, 0).finish();
+  c.sys(~0ull, {}, 19).sys(1000, {}, 20).finish();
   g.start(c);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(g.out.reason, ARMU_STOP_UNIMPLEMENTED);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unknown system call number 18446744073709551615");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), (uint64_t)-38);
+  CHECK_EQ(g.x(20), (uint64_t)-38);
 }
 
 // The layer has no io_uring: it answers as a kernel that switched it off does, EPERM, whatever the arguments are.
@@ -861,11 +862,11 @@ TEST_CASE("test_a_call_added_after_the_baseline_kernel_answers_enosys") {
 
 // A call the baseline kernel has but the layer does not implement stops by name, whether its row is out of scope (mount) or todo (inotify_init1). process_madvise
 // is the newest of the calls of 5.10: it is not absent.
-TEST_CASE("test_a_call_of_the_baseline_kernel_that_the_layer_lacks_stops_by_name") {
-  const struct { uint64_t nr; const char *message; } cases[] = {
-    {NR_mount, "unimplemented system call mount (40)"},
-    {NR_inotify_init1, "unimplemented system call inotify_init1 (26)"},
-    {NR_process_madvise, "unimplemented system call process_madvise (440)"},
+TEST_CASE("test_a_call_of_the_baseline_kernel_that_the_layer_lacks_answers_an_errno") {
+  const struct { uint64_t nr; int result; } cases[] = {
+    {NR_mount, -1},
+    {NR_inotify_init1, -38},
+    {NR_process_madvise, -38},
   };
   for (const auto &k : cases) {
     Proc g;
@@ -873,8 +874,8 @@ TEST_CASE("test_a_call_of_the_baseline_kernel_that_the_layer_lacks_stops_by_name
     c.sys(k.nr, {}, 19).finish();
     g.start(c);
     g.run();
-    CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), k.message);
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), k.result);
   }
 }
 
@@ -1517,11 +1518,13 @@ TEST_CASE("test_wait4_and_waitid_report_children_and_bad_arguments") {
       .sys(NR_waitid, {1, 102, kBuf + 0x100, 4, 0}, 24)    // P_PID, WEXITED
       .sys(NR_waitid, {0, 0, kBuf + 0x200, 4, 0}, 25)      // P_ALL: no child is left
       .sys(NR_wait4, {~0ull, kBuf, 0x40000000, 0}, 26)     // __WALL
+      .sys(NR_wait4, {~0ull, kBuf, 0x100, 0}, 27)          // no such option
       .finish();
   g.start(c, kSmallMem);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented wait4 options 0x40000000 (__WALL)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(26), -kEchild);
+  CHECK_EQ(g.x(27), -kEinval);
   CHECK_EQ(g.x(19), -kEchild);
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.x(21), -kEchild);
@@ -1826,16 +1829,20 @@ TEST_CASE("test_a_parent_that_ignores_sigchld_has_no_child_to_wait_for") {
   CHECK_EQ(g.x(19), -kEchild);
 }
 
-TEST_CASE("test_a_handler_with_an_unknown_flag_and_a_stop_signal_stop_by_name") {
+// The layer gives no tag bits of a fault address: the flag that asks for them is read back cleared, which tells a program so.
+TEST_CASE("test_sa_expose_tagbits_is_read_back_cleared") {
   Proc g;
   Guest c;
-  c.sys(NR_rt_sigaction, {10, kBuf + 0x100, 0, 8}, 0).sys(NR_kill, {100, 10}, 20).finish();
+  c.sys(NR_rt_sigaction, {10, kBuf + 0x100, 0, 8}, 19).sys(NR_rt_sigaction, {10, 0, kBuf + 0x200, 8}, 20).finish();
   const std::vector<uint64_t> act = add_handler(c, 0x800);        // SA_EXPOSE_TAGBITS
   g.start(c);
   g.put(kBuf + 0x100, act.data(), 32);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented sigaction flags 0x4000800 of the handler of signal 10");
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.get64(kBuf + 0x208), 0x04000000);
+}
+
+TEST_CASE("test_a_stop_signal_stops_by_name") {
   Proc h;
   Guest d;
   d.sys(NR_kill, {100, 20}, 20).finish();                  // SIGTSTP
@@ -2349,4 +2356,45 @@ TEST_CASE("test_a_structure_that_straddles_the_end_or_wraps_is_refused_whole_and
 int main(int argc, char **argv) {
   doctest::Context context(argc, argv);
   return thread_test_result(context.run());
+}
+
+// A rename looks its source up before it looks at where it goes.
+TEST_CASE("test_a_rename_of_a_missing_file_onto_proc_is_enoent") {
+  Proc g;
+  Guest c;
+  c.sys(NR_renameat, {kAtFdcwd, kPath, kAtFdcwd, kPath + 0x20}, 19).finish();
+  g.start(c);
+  g.put_str(kPath, "/none");
+  g.put_str(kPath + 0x20, "/proc");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -ARMU_ERRNO_ENOENT);
+}
+
+// A renamed directory is opened again by its new path: a host that refuses answers the call, and the next use asks again.
+TEST_CASE("test_a_renamed_directory_the_host_does_not_open_again_answers_the_error_and_is_opened_at_the_next_use") {
+  Proc g;
+  g.host.add("/d", true);
+  g.host.broken_open = "/e";
+  g.host.broken_error = -ARMU_ERRNO_EMFILE;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, kODirectory, 0}, 19)
+      .sys(NR_renameat, {kAtFdcwd, kPath, kAtFdcwd, kPath + 0x20}, 20)
+      .sys(NR_fstat, {3, kBuf}, 21);
+  const uint64_t spin = c.here();
+  c.spin()
+      .sys(NR_fstat, {3, kBuf}, 22)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/d");
+  g.put_str(kPath + 0x20, "/e");
+  stop_at_spin(g);
+  CHECK_EQ(g.x(21), -ARMU_ERRNO_EMFILE);
+  g.host.broken_open.clear();
+  leave_spin(g, spin);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(22), 0);
+  CHECK_EQ(g.host.opens.size(), 1u);
+  CHECK_EQ(g.host.opens.begin()->second.path, "/e");
 }

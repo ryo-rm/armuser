@@ -78,9 +78,13 @@ pub(crate) fn readiness_in(f: &File, events: u16, who: Asker, looked: &mut Looke
         }
         // A descriptor of a group's kind answers for itself (calls/hooks.rs).
         Some(other) => other.kind().map_or(events & (POLLIN | POLLOUT), |k| k.poll(f, events, pending)),
-        // A stream of the host (a standard stream: the layer opened it by no path) is ready when the host says so. A file opened by its path is a
-        // regular file or a device, which never waits.
+        // A stream of the host (a standard stream: the layer opened it by no path) is ready when the host says so, and so is a device of the host. A
+        // file opened by its path is otherwise a regular file or a device the layer serves, which never waits.
         None if !f.reopen && f.hfd.get() >= 0 => f.host.poll(f.hfd.get(), events),
+        None if f.is_host_device() => match f.handle() {
+            hfd if hfd >= 0 => f.host.poll(hfd, events),
+            _ => events & (POLLIN | POLLOUT),
+        },
         None => events & (POLLIN | POLLOUT),
     }
 }
@@ -206,8 +210,8 @@ impl Proc {
     // the call runs again at every turn of the thread, and when every thread waits the step returns to the host (ArmuLinux::idle). Some is the
     // result of the system call that waits; None leaves r to the caller.
     pub(crate) fn host_waits(&mut self, f: &File, r: i32) -> Option<i64> {
-        // A file opened by its path never waits for the host (host.h), as readiness() takes it.
-        if r != -ARMU_ERRNO_EAGAIN || f.reopen || f.status.get() as u64 & O_NONBLOCK != 0 {
+        // A file opened by its path never waits for the host (host.h), as readiness() takes it, unless it is a device of the host.
+        if r != -ARMU_ERRNO_EAGAIN || (f.reopen && !f.is_host_device()) || f.status.get() as u64 & O_NONBLOCK != 0 {
             return None;
         }
         self.h.state().host_wait.set(true);
@@ -342,7 +346,7 @@ impl Proc {
         }
         let (Some(ep), Some(target)) = (self.file(epfd).cloned(), self.file(fd).cloned()) else { return err(ARMU_ERRNO_EBADF) };
         // A file with no readiness to report (a host file, a directory) cannot be watched.
-        if target.reopen {
+        if target.reopen && !target.is_host_device() {
             return err(ARMU_ERRNO_EPERM);
         }
         let Some(Special::Epoll(set)) = &ep.special else { return err(ARMU_ERRNO_EINVAL) };

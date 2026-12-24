@@ -5,6 +5,7 @@
 // The layout, little endian. A header of `size` bytes (104 in version 1), then records, each a u32 tag, a u32 length and the payload padded to 8.
 // A reader takes the members of the header it knows and skips the rest of it, and skips records of tags it does not know: a later version adds
 // members at the end of the header and new tags, and changes none.
+use crate::place::{Place, State};
 use crate::report::Seg;
 use crate::{ArmuLinux, File, Proc};
 use armuser_elf::ArmuElfImage;
@@ -30,6 +31,7 @@ pub(crate) const F_SHARED: u32 = 1 << 9;
 pub(crate) const F_VFORK: u32 = 1 << 10;
 pub(crate) const F_QUEUED: u32 = 1 << 11;
 pub(crate) const F_CHILDREN: u32 = 1 << 12;
+pub(crate) const F_NAMELESS: u32 = 1 << 13;
 
 const T_THREAD: u32 = 1;
 const T_SIGACTIONS: u32 = 2;
@@ -189,7 +191,7 @@ fn file_record(f: &File, pipes: &mut Vec<*const crate::Pipe>) -> Vec<u8> {
                 (K_PIPE, (pipes.len() - 1) as u32, p.buf.borrow().iter().copied().collect())
             }
         }
-    } else if f.special.is_some() {
+    } else if f.special.is_some() || f.link {
         (K_UNCARRIED, 0, Vec::new())
     } else if f.reopen {
         (K_HOST, 0, Vec::new())
@@ -209,11 +211,17 @@ fn file_record(f: &File, pipes: &mut Vec<*const crate::Pipe>) -> Vec<u8> {
     o.u64(f.entries.get());
     o.u64(f.cookie.get());
     o.u32(pipe);
-    o.u32(f.path.len() as u32);
+    o.u32(f.path().len() as u32);
     o.u64(bytes.len() as u64);
-    o.bytes(&f.path);
+    o.bytes(&f.path());
     o.bytes(&bytes);
     o.0
+}
+
+// Whether the working directory or an open file has no name: the note keeps paths, and whatever has that name at a start is another file.
+fn nameless(q: &Proc) -> bool {
+    let gone = |place: &Place| place.state() != State::Named;
+    gone(&q.cwd) || q.fds.iter().filter_map(|e| e.file.as_ref()).any(|f| f.reopen && f.name.as_deref().is_some_and(gone))
 }
 
 /// The descriptor of the note for process q of run k.
@@ -228,6 +236,7 @@ pub(crate) fn encode(k: &ArmuLinux, q: &Proc) -> Vec<u8> {
         (q.vforked != crate::Vforked::No || q.lent.is_some(), F_VFORK),
         (crate::syscall::calls::sigevents_state::queued(q), F_QUEUED),
         (k.procs.iter().any(|p| p.ppid == q.pid) || k.zombies.iter().any(|z| z.ppid == q.pid), F_CHILDREN),
+        (nameless(q), F_NAMELESS),
     ]
     .iter()
     .filter(|(set, _)| *set)
@@ -289,7 +298,7 @@ pub(crate) fn encode(k: &ArmuLinux, q: &Proc) -> Vec<u8> {
         info(i as u32 + 1, t.pending, &t.info, &t.tails);
     }
     o.record(T_SIGINFO, &infos.0);
-    o.record(T_CWD, &q.cwd);
+    o.record(T_CWD, &q.cwd.path());
     o.record(T_MAPS, &pairs(q.maps.iter().copied()));
     let mut vm = Out(Vec::new());
     for (start, s) in q.vm.each() {
@@ -469,8 +478,14 @@ pub(crate) fn decode(b: &[u8]) -> Option<RunNote> {
                     if n.vm.len() >= crate::guest::MAX_AREAS {
                         return None;
                     }
-                    let seg =
-                        Seg { end, prot: (bits & 7) as u8, shared: bits & 0x100 != 0, offset, name: (bits & 0x200 != 0).then(|| Rc::from(name)) };
+                    let seg = Seg {
+                        end,
+                        prot: (bits & 7) as u8,
+                        shared: bits & 0x100 != 0,
+                        offset,
+                        name: (bits & 0x200 != 0).then(|| Rc::from(name)),
+                        dev: None,
+                    };
                     n.vm.try_reserve(1).ok()?;
                     n.vm.push((start, seg));
                 }

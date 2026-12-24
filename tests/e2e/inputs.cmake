@@ -5,8 +5,8 @@
 # (examples/node-program/test/runtimes.test.ts and ruby_network.test.ts). A release branch drops a build when a rebuild replaces it: a 404 means the line
 # takes the new build and its hash.
 set(alpine https://dl-cdn.alpinelinux.org/alpine/v3.24)
-armu_fetch(e2e_fetched alpine-busybox-1.37.0-r32.apk ${alpine}/main/aarch64/busybox-1.37.0-r32.apk
-  eaeb4010d202044699cf0d58dcf4359bc05091d30cc32f1697daa984a7ec1d00)  # GPL-2.0-only
+armu_fetch(e2e_fetched alpine-busybox-1.37.0-r35.apk ${alpine}/main/aarch64/busybox-1.37.0-r35.apk
+  98d432c13f7dfcfa0e8d2c5d7e10a4f7a8d82149fb29cf22ca717b94fd96c6c9)  # GPL-2.0-only
 armu_fetch(e2e_fetched alpine-xz-5.8.5-r0.apk ${alpine}/main/aarch64/xz-5.8.5-r0.apk
   44909d61f10af3eaae8ca70cce2ffe88e97d5abdfe7288bd6767fb46b51c781d)  # GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later
 armu_fetch(e2e_fetched alpine-xz-libs-5.8.5-r0.apk ${alpine}/main/aarch64/xz-libs-5.8.5-r0.apk
@@ -41,8 +41,8 @@ armu_fetch(e2e_fetched alpine-sqlite-libs-3.54.1-r1.apk ${alpine}/main/aarch64/s
   16c0b81b2fc1ef923a95cdc483d938c6a0450c650b03f8c4d8ac313f2bf348d7)  # blessing
 armu_fetch(e2e_fetched alpine-ruby-3.4.13-r0.apk ${alpine}/main/aarch64/ruby-3.4.13-r0.apk
   7c14b09a4464924c70094099f9b537deba87f3dbd2fcb3557ee991462be4fd1b)  # Ruby AND BSD-2-Clause AND MIT
-armu_fetch(e2e_fetched alpine-busybox-binsh-1.37.0-r32.apk ${alpine}/main/aarch64/busybox-binsh-1.37.0-r32.apk
-  532756e34e7416f67a49a95823a37930657edb122b59c43f4c30488558ad52c5)  # GPL-2.0-only
+armu_fetch(e2e_fetched alpine-busybox-binsh-1.37.0-r35.apk ${alpine}/main/aarch64/busybox-binsh-1.37.0-r35.apk
+  85d13cc9ae34f3d91be5faa35887691a8297cc88df1c0cafde5a9ee10850b238)  # GPL-2.0-only
 armu_fetch(e2e_fetched alpine-gmp-6.3.0-r4.apk ${alpine}/main/aarch64/gmp-6.3.0-r4.apk
   4dab6e86b850fe1b5bc0cf2fac17efa4d7f648bea44f3d9019694cc1e1cb12b7)  # LGPL-3.0-or-later OR GPL-2.0-or-later
 armu_fetch(e2e_fetched alpine-ruby-libs-3.4.13-r0.apk ${alpine}/main/aarch64/ruby-libs-3.4.13-r0.apk

@@ -10,6 +10,9 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crate::place::Place;
 
 // What names a file: its inode number, or for a number of 0 its guest path.
 pub(crate) type Key = (u64, Vec<u8>);
@@ -246,20 +249,42 @@ mod tests {
     }
 }
 
-// The files that a process maps MAP_SHARED, named by guest path like the locks. A shared mapping here is a copy made when mmap ran, so a write to the file
+// The files that a process maps MAP_SHARED. A shared mapping here is a copy made when mmap ran, so a write to the file
 // that goes around it would leave it stale without a word: the layer stops at such a write instead.
 #[derive(Default)]
 pub(crate) struct SharedMaps {
-    maps: Vec<(Vec<u8>, i64, u64, u64)>, // path, pid and the range [lo, hi) of the mapping
+    maps: Vec<(Mapped, i64, u64, u64)>, // the file, pid and the range [lo, hi) of the mapping
+}
+
+// A mapped file: its name, and its inode number and identity as the host gave them (0 when unknown).
+#[derive(Clone)]
+struct Mapped {
+    name: Rc<Place>,
+    ino: u64,
+    identity: u64,
 }
 
 impl SharedMaps {
-    pub fn add(&mut self, path: &[u8], pid: i64, lo: u64, hi: u64) {
-        self.maps.push((path.to_vec(), pid, lo, hi));
+    pub fn add(&mut self, file: &crate::File, pid: i64, lo: u64, hi: u64) {
+        let Some(name) = file.name.clone() else { return };
+        let mapped = Mapped { name, ino: file.ino, identity: file.file_identity.unwrap_or(0) };
+        self.maps.push((mapped, pid, lo, hi));
     }
-    // Whether any process maps the file.
+    pub fn is_empty(&self) -> bool {
+        self.maps.is_empty()
+    }
+    // Whether any process maps the file that has the name path.
     pub fn holds(&self, path: &[u8]) -> bool {
-        self.maps.iter().any(|m| m.0 == path)
+        self.maps.iter().any(|m| m.0.name.named().is_some_and(|named| named == path))
+    }
+    // Whether any process maps the file that is open, whatever name it has now. An inode number with another identity is another file; a host
+    // without inode numbers leaves the names to tell.
+    pub fn holds_file(&self, file: &crate::File) -> bool {
+        let identity = file.file_identity.unwrap_or(0);
+        self.maps.iter().map(|m| &m.0).any(|m| match file.ino {
+            0 => file.name.as_ref().is_some_and(|name| Rc::ptr_eq(name, &m.name) || name.named().is_some_and(|n| m.name.named() == Some(n))),
+            ino => ino == m.ino && (identity == m.identity || identity == 0 || m.identity == 0),
+        })
     }
     // The process unmapped [lo, hi).
     pub fn cut(&mut self, pid: i64, lo: u64, hi: u64) {
@@ -285,5 +310,42 @@ impl SharedMaps {
     }
     pub fn release_process(&mut self, pid: i64) {
         self.maps.retain(|m| m.1 != pid);
+    }
+}
+
+// The regular files that open descriptions of the run write, by inode number, and those its processes execute, by inode number and time of the last
+// change of the content (a host may give the number of a removed program to a new file), for ETXTBSY. Each holder keeps the token of its entry: a
+// file whose token nobody holds is free.
+#[derive(Default)]
+pub(crate) struct Busy {
+    written: std::collections::BTreeMap<u64, std::rc::Weak<()>>,
+    run: std::collections::BTreeMap<(u64, i64), std::rc::Weak<()>>,
+}
+
+fn hold<K: Ord>(map: &mut std::collections::BTreeMap<K, std::rc::Weak<()>>, key: K) -> std::rc::Rc<()> {
+    map.retain(|_, token| token.strong_count() != 0);
+    if let Some(token) = map.get(&key).and_then(std::rc::Weak::upgrade) {
+        return token;
+    }
+    let token = std::rc::Rc::new(());
+    map.insert(key, std::rc::Rc::downgrade(&token));
+    token
+}
+
+impl Busy {
+    pub fn write(&mut self, ino: u64) -> std::rc::Rc<()> {
+        hold(&mut self.written, ino)
+    }
+    pub fn execute(&mut self, ino: u64, mtime_ns: i64) -> std::rc::Rc<()> {
+        hold(&mut self.run, (ino, mtime_ns))
+    }
+    pub fn written(&self, ino: u64) -> bool {
+        self.written.get(&ino).is_some_and(|token| token.strong_count() != 0)
+    }
+    pub fn executed(&self, ino: u64, mtime_ns: i64) -> bool {
+        self.run.get(&(ino, mtime_ns)).is_some_and(|token| token.strong_count() != 0)
+    }
+    pub fn executes_any(&self) -> bool {
+        self.run.values().any(|token| token.strong_count() != 0)
     }
 }

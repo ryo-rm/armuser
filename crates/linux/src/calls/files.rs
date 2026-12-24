@@ -9,22 +9,10 @@ use crate::syscall::*;
 #[path = "files_io.rs"]
 mod files_io;
 
-const TIOCOUTQ: u64 = 0x5411;
-
-// Whether no kind of file of the layer implements the ioctl request, which a kernel then answers with ENOTTY: a request of a device (a tape drive, a disk, a
-// terminal, a sound card) sent to a file, a pipe or a socket. The requests that a kernel's own layers answer for every file or socket, and so a program may
-// rely on, are not those: the generic file requests (FIBMAP, FIGETBSZ, FIOASYNC, FIOQSIZE, the owner of the signal of an asynchronous file), the file system
-// requests (the flags, the extended attributes, the clone and the deduplication of ranges, the identity of the file system) and the requests of sockets (0x89xx and the size of the send queue), which stop the run by name.
-fn ioctl_has_no_owner(request: u64, socket: bool) -> bool {
-    const GENERIC: [u64; 10] = [1, 2, 0x5452, 0x5460, 0x8901, 0x8902, 0x8903, 0x8904, 0x8905, 0x8906];
-    let request = request & 0xffff_ffff;
-    let kind = (request >> 8) & 0xff;
-    let known = [FICLONE, FIONREAD, FIONBIO, FIONCLEX, FIOCLEX, TCGETS, TIOCGWINSZ];
-    !(GENERIC.contains(&request)
-        || known.contains(&request)
-        || matches!(kind, 0x66 | 0x58 | 0x94 | 0x15)
-        || ((kind == 0x89 || request == TIOCOUTQ) && socket))
-}
+const FIOASYNC: u64 = 0x5452;
+// The requests that change a network interface or a route: SIOCADDRT, SIOCDELRT, SIOCSIFNAME, SIOCSIFFLAGS, SIOCSIFADDR, SIOCSIFDSTADDR,
+// SIOCSIFBRDADDR, SIOCSIFNETMASK, SIOCSIFMETRIC, SIOCSIFMTU, SIOCSIFHWADDR and SIOCSIFTXQLEN.
+const SIOCSIF: [u64; 12] = [0x890b, 0x890c, 0x8923, 0x8914, 0x8916, 0x8918, 0x891a, 0x891c, 0x891e, 0x8922, 0x8924, 0x8943];
 
 pub(crate) const ROWS: &[Call] = &[
     call("getcwd", "", &[], &[], |p, a| p.getcwd(a[0], a[1])),
@@ -33,141 +21,54 @@ pub(crate) const ROWS: &[Call] = &[
         None => err(ARMU_ERRNO_EBADF),
     }),
     call("dup3", "", &[], &[], |p, a| p.dup3(a[0], a[1], a[2])),
-    call(
-        "fcntl",
-        "",
-        &[
-            value(
-                "command",
-                10,
-                &[
-                    ("F_DUPFD", F_DUPFD),
-                    ("F_GETFD", F_GETFD),
-                    ("F_SETFD", F_SETFD),
-                    ("F_GETFL", F_GETFL),
-                    ("F_SETFL", F_SETFL),
-                    ("F_DUPFD_CLOEXEC", F_DUPFD_CLOEXEC),
-                    ("F_GETLK", F_GETLK),
-                    ("F_SETLK", F_SETLK),
-                    ("F_SETLKW", F_SETLKW),
-                ],
-                &[
-                    ("F_SETOWN", 8),
-                    ("F_GETOWN", 9),
-                    ("F_SETSIG", 10),
-                    ("F_GETSIG", 11),
-                    ("F_OFD_GETLK", 36),
-                    ("F_OFD_SETLK", 37),
-                    ("F_OFD_SETLKW", 38),
-                    ("F_SETPIPE_SZ", 1031),
-                    ("F_GETPIPE_SZ", 1032),
-                    ("F_ADD_SEALS", 1033),
-                    ("F_GET_SEALS", 1034),
-                ],
-            ),
-            // The access mode passes and changes nothing, as in Linux. O_LARGEFILE is always set on a 64-bit kernel.
-            bits(
-                "F_SETFL flags",
-                8,
-                &[("O_WRONLY", O_WRONLY), ("O_RDWR", O_RDWR), ("O_APPEND", O_APPEND), ("O_NONBLOCK", O_NONBLOCK), ("O_LARGEFILE", O_LARGEFILE)],
-                OTHER_STATUS,
-            ),
-        ],
-        &["F_SETFL that changes O_APPEND of a host file"],
-        |p, a| p.fcntl(a[0], a[1], a[2]),
-    ),
-    call(
-        "ioctl",
-        "",
-        // No fd is a terminal in this layer: the terminal requests fail with ENOTTY.
-        &[value(
-            "request",
-            16,
-            &[
-                ("TCGETS", TCGETS),
-                ("TIOCGWINSZ", TIOCGWINSZ),
-                ("FICLONE", FICLONE),
-                ("FIONREAD", FIONREAD),
-                ("FIONBIO", FIONBIO),
-                ("FIONCLEX", FIONCLEX),
-                ("FIOCLEX", FIOCLEX),
-                ("SIOCGIFNAME", SIOCGIFNAME),
-                ("SIOCGIFCONF", SIOCGIFCONF),
-                ("SIOCGIFFLAGS", SIOCGIFFLAGS),
-                ("SIOCGIFADDR", SIOCGIFADDR),
-                ("SIOCGIFDSTADDR", SIOCGIFDSTADDR),
-                ("SIOCGIFBRDADDR", SIOCGIFBRDADDR),
-                ("SIOCGIFNETMASK", SIOCGIFNETMASK),
-                ("SIOCGIFMETRIC", SIOCGIFMETRIC),
-                ("SIOCGIFMTU", SIOCGIFMTU),
-                ("SIOCGIFHWADDR", SIOCGIFHWADDR),
-                ("SIOCGIFINDEX", SIOCGIFINDEX),
-                ("SIOCGIFTXQLEN", SIOCGIFTXQLEN),
-                ("SIOCGIFMAP", SIOCGIFMAP),
-            ],
-            &[],
-        )],
-        &["FIONREAD of a standard stream", "FIONREAD of a connection outside the run"],
-        |p, a| {
-            let Some(f) = p.data_file(a[0]) else { return err(ARMU_ERRNO_EBADF) };
-            if ioctl_has_no_owner(a[1], f.socket().is_some()) {
-                return err(if f.chr && (f.rdev == RDEV_RANDOM || f.rdev == RDEV_URANDOM) { ARMU_ERRNO_EINVAL } else { ARMU_ERRNO_ENOTTY });
-            }
-            if !p.takes("ioctl", "request", a[1]) {
-                return 0;
-            }
-            match a[1] {
-                // The files of the layer live where the host puts them, and a reflink is the file system's: none of them has it, as a tmpfs has not.
-                FICLONE => {
-                    if p.data_file(a[2]).is_none() {
-                        err(ARMU_ERRNO_EBADF)
-                    } else {
-                        err(ARMU_ERRNO_EOPNOTSUPP)
-                    }
+    // F_SETOWN and F_SETSIG are kept for the guest to read back: no SIGIO is sent, so turning on O_ASYNC stops the run. A pipe holds 65536 bytes whatever is asked, so F_SETPIPE_SZ
+    // answers that and is EPERM past it. Every other command, the locks of an open file and the seals among them, is EINVAL.
+    call("fcntl", "", &[], &["F_SETFL that changes O_APPEND of a host file", ASYNC_SET], |p, a| p.fcntl(a[0], a[1], a[2])),
+    // No fd is a terminal in this layer, unless the host serves it (host_devices): the terminal requests fail with ENOTTY, as every request the layer does
+    // not have does. A request that changes a network interface is EPERM. FIOASYNC that turns on O_ASYNC of a pipe, a socket, a device or a stream stops the run.
+    call("ioctl", "", &[], &[ASYNC_REQUEST], |p, a| {
+        let Some(f) = p.data_file(a[0]) else { return err(ARMU_ERRNO_EBADF) };
+        if let Some(answer) = p.host_ioctl(&f, &a) {
+            return answer;
+        }
+        let random = f.chr && (f.rdev == RDEV_RANDOM || f.rdev == RDEV_URANDOM);
+        match a[1] & 0xffff_ffff {
+            // The files of the layer live where the host puts them, and a reflink is the file system's: none of them has it, as a tmpfs has not.
+            FICLONE if !random => {
+                if p.data_file(a[2]).is_none() {
+                    err(ARMU_ERRNO_EBADF)
+                } else {
+                    err(ARMU_ERRNO_EOPNOTSUPP)
                 }
-                FIOCLEX | FIONCLEX => {
-                    if let Some(e) = usize::try_from(a[0]).ok().and_then(|i| p.fds.get_mut(i)) {
-                        e.cloexec = a[1] == FIOCLEX;
-                    }
-                    0
-                }
-                FIONBIO | FIONREAD => p.ioctl_int(a[0], a[1], a[2]),
-                SIOCGIFNAME | SIOCGIFCONF | SIOCGIFFLAGS | SIOCGIFADDR | SIOCGIFDSTADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK | SIOCGIFMETRIC
-                | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFINDEX | SIOCGIFTXQLEN | SIOCGIFMAP => p.interface_ioctl(f.socket().cloned(), a[1], a[2]),
-                // The random devices answer a request they do not know with EINVAL, where the other files say they are no terminal.
-                _ if f.chr && (f.rdev == RDEV_RANDOM || f.rdev == RDEV_URANDOM) => err(ARMU_ERRNO_EINVAL),
-                _ => err(ARMU_ERRNO_ENOTTY),
             }
-        },
-    ),
+            FIOCLEX | FIONCLEX => {
+                if let Some(e) = usize::try_from(a[0]).ok().and_then(|i| p.fds.get_mut(i)) {
+                    e.cloexec = a[1] & 0xffff_ffff == FIOCLEX;
+                }
+                0
+            }
+            request @ (FIONBIO | FIONREAD) if !random || request == FIONBIO => p.ioctl_int(a[0], request, a[2]),
+            FIOASYNC => p.ioctl_async(&f, a[2]),
+            request @ (SIOCGIFNAME | SIOCGIFCONF | SIOCGIFFLAGS | SIOCGIFADDR | SIOCGIFDSTADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK | SIOCGIFMETRIC
+            | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFINDEX | SIOCGIFTXQLEN | SIOCGIFMAP)
+                if !random =>
+            {
+                p.interface_ioctl(f.socket().cloned(), request, a[2])
+            }
+            request if SIOCSIF.contains(&request) && f.socket().is_some() => err(ARMU_ERRNO_EPERM),
+            // The random devices answer a request they do not know with EINVAL, where the other files say they are no terminal.
+            _ => err(if random { ARMU_ERRNO_EINVAL } else { ARMU_ERRNO_ENOTTY }),
+        }
+    }),
     call("chdir", "stat", &[], &[], |p, a| p.chdir(a[0])),
     call("fchdir", "", &[], &[], |p, a| p.fchdir(a[0])),
     call(
         "openat",
         "stat open fstat fchown",
-        // O_NONBLOCK passes: the host opens only files and directories, and a read or a write of those never waits.
-        &[bits(
-            "flags",
-            8,
-            &[
-                ("O_WRONLY", O_WRONLY),
-                ("O_RDWR", O_RDWR),
-                ("O_CREAT", O_CREAT),
-                ("O_EXCL", O_EXCL),
-                ("O_NOCTTY", O_NOCTTY),
-                ("O_TRUNC", O_TRUNC),
-                ("O_APPEND", O_APPEND),
-                ("O_NONBLOCK", O_NONBLOCK),
-                ("O_DIRECTORY", O_DIRECTORY),
-                ("O_NOFOLLOW", O_NOFOLLOW),
-                ("O_LARGEFILE", O_LARGEFILE),
-                ("O_CLOEXEC", O_CLOEXEC),
-                ("O_PATH", O_PATH),
-                ("O_NOATIME", O_NOATIME),
-            ],
-            &[("O_DSYNC", 0o10000), ("O_ASYNC", 0o20000), ("O_DIRECT", 0o200000), ("O_SYNC", 0o4010000), ("O_TMPFILE", 0o20000000)],
-        )],
-        &["with the access mode 3", "with O_PATH and O_NOFOLLOW of a symbolic link", "O_TRUNC of a file that a shared mapping holds"],
+        // O_NONBLOCK passes: the host opens only files and directories, and a read or a write of those never waits. O_SYNC and O_DSYNC pass too: the layer
+        // keeps no cache of its own that a write could stay in. A bit that is no flag is ignored, as a kernel ignores it.
+        &[],
+        &["with the access mode 3", "O_TRUNC of a file that a shared mapping holds"],
         |p, a| p.openat(sign(a[0]), a[1], a[2], a[3]),
     ),
     call("close", "close", &[], &[], |p, a| {
@@ -180,6 +81,7 @@ pub(crate) const ROWS: &[Call] = &[
         if let Some(slot) = usize::try_from(a[0]).ok().and_then(|i| p.fds.get_mut(i)) {
             *slot = Fd::default();
         }
+        p.h.state().flight.loosen();
         0
     }),
     call("getdents64", "readdir stat", &[], &[], |p, a| p.getdents64(a[0], a[1], a[2])),
@@ -209,7 +111,7 @@ pub(crate) const ROWS: &[Call] = &[
         "sendfile",
         "read write",
         &[],
-        &["with an offset pointer", "a write to a file that a shared mapping holds", "of a memfd", "to a connection outside the run"],
+        &["a write to a file that a shared mapping holds", "of a memfd", "to a connection outside the run"],
         |p, a| p.sendfile(a[0], a[1], a[2], a[3]),
     ),
     call(
@@ -340,24 +242,24 @@ pub(crate) const ROWS: &[Call] = &[
     absent("file_getattr", 6, 17),
     absent("file_setattr", 6, 17),
     absent("fchroot", 7, 0),
-    // Administration and privilege: out of scope, the run stops and names the call.
-    out_of_scope("lookup_dcookie"),
-    out_of_scope("umount2"),
-    out_of_scope("mount"),
-    out_of_scope("pivot_root"),
-    out_of_scope("nfsservctl"),
-    out_of_scope("chroot"),
-    out_of_scope("quotactl"),
-    out_of_scope("swapon"),
-    out_of_scope("swapoff"),
-    out_of_scope("name_to_handle_at"),
-    out_of_scope("open_by_handle_at"),
-    out_of_scope("open_tree"),
-    out_of_scope("move_mount"),
-    out_of_scope("fsopen"),
-    out_of_scope("fsconfig"),
-    out_of_scope("fsmount"),
-    out_of_scope("fspick"),
+    // Administration and privilege: out of scope, each answers the errno given.
+    out_of_scope("lookup_dcookie", ARMU_ERRNO_ENOSYS),
+    out_of_scope("umount2", ARMU_ERRNO_EPERM),
+    out_of_scope("mount", ARMU_ERRNO_EPERM),
+    out_of_scope("pivot_root", ARMU_ERRNO_EPERM),
+    out_of_scope("nfsservctl", ARMU_ERRNO_ENOSYS),
+    out_of_scope("chroot", ARMU_ERRNO_EPERM),
+    out_of_scope("quotactl", ARMU_ERRNO_EPERM),
+    out_of_scope("swapon", ARMU_ERRNO_EPERM),
+    out_of_scope("swapoff", ARMU_ERRNO_EPERM),
+    out_of_scope("name_to_handle_at", ARMU_ERRNO_EOPNOTSUPP),
+    out_of_scope("open_by_handle_at", ARMU_ERRNO_EPERM),
+    out_of_scope("open_tree", ARMU_ERRNO_EPERM),
+    out_of_scope("move_mount", ARMU_ERRNO_EPERM),
+    out_of_scope("fsopen", ARMU_ERRNO_EPERM),
+    out_of_scope("fsconfig", ARMU_ERRNO_EPERM),
+    out_of_scope("fsmount", ARMU_ERRNO_EPERM),
+    out_of_scope("fspick", ARMU_ERRNO_EPERM),
     // The call that reserve, flush or move bytes of files (files_io.rs). A host with no cache between a write and the file has nothing to flush or read ahead.
     call(
         "fallocate",
@@ -373,8 +275,8 @@ pub(crate) const ROWS: &[Call] = &[
     ),
     call("sync_file_range", "", &[], &[], |p, a| p.sync_file_range(a[0], sign(a[1]), sign(a[2]), a[3])),
     call("readahead", "", &[], &[], |p, a| p.readahead(a[0])),
-    call("openat2", "stat open fstat fchown", &[], &["with a resolve flag"], |p, a| p.openat2(sign(a[0]), a[1], a[2], a[3])),
-    call("mknodat", "stat open fchown close", &[], &["of a device, a named pipe or a socket"], |p, a| p.mknodat(sign(a[0]), a[1], a[2])),
+    call("openat2", "stat open fstat fchown", &[], &[], |p, a| p.openat2(sign(a[0]), a[1], a[2], a[3])),
+    call("mknodat", "stat open fchown close", &[], &[], |p, a| p.mknodat(sign(a[0]), a[1], a[2])),
     call("splice", "read write seek", &[], &["a write to a file that a shared mapping holds", "of a socket"], |p, a| p.splice(a)),
     call("tee", "", &[], &[], |p, a| p.tee(a[0], a[1], a[2], a[3])),
     call("vmsplice", "", &[], &[], |p, a| p.vmsplice(a[0], a[1], a[2], a[3])),

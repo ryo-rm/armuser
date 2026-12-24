@@ -89,6 +89,11 @@ addToLibrary({
   armu_host_recvfrom__deps: ['$armuBytes'],
   armu_host_recvfrom__sig: 'iipppp',
   armu_host_recvfrom: (fd, name, nameLen, buf, n) => (Module['host'].recvfrom ? Module['host'].recvfrom(fd, armuBytes(name, nameLen), armuBytes(buf, n)) : -38),
+  // The devices of the host: this module has none. -25 is ARMU_ERRNO_ENOTTY and -19 ARMU_ERRNO_ENODEV.
+  armu_host_ioctl__sig: 'iip',
+  armu_host_ioctl: (_fd, _call) => -25,
+  armu_host_mappable__sig: 'iijji',
+  armu_host_mappable: (_fd, _offset, _len, _prot) => -19,
   // Not of the host table: the sink of the core file a session writes (packages/linux, Session.writeCore), which it puts on the module as coreSink.
   armu_core_sink__deps: ['$armuBytes'],
   armu_core_sink__sig: 'ijpp',

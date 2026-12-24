@@ -463,7 +463,7 @@ pub(crate) fn timer_create(p: &mut Proc, clock: u64, sevp: u64, idp: u64) -> i64
         Notify::Signal { sig: SIGALRM, value: 0, tid: None } // the value is the id, which is not chosen yet
     } else {
         // A struct sigevent is 64 bytes: the value at 0, the signal at 8, the notification at 12 and the thread at 16.
-        let Some(raw) = p.mem.read_array::<64>(sevp) else { return err(ARMU_ERRNO_EFAULT) };
+        let Some(raw) = crate::abi!(p, p.arm_sigevent(sevp), p.mem.read_array::<64>(sevp)) else { return err(ARMU_ERRNO_EFAULT) };
         let int = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().unwrap_or([0; 4]));
         let value = u64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
         let (signo, notify, tid) = (int(8), int(12), int(16));
@@ -541,7 +541,7 @@ pub(crate) fn timer_gettime(p: &mut Proc, id: u64, addr: u64) -> i64 {
     let Some(i) = index(p, id) else { return err(ARMU_ERRNO_EINVAL) };
     let Some(t) = p.timers.list.get(i).copied() else { return err(ARMU_ERRNO_EINVAL) };
     let now = p.h.clock(ARMU_HOST_CLOCK_MONOTONIC);
-    if p.put(addr, &t.alarm.spec(now)).is_some() {
+    if crate::wire!(p, Time32, p.put_arm_timer_pair(addr, &t.alarm.spec(now)), p.put(addr, &t.alarm.spec(now))).is_some() {
         0
     } else {
         err(ARMU_ERRNO_EFAULT)

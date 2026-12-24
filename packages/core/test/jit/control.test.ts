@@ -392,7 +392,7 @@ test.for(['veneer', 'callee', 'unmap', 'fault', 'lr', 'store', 'self', 'protect'
         cpu.run();
         e.write(P(3), w32([BRK]));
       }
-      for (let i = 0; i < 80; i++) {
+      for (let i = 0; i < 320; i++) {
         reset();
         cpu.run();
       }

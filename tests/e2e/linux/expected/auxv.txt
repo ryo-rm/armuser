@@ -26,4 +26,9 @@ the heap grows by 1 MiB = yes
 a fresh mapping is above the break = yes
 a fresh mapping is below the stack = yes
 the program lies below the break = yes
+the strings of argv and envp follow one another = yes
+the name of the program follows them = yes
+eight zero bytes end the stack = yes
+AT_PLATFORM lies below the strings = yes
+AT_RANDOM lies below AT_PLATFORM = yes
 exit 0

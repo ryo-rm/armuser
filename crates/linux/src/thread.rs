@@ -261,6 +261,10 @@ impl Proc {
         if cmd > FUTEX_LOCK_PI2 {
             return err(ARMU_ERRNO_ENOSYS);
         }
+        // The priority-inheritance operations, as a kernel without them answers: a C library asks before it makes such a mutex.
+        if matches!(cmd, 6..=8 | 11..=13) {
+            return err(ARMU_ERRNO_ENOSYS);
+        }
         if !self.takes("futex", "operation", cmd as u64) {
             return 0;
         }

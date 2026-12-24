@@ -51,7 +51,7 @@ armu_linux_config config_of(const armu_host *table) {
 }  // namespace
 
 TEST_CASE("a_table_without_a_required_function_is_refused_when_the_run_is_made") {
-  CHECK_EQ(kFunctions, 31);
+  CHECK_EQ(kFunctions, 33);
   CHECK_EQ(offsetof(armu_host, sleep), offsetof(armu_host, read) + kSlotSleep * sizeof(void *));
   CHECK_EQ(offsetof(armu_host, link), offsetof(armu_host, read) + kSlotLink * sizeof(void *));
   CHECK_EQ(offsetof(armu_host, poll), offsetof(armu_host, read) + kSlotPoll * sizeof(void *));
@@ -574,14 +574,15 @@ TEST_CASE("the_memory_and_first_touch_reports_are_refused_from_a_host_function")
 
 // The last member of the configuration ends where the structure does, so a member that a newer header adds makes the structure longer and an older
 // library sees it; the structure begins with its size, which is how a library tells the version of its caller.
-TEST_CASE("the_configuration_is_80_bytes_and_begins_with_its_size") {
-  CHECK_EQ(sizeof(armu_linux_config), 80);
+TEST_CASE("the_configuration_is_88_bytes_and_begins_with_its_size") {
+  CHECK_EQ(sizeof(armu_linux_config), 88);
   CHECK_EQ(offsetof(armu_linux_config, size), 0);
   CHECK_EQ(offsetof(armu_linux_config, hostcall_region_size), 40);
   CHECK_EQ(offsetof(armu_linux_config, processors), 48);
   CHECK_EQ(offsetof(armu_linux_config, profile_period), 56);
   CHECK_EQ(offsetof(armu_linux_config, profile_limit), 64);
   CHECK_EQ(offsetof(armu_linux_config, direct_mmap), 72);
+  CHECK_EQ(offsetof(armu_linux_config, host_devices), 80);
 }
 
 TEST_CASE("the_table_begins_with_its_size_and_a_reserved_word_that_must_be_zero") {
@@ -602,6 +603,16 @@ TEST_CASE("direct_mmap_is_validated_only_when_the_configuration_includes_it") {
   cfg.direct_mmap = 2;
   CHECK_EQ(armu_linux_new(&cfg, &g.p), ARMU_ERR_ARG);
   cfg.size = offsetof(armu_linux_config, direct_mmap);
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+}
+
+TEST_CASE("host_devices_is_validated_only_when_the_configuration_includes_it") {
+  Proc g;
+  g.table.ioctl = nullptr;
+  auto cfg = config_of(&g.table);
+  cfg.host_devices = 1;
+  CHECK_EQ(armu_linux_new(&cfg, &g.p), ARMU_ERR_ARG);
+  cfg.size = offsetof(armu_linux_config, host_devices);
   REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
 }
 

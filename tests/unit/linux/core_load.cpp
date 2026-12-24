@@ -400,6 +400,42 @@ TEST_CASE("test_a_core_of_a_process_with_a_child_is_refused_by_name") {
   CHECK_EQ(s.file.outside, 0u);
 }
 
+// A core keeps the paths of the working directory and of the open files, so one that lost its name is not carried: whatever has the name at the
+// start is another.
+TEST_CASE("test_a_core_of_a_process_whose_working_directory_was_removed_is_refused_by_name") {
+  Guest c;
+  c.sys(NR_chdir, {kPath}, 20).sys(NR_unlinkat, {kAtFdcwd, kPath, 0x200}, 21);
+  c.spin();
+  Proc whole;
+  whole.host.add("/g", true);
+  whole.start(c);
+  whole.put_str(kPath, "/g");
+  whole.step(1 << 16);
+  REQUIRE_EQ(whole.x(21), 0);
+  const std::vector<uint8_t> core = core_of(whole);
+  Started s;
+  s.g.host.add("/g", true);
+  CHECK_EQ(s.start(core), ARMU_ERR_UNIMPL);
+  CHECK_NE(std::string(armu_linux_message(s.g.p)).find("whose name was removed"), std::string::npos);
+}
+
+TEST_CASE("test_a_core_of_a_process_with_a_removed_file_open_is_refused_by_name") {
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19).sys(NR_unlinkat, {kAtFdcwd, kPath, 0}, 21);
+  c.spin();
+  Proc whole;
+  whole.host.add("/f", false, "old");
+  whole.start(c);
+  whole.put_str(kPath, "/f");
+  whole.step(1 << 16);
+  REQUIRE_EQ(whole.x(21), 0);
+  const std::vector<uint8_t> core = core_of(whole);
+  Started s;
+  s.g.host.add("/f", false, "other");
+  CHECK_EQ(s.start(core), ARMU_ERR_UNIMPL);
+  CHECK_NE(std::string(armu_linux_message(s.g.p)).find("whose name was removed"), std::string::npos);
+}
+
 namespace {
 
 using Bytes = std::vector<uint8_t>;

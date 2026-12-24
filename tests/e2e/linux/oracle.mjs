@@ -100,20 +100,24 @@ for p in ${selected.join(' ')}; do
   if [ $p = dev ]; then
     $b mkdir -m 755 /r/dev
 ${DEVICES.map(([n, major, minor]) => `    $b mknod -m 666 /r/dev/${n} c ${major} ${minor}`).join('\n')}
+    $b ln -s /proc/self/fd /r/dev/fd
+    $b ln -s /proc/self/fd/0 /r/dev/stdin
+    $b ln -s /proc/self/fd/1 /r/dev/stdout
+    $b ln -s /proc/self/fd/2 /r/dev/stderr
   fi
-  # smaps, procfs and sigoutside read /proc, and procfs the cpu lists of /sys, which the root of the program has to hold.
-  if [ $p = smaps ] || [ $p = procfs ] || [ $p = sigoutside ]; then
+  # smaps, procfs, proctree and sigoutside read /proc, and procfs and proctree files of /sys, which the root of the program has to hold.
+  if [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ]; then
     $b mkdir -m 555 /r/proc
     $b mount -t proc proc /r/proc
   fi
-  if [ $p = procfs ]; then
+  if [ $p = procfs ] || [ $p = proctree ]; then
     $b mkdir -m 555 /r/sys
     $b mount -t sysfs sysfs /r/sys
   fi
   $b env -i $b chroot /r /bin/$p > /out 2>&1
   echo "exit $?" >> /out
-  if [ $p = smaps ] || [ $p = procfs ] || [ $p = sigoutside ]; then $b umount /r/proc; fi
-  if [ $p = procfs ]; then $b umount /r/sys; fi
+  if [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ]; then $b umount /r/proc; fi
+  if [ $p = procfs ] || [ $p = proctree ]; then $b umount /r/sys; fi
   $b rm -rf /r
   echo "BEGIN $p"
   $b base64 /out

@@ -11,7 +11,7 @@ full = yes
 urandom = yes
 random = yes
 tty = yes
-other entries = 0
+other entries = 4
 stat /dev = 0
    mode = 040000
 ==  = /dev/null

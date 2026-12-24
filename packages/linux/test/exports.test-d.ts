@@ -10,6 +10,7 @@ test('each entry declares the values its module exports', () => {
   expectTypeOf<keyof typeof import('@armuser/linux/diagnostics')>().toEqualTypeOf<Names<'@armuser/linux/diagnostics'>>();
   expectTypeOf<keyof typeof import('@armuser/linux/host-node')>().toEqualTypeOf<Names<'@armuser/linux/host-node'>>();
   expectTypeOf<keyof typeof import('@armuser/linux/host-memory')>().toEqualTypeOf<Names<'@armuser/linux/host-memory'>>();
+  expectTypeOf<keyof typeof import('@armuser/linux/devices')>().toEqualTypeOf<Names<'@armuser/linux/devices'>>();
   expectTypeOf<keyof typeof import('@armuser/linux/assets')>().toEqualTypeOf<Names<'@armuser/linux/assets'>>();
   expectTypeOf<keyof typeof import('@armuser/linux/worker')>().toEqualTypeOf<Names<'@armuser/linux/worker'>>();
   expectTypeOf<keyof typeof import('@armuser/linux/ffi')>().toEqualTypeOf<Names<'@armuser/linux/ffi'>>();

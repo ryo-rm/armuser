@@ -39,7 +39,39 @@ static void show_aux(const char *name, u64 type) {
   }
 }
 
+// The strings of the initial stack in the order of their addresses: each begins where the one before it ends, argv first, then envp, then the name of
+// the program, and eight zero bytes end the stack. AT_RANDOM and AT_PLATFORM lie below them.
+static void layout(int argc, char **argv, char **envp) {
+  char **e = envp;
+  while (*e) e++;
+  aux = (u64 *)(e + 1);
+  u64 random = 0, platform = 0, name = 0, top = 0;
+  find(AT_RANDOM, &random);
+  find(AT_PLATFORM, &platform);
+  find(AT_EXECFN, &name);
+  char *at = argv[0];
+  int in_order = 1;
+  for (int i = 0; i < argc; i++) {
+    in_order &= argv[i] == at;
+    at += len(argv[i]) + 1;
+  }
+  for (char **v = envp; *v; v++) {
+    in_order &= *v == at;
+    at += len(*v) + 1;
+  }
+  yes("the strings of argv and envp follow one another", in_order);
+  yes("the name of the program follows them", (char *)name == at);
+  for (u64 i = 0; i <= len((char *)name) + 8; i++) top |= i > len((char *)name) ? ((u8 *)name)[i] : 0;
+  yes("eight zero bytes end the stack", top == 0 && (name + len((char *)name) + 1 + 8) % 4096 == 0);
+  yes("AT_PLATFORM lies below the strings", platform != 0 && platform < (u64)argv[0]);
+  yes("AT_RANDOM lies below AT_PLATFORM", random != 0 && random + 16 <= platform);
+}
+
 int main(int argc, char **argv, char **envp) {
+  if (argc > 1) {
+    layout(argc, argv, envp);
+    return 0;
+  }
   char **e = envp;
   while (*e) e++;
   aux = (u64 *)(e + 1);
@@ -124,5 +156,9 @@ int main(int argc, char **argv, char **envp) {
   yes("a fresh mapping is above the break", (u64)m > brk0 + (1 << 20));
   yes("a fresh mapping is below the stack", (u64)m < (u64)argv);
   yes("the program lies below the break", (u64)__ehdr_start < brk0);
+  u64 name = 0;
+  find(AT_EXECFN, &name);
+  char *args[] = { "first", "", "third argument", 0 }, *env[] = { "A=1", "LONGER=value", 0 };
+  show("execve", sys(NR_execve, name, args, env));
   return 0;
 }

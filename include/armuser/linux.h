@@ -6,14 +6,20 @@
    exits. A thread that loses its turn to another thread of its process loses its exclusive monitor, as at a thread switch of a kernel: its next
    store-exclusive fails. The layer reaches the outside only through the armu_host table (host.h).
 
-   A run never reports a made-up success. A system call, a flag or an instruction that the layer or the core does not implement stops the run, and
-   armu_linux_message names it. (The one exception is the vfork of a process with several threads, below.)
+   A run reports a made-up success only where this header says so: the vfork of a process with several threads, below, and the calls listed under
+   "Taken without effect". It stops only where going on would compute something wrong without telling the guest: armu_linux_message
+   names what it stopped at. A system-call number that no call has is ENOSYS. An unknown option, an unsupported flag and a call outside the layer's scope that a kernel itself may refuse fail with the
+   errno that a kernel without the feature, or one asked by a process without privilege, gives. A reserved encoding and an instruction of a feature the
+   engine does not report are SIGILL; a known gap of the core stops the run ("Faults", below).
    Processes. clone makes a process for fork (SIGCHLD alone) and for vfork (CLONE_VM | CLONE_VFORK | SIGCHLD), each also with CLONE_CHILD_SETTID and
    CLONE_CHILD_CLEARTID; a thread is described below, and every other flag stops the run. The child gets a copy of the registers of the calling thread
    and of the mapped memory, has that one thread, and shares the open files with their positions. The child of a vfork runs on the memory of its parent, and the calling thread waits until the child execs or exits: it then finds what the child stored. A signal for the
    waiting thread is acted on after that. The child may not make a thread, and a shared mapping it made stops the run when it gives the memory back. A parent with several
    threads waits the same, but its child gets a copy: what that child stores does not reach the parent, so glibc's posix_spawn reports success there for a program that cannot be
    executed, and the child exits with status 127. At most 64 processes exist at a time, children not waited for included (EAGAIN).
+   ETXTBSY. execve of a file that a description of the run has open for writing (also a script's interpreter and the interpreter of an ELF file), and an
+   open for writing, an O_TRUNC or a truncate of a file that a process of the run execed and still runs, fail with ETXTBSY. The program the embedder
+   started the run with, and what is written from outside the run, are not seen.
    execve loads an ELF file into the calling process, read through the host, and leaves the calling thread as its only thread. A script (a file that begins with #!) runs its interpreter: the
    interpreter and the one optional argument of the first line come first, then the script as execve was given it, then the arguments after the first; AT_EXECFN and the name
    of the thread stay the script's. The interpreter may be a script itself, up to 5 levels (ELOOP after that), and a first line that cannot be parsed is ENOEXEC. A program with PT_INTERP is not linked by the layer, as a kernel does not link it: the layer loads the interpreter too (a missing one
@@ -24,7 +30,8 @@
    bit that would give ids the process does not have stops the run, unless the process may not gain privileges (PR_SET_NO_NEW_PRIVS). An ET_DYN program goes to one
    sixteenth of the memory, above the guest base, with the heap after it; the interpreter goes at the top of the mmap range, below the stack: the
    same addresses every run. The vector holds AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_FLAGS, AT_ENTRY, AT_UID, AT_EUID, AT_GID, AT_EGID,
-   AT_PLATFORM, AT_HWCAP, AT_CLKTCK, AT_SECURE, AT_RANDOM, AT_HWCAP2 and AT_EXECFN; it has no vDSO (AT_SYSINFO_EHDR). wait4 and waitid report children that exited; process groups, stopped children and resource usage stop the run. The run ends when the
+   AT_PLATFORM, AT_HWCAP, AT_CLKTCK, AT_SECURE, AT_RANDOM, AT_HWCAP2 and AT_EXECFN; it has no vDSO (AT_SYSINFO_EHDR). wait4 and waitid report children that exited, by pid or process group, with the processor time and the peak of
+   memory the layer has for them and zeros for the rest; no child is ever reported stopped or continued. The run ends when the
    initial process exits, and the processes alive then are dropped.
    Threads. clone with CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD makes a thread: a cpu with a copy of the caller's registers,
    the stack given, and the caller's signal mask. CLONE_SYSVSEM, CLONE_SETTLS, CLONE_PARENT_SETTID, CLONE_CHILD_SETTID, CLONE_CHILD_CLEARTID and
@@ -32,20 +39,20 @@
    sequence, and at most 256 threads exist at a time (EAGAIN). exit ends the calling thread, and the process when it is the last one; exit_group ends
    the process. The exit of a thread walks its robust list (set_robust_list), then zeroes the word of set_tid_address or CLONE_CHILD_CLEARTID and
    wakes one waiter on it. sched_yield gives the turn away. membarrier and rseq answer ENOSYS, as a kernel built without them does.
-   Kernel release. uname reports Linux 5.10.0. It is the baseline of the system-call table: a call added to Linux after 5.10 answers ENOSYS whatever its
+   Kernel release. uname reports Linux 5.10.0, with the machine aarch64, or armv8l to a 32-bit program. It is the baseline of the system-call table: a call added to Linux after 5.10 answers ENOSYS whatever its
    arguments, as a 5.10 kernel does, so that a program that probes for it goes on without it (epoll_pwait2, fchmodat2, the Landlock calls). 5.10 is
    an LTS release in wide use and newer than what the supported C libraries need (glibc 3.2, musl and the runtimes of the tests 4.18 at most).
    The auxiliary vector likewise shows no AT_HWCAP or AT_HWCAP2 bit that Linux defined after 5.10 (crates/linux/src/table.rs lists each bit with its
    release), while the ID registers show what the engine's features say.
    The answers the tests compare with a kernel's are those of a newer kernel (tests/e2e/linux/expected/KERNEL): where an older call answers
    otherwise since 5.10, the layer gives the newer answer.
-   A call the layer implements that is newer than 5.10 stays implemented (a kernel may carry backports), and so does a flag it accepts (PR_SET_VMA,
-   MADV_POPULATE_READ and MADV_POPULATE_WRITE, RWF_NOAPPEND); none of the calls is. The calls of 5.10 or older that the layer lacks stop the run by name, split in the coverage report
-   (cargo run -p armuser-linux --example syscalls) into out of scope (administration and privilege) and todo.
+   A call the layer implements that is newer than 5.10 stays implemented (a kernel may carry backports), and so does a flag it accepts
+   (MADV_POPULATE_READ and MADV_POPULATE_WRITE, RWF_NOAPPEND); none of the calls is. The calls of 5.10 or older that the layer lacks fail with the errno the coverage report
+   (cargo run -p armuser-linux --example syscalls) gives each, split there into out of scope (administration and privilege) and todo.
    Futexes. FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAIT_BITSET, FUTEX_WAKE_BITSET, FUTEX_REQUEUE and FUTEX_CMP_REQUEUE, with and without FUTEX_PRIVATE_FLAG:
    processes share no memory, so both name the same futex of the process. Waiters wake in the order they began to wait. A timeout runs on the clock of
    the host: relative for FUTEX_WAIT, a point of the monotonic clock for FUTEX_WAIT_BITSET, or of the realtime clock with FUTEX_CLOCK_REALTIME.
-   FUTEX_WAKE_OP and the priority-inheritance operations stop the run.
+   The priority-inheritance operations are ENOSYS. FUTEX_WAKE_OP stops the run: a waker that ignored an errno would leave its waiters asleep.
    Waiting. A thread waits for a futex, for a sleep (nanosleep, clock_nanosleep), for a pipe, for a child or for the host (a read or a write of a
    standard stream or of a connection outside the run that the host answers with ARMU_ERRNO_EAGAIN, a connect it has not made yet, a wait for events on one), and the others run meanwhile. When every thread of every
    process waits, armu_linux_step asks the host to sleep until the earliest deadline (armu_host.sleep), or returns ARMU_LINUX_WAIT: when the host
@@ -53,7 +60,11 @@
    stops as a deadlock.
    Paths. The layer resolves relative paths, directory fds and "..", and hands the host absolute paths. The parent of a directory reached through a
    symbolic link is the parent of the directory the link leads to, and the working directory is the directory itself: for both the layer follows
-   the links with the host's stat and readlink.
+   the links with the host's stat and readlink. The working directory, the directory descriptors and the other open files of the host follow every
+   rename and removal the run makes: each names its file, not what has the old name, as /proc/PID/cwd and /proc/PID/fd read, and getcwd of a
+   removed directory is ENOENT. A change from outside the run is not followed: calls act on what has the name. Renaming or removing /proc or /sys
+   is EBUSY, as for a mount point. Where this differs from a kernel: "." of a removed directory (open, stat, chdir) and ".." past a removed
+   parent are ENOENT, and below a directory whose path reached PATH_MAX every lookup is ENOENT.
    Events. epoll watches are level-triggered or edge-triggered (EPOLLET), with EPOLLONESHOT; EPOLLEXCLUSIVE is taken and every set that watches
    the file is told. An edge is a wake-up of the file as a kernel counts them: bytes or a connection that arrive, room that appears where there
    was none, an expiry of a timerfd, a signal for a signalfd, a shutdown or a close of the other end. Of a stream of the host and of a
@@ -77,8 +88,8 @@
    reset: the errno once, then the end, EPIPE and SIGPIPE for a write. An outside connection is not in the snapshot: after a restore its
    descriptor is a connection the peer reset (ECONNRESET), and a listening socket or a connection of the run is as it was. The address an
    outside connection leaves from is the host's, and the layer does not ask for it: getsockname reports the unspecified address of the family
-   and the port the socket was bound to or one the layer chooses, the same on every host. A connect outside from a socket bound to a loopback address, and sendfile and
-   FIONREAD on an outside connection stop the run by name. TCP_NODELAY, TCP_CORK, SO_KEEPALIVE, the keep-alive times and the buffer sizes are kept and read back for every
+   and the port the socket was bound to or one the layer chooses, the same on every host. A connect outside from a socket bound to a loopback address, and sendfile to
+   an outside connection stop the run by name; FIONREAD there is ENOTTY and MSG_PEEK EOPNOTSUPP. TCP_NODELAY, TCP_CORK, SO_KEEPALIVE, the keep-alive times and the buffer sizes are kept and read back for every
    socket and are not passed to the host (host.h says why: nothing is held back). TCP_INFO (read only) tells tcpi_state, which a program tests to find a peer that
    went away (TCP_CLOSE for a socket that is not connected or whose two directions are done, TCP_LISTEN, TCP_ESTABLISHED, TCP_FIN_WAIT2 after the guest shut its
    writing, TCP_CLOSE_WAIT after the peer did), and a listener's queue and backlog; the layer models nothing else, so the timers, sizes, windows and counters that a kernel fills (rto, mss, pmtu,
@@ -87,8 +98,16 @@
    an empty regular file that bind creates through the host table (armu_host.open): the layer shows it to the guest as a socket, refuses to open
    it, and finds its listener by the inode number the host reports for it. A host that did not make the name (a second host, or the host's own
    programs) sees an empty file, and a connect to it is refused, as a kernel refuses the name of a socket nobody listens at. The connections of the run, the
-   bytes in them and the names are in the snapshot; a path name is found again after a restore if its path still has the inode number it had; after a restore onto a host where it has another one (or none) the run stops by name at the next call, since that file would otherwise be taken for the socket. Ancillary data
-   (a descriptor sent over a socket) and the options that give a call a timeout stop the run by name.
+   bytes in them and the names are in the snapshot; a path name is found again after a restore if its path still has the inode number it had; after a restore onto a host where it has another one (or none) the run stops by name at the next call, since that file would otherwise be taken for the socket.
+   Ancillary data. sendmsg and recvmsg of a local stream of the run carry descriptors (SCM_RIGHTS, at most 253 in a message; MSG_CMSG_CLOEXEC and MSG_CTRUNC as a
+   kernel has them) and the sender's credentials (SCM_CREDENTIALS, for a socket with SO_PASSCRED), in the layout of the guest's ABI. A descriptor on its way is
+   part of the snapshot, and is closed when the socket that would receive it closes, also when it can only be reached through sockets that no process holds.
+   A sender whose user is not 0 and has more descriptors on their way than the sender may open gets ETOOMANYREFS, as does a send of one on a stream of the host.
+   Credentials name a process, thread, process group or session of the run (ESRCH for another id). A stream of the host carries bytes alone: the
+   credentials of a send are checked and not sent. A netlink socket takes SCM_CREDENTIALS as a local one does and answers SCM_RIGHTS with EINVAL. A socket of an
+   internet family drops SCM_RIGHTS and SCM_CREDENTIALS. Another control message to such a socket, a wait on a socket that has a timeout (SO_RCVTIMEO, SO_SNDTIMEO), and on a stream MSG_TRUNC and a MSG_WAITALL
+   that would wait stop the run by name. An option the layer does not have is ENOPROTOOPT. SO_REUSEPORT is kept, but no port is shared: a second bind is EADDRINUSE. A socket of a kind or a family it does not have is refused:
+   EPERM for packet and raw sockets, ESOCKTNOSUPPORT or EAFNOSUPPORT for the others. A socketpair other than a stream stops the run.
    Datagram sockets of the two internet families send to addresses outside the run through the host (armu_host.open_datagram, sendto, recvfrom; host.h,
    "Datagrams"), which is how the resolver of a guest's C library reaches the name server of /etc/resolv.conf: a datagram goes whole with its
    destination, the answer comes whole with its source, and one longer than the buffer of the receive is cut (MSG_TRUNC). bind takes the
@@ -107,17 +126,37 @@
    the one of AF_INET or AF_INET6) with the one interface a guest has, the loopback interface "lo" with 127.0.0.1/8 and ::1/128, in the messages of the pinned
    kernel (RTM_NEWLINK or RTM_NEWADDR, each answer a datagram of its own, then NLMSG_DONE; a second request while a dump is not read is told EBUSY; the
    counters and the time stamps are zero): getifaddrs of the C libraries and the address sorting of getaddrinfo ask no more. Outside destinations are
-   reached through the host, which names no interface. bind keeps the port and the groups (no group ever sends), getsockname and getpeername tell them. Every
-   other netlink protocol, every other request, a message to a port of the run or to groups, and the options of SOL_NETLINK stop the run by name.
-   Files the layer answers. openat, stat, newfstatat and statx answer these paths themselves, whatever the host has (access and readlink go to the host): /proc/self/status
-   and /proc/PID/status of the process itself (Name, Umask, State, Tgid, Pid, PPid, TracerPid, Uid, Gid, VmSize, VmHWM, VmRSS and Threads, in a kernel's order; VmPeak, Groups and FDSize
-   are not given), /proc/stat (the lines cpu and cpu0, whose user ticks are the instructions run counted as 10 ms ticks and whose idle ticks make up the monotonic time, and btime),
-   and /sys/devices/system/cpu/possible, present and online ("0") and kernel_max ("511"), as sched_getaffinity's one CPU says. They are read-only files held in memory and
-   charged to the memory budget as a memfd is: they stat as 0100444, a write open of a /proc file succeeds and its write fails, a write open of a /sys file is EACCES, and a
-   process without file privilege is refused every write open. Other pids and /proc/thread-self are not answered.
+   reached through the host, which names no interface. bind keeps the port and the groups (no group ever sends), getsockname and getpeername tell them. Another
+   netlink protocol is EPROTONOSUPPORT. Another request is answered with an error message, EOPNOTSUPP for a question and EPERM for a change; a
+   message to another port of the run or to groups is EPERM, and an option of SOL_NETLINK ENOPROTOOPT.
+   Files the layer answers. These paths are the layer's own, whatever the host has there. A name below /proc or /proc/sys that the layer does not answer is the host's, and
+   so is every other path.
+   A directory per process of the run and one per process that has ended and is not waited for, named by its pid, with self and thread-self; no process is made
+   up, a pid 1 included. A process has exe, cwd, root, fd/, fdinfo/, cmdline and environ (as the program started with them), comm (a thread may write those of
+   its process), stat, statm, status, maps, limits, auxv, cgroup ("0::/"), mounts, mountinfo, and task/TID/ with the files of a thread. The link of a descriptor
+   whose file has no path reads pipe:[n], socket:[n], anon_inode:[eventfd] (eventpoll, timerfd, signalfd, pidfd, mqueue), "/memfd:NAME (deleted)", or /dev/null,
+   /dev/tty, a pipe or a socket for a standard stream; opening the link gives a new end of a pipe, a new open file of a memfd, the same open file for a standard
+   stream, and ENXIO for the others. The first program is given as bytes: its exe is the file that argv[0] names (searched along PATH) when that file has the
+   same size as the program starts, and is not there otherwise. environ, auxv, maps, fdinfo and the links are read by the process itself, by one whose
+   filesystem ids are the ids of the process, and by a privileged one; after PR_SET_DUMPABLE 0, only by itself and by a privileged one. The files keep their owner,
+   and a change of ids does not clear "dumpable", so the layer lets some reads through that a kernel refuses.
+   status has no VmPeak. The inode numbers of these files fit 32 bits.
+   /proc/meminfo, stat, cpuinfo, uptime, loadavg, version, filesystems and mounts; /proc/sys/kernel/ostype, osrelease, hostname ("armuser"), pid_max and
+   random/uuid and boot_id; /proc/sys/vm/overcommit_memory and max_map_count. MemTotal is memory_bytes, MemFree and MemAvailable are what the reading process
+   can still take, and a field with no meaning here is 0. uptime, the btime of stat and the uptime of sysinfo count from armu_linux_new (armu_linux_exec_core
+   does not move that start). The three averages of loadavg are 0, its numbers of threads are those of the run. stat and cpuinfo have one entry per configured
+   processor: the time the threads have run is shared evenly between them, BogoMIPS is a constant, and Features are the hwcaps of the auxiliary vector (the list
+   and the lines of an AArch32 process for one).
+   /sys/devices/system/cpu lists cpu0 to cpuN, possible, present, online, offline and kernel_max ("511"), and /sys and the directories on the way to it can be
+   listed where the host has none.
+   /dev/fd, /dev/stdin, /dev/stdout and /dev/stderr are links into /proc/self/fd, and /dev/shm is a link to /tmp, where the host has /tmp and no /dev/shm; a
+   listing of the host's /dev names those it lacks. The other names of /dev are the host's, which lists those it opens.
+   These files are read-only but comm: a write open by a privileged process succeeds and the write fails with EIO, or EINVAL for status, a write open under /sys
+   and one by a process without file privilege are EACCES. A file is made when it is first read at position 0 and is charged to the memory budget while it is open.
+   A core file does not carry them: a run started from a core is refused where the process held one open.
    Interfaces by ioctl. On a socket of any family SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFMETRIC, SIOCGIFTXQLEN, SIOCGIFMAP and
    SIOCGIFCONF answer for that same interface, and on an AF_INET socket SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR and SIOCGIFNETMASK do (ENOTTY on the other families);
-   any other name or index is ENODEV. The requests that change an interface stop the run by name.
+   any other name or index is ENODEV. The requests that change an interface are EPERM.
    Signals. The handlers belong to the process; the mask, the alternate stack (sigaltstack) and the signals of tkill and tgkill belong to a thread.
    kill of one process, a write to a pipe without a reader (SIGPIPE) and the exit of a child (SIGCHLD) send a signal to a process: the first of its
    threads that does not block it takes it. A signal is ignored, ends the process, or runs its handler on a signal frame (struct rt_sigframe of AArch64
@@ -133,7 +172,8 @@
    Faults. A fault of guest code is the signal Linux sends, delivered at once to the thread that faulted with si_code and si_addr set: SIGSEGV for
    a read, a write or a fetch outside guest memory (SEGV_MAPERR, or SEGV_ACCERR where a mapping holds the address), SIGBUS for an alignment fault (BUS_ADRALN), SIGILL for every undefined instruction (ILL_ILLOPC):
    an encoding the architecture leaves unallocated, UDF, an instruction of a feature the engine does not report (AT_HWCAP and the ID registers say it is absent,
-   so a library may probe for it by executing one under a handler), and a form the core has not implemented: both are SIGILL, and the message of a stop names a reserved encoding as reserved and a form the core lacks by its form (cpu.h). SIGTRAP is
+   so a library may probe for it by executing one under a handler). A known gap of the core stops the run by name instead: a 32-bit instruction that is unpredictable or
+   that the core does not support, and a form of a feature of its list that the decoder has no case for. SIGTRAP is
    for BRK (TRAP_BRKPT). pc in the frame is the faulting instruction, and a handler that moves it on continues. A thread that blocks or ignores the signal, or has
    the default action, ends its process by it, as the kernel does (killed by that signal); for the initial process the message then names the fault too: the
    instruction word, pc, and the feature when the core knows it. An mrs of an ID register the kernel does not answer is SIGILL too. A system register the layer
@@ -156,12 +196,21 @@
    with ENOMEM only where the address space or RLIMIT_AS has no room, where the process has as many areas or mappings as a kernel allows (65530; mprotect and
    mremap answer ENOMEM too where they would pass it), or where a file has to be copied into pages that are not free. MAP_FIXED at an address that lies neither wholly in the direct region nor wholly in the
    range of the lazy areas (from the next 1 GiB above the direct region, 2^40 at least, to 2^47) stops the run by name: a kernel has that address
-   space and the layer has not.
+   space and the layer has not (at 2^48 and above it is ENOMEM, as for a kernel).
+   An address given without MAP_FIXED is a hint: it is taken, rounded down to its page, where that range is free and a mapping of its kind may lie (an
+   anonymous one of 1 MiB or more among the lazy areas only); else the layer chooses the place, as a kernel ignores a taken hint.
    MAP_FIXED_NOREPLACE maps at the address as MAP_FIXED does and answers EEXIST where a page of the range is mapped (Ruby's YJIT reserves its code region so,
    with PROT_NONE and mprotect later). The protection is taken and not enforced.
    MAP_HUGETLB answers as a kernel with no huge page reserved: ENOMEM, or EINVAL for a size, length or address no huge page could have (PHP's opcache then maps
-   ordinary pages); with MAP_NORESERVE it stops by name. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (CLOCK_PROCESS_CPUTIME_ID, on the
+   ordinary pages), also with MAP_NORESERVE. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (CLOCK_PROCESS_CPUTIME_ID, on the
    host's monotonic clock), both the same, and send SIGVTALRM and SIGPROF when it has passed; a process that waits is not signalled.
+   Taken without effect, where the guest can tell only by what does not happen: O_SYNC and O_DSYNC (the layer has no cache of its own to bypass), the
+   locks of mlock and MS_INVALIDATE (nothing is locked or swapped by the layer's choice), MAP_GROWSDOWN (the mapping does not grow),
+   F_SETOWN, F_SETOWN_EX and F_SETSIG (kept and read back; no SIGIO is sent), PR_SET_KEEPCAPS (kept; capabilities do not change with it), and a
+   resource limit the layer does not enforce (kept and read back). A pipe holds 65536 bytes whatever F_SETPIPE_SZ asked for below that, and more is EPERM.
+   No SIGIO is sent, so F_SETFL or FIOASYNC that turns on O_ASYNC of a pipe, a socket, a character device or a standard stream stops the run; a file
+   has nothing to signal and keeps the flag as its open gave it. A limit that would be passed without the layer noticing is not taken: lowering
+   RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_NPROC or RLIMIT_SIGPENDING below its default stops the run. PR_CAPBSET_DROP is EPERM.
    Files. A file, a directory or a symbolic link a process creates belongs to its file-system ids (setfsuid, setfsgid, setuid), or to the group of the directory
    it is in when that has the set-group-id bit, which a new directory then has too; the layer gives the owner through the host table (host.h, chown) and the
    permission bits are the mode asked less the umask. O_NOATIME is for the owner of the file and for a process whose file-system user is 0, and EPERM for the
@@ -199,6 +248,26 @@
    Host calls. With armu_linux_config.hostcall_region_size set, every process of the run has a hostcall region (cpu.h) and a thread that enters
    it ends the step with ARMU_LINUX_HOSTCALL: see "Host calls" below.
 
+   Devices of the host. With armu_linux_config.host_devices 1, a standard stream and a character device that the host opened by path, whose major
+   number is not 1, are devices of the host. The layer serves no terminal: it forwards. ioctl. Every request goes to armu_host.ioctl, except FIOCLEX,
+   FIONCLEX and FIONBIO, which the layer keeps. The host reads and writes the guest memory of the call with armu_linux_ioctl_read and
+   armu_linux_ioctl_write, from inside that function. The layer translates no structure: the call says the ELF class of the caller (armu_host_ioctl_call.bits),
+   and the host knows the layouts of its device. With the flag 0 the requests are answered as they are for any other file.
+   Waiting. A read or a write of such a device waits for the host when it answers ARMU_ERRNO_EAGAIN, unless the descriptor has O_NONBLOCK; ppoll,
+   pselect6 and epoll ask armu_host.poll what the device is ready for; ioctl waits when the host answers ARMU_HOST_NOT_NOW. All of these are the wait
+   of a standard stream (host.h, "Not now"): no new outcome, and the host tells by armu_linux_notify or by calling armu_linux_step again. A character
+   device with major number 1 never waits.
+   Pages not at hand. Under a page source an ioctl whose host answered ARMU_HOST_FETCH_FIRST from an accessor is made again after the round, with the
+   pages it needs on the list; the host is asked again with the same arguments. A host that answers it with no page missing stops the run with
+   ARMU_STOP_HOST.
+   mmap. MAP_SHARED of such a device that was opened by path asks armu_host.mappable (NULL: ENODEV). On 0 the mapping is zeroed pages of the process,
+   which the guest owns and writes as it writes any memory, and the layer records the device on it: armu_linux_device_mappings lists them. The embedder
+   reads the pages with armu_linux_mem_read and changes them with armu_linux_mem_write, between two steps; a write is seen at the next instruction of the
+   guest. munmap, mremap that does not grow the mapping, mprotect and execve keep the list true, and a snapshot holds it. MAP_PRIVATE of such a device,
+   an mremap that grows its mapping and a fork of a process that holds one that can be written stop the run by name. After a fork each process holds its
+   own copy of a mapping that cannot be written, listed under its own pid. PROT_WRITE by mprotect over a mapping of a descriptor that is not open for
+   writing answers EACCES, and over one that the host granted without PROT_WRITE stops the run by name.
+
    Host threads. The state of a run is touched by the thread in armu_linux_step alone: every system call, fault, signal and decision of the scheduler
    is made there. Host threads in armu_linux_worker_run only run guest code, a slice of one guest thread at a time, and hand back what ended it
    (see armu_linux_worker_run). Without them the step runs the guest code itself. */
@@ -233,7 +302,7 @@ typedef struct armu_linux armu_linux;
    caller asks for what this library cannot do). A configuration whose size is below 4, ends inside a member or is above 65536 is ARMU_ERR_SIZE.
    Every other structure of this header and of host.h, which one side fills for the other without a size (armu_page_source_totals,
    armu_fetch_request, armu_memory_run, armu_memory_process, armu_memory_mapping, armu_first_touch_totals, armu_first_touch_chain,
-   armu_host_stat, armu_host_statfs), keeps its size and its members in every release, as the structures of cpu.h do. */
+   armu_host_stat, armu_host_statfs, armu_host_ioctl_call, armu_device_mapping), keeps its size and its members in every release, as the structures of cpu.h do. */
 typedef struct {
   uint32_t size;        /* sizeof(armu_linux_config) as the caller compiled it: the first member in every version */
   uint32_t code_chunk_insns;  /* armu_config.code_chunk_insns of the engine of every process (cpu.h): 32, 64, 128, 256 or 512, or
@@ -266,12 +335,15 @@ typedef struct {
                            SIZE_MAX or, with profiling enabled, 1 through 863 bytes is ARMU_ERR_ARG. The sample types require 864 bytes. */
   uint64_t direct_mmap;   /* 0 = off (default), 1 = try the direct region for eligible mmap calls as described at
                            armu_linux_set_direct_mmap. Any other value is ARMU_ERR_ARG. */
+  uint32_t host_devices;  /* 0 (the default): ioctl, waiting and mmap treat these files as any other file. 1 = the devices of the host: see "Devices of the host" above.
+                           1 with armu_host.ioctl NULL, and any other value, is ARMU_ERR_ARG. */
+  uint32_t reserved2;     /* 0; anything else is ARMU_ERR_ARG */
 } armu_linux_config;
 /* The layout is checked where the language can, as in cpu.h. */
 #if defined(__cplusplus) && __cplusplus >= 201103L
-static_assert(sizeof(armu_linux_config) == 80 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72, "armu_linux_config is 80 bytes with no padding at its end");
+static_assert(sizeof(armu_linux_config) == 88 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72 && offsetof(armu_linux_config, host_devices) == 80, "armu_linux_config is 88 bytes with no padding at its end");
 #elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(armu_linux_config) == 80 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72, "armu_linux_config is 80 bytes with no padding at its end");
+_Static_assert(sizeof(armu_linux_config) == 88 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72 && offsetof(armu_linux_config, host_devices) == 80, "armu_linux_config is 88 bytes with no padding at its end");
 #endif
 #ifdef __cplusplus
 /* C++ has no designated members before C++20, and the braces `{ sizeof(armu_linux_config) }` draw -Wmissing-field-initializers. */
@@ -301,10 +373,10 @@ enum {
                            process; armu_linux_hostcall tells the thread and the address, and the next step returns the thread to the guest. See "Host calls"
                            below. */
 };
-/* armu_linux_outcome.reason of ARMU_LINUX_STOP, an open set. The run is stopped by name: a guest never gets a made-up success. A program meets a reason it
+/* armu_linux_outcome.reason of ARMU_LINUX_STOP, an open set. The run is stopped by name. A program meets a reason it
    does not know as a stop still. */
 enum {
-  ARMU_STOP_UNIMPLEMENTED = 1, /* the guest used a system call, a flag, an instruction or a signal action that the layer or the core does not implement */
+  ARMU_STOP_UNIMPLEMENTED = 1, /* the guest used a system call, a flag or a signal action that the layer does not implement, or an instruction in a gap of the core */
   ARMU_STOP_DEADLOCK = 2,      /* every thread waits for what nothing in the run can end */
   ARMU_STOP_HOST = 3,          /* a function of the host table or the page source answered what the layer cannot go on with */
   ARMU_STOP_MEMORY = 4,        /* the memory of the module ran out where the layer has no errno to answer with */
@@ -458,14 +530,16 @@ const char *armu_linux_message(const armu_linux *p);
    first call that follows, before armu_linux_step. The module cannot tell builds apart, so the embedder records the build with the snapshot: the JavaScript
    loader of @armuser/linux stores the SHA-256 of the module bytes in it and refuses, by name, a restore into a module with another one. Two builds of
    one source differ in code and layout, so the fingerprint is of bytes, not of a version.
-   What the snapshot does not hold is what the host holds. The layer keeps, for every open file that is not a standard stream, its absolute path, its
+   What the snapshot does not hold is what the host holds. The layer keeps, for every open file that is not a standard stream, its absolute path (the
+   one it has after the renames of the run), its
    open flags without O_CREAT, O_EXCL and O_TRUNC, and its position (for a directory, the number of host entries returned): the host handle is a cache.
    The host that serves the restored run owns no handle but 0, 1 and 2, and the layer opens the file again at the first use of it, at the position it
    kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. If the saved path cannot be
    reopened or fstat reports a different inode, its first use stops the run by name (host.h, "File descriptors"). For a regular file or directory both hosts must
    also report the same nonzero file_identity on its open handle (host.h, armu_host_stat). An unknown identity stops the first operation that requires the host file, before the guest
    reads or writes it or uses a restored directory as the base for a relative path. Hosts returning the same inode and identity for different files make them indistinguishable. Standard streams
-   use the new host's handles. Reads and writes use the reopened handle. For a host operation by path, such as a lookup relative to a restored
+   use the new host's handles. A directory that was removed while a descriptor held it cannot be reopened: the first call that needs its handle
+   stops the run by name. Reads and writes use the reopened handle. For a host operation by path, such as a lookup relative to a restored
    directory descriptor, the layer checks the saved name before using it. The embedder must prevent a concurrent change of that name between
    the check and the path operation. The contents of a file are the host's: a directory
    listed again may repeat or skip an entry as a real one does. The monotonic clock the guest sees goes on from where the last
@@ -692,6 +766,33 @@ int32_t armu_linux_hostcall_resume(armu_linux *p, int64_t tid);
 int32_t armu_linux_mem_read(armu_linux *p, int64_t pid, uint64_t addr, void *buf, size_t n, size_t *len);
 int32_t armu_linux_mem_write(armu_linux *p, int64_t pid, uint64_t addr, const void *buf, size_t n, size_t *len);
 
+/* Guest memory of the call that armu_host.ioctl is serving: copies n bytes at addr of the calling process, to buf or from it. Only from inside armu_host.ioctl,
+   on the run that called it, and not from a function the layer calls meanwhile (a page source): there it is ARMU_ERRNO_EIO. Return 0, or a negated
+   ARMU_ERRNO_*: EFAULT if the n bytes are not all memory of the process (a write may have written the bytes before them), EIO anywhere else, for a NULL run, and for a
+   NULL buf with n above 0. With a page source, ARMU_HOST_FETCH_FIRST for a page that the source does not give at once: the copy has changed nothing. */
+int32_t armu_linux_ioctl_read(armu_linux *p, uint64_t addr, void *buf, size_t n);
+int32_t armu_linux_ioctl_write(armu_linux *p, uint64_t addr, const void *buf, size_t n);
+
+/* A mapping of a device of the host, which the layer made as armu_host.mappable granted ("Devices of the host"): [addr, addr + len) of the process pid, 4096-byte
+   pages, maps the device (rdev, ino as armu_host_stat gave them) from offset. prot is the PROT_* of the mapping now. A mapping that mprotect or munmap cut is
+   one per part, and neighbours of one device at consecutive offsets with one protection are one. reserved and reserved2 are 0. */
+typedef struct {
+  int64_t pid;
+  uint64_t addr, len, offset, rdev, ino;
+  uint32_t prot, reserved;
+  uint64_t reserved2;
+} armu_device_mapping;   /* 64 bytes, fixed */
+#if defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(armu_device_mapping) == 64, "armu_device_mapping is 64 bytes for good");
+#elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(armu_device_mapping) == 64, "armu_device_mapping is 64 bytes for good");
+#endif
+/* Fills out[0 .. n) with the mappings of every process from the index `first` on, in the order of the process list and by address within a process, n being the smaller of cap and what
+   is left, and stores the number of all of them in *total, so that a caller that passes cap = 0 learns how many there are. Never writes past out[cap - 1].
+   Call it between two calls of armu_linux_step. ARMU_OK; ARMU_ERR_ARG for a NULL handle or total, and for a NULL out with cap > 0; ARMU_ERR_BUSY from a
+   function of the host table or of the page source. */
+int32_t armu_linux_device_mappings(const armu_linux *p, size_t first, armu_device_mapping *out, size_t cap, size_t *total);
+
 /* Connections from outside.
    A server of the guest binds and listens as it does for the processes of the run, and the embedder hands it a connection: armu_linux_conn_open
    is the connect of a client on the same machine, and the int32_t it returns names the client's connection, which the embedder reads and writes with
@@ -745,7 +846,8 @@ int32_t armu_linux_conn_close(armu_linux *p, int32_t conn);
 
 /* Signals from outside.
    Sends the signal sig to a process of the run, as a process outside the pid namespace of the guest does: the handler sees si_pid 0 and
-   si_uid 0 (pid_namespaces(7)). pid names a process of the run, 0 the initial one. tid 0 sends to the process, as kill(2) (si_code SI_USER; the
+   si_uid 0 (pid_namespaces(7)). pid names a process of the run, 0 the initial one; a pid below -1 names the process group -pid, and the signal goes to every process of the
+   group, as kill(2) does (pid -1, which kill(2) takes for every process, is refused, as is INT64_MIN; tid must be 0). tid 0 sends to the process, as kill(2) (si_code SI_USER; the
    first of its threads that does not block the signal takes it); otherwise tid is a thread of that process and the signal is for it alone, as
    tgkill(2) (si_code SI_TKILL).
    The signal joins the pending set and nothing else happens in the call: the guest acts on it in the next armu_linux_step, when a thread that
@@ -756,10 +858,11 @@ int32_t armu_linux_conn_close(armu_linux *p, int32_t conn);
    sig 0 sends nothing and tells whether the target exists. A process that has exited and was not waited for takes any signal without effect,
    as it does from kill(2). A signal below SIGRTMIN that is already pending is not sent again; a real-time signal that finds the queue full
    is dropped, as kill drops it. No permission is checked. Call it between two calls of armu_linux_step.
-   Returns ARMU_OK; ARMU_ERR_ARG for NULL, sig above 64, a negative pid or tid, a pid that names no process of the run or a tid that is no
-   thread of it; ARMU_ERR_STATE for a run without a program or one that has ended; ARMU_ERR_BUSY from a function of the host table;
+   Returns ARMU_OK; ARMU_ERR_ARG for NULL, sig above 64, a negative tid, a pid of -1 or INT64_MIN, a pid that names no process or group of the
+   run (a group whose processes have all exited and were not waited for exists, and takes the signal without effect) or a tid that is no thread of
+   it, or a tid other than 0 with a group; ARMU_ERR_STATE for a run without a program or one that has ended; ARMU_ERR_BUSY from a function of the host table;
    ARMU_ERR_UNIMPL for a signal whose action would stop the process (SIGSTOP always; SIGTSTP, SIGTTIN, SIGTTOU while their action is the
-   default): nothing is sent. */
+   default): nothing is sent, to no process of a group either. */
 int32_t armu_linux_send_signal(armu_linux *p, int64_t pid, int64_t tid, uint32_t sig);
 
 /* enabled 1: a run in which every thread waits for what nothing in the run and no host event can end waits for a signal of the embedder:

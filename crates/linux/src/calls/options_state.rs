@@ -1,7 +1,7 @@
 // The socket options that a kernel takes and that change nothing a guest can see inside one machine: the layer keeps the value and reads it back, or
 // answers the errno the kernel answers (the Raspberry Pi 5's kernel recorded them: tests/e2e/a32/syscalls/sockets.c). An option whose value a guest could see
-// act (a filter, a timestamp or packet information in the ancillary data of a receive, a timeout of a wait that blocks, UDP_CORK, multicast groups, SO_REUSEPORT) is kept
-// only at its default, and any other value stops the run by name. The options with a state of their own (SO_LINGER, the buffer sizes, TCP_NODELAY) are
+// act (a filter, a timestamp or packet information in the ancillary data of a receive, a timeout of a wait that blocks, UDP_CORK, multicast groups) is kept
+// only at its default, and any other value is ENOPROTOOPT. SO_REUSEPORT is kept and read back, but shares no port: a second bind of it is EADDRINUSE. The options with a state of their own (SO_LINGER, the buffer sizes, TCP_NODELAY) are
 // in sockets.rs.
 use super::sockets_state::Sock;
 use crate::syscall::*;
@@ -28,11 +28,7 @@ const SO_PEERNAME: u64 = 28;
 const SO_SNDBUFFORCE: u64 = 32;
 const SO_RCVBUFFORCE: u64 = 33;
 const TCP_CONGESTION: u64 = 13;
-pub(crate) const FILTER: &str = "of a socket filter";
-pub(crate) const ANCILLARY: &str = "of an option that adds ancillary data or a timestamp to what a receive returns";
-pub(crate) const PACKET_OPTION: &str = "of an option that changes how datagrams or packets are sent or received";
 pub(crate) const TIMEOUT_WAIT: &str = "that waits on a socket with a timeout";
-pub(crate) const LOW_WATER: &str = "of SO_RCVLOWAT above 1 on a stream";
 
 // What a kernel does with a value.
 #[derive(Clone, Copy)]
@@ -48,8 +44,8 @@ enum How {
     Fixed(i32, i32),
     // Both are refused with the errnos.
     Refused(i32, i32),
-    // Only the default (0) is kept; any other value stops by name.
-    DefaultOnly(&'static str),
+    // Only the default (0) is kept; any other value is ENOPROTOOPT.
+    DefaultOnly,
 }
 use How::*;
 
@@ -74,12 +70,12 @@ const RULES: &[Rule] = &[
     rule(SOL_SOCKET, 11, Bool, 0, 0),                               // SO_NO_CHECK
     rule(SOL_SOCKET, 12, Range(0, 6, 0), 0, 0),                     // SO_PRIORITY: a value above 6 is the privileged one's
     rule(SOL_SOCKET, 14, Ignored(0), 0, 0),                         // SO_BSDCOMPAT
-    rule(SOL_SOCKET, 15, DefaultOnly(PACKET_OPTION), 0, 0),         // SO_REUSEPORT: a second bind of the port would share it
+    rule(SOL_SOCKET, 15, Bool, 0, 0),                               // SO_REUSEPORT: kept alone, no port is shared
     rule(SOL_SOCKET, 19, Fixed(1, ENOPROTOOPT), 0, 0),              // SO_SNDLOWAT
     rule(SOL_SOCKET, 22, Refused(ENOPROTOOPT, ENOPROTOOPT), 0, 0),  // SO_SECURITY_AUTHENTICATION
     rule(SOL_SOCKET, 23, Refused(ENOPROTOOPT, ENOPROTOOPT), 0, 0),  // SO_SECURITY_ENCRYPTION_TRANSPORT
     rule(SOL_SOCKET, 24, Refused(ENOPROTOOPT, ENOPROTOOPT), 0, 0),  // SO_SECURITY_ENCRYPTION_NETWORK
-    rule(SOL_SOCKET, 29, DefaultOnly(ANCILLARY), 0, 0),             // SO_TIMESTAMP
+    rule(SOL_SOCKET, 29, DefaultOnly, 0, 0),                        // SO_TIMESTAMP
     rule(SOL_SOCKET, 31, Refused(ENOPROTOOPT, ENOPROTOOPT), 0, 0),  // SO_PEERSEC
     rule(SOL_SOCKET, 36, Keep, EPERM, 0),                           // SO_MARK
     rule(SOL_SOCKET, 40, Bool, 0, 0),                               // SO_RXQ_OVFL
@@ -92,11 +88,11 @@ const RULES: &[Rule] = &[
     rule(IPPROTO_IP, 1, Range(0, 255, 0), 0, 0),                    // IP_TOS
     rule(IPPROTO_IP, 2, Range(1, 255, 64), 0, 64),                  // IP_TTL
     rule(IPPROTO_IP, 3, Fixed(0, ENOPROTOOPT), 0, 0),               // IP_HDRINCL
-    rule(IPPROTO_IP, 6, DefaultOnly(ANCILLARY), 0, 0),              // IP_RECVOPTS
-    rule(IPPROTO_IP, 8, DefaultOnly(ANCILLARY), 0, 0),              // IP_PKTINFO
+    rule(IPPROTO_IP, 6, DefaultOnly, 0, 0),                         // IP_RECVOPTS
+    rule(IPPROTO_IP, 8, DefaultOnly, 0, 0),                         // IP_PKTINFO
     rule(IPPROTO_IP, 10, Range(0, 5, 1), 0, 1),                     // IP_MTU_DISCOVER
-    rule(IPPROTO_IP, 12, DefaultOnly(ANCILLARY), 0, 0),             // IP_RECVTTL
-    rule(IPPROTO_IP, 13, DefaultOnly(ANCILLARY), 0, 0),             // IP_RECVTOS
+    rule(IPPROTO_IP, 12, DefaultOnly, 0, 0),                        // IP_RECVTTL
+    rule(IPPROTO_IP, 13, DefaultOnly, 0, 0),                        // IP_RECVTOS
     rule(IPPROTO_IP, 14, Refused(ENOPROTOOPT, ENOTCONN), 0, 0),     // IP_MTU: the get is for a connected socket
     rule(IPPROTO_IP, 15, Bool, 0, 0),                               // IP_FREEBIND
     rule(IPPROTO_IP, 19, Bool, EPERM, 0),                           // IP_TRANSPARENT
@@ -108,7 +104,7 @@ const RULES: &[Rule] = &[
     rule(IPPROTO_IPV6, 19, Bool, 0, 1),                             // IPV6_MULTICAST_LOOP
     rule(IPPROTO_IPV6, 23, Range(0, 5, 1), 0, 1),                   // IPV6_MTU_DISCOVER
     rule(IPPROTO_IPV6, 24, Refused(ENOPROTOOPT, ENOTCONN), 0, 0),   // IPV6_MTU
-    rule(IPPROTO_IPV6, 49, DefaultOnly(ANCILLARY), 0, 0),           // IPV6_RECVPKTINFO
+    rule(IPPROTO_IPV6, 49, DefaultOnly, 0, 0),                      // IPV6_RECVPKTINFO
     rule(IPPROTO_IPV6, 67, Range(0, 255, 0), 0, 0),                 // IPV6_TCLASS
     rule(IPPROTO_TCP, 2, Range(88, 65535, 536), 0, 536),            // TCP_MAXSEG
     rule(IPPROTO_TCP, 7, Range(1, 255, 6), 0, 6),                   // TCP_SYNCNT
@@ -120,15 +116,15 @@ const RULES: &[Rule] = &[
     rule(IPPROTO_TCP, 16, Bool, 0, 0),                              // TCP_THIN_LINEAR_TIMEOUTS
     rule(IPPROTO_TCP, 17, Ignored(0), 0, 0),                        // TCP_THIN_DUPACK
     rule(IPPROTO_TCP, 18, Range(0, i32::MAX, 0), 0, 0),             // TCP_USER_TIMEOUT
-    rule(IPPROTO_TCP, 19, DefaultOnly(PACKET_OPTION), EPERM, 0),    // TCP_REPAIR
+    rule(IPPROTO_TCP, 19, DefaultOnly, EPERM, 0),                   // TCP_REPAIR
     rule(IPPROTO_TCP, 23, Range(0, i32::MAX, 0), 0, 0),             // TCP_FASTOPEN
     rule(IPPROTO_TCP, 25, Keep, 0, 0),                              // TCP_NOTSENT_LOWAT
     rule(IPPROTO_TCP, 31, Refused(ENOENT, ENOENT), 0, 0),           // TCP_ULP
-    rule(IPPROTO_UDP, 1, DefaultOnly(PACKET_OPTION), 0, 0),         // UDP_CORK
+    rule(IPPROTO_UDP, 1, DefaultOnly, 0, 0),                        // UDP_CORK
     rule(IPPROTO_UDP, 101, Bool, 0, 0),                             // UDP_NO_CHECK6_TX
     rule(IPPROTO_UDP, 102, Bool, 0, 0),                             // UDP_NO_CHECK6_RX
-    rule(IPPROTO_UDP, 103, DefaultOnly(PACKET_OPTION), 0, 0),       // UDP_SEGMENT
-    rule(IPPROTO_UDP, 104, DefaultOnly(PACKET_OPTION), 0, 0),       // UDP_GRO
+    rule(IPPROTO_UDP, 103, DefaultOnly, 0, 0),                      // UDP_SEGMENT
+    rule(IPPROTO_UDP, 104, DefaultOnly, 0, 0),                      // UDP_GRO
 ];
 
 // Whether the layer has a rule for the option, which then answers every set and get of it.
@@ -165,7 +161,7 @@ impl Proc {
                 SO_SNDBUFFORCE | SO_RCVBUFFORCE => return Some(self.force_buffer(s, option, value, len)),
                 16 | 34 => return Some(self.pass_option(s, option, value, len)),
                 18 => return Some(self.low_water(s, value, len)),
-                26 => return Some(self.limit("setsockopt", FILTER, "")),
+                26 => return Some(err(ENOPROTOOPT)),
                 27 => return Some(err(ENOENT)),
                 _ => {}
             }
@@ -186,9 +182,9 @@ impl Proc {
         }
         let kept = match rule.how {
             Ignored(_) => return Some(0),
-            DefaultOnly(why) => {
+            DefaultOnly => {
                 if raw != 0 {
-                    return Some(self.limit("setsockopt", why, ""));
+                    return Some(err(ENOPROTOOPT));
                 }
                 0
             }
@@ -229,6 +225,8 @@ impl Proc {
             Ok(s.kept_value(SOL_SOCKET, 18, 1).to_le_bytes().to_vec())
         } else if level == SOL_SOCKET && matches!(option, 16 | 34) && !s.local() {
             Err(EOPNOTSUPP)
+        } else if level == SOL_SOCKET && option == 16 {
+            Ok(s.with(|st| st.passcred as i32).to_le_bytes().to_vec())
         } else if (level, option) == (IPPROTO_TCP, TCP_CONGESTION) {
             Ok(s.with(|st| if st.congestion.is_empty() { b"cubic".to_vec() } else { st.congestion.clone() }))
         } else if (level, option) == (IPPROTO_TCP, 31) {
@@ -309,7 +307,7 @@ impl Proc {
         0
     }
 
-    // SO_PASSCRED and SO_PASSSEC: a socket of an internet family refuses them; a socket of the local family would add ancillary data to a receive.
+    // SO_PASSCRED and SO_PASSSEC: a socket of an internet family refuses them. SO_PASSSEC adds nothing: the run has no security labels.
     fn pass_option(&mut self, s: &Rc<Sock>, option: u64, value: u64, len: u64) -> i64 {
         if !s.local() {
             return err(EOPNOTSUPP);
@@ -317,12 +315,11 @@ impl Proc {
         if (len as i32) < 4 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        match self.mem.read_u32(value) {
-            None => err(ARMU_ERRNO_EFAULT),
-            Some(0) => 0,
-            Some(_) if option == 34 => 0,
-            Some(_) => self.limit("setsockopt", ANCILLARY, ""),
+        let Some(v) = self.mem.read_u32(value) else { return err(ARMU_ERRNO_EFAULT) };
+        if option == 16 {
+            s.with(|st| st.passcred = v != 0);
         }
+        0
     }
 
     // SO_RCVLOWAT: a stream waits for that many bytes; a datagram socket ignores it.
@@ -332,7 +329,7 @@ impl Proc {
         }
         let Some(v) = self.mem.read_u32(value).map(|v| v as i32) else { return err(ARMU_ERRNO_EFAULT) };
         if v > 1 && s.datagram.is_none() {
-            return self.limit("setsockopt", LOW_WATER, "");
+            return err(ENOPROTOOPT);
         }
         s.keep_value(SOL_SOCKET, 18, v.max(1));
         0

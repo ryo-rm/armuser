@@ -8,7 +8,7 @@
 //   - a call that concerns other processes has the row kernel!("name") and is answered by Hooks::kernel;
 //   - a signal with a siginfo of its own is posted by Proc::post_tail and Thread::post_tail (proc.rs);
 //   - the snapshot is the memory the layer allocates from (linux.h): whatever a group keeps is in it, as long as it keeps no handle of the host.
-use super::{handles_state, identity_state, queues_state, sigevents_state, timers_state};
+use super::{handles_state, identity_state, processes, queues_state, sigevents_state, timers_state};
 // The sockets keep nothing per process and need no hook: a descriptor is shared by fork as every open file is, and its close tells its kind.
 use crate::events::{POLLIN, POLLOUT};
 use crate::host::*;
@@ -96,6 +96,7 @@ impl Special {
             Special::Signal(k) => Some(k),
             Special::Pid(k) => Some(k),
             Special::Mem(k) => Some(k),
+            Special::Proc(k) => Some(k),
             Special::Queue(k) => Some(k),
             Special::Socket(k) => Some(k),
         }
@@ -131,6 +132,20 @@ pub(crate) fn thread_exit(p: &mut Proc) {
     handles_state::Group::thread_exit(p);
     queues_state::Group::thread_exit(p);
 }
+// Whether the descriptor fd of p is open with O_NONBLOCK.
+pub(crate) fn pidfd_nonblock(p: &Proc, fd: i64) -> bool {
+    p.file(fd as u64).is_some_and(|f| f.status.get() as u64 & crate::syscall::O_NONBLOCK != 0)
+}
+
+// The process a descriptor of p names as a pidfd, or the errno to return.
+pub(crate) fn pidfd_pid(p: &Proc, fd: i64) -> Result<i64, i64> {
+    handles_state::pid_of(p, fd)
+}
+
+pub(crate) fn scheduling(p: &mut Proc, name: &str, a: [u64; 6]) -> i64 {
+    processes::scheduling(p, name, a)
+}
+
 // The first group that knows the call answers it.
 pub(crate) fn kernel(k: &mut ArmuLinux, name: &str, a: [u64; 6]) -> Option<(i64, After)> {
     None.or_else(|| timers_state::Group::kernel(k, name, a))

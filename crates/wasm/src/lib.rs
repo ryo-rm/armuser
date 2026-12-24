@@ -3,7 +3,7 @@
 #![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 use armuser_core::ffi::armu_strerror;
 use armuser_core::ffi::{ARMU_ERR_BUSY, ARMU_ERR_FORMAT, ARMU_ERR_HOST, ARMU_ERR_NOMEM, ARMU_ERR_STATE, ARMU_ERR_UNIMPL, ARMU_OK};
-use armuser_linux::host::{ArmuHost, ArmuHostStat, ArmuHostStatfs};
+use armuser_linux::host::{ArmuHost, ArmuHostIoctlCall, ArmuHostStat, ArmuHostStatfs};
 use armuser_linux::{
     armu_linux_after_restore, armu_linux_charged, armu_linux_drop_code_cache, armu_linux_exec, armu_linux_first_touch_chain,
     armu_linux_first_touch_totals, armu_linux_free, armu_linux_memory_mapping_name, armu_linux_memory_mappings, armu_linux_memory_process,
@@ -12,7 +12,7 @@ use armuser_linux::{
 };
 use armuser_linux::{
     armu_linux_core_write, armu_linux_hostcall, armu_linux_hostcall_hold, armu_linux_hostcall_resume, armu_linux_hostcall_state_ptr,
-    armu_linux_mem_read, armu_linux_mem_write, ArmuLinuxHostcallEvent,
+    armu_linux_ioctl_read, armu_linux_ioctl_write, armu_linux_mem_read, armu_linux_mem_write, ArmuLinuxHostcallEvent,
 };
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr};
@@ -65,6 +65,8 @@ extern "C" {
     fn armu_host_open_datagram(kind: u32) -> i32;
     fn armu_host_sendto(fd: i32, name: *const u8, name_len: usize, buf: *const c_void, n: usize) -> i32;
     fn armu_host_recvfrom(fd: i32, name: *mut u8, name_len: usize, buf: *mut c_void, n: usize) -> i32;
+    fn armu_host_ioctl(fd: i32, call: *const ArmuHostIoctlCall) -> i32;
+    fn armu_host_mappable(fd: i32, offset: u64, len: u64, prot: u32) -> i32;
 }
 
 // Not of the host table: the page source of a run that has one (linux.h, armu_page_source_fn, without its user argument). The embedder writes the
@@ -183,6 +185,14 @@ unsafe extern "C" fn h_sendto(_: *mut c_void, fd: i32, name: *const u8, name_len
 unsafe extern "C" fn h_recvfrom(_: *mut c_void, fd: i32, name: *mut u8, name_len: usize, buf: *mut c_void, n: usize) -> i32 {
     armu_host_recvfrom(fd, name, name_len, buf, n)
 }
+// The devices of the host likewise: the loader answers ARMU_ERRNO_ENOTTY from ioctl and ARMU_ERRNO_ENODEV from mappable for a host object without them. The layer
+// calls ioctl only for a run with armu_linux_config.host_devices, which the loader sets when the host object has it.
+unsafe extern "C" fn h_ioctl(_: *mut c_void, fd: i32, call: *const ArmuHostIoctlCall) -> i32 {
+    armu_host_ioctl(fd, call)
+}
+unsafe extern "C" fn h_mappable(_: *mut c_void, fd: i32, offset: u64, len: u64, prot: u32) -> i32 {
+    armu_host_mappable(fd, offset, len, prot)
+}
 
 struct Table(ArmuHost);
 unsafe impl Sync for Table {} // user is null and never dereferenced
@@ -218,6 +228,8 @@ static HOST: Table = Table(ArmuHost {
     open_datagram: Some(h_open_datagram),
     sendto: Some(h_sendto),
     recvfrom: Some(h_recvfrom),
+    ioctl: Some(h_ioctl),
+    mappable: Some(h_mappable),
     ..ArmuHost::EMPTY
 });
 
@@ -241,7 +253,7 @@ unsafe fn set_message(prefix: &str, reason: *const c_char) {
     buf[n] = 0;
 }
 
-// A module built with the cfg armuser_shared_memory takes armu_linux_config.processors last; the plain module has none, and the guest is told of
+// armu_linux_config.host_devices comes before the last parameter. A module built with the cfg armuser_shared_memory takes armu_linux_config.processors last; the plain module has none, and the guest is told of
 // one processor. A caller that passes it to either module is right: WebAssembly drops an argument a function does not declare.
 // A restore needs nothing: the setting is in the memory of the run.
 #[no_mangle]
@@ -253,6 +265,7 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
     hostcall_region_size: u64,
     profile_period: u64,
     profile_limit: u64,
+    host_devices: u32,
     #[cfg(armuser_shared_memory)] processors: u32,
 ) -> *mut ArmuLinux {
     let cfg = ArmuLinuxConfig {
@@ -264,6 +277,7 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
         hostcall_region_size,
         profile_period,
         profile_limit,
+        host_devices,
         #[cfg(armuser_shared_memory)]
         processors,
         ..ArmuLinuxConfig::default()
@@ -536,6 +550,23 @@ pub unsafe extern "C" fn armu_wasm_linux_memory_mappings(
     r
 }
 
+// armu_linux_device_mappings (linux.h, "Devices of the host"), with 32-bit indexes and counts in every module; a mapping is 64 bytes in both.
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_device_mappings(
+    p: *const ArmuLinux,
+    first: u32,
+    out: *mut armuser_linux::ArmuDeviceMapping,
+    cap: u32,
+    total: *mut u64,
+) -> i32 {
+    let mut n = 0usize;
+    let r = armuser_linux::armu_linux_device_mappings(p, first as usize, out, cap as usize, &mut n);
+    if r == 0 && !total.is_null() {
+        total.write(n as u64);
+    }
+    r
+}
+
 // armu_linux_fetch_requests and armu_linux_fetch_path (linux.h, "Fetch"), with 32-bit indexes and counts in every module; a request is 48 bytes
 // in both.
 #[no_mangle]
@@ -689,6 +720,16 @@ pub unsafe extern "C" fn armu_wasm_linux_mem_write(p: *mut ArmuLinux, pid: i32, 
         armuser_core::ffi::ARMU_OK => len as i32,
         r => r,
     }
+}
+
+// armu_linux_ioctl_read and armu_linux_ioctl_write: from the import armu_host_ioctl only.
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_ioctl_read(p: *mut ArmuLinux, addr: u64, buf: *mut c_void, n: usize) -> i32 {
+    armu_linux_ioctl_read(p, addr, buf, n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_ioctl_write(p: *mut ArmuLinux, addr: u64, buf: *const c_void, n: usize) -> i32 {
+    armu_linux_ioctl_write(p, addr, buf, n)
 }
 
 // Workers (linux.h, armu_linux_worker_run), in a module built with the cfg armuser_shared_memory: crates/wasm/exports_threads.txt lists these functions. A worker

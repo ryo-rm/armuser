@@ -168,28 +168,30 @@ impl Data {
 
 // A file in the memory of the layer: the state of the open file (Special::Mem). Its pages are charged to the budget (Proc::charge in hooks.rs).
 pub(crate) struct MemFd {
-    data: RefCell<Data>,
+    data: Rc<RefCell<Data>>, // shared by the open files of one memory file
     ino: u64,
     ctime: i64,
-    // Set for a file the layer answers in place of a kernel's (procfs.rs): a regular file nobody can write, of the size and the owner a kernel reports.
-    answer: Option<Answer>,
-}
-// What stat says of such a file, and which file system it is of.
-#[derive(Clone, Copy)]
-pub(crate) struct Answer {
-    pub size: u64,
-    pub uid: u32,
-    pub gid: u32,
-    pub magic: u64,
-    // What a write fails with: the file has no write operation, and which errno a kernel gives depends on the file (the recording of /proc/stat says EIO).
-    pub write_errno: i32,
-    // What mmap fails with: no operation of the file maps it, and the errno depends on the file (the recording says EIO for /proc/stat, ENODEV for
-    // /proc/PID/status and for the attributes of sysfs).
-    pub map_errno: i32,
+    name: Vec<u8>, // the name memfd_create was given
 }
 impl MemFd {
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.name
+    }
+    // The same file, for another open of it.
+    pub(crate) fn share(&self) -> MemFd {
+        MemFd { data: self.data.clone(), ino: self.ino, ctime: self.ctime, name: self.name.clone() }
+    }
+    // Takes the contents away: an open with O_TRUNC.
+    pub(crate) fn clear(&self, p: &Proc) {
+        let mut data = self.data.borrow_mut();
+        data.set_size(&p.h, 0);
+        data.mtime = p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
+    }
     // The whole of read, and of pread64 at pos: a count, or the negated errno.
-    fn read_from(&self, p: &mut Proc, addr: u64, n: u64, pos: i64) -> i64 {
+    fn read_from(&self, p: &mut Proc, f: &File, addr: u64, n: u64, pos: i64) -> i64 {
+        if f.writes() {
+            return err(ARMU_ERRNO_EBADF);
+        }
         if n == 0 {
             return 0;
         }
@@ -230,10 +232,9 @@ impl MemFd {
     }
 
     // The whole of write, and of pwrite64 at pos.
-    fn write_to(&self, p: &mut Proc, addr: u64, n: u64, pos: i64) -> i64 {
-        // A kernel opens such a file for writing and fails the write: the file has no write operation.
-        if let Some(a) = &self.answer {
-            return err(a.write_errno);
+    fn write_to(&self, p: &mut Proc, f: &File, addr: u64, n: u64, pos: i64) -> i64 {
+        if f.status.get() & 3 == 0 {
+            return err(ARMU_ERRNO_EBADF);
         }
         if n == 0 {
             return 0;
@@ -266,7 +267,7 @@ impl MemFd {
 }
 impl Kind for MemFd {
     fn read(&self, p: &mut Proc, f: &File, addr: u64, n: u64) -> i64 {
-        let r = self.read_from(p, addr, n, f.pos.get());
+        let r = self.read_from(p, f, addr, n, f.pos.get());
         if r > 0 {
             f.pos.set(f.pos.get() + r);
         }
@@ -274,7 +275,7 @@ impl Kind for MemFd {
     }
     fn write(&self, p: &mut Proc, f: &File, addr: u64, n: u64) -> i64 {
         let at = self.write_at(f, f.pos.get());
-        let r = self.write_to(p, addr, n, at);
+        let r = self.write_to(p, f, addr, n, at);
         if r > 0 {
             f.pos.set(at + r);
         }
@@ -282,31 +283,15 @@ impl Kind for MemFd {
     }
     fn at(&self, p: &mut Proc, f: &File, is_write: bool, addr: u64, n: u64, offset: i64) -> i64 {
         if is_write {
-            self.write_to(p, addr, n, self.write_at(f, offset))
+            self.write_to(p, f, addr, n, self.write_at(f, offset))
         } else {
-            self.read_from(p, addr, n, offset)
+            self.read_from(p, f, addr, n, offset)
         }
     }
     // A regular file of tmpfs, with no name: mode 0777, no links.
     fn stat(&self, p: &Proc, _f: &File) -> Option<ArmuHostStat> {
         let data = self.data.borrow();
         let changed = data.mtime.max(self.ctime);
-        if let Some(a) = &self.answer {
-            return Some(ArmuHostStat {
-                ino: self.ino,
-                size: a.size,
-                atime_ns: self.ctime,
-                mtime_ns: self.ctime,
-                ctime_ns: self.ctime,
-                mode: S_IFREG | 0o444,
-                nlink: 1,
-                uid: a.uid,
-                gid: a.gid,
-                rdev: 0,
-                file_identity: 0,
-                reserved: [0; 3],
-            });
-        }
         Some(ArmuHostStat {
             ino: self.ino,
             size: data.size,
@@ -323,7 +308,7 @@ impl Kind for MemFd {
         })
     }
     fn fs_magic(&self) -> u64 {
-        self.answer.map_or(TMPFS_MAGIC, |a| a.magic)
+        TMPFS_MAGIC
     }
     // A memory file keeps holes of its own, and the layer does not tell them: SEEK_DATA and SEEK_HOLE stop.
     fn seek(&self, p: &mut Proc, f: &File, offset: i64, whence: u64) -> i64 {
@@ -341,8 +326,8 @@ impl Kind for MemFd {
             _ => err(ARMU_ERRNO_EINVAL),
         }
     }
-    fn truncate(&self, p: &mut Proc, _f: &File, length: i64) -> i64 {
-        if self.answer.is_some() {
+    fn truncate(&self, p: &mut Proc, f: &File, length: i64) -> i64 {
+        if f.status.get() & 3 == 0 {
             return err(ARMU_ERRNO_EINVAL);
         }
         let mut data = self.data.borrow_mut();
@@ -353,9 +338,9 @@ impl Kind for MemFd {
     // A private mapping is a copy of the pages as they are now, as a mapping of a host file is. A shared one would have to follow the file both
     // ways, whatever its protection: the file is written through its descriptors, and unlike a host file the layer does not stop those writes
     // (mm.rs, write_stales), so the reason is the memory file's own.
-    fn mmap(&self, p: &mut Proc, _f: &Rc<File>, addr: u64, len: u64, prot: u64, flags: u64, offset: u64) -> i64 {
-        if let Some(a) = &self.answer {
-            return err(a.map_errno);
+    fn mmap(&self, p: &mut Proc, f: &Rc<File>, addr: u64, len: u64, prot: u64, flags: u64, offset: u64) -> i64 {
+        if f.writes() {
+            return err(ARMU_ERRNO_EACCES);
         }
         if flags & MAP_SHARED != 0 {
             return p.limit("mmap", "a shared mapping of a memory file", "");
@@ -381,9 +366,9 @@ impl Kind for MemFd {
         p.filed.push((at, at + span));
         at as i64
     }
-    // The last descriptor is closed: the pages go back to the budget.
+    // The last descriptor of the last open file is closed: the pages go back to the budget.
     fn close(&self, f: &File) {
-        if let Ok(data) = self.data.try_borrow() {
+        if let Some(Ok(data)) = (Rc::strong_count(&self.data) == 1).then(|| self.data.try_borrow()) {
             f.host.state().release(data.pages.len() as u64 * PAGE_BYTES as u64);
         }
     }
@@ -405,12 +390,14 @@ struct Lock {
     exclusive: bool,
 }
 fn key_of(f: &File) -> Key {
-    if f.special.is_some() {
+    if let Some(Special::Mem(m)) = &f.special {
+        Key::Own(Rc::as_ptr(&m.data) as usize)
+    } else if f.special.is_some() {
         Key::Own(f as *const File as usize)
     } else if let Some(pipe) = &f.pipe {
         Key::Pipe(Rc::as_ptr(pipe) as usize)
     } else if f.reopen {
-        Key::Host(f.ino, if f.ino == 0 { f.path.clone() } else { Vec::new() })
+        Key::Host(f.ino, if f.ino == 0 { f.path() } else { Vec::new() })
     } else {
         Key::Own(f as *const File as usize)
     }
@@ -446,9 +433,9 @@ fn pidfd_open(k: &mut ArmuLinux, a: [u64; 6]) -> i64 {
     if pid <= 0 || flags & !(PIDFD_NONBLOCK | 0x80) != 0 {
         return err(ARMU_ERRNO_EINVAL);
     }
-    let Some(me) = k.procs.get_mut(k.cur) else { return err(ESRCH) };
-    if !me.takes("pidfd_open", "flags", flags) {
-        return 0;
+    // PIDFD_THREAD, of a newer kernel than the one reported.
+    if flags & !PIDFD_NONBLOCK != 0 {
+        return err(ARMU_ERRNO_EINVAL);
     }
     // A process that exited and was not waited for is still a process to open; a thread that is not the leader of its process is not.
     let live = k.procs.iter().any(|p| p.pid == pid);
@@ -467,6 +454,10 @@ fn pidfd_open(k: &mut ArmuLinux, a: [u64; 6]) -> i64 {
     f.special = Some(Special::Pid(PidFd { state }));
     // A pidfd is close-on-exec whatever the flags say.
     me.install(Rc::new(f), true, 0)
+}
+
+pub(crate) fn pid_of(p: &Proc, fd: i64) -> Result<i64, i64> {
+    pidfd_of(p, fd).map(|state| state.pid)
 }
 
 // The process that a descriptor of p names as a pidfd, or the errno to return.
@@ -492,8 +483,9 @@ fn pidfd_send_signal(k: &mut ArmuLinux, a: [u64; 6]) -> i64 {
     if !(0..=64).contains(&sig) {
         return err(ARMU_ERRNO_EINVAL);
     }
-    if !caller.takes("pidfd_send_signal", "flags", flags) {
-        return 0;
+    // PIDFD_SIGNAL_PROCESS_GROUP, of a newer kernel than the one reported.
+    if flags & 4 != 0 {
+        return err(ARMU_ERRNO_EINVAL);
     }
     if info != 0 {
         return caller.limit("pidfd_send_signal", "with a siginfo", "");
@@ -564,11 +556,13 @@ pub(crate) fn memfd_create(p: &mut Proc, name: u64, flags: u64) -> i64 {
     if (flags & MFD_HUGETLB == 0 && flags & !0x1f != 0) || (flags & MFD_EXEC != 0 && flags & MFD_NOEXEC_SEAL != 0) {
         return err(ARMU_ERRNO_EINVAL);
     }
-    if let Err(e) = p.string_max(name, MFD_NAME_MAX + 1, ARMU_ERRNO_EINVAL) {
-        return e;
-    }
-    if !p.takes("memfd_create", "flags", flags) {
-        return 0;
+    let name = match p.string_max(name, MFD_NAME_MAX + 1, ARMU_ERRNO_EINVAL) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    // Sealing and huge pages need more than the file does.
+    if flags & !(MFD_CLOEXEC | MFD_EXEC) != 0 {
+        return err(ARMU_ERRNO_EINVAL);
     }
     let ino = {
         let mut g = p.h.state().handles.borrow_mut();
@@ -577,35 +571,8 @@ pub(crate) fn memfd_create(p: &mut Proc, name: u64, flags: u64) -> i64 {
     };
     let now = p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
     let mut f = File::new(p.h, -1, 2 | O_LARGEFILE);
-    f.special = Some(Special::Mem(MemFd { data: RefCell::new(Data::default()), ino, ctime: now, answer: None }));
+    f.special = Some(Special::Mem(MemFd { data: Rc::default(), ino, ctime: now, name }));
     p.install(Rc::new(f), flags & MFD_CLOEXEC != 0, 0)
-}
-
-impl File {
-    // Whether the open file is one the layer answers in place of a kernel's.
-    pub(crate) fn is_answer(&self) -> bool {
-        matches!(&self.special, Some(Special::Mem(m)) if m.answer.is_some())
-    }
-}
-
-// A descriptor of an open file of the layer's own: the bytes of `text`, read from the start, whose stat is `answer`. `flags` are those of openat: the access
-// mode, O_NONBLOCK and O_CLOEXEC are kept. The pages are charged to the budget as a memfd's are, and the bytes are a copy: the file does not follow what it
-// describes after it is opened, as a read of a kernel's file does not once it has been made.
-pub(crate) fn open_answer(p: &mut Proc, text: &[u8], answer: Answer, flags: u64) -> i64 {
-    let ino = {
-        let mut g = p.h.state().handles.borrow_mut();
-        g.next_ino = g.next_ino.saturating_add(1);
-        g.next_ino
-    };
-    let now = p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
-    let mut data = Data::default();
-    if data.write_at(p, 0, text) < text.len() {
-        p.h.state().release(data.pages.len() as u64 * PAGE_BYTES as u64);
-        return err(ARMU_ERRNO_ENOMEM);
-    }
-    let mut f = File::new(p.h, -1, ((flags & (0o3 | O_NONBLOCK)) as u32) | crate::abi!(p, flags as u32 & O_LARGEFILE, O_LARGEFILE));
-    f.special = Some(Special::Mem(MemFd { data: RefCell::new(data), ino, ctime: now, answer: Some(answer) }));
-    p.install(Rc::new(f), flags & 0o2000000 != 0, 0)
 }
 
 // flock. The lock belongs to the open file, not to a descriptor or a process, so a duplicate and a child share it and the last close of the file

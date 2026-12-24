@@ -377,6 +377,7 @@ jobs:
           rustup component add miri --toolchain "$RUST_NIGHTLY"
           cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-core --test safe_api
           cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-linux --test notify
+          cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-linux --test device_call
           cargo +"$RUST_NIGHTLY" miri test -j 2 -p armuser-linux --features aarch32 --lib miri_arm_ | tee arm-miri.log
           grep -q "^test result: ok. 2 passed" arm-miri.log
 
