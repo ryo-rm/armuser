@@ -95,6 +95,10 @@ The gate uses one baseline on every host. The harness writes a separate `host.ts
 
 Missing results still fail. If even one sample can run, the form must remain GREEN. A failed trial or a NOTCOMPARABLE result cannot establish feature absence.
 
+Open the release pull request from a `release/*` branch of this repository against `main`. [CI](.github/workflows/ci.yml) runs the full push matrix and the Rust proofs on that pull request. Keep the branch up to date with `main` so its head and the merge tested by CI have the same tree. The last job, `release gate`, compares the jobs and steps of the run with the list in [release-ci.cjs](.github/release-ci.cjs); change that list together with `ci.yml`.
+
+Once all checks pass, squash merge and put an annotated version tag on the resulting commit on `main`. GitHub must verify its signature except for `v1.0.0`, which may also be unsigned. The [release workflow](.github/workflows/release.yml) checks the tagged tree against the successful pull request run before building and before publishing. Push CI on `main` runs independently.
+
 ## Language
 
 The title of an issue or a pull request is in English. Its body is in the natural language you write best; a maintainer may ask for a translation of a part that matters. Code, comments, commit messages and documentation are in English.

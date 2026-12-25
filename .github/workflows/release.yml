@@ -26,11 +26,11 @@ jobs:
       tag: ${{ steps.source.outputs.tag }}
       commit: ${{ steps.check.outputs.commit }}
     runs-on: ubuntu-24.04
-    # Allow time for CI already running on the release commit.
-    timeout-minutes: 120
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     steps:
       - name: Resolve the release tag
         id: source
@@ -45,6 +45,7 @@ jobs:
             run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
             jq -er 'select(.path == ".github/workflows/release.yml" and .event == "push" and .conclusion == "failure") |
               select(.head_branch | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) |
+              select(.head_sha | test("^([a-f0-9]{40}|[a-f0-9]{64})$")) |
               "tag=\(.head_branch)\ncommit=\(.head_sha)"' <<< "$run" >> "$GITHUB_OUTPUT"
           else
             echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
@@ -72,45 +73,19 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then [[ "$commit" == "$SOURCE_COMMIT" ]]; fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" | jq -er 'select(.object.type == "tag") | .object.sha') || { echo "$TAG must be an annotated tag" >&2; exit 1; }
+          [[ "$tag_sha" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]]
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" | jq -e --arg tag "$TAG" --arg commit "$commit" '
             .tag == $tag and .object.type == "commit" and .object.sha == $commit and
             (.verification | .verified == true or
               ($tag == "v1.0.0" and .verified == false and .reason == "unsigned" and has("signature") and .signature == null))
           ' > /dev/null || { echo "$TAG must point directly to $commit and have a verified signature unless it is the unsigned v1.0.0 tag" >&2; exit 1; }
 
-      - name: Wait for successful CI on the release commit
+      - name: Verify release pull request CI on the tagged tree
         shell: bash
         env:
           COMMIT: ${{ steps.check.outputs.commit }}
-          TAG: ${{ steps.source.outputs.tag }}
-          WAIT_FOR_CI: 'true'
           GH_TOKEN: ${{ github.token }}
-        run: &require_green_ci |
-          set -euo pipefail
-          while true; do
-            pending=false
-            for event in push workflow_dispatch; do
-              filters=(--event "$event")
-              if [[ "$event" == push ]]; then
-                filters+=(--branch main)
-              elif [[ "$TAG" == v1.0.0 && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-                # The original v1.0.0 tag build predates the same-commit manual CI requirement.
-                continue
-              fi
-              state=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$COMMIT" "${filters[@]}" \
-                --limit 1 --json status,conclusion --jq '.[0] | [(.status // "missing"), (.conclusion // "")] | join("/")')
-              case "$state" in
-                completed/success) continue ;;
-                missing/) if [[ "$WAIT_FOR_CI" == true && $SECONDS -lt 300 ]]; then pending=true; continue; fi ;;
-                queued/*|requested/*|waiting/*|pending/*|in_progress/*)
-                  if [[ "$WAIT_FOR_CI" == true ]]; then pending=true; continue; fi ;;
-              esac
-              echo "Latest $event CI for $COMMIT is $state; release requires completed/success" >&2
-              exit 1
-            done
-            if [[ "$pending" == false ]]; then break; fi
-            sleep 30
-          done
+        run: node .github/release-ci.cjs
 
   prebuilt:
     needs: [check]
@@ -168,7 +143,7 @@ jobs:
           cache: 'false'
 
       # With ARMUSER_COMPILED_MODULES the packages also ship the modules with compiled code (cmake/compiled_modules.cmake). The packed test runs those it installed from
-      # the tarballs against the interpreter. CI on this commit ran the label jit on a build of it with the same preset and option (check), not on these bytes.
+      # the tarballs against the interpreter. CI on this tree ran the label jit on a build of it with the same preset and option (check), not on these bytes.
       - name: Build the WebAssembly modules, test and pack the npm packages
         shell: bash
         env:
@@ -206,6 +181,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      pull-requests: read
       id-token: write
       attestations: write
     steps:
@@ -252,9 +228,8 @@ jobs:
         shell: bash
         env:
           COMMIT: ${{ needs.check.outputs.commit }}
-          WAIT_FOR_CI: 'false'
           GH_TOKEN: ${{ github.token }}
-        run: *require_green_ci
+        run: node .github/release-ci.cjs
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         if: github.event_name == 'push'
