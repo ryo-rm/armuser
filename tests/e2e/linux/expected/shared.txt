@@ -1,0 +1,38 @@
+the child reads what the parent stored = 97
+child status = 0
+the parent reads the child's store = 98
+and of a page neither had touched = 99
+a page nobody stored in = 0
+write of the pipe = 10
+read into the mapping = 10
+child status = 0
+the parent writes it out = across two
+munmap = 0
+the child reads after the parent unmapped = 107
+child status = 0
+the grown mapping keeps its byte = 103
+past the object
+signal = 7
+si_code = 2
+si_addr past the first byte of the page = 123
+child status = 768
+write from past the object = EFAULT
+shrink = 0
+the first byte after the shrink = 103
+MADV_DONTNEED = 0
+MADV_WIPEONFORK = EINVAL
+MADV_FREE = EINVAL
+the byte stays = 109
+MADV_DONTFORK = 0
+the child reads the first page = 109
+and writes from the page it was not given = EFAULT
+child status = 0
+child status = 0
+the store of a grandchild = 113
+MADV_POPULATE_READ of the object = 0
+MADV_POPULATE_READ past the object = EFAULT
+MADV_POPULATE_WRITE past the object = EFAULT
+MADV_REMOVE = 0
+the byte after MADV_REMOVE = 0
+maps of anonymous shared memory: rw-s 00000000 /dev/zero (deleted)
+exit 0

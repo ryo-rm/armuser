@@ -232,7 +232,7 @@ pub(crate) fn encode(k: &ArmuLinux, q: &Proc) -> Vec<u8> {
         (q.thp_disable, F_THP_DISABLE),
         (q.execed, F_EXECED),
         (crate::syscall::calls::timers_state::any(q), F_TIMERS),
-        (q.shared.len() + q.shared_ro.len() != 0, F_SHARED),
+        (q.shared.len() + q.shared_ro.len() != 0 || q.mem.any_shared(0, u64::MAX), F_SHARED),
         (q.vforked != crate::Vforked::No || q.lent.is_some(), F_VFORK),
         (crate::syscall::calls::sigevents_state::queued(q), F_QUEUED),
         (k.procs.iter().any(|p| p.ppid == q.pid) || k.zombies.iter().any(|z| z.ppid == q.pid), F_CHILDREN),
@@ -485,6 +485,8 @@ pub(crate) fn decode(b: &[u8]) -> Option<RunNote> {
                         offset,
                         name: (bits & 0x200 != 0).then(|| Rc::from(name)),
                         dev: None,
+                        object: None,
+                        read_only: false,
                     };
                     n.vm.try_reserve(1).ok()?;
                     n.vm.push((start, seg));

@@ -24,6 +24,7 @@ export interface NodeHostOptions {
    * the identity is unknown. Keep it stable through writes, truncation, metadata changes and hard links. A different file with the same inode
    * must have a different value across every host and process restoring this root. The descriptor belongs to the host and must remain open.
    * After restore, an operation requiring a saved regular file or directory handle stops the guest without this proof. Standard streams use the restoring host.
+   * A writable MAP_SHARED mapping of a file needs it too: without it such a mapping stops the run.
    */
   fileIdentity?: (fd: number) => bigint | undefined;
   /**

@@ -1,38 +1,50 @@
 /* armuser so: a dynamic loader for AArch64 shared objects, for an embedder that runs their code on the core and supplies what they import.
 
-   It needs no guest operating system and no guest C library: it reads no file, knows no path and makes no system call. The embedder hands it the bytes
-   of each ET_DYN file and an address, and gets back guest memory that holds the object, linked against the other objects of the set and against the
-   addresses the embedder gives for the symbols none of them defines. Running guest code (resolvers of indirect functions, initialisers) is the
-   embedder's, with armu_cpu_run. It follows the System V gABI and the ELF for the Arm 64-bit Architecture ABI with its TLS descriptor supplement.
+   It needs no guest operating system and no guest C library: it reads no file, knows no path and makes no system call. The embedder hands it the
+   bytes of each ET_DYN file and an address, and gets back guest memory that holds the object, linked against the objects of the set that its scope
+   searches (see Symbols) and against the addresses the embedder gives for the symbols none of those defines. Running guest code (resolvers of indirect
+   functions, initialisers) is the embedder's, with armu_cpu_run. It follows the System V gABI and the ELF for the Arm 64-bit Architecture ABI with
+   its TLS descriptor supplement.
 
    The order of calls for the objects that start together:
      armu_so_new
      for each object, a dependency after the object that needs it (armu_so_needed names them):
-       armu_so_measure, armu_so_propose (or an address of the embedder's choice), map the memory, armu_so_add
+       armu_so_measure, armu_so_propose (or an address of the embedder's choice), map the memory, armu_so_add (or armu_so_add_scope)
+     (a dependency that the set holds in another scope is not added again: armu_so_scope_see)
      armu_so_relocate
      for each i below armu_so_ifunc_count: run the resolver armu_so_ifunc gives, then armu_so_ifunc_apply with what it returned
      armu_so_tls_layout, and for each guest thread: a block of that size, armu_so_tls_init, TPIDR_EL0 = the block
      armu_so_init_list, and run each function
-   An object added later is linked by the next armu_so_relocate, against the whole set; the objects linked before keep the addresses they got. If it
-   has thread-local storage (armu_so_config.tls_block), call armu_so_tls_init_object for each thread that exists, after the relocation and the
-   indirect functions and before the initialisers. The calls on the set, and the making of a thread's block, are one at a time (see Threads).
+   An object added later is linked by the next armu_so_relocate, against the objects its scope searches; the objects linked before keep the addresses they
+   got. If it has thread-local storage (armu_so_config.tls_block), call armu_so_tls_init_object for each thread that exists, after the relocation and
+   the indirect functions and before the initialisers. The calls on the set, and the making of a thread's block, are one at a time (see Threads).
 
    Memory. The loader writes guest memory only through armu_mem_write, and only inside [addr, addr + size) of the object it loads or relocates: it
    maps and protects nothing. The embedder maps that range before armu_so_add (a direct region or a page map, readable and writable for the loader
    whatever the protection) and may protect each PT_LOAD segment as its flags say after the relocation (armu_so_phdr). The loader's own tables come
    from the calloc and free the core uses: per object a copy of its dynamic tables (program headers, dynamic section, symbols, strings, hash tables,
-   relocations; never more than the file), and for the set a slot per object, the names of the unresolved symbols and the list of resolvers to run.
+   relocations; never more than the file), and for the set a slot per object, the names of the unresolved symbols, the list of resolvers to run
+   and what the scopes were told to see.
 
-   Symbols. A reference is looked up by name in every object of the set, in the order the objects were added: adding the dependencies of each object
-   in the order of its armu_so_needed names, object after object, gives the breadth-first order of the gABI. The first definition found is taken,
-   weak or not. An object linked with DT_SYMBOLIC is searched first for its own references, and a protected or local symbol is its object's own.
+   Symbols. Every object is in a scope, a number: ARMU_SO_GLOBAL, which armu_so_add gives, or one the embedder passes to armu_so_add_scope. A
+   reference is looked up by name in the objects of the global scope, in the order they were added, and then, if the referencing object is in
+   another scope, in the objects that scope searches: its own and those armu_so_scope_see told it to see, in the order each entered that list, an
+   object of its own when it was added. No other object is searched: two scopes may define the same names, and each binds to its own. Adding or
+   seeing the dependencies of each object in the order of its armu_so_needed names, object after object, gives the breadth-first order of the
+   gABI. The first definition found is taken, weak or not. An object linked with DT_SYMBOLIC is searched first for its
+   own references, and a protected or local symbol is its object's own. STB_GNU_UNIQUE binds as STB_GLOBAL does: each scope has its own.
+   A library that is loaded apart from others and the dependencies loaded for it are given one number. A dependency that the set already holds in
+   another scope is not loaded again: armu_so_scope_see puts it in the list of the new scope too. It stays one object, with one instance of its
+   variables, and its own references search the scope it was added to. The thread-local layout, the unresolved range and the resolver are the
+   set's, shared by all scopes.
    Symbol versions are not matched: a reference takes a definition whatever version either names, and where one object defines a name more than
    once it takes the default version. Both hash tables are read, DT_GNU_HASH before DT_HASH.
-   A symbol no object defines goes to the resolver of the configuration, which answers with a guest address, typically one inside the host-call
-   region of the engine (armu_engine_set_hostcall_region), one address per imported function, so that a call of it returns ARMU_EV_HOSTCALL. When the
-   resolver declines, a weak reference is 0, and any other gets an address of its own in the unresolved range of the configuration, 4 bytes apart in
-   the order the names were first met: put that range in the host-call region too, and armu_so_unresolved names the symbol a guest called or read.
-   (A reference with an addend, a pointer into an imported object, lies that far past the symbol's address, so only the object itself is named.)
+   A symbol that no object searched for the reference defines, whether or not an object of another scope does, goes to the resolver of the
+   configuration, which answers with a guest address, typically one inside the host-call region of the engine (armu_engine_set_hostcall_region), one
+   address per imported function, so that a call of it returns ARMU_EV_HOSTCALL. When the resolver declines, a weak reference is 0, and any other gets
+   an address of its own in the unresolved range of the configuration, 4 bytes apart in the order the names were first met: put that range in the
+   host-call region too, and armu_so_unresolved names the symbol a guest called or read. (A reference with an addend, a pointer into an imported
+   object, lies that far past the symbol's address, so only the object itself is named.)
 
    Relocations. R_AARCH64_RELATIVE, GLOB_DAT, JUMP_SLOT (bound at once: there is no lazy binding), ABS64, TLS_TPREL64, TLS_DTPMOD64 (1028) and
    TLS_DTPREL64 (1029; the numbers the GNU and LLVM tools give the two), TLSDESC and IRELATIVE, in DT_RELA, DT_REL, DT_JMPREL, DT_RELR (also under its
@@ -76,14 +88,16 @@
 extern "C" {
 #endif
 
-typedef struct armu_so_set armu_so_set;  /* a set of objects that see each other's symbols */
+typedef struct armu_so_set armu_so_set;  /* a set of objects; which symbols each sees is its scope's (see Symbols) */
 
 enum { ARMU_SO_NONE = 1 };      /* nothing there: no such symbol, no object at the address, the end of a list */
-#define ARMU_SO_ANY UINT32_MAX  /* armu_so_sym, armu_so_fini_list: every object of the set */
+enum { ARMU_SO_GLOBAL = 0 };    /* the scope whose definitions every object of the set sees */
+#define ARMU_SO_ANY UINT32_MAX  /* armu_so_sym: the objects of the global scope; armu_so_fini_list: every object */
 
-/* Called for a symbol no object of the set defines. name is NUL-terminated and valid during the call; info is the st_info byte of the reference
-   (binding << 4 | type; type 2 is a function, 1 an object, 0 unknown). Return 1 with *addr set, or 0 to decline. It is called once per reference,
-   so the same name may come again. It must not call an armu_so_* function on the set being relocated. On WebAssembly it must be a C function linked into the module. */
+/* Called for a symbol that no object searched for the reference defines (see Symbols). name is NUL-terminated and valid during the call; info is the
+   st_info byte of the reference (binding << 4 | type; type 2 is a function, 1 an object, 0 unknown). Return 1 with *addr set, or 0 to decline. It is
+   called once per reference, so the same name may come again. It must not call an armu_so_* function on the set being relocated. On WebAssembly it
+   must be a C function linked into the module. */
 typedef int32_t (*armu_so_resolve_fn)(void *user, const char *name, uint32_t info, uint64_t *addr);
 
 /* What armu_so_new reads. Start from ARMU_SO_CONFIG_INIT, which sets size, and set what the program needs; every member left alone is 0.
@@ -129,8 +143,17 @@ int32_t armu_so_propose(armu_so_set *s, uint64_t size, uint64_t align, uint64_t 
    bytes are kept); armu_so_find compares it. *object receives the index of the object, which it keeps until it is removed; a later object may
    reuse the index of a removed one. */
 int32_t armu_so_add(armu_so_set *s, armu_engine *e, const void *file, size_t n, const char *name, uint64_t addr, uint32_t *object);
+/* armu_so_add into a scope (see Symbols): armu_so_add is this call with ARMU_SO_GLOBAL. Any other number is a scope of the embedder's choosing,
+   kept by the object until it is removed. */
+int32_t armu_so_add_scope(armu_so_set *s, armu_engine *e, const void *file, size_t n, const char *name, uint64_t addr, uint32_t scope,
+                          uint32_t *object);
+/* The object, which the set holds, is from now on also searched from the scope (see Symbols): a dependency that another scope loaded. It is not
+   moved: its own references search the scope it was added to. References resolved before keep their addresses.
+   ARMU_ERR_ARG for no such object; for scope ARMU_SO_GLOBAL, which sees only its own objects; for an object the scope already searches: one of
+   the global scope, one added to the scope or seen by it; and for a scope that holds no object: add the object that needs the dependency first. */
+int32_t armu_so_scope_see(armu_so_set *s, uint32_t scope, uint32_t object);
 uint32_t armu_so_count(const armu_so_set *s);  /* one more than the highest index in use */
-/* The index of the first object whose name or DT_SONAME is name, or ARMU_SO_NONE. */
+/* The index of the first object whose name or DT_SONAME is name, in whatever scope, or ARMU_SO_NONE. */
 int32_t armu_so_find(const armu_so_set *s, const char *name, uint32_t *object);
 /* The i-th DT_NEEDED name of an object; NULL from the count on and for an object that is not in the set. The three strings are valid until the
    object is removed or the set is freed. */
@@ -167,12 +190,14 @@ int32_t armu_so_tls_init_object(armu_so_set *s, armu_engine *e, uint32_t object,
    region there and do the same itself: x0 = the 8 bytes at x0 + 8. */
 int32_t armu_so_tlsdesc_stub(armu_engine *e, uint64_t addr);
 
-/* The initialisers of the relocated objects that no earlier call listed, in the order to run them: an object after the objects it needs (by
-   DT_NEEDED, as far as they are in the set), DT_INIT before the entries of DT_INIT_ARRAY. DT_PREINIT_ARRAY is not for shared objects and is not
-   listed. At most cap addresses are written to out, and *n receives the full count; a call with cap below that count lists nothing as done, so
-   the same functions come again. The arrays are read from guest memory, after relocation.
-   The finalisers are the reverse, for the objects whose initialisers were listed: of one object, or with ARMU_SO_ANY of all in the opposite order;
-   DT_FINI_ARRAY from its last entry to its first, then DT_FINI. Finalisers may be listed any number of times. */
+/* The initialisers of the relocated objects that no earlier call listed, in the order to run them: an object after the objects it needs, DT_INIT
+   before the entries of DT_INIT_ARRAY. A DT_NEEDED name means the first object of that name in the global scope, in the order added, else among
+   the objects that the scope of the needing object searches, in their order; a name that neither has orders nothing. DT_PREINIT_ARRAY is not for shared objects and is not listed. At most
+   cap addresses are written to out, and *n receives the full count; a call with cap below that count lists nothing as done, so the same functions
+   come again. The arrays are read from guest memory, after relocation.
+   The finalisers are for the objects whose initialisers were listed: of one object, or with ARMU_SO_ANY of all, in the reverse of the order in
+   which their initialisers were listed; DT_FINI_ARRAY from its last entry to its first, then DT_FINI. Finalisers may be listed any number of
+   times. */
 int32_t armu_so_init_list(armu_so_set *s, armu_engine *e, uint64_t *out, size_t cap, size_t *n);
 int32_t armu_so_fini_list(armu_so_set *s, armu_engine *e, uint32_t object, uint64_t *out, size_t cap, size_t *n);
 
@@ -200,7 +225,9 @@ typedef struct {
   uint8_t type, bind;          /* ELF64_ST_TYPE and ELF64_ST_BIND of the definition. Type 10 (STT_GNU_IFUNC): addr is the resolver, not the function. */
   uint8_t pad[2];
 } armu_so_symbol;
-/* dlsym: the definition of name in one object, or with ARMU_SO_ANY the first in the lookup order of the set. ARMU_SO_NONE if none defines it; the resolver is not asked. */
+/* dlsym: the definition of name in one object, or with ARMU_SO_ANY the first in the global scope, in the order added. ARMU_SO_NONE if none
+   defines it; the resolver is not asked. The first definition in another scope is the first one that this call finds object by object, over the
+   objects the scope searches, in their order, which the caller made with armu_so_add_scope and armu_so_scope_see. */
 int32_t armu_so_sym(armu_so_set *s, uint32_t object, const char *name, armu_so_symbol *out);
 /* dladdr: the object that occupies addr, and its defined symbol that covers addr (addr inside [value, value + size), or equal to value for a symbol
    of size 0), the highest such value. ARMU_SO_NONE if no object occupies addr. With an object and no symbol, out->object is set, out->addr is 0
@@ -212,8 +239,9 @@ int32_t armu_so_addr(const armu_so_set *s, uint64_t addr, armu_so_symbol *out, c
 const char *armu_so_unresolved(const armu_so_set *s, uint64_t addr);
 
 /* Take an object out of the set. [*lo, *hi) is what it occupied: the embedder calls armu_code_invalidate and unmaps or reuses it. Run its finalisers
-   first (armu_so_fini_list). The other objects keep the addresses they resolved into it. Its thread-local block stays in the layout: the room is
-   not given to an object added later, and its module number is not given again. */
+   first (armu_so_fini_list). The other objects keep the addresses they resolved into it, those of a scope that saw it included, and no scope sees it
+   or the object that later takes its index. The object's thread-local block stays in the layout: the room is not given to an object added later,
+   and its module number is not given again. When the last object added to a scope is removed, the scope forgets what armu_so_scope_see told it. */
 int32_t armu_so_remove(armu_so_set *s, uint32_t object, uint64_t *lo, uint64_t *hi);
 
 #ifdef __cplusplus

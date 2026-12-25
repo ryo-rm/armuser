@@ -10,6 +10,7 @@ use armuser_core::ffi::{ARMU_ERR_ARG, ARMU_ERR_FORMAT, ARMU_ERR_NOMEM, ARMU_ERR_
 
 pub const ARMU_SO_NONE: i32 = 1;
 pub const ANY: u32 = u32::MAX;
+pub const GLOBAL: u32 = 0;
 
 // Why a call failed: the code it returns, the text of armu_so_message, and what the text is about (a number, or a symbol by object and st_name).
 #[derive(Clone, Copy)]
@@ -189,6 +190,7 @@ pub struct Object {
     pub(crate) jmprel_rela: bool,
     pub(crate) packed_rela: bool,
     pub(crate) symbolic: bool,
+    pub(crate) scope: u32,
     soname: Option<u64>,
     init: Option<u64>,
     fini: Option<u64>,
@@ -199,7 +201,8 @@ pub struct Object {
     dynamic_vaddr: u64,
     eh_frame_hdr: (u64, u64),
     pub(crate) state: State,
-    inits_listed: bool,
+    // The position of the object among those whose initialisers were listed: the finalisers run in the reverse of it, whatever the set holds then.
+    init_seq: Option<u64>,
     // The position in the order the objects were added: a slot freed by a removal is reused, so the index does not say which object is older.
     pub(crate) seq: u64,
 }
@@ -355,6 +358,7 @@ impl Object {
             jmprel_rela: true,
             packed_rela: true,
             symbolic: false,
+            scope: GLOBAL,
             soname: None,
             init: None,
             fini: None,
@@ -365,7 +369,7 @@ impl Object {
             dynamic_vaddr: 0,
             eh_frame_hdr: (0, 0),
             state: State::Added,
-            inits_listed: false,
+            init_seq: None,
             seq: 0,
         };
         let inside = |vaddr: u64, len: u64| vaddr >= l.lo && vaddr.checked_add(len).is_some_and(|e| e <= l.hi);
@@ -550,6 +554,9 @@ impl Object {
     }
     pub(crate) fn string(&self, at: u64) -> Option<&[u8]> {
         self.string_z(at).and_then(|s| s.split_last()).map(|(_, s)| s)
+    }
+    fn is_named(&self, name: &[u8]) -> bool {
+        self.name() == name || self.soname() == Some(name)
     }
     pub fn soname(&self) -> Option<&[u8]> {
         self.string(self.soname?)
@@ -844,17 +851,36 @@ pub(crate) fn in_order(objs: &[Option<Object>]) -> impl Iterator<Item = (usize, 
     })
 }
 
+pub(crate) fn visible<'a>(objs: &'a [Option<Object>], sees: &'a [u64], scope: u32) -> impl Iterator<Item = (usize, &'a Object)> {
+    let mut own = (scope != GLOBAL).then(|| in_order(objs).filter(move |(_, o)| o.scope == scope)).into_iter().flatten().peekable();
+    let mut seen = sees
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(move |&&[_, by, _]| by == scope as u64)
+        .filter_map(move |&[seq, _, i]| Some((seq, i as usize, objs.get(i as usize)?.as_ref()?)))
+        .peekable();
+    let list = core::iter::from_fn(move || match (own.peek(), seen.peek()) {
+        (Some((_, o)), Some(&(seq, ..))) if o.seq < seq => own.next(),
+        (_, Some(_)) => seen.next().map(|(_, i, o)| (i, o)),
+        (_, None) => own.next(),
+    });
+    in_order(objs).filter(|(_, o)| o.scope == GLOBAL).chain(list)
+}
+
 pub struct Set<'a> {
     pub(crate) objs: &'a mut [Option<Object>],
     pub(crate) cfg: Config,
     pub(crate) unresolved: Unresolved,
     // The resolvers left to run, three words each: the guest address the result goes to, the resolver, and 1 once applied.
     pub(crate) ifuncs: Grow<u64>,
+    pub(crate) sees: Grow<u64>,
     tls_end: u64,
     tls_align: u64,
     tls_modules: u32,
     tls_closed: bool,
     next_seq: u64,
+    next_init_seq: u64,
     pub message: Message,
 }
 
@@ -868,11 +894,13 @@ impl<'a> Set<'a> {
             cfg,
             unresolved: Unresolved { entries: Grow::new(), pool: Grow::new() },
             ifuncs: Grow::new(),
+            sees: Grow::new(),
             tls_end,
             tls_align,
             tls_modules: 0,
             tls_closed: false,
             next_seq: 0,
+            next_init_seq: 0,
             message: Message { text: [0; 200] },
         }
     }
@@ -933,10 +961,10 @@ impl<'a> Set<'a> {
         }
     }
 
-    pub fn add(&mut self, mem: &EngineMem, file: &[u8], name: &[u8], addr: u64) -> Result<u32, i32> {
-        self.add_object(mem, file, name, addr).map_err(|f| self.fail(f))
+    pub fn add(&mut self, mem: &EngineMem, file: &[u8], name: &[u8], addr: u64, scope: u32) -> Result<u32, i32> {
+        self.add_object(mem, file, name, addr, scope).map_err(|f| self.fail(f))
     }
-    fn add_object(&mut self, mem: &EngineMem, file: &[u8], name: &[u8], addr: u64) -> Result<u32, Fail> {
+    fn add_object(&mut self, mem: &EngineMem, file: &[u8], name: &[u8], addr: u64, scope: u32) -> Result<u32, Fail> {
         let slot = self.objs.iter().position(|o| o.is_none()).ok_or(bad("the set is full (armu_so_config.max_objects)"))?;
         let (mut o, l) = Object::parse(file, name)?;
         let size = l.hi - l.lo;
@@ -952,6 +980,7 @@ impl<'a> Set<'a> {
         o.bias = addr.wrapping_sub(l.lo);
         o.lo = addr;
         o.hi = end;
+        o.scope = scope;
         if let Some(t) = o.tls.as_mut() {
             let fixed = self.cfg.tls_block != 0;
             if self.tls_closed {
@@ -998,11 +1027,32 @@ impl<'a> Set<'a> {
         Ok(slot as u32)
     }
 
+    pub fn see(&mut self, scope: u32, object: u32) -> Result<(), i32> {
+        self.see_object(scope, object).map_err(|f| self.fail(f))
+    }
+    fn see_object(&mut self, scope: u32, object: u32) -> Result<(), Fail> {
+        let own = self.object(object)?.scope;
+        if scope == GLOBAL {
+            return Err(bad("the global scope sees only its own objects"));
+        }
+        let entries = self.sees.items().as_chunks::<3>().0;
+        if own == GLOBAL || own == scope || entries.iter().any(|&[_, by, seen]| by == scope as u64 && seen == object as u64) {
+            return Err(bad("the scope already searches the object"));
+        }
+        // An entry is dropped with the last object of its scope, so one made before the first would outlive a load that never came.
+        if !self.objs.iter().flatten().any(|o| o.scope == scope) {
+            return Err(bad("the scope holds no object"));
+        }
+        self.sees.push(&[self.next_seq, scope as u64, object as u64])?;
+        self.next_seq = self.next_seq.saturating_add(1);
+        Ok(())
+    }
+
     pub fn count(&self) -> u32 {
         self.objs.iter().rposition(|o| o.is_some()).map_or(0, |i| i as u32 + 1)
     }
     pub fn find(&self, name: &[u8]) -> Option<u32> {
-        self.objs.iter().position(|o| o.as_ref().is_some_and(|o| o.name() == name || o.soname() == Some(name))).map(|i| i as u32)
+        self.objs.iter().position(|o| o.as_ref().is_some_and(|o| o.is_named(name))).map(|i| i as u32)
     }
 
     pub fn tls_layout(&mut self) -> (u64, u64) {
@@ -1061,8 +1111,8 @@ impl<'a> Set<'a> {
             }
             while depth > 0 {
                 let Some(&[obj, next]) = stack.get((depth - 1) * 2..depth * 2).and_then(|s| <&[u64; 2]>::try_from(s).ok()) else { break };
-                let needed = self.objs.get(obj as usize).and_then(|o| o.as_ref()).and_then(|o| o.needed(next as u32));
-                let Some(name) = needed else {
+                let needed = self.objs.get(obj as usize).and_then(|o| o.as_ref()).and_then(|o| o.needed(next as u32).map(|name| (name, o.scope)));
+                let Some((name, scope)) = needed else {
                     if let Some(slot) = out.get_mut(n) {
                         *slot = obj;
                         n += 1;
@@ -1073,9 +1123,9 @@ impl<'a> Set<'a> {
                 if let Some(count) = stack.get_mut((depth - 1) * 2 + 1) {
                     *count = next + 1;
                 }
-                let Some(dep) = self.find(name) else { continue };
-                if seen.get(dep as usize).is_some_and(|&s| s == 0) {
-                    if let Some(s) = seen.get_mut(dep as usize) {
+                let Some((dep, _)) = visible(self.objs, self.sees.items(), scope).find(|(_, o)| o.is_named(name)) else { continue };
+                if seen.get(dep).is_some_and(|&s| s == 0) {
+                    if let Some(s) = seen.get_mut(dep) {
                         *s = 1;
                     }
                     if let Some(top) = stack.get_mut(depth * 2..depth * 2 + 2) {
@@ -1124,7 +1174,7 @@ impl<'a> Set<'a> {
     fn inits(&mut self, mem: &EngineMem, out: &mut [u64]) -> Result<usize, Fail> {
         let (order, objects) = self.order()?;
         let mut n = 0;
-        let due = |o: &Object| o.state == State::Relocated && !o.inits_listed;
+        let due = |o: &Object| o.state == State::Relocated && o.init_seq.is_none();
         for &i in order.iter().take(objects) {
             let Some(Some(o)) = self.objs.get(i as usize) else { continue };
             if !due(o) {
@@ -1136,8 +1186,13 @@ impl<'a> Set<'a> {
             Self::array(mem, o, o.init_array, false, out, &mut n)?;
         }
         if n <= out.len() {
-            for o in self.objs.iter_mut().flatten().filter(|o| due(o)) {
-                o.inits_listed = true;
+            for &i in order.iter().take(objects) {
+                if let Some(Some(o)) = self.objs.get_mut(i as usize) {
+                    if due(o) {
+                        o.init_seq = Some(self.next_init_seq);
+                        self.next_init_seq = self.next_init_seq.saturating_add(1);
+                    }
+                }
             }
         }
         Ok(n)
@@ -1149,11 +1204,19 @@ impl<'a> Set<'a> {
         if object != ANY {
             self.object(object)?;
         }
-        let (order, objects) = self.order()?;
         let mut n = 0;
-        for &i in order.iter().take(objects).rev() {
-            let Some(Some(o)) = self.objs.get(i as usize) else { continue };
-            if !o.inits_listed || (object != ANY && object as u64 != i) {
+        let mut before = u64::MAX;
+        // No allocation: each step picks the highest init_seq below the last one.
+        while let Some((i, o, seq)) = self
+            .objs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| o.as_ref().and_then(|o| o.init_seq.map(|seq| (i, o, seq))))
+            .filter(|&(_, _, seq)| seq < before)
+            .max_by_key(|&(_, _, seq)| seq)
+        {
+            before = seq;
+            if object != ANY && object as usize != i {
                 continue;
             }
             Self::array(mem, o, o.fini_array, true, out, &mut n)?;
@@ -1217,7 +1280,7 @@ impl<'a> Set<'a> {
 
     pub fn remove(&mut self, object: u32) -> Result<(u64, u64), Fail> {
         let o = self.object(object)?;
-        let range = (o.lo, o.hi);
+        let (range, scope) = ((o.lo, o.hi), o.scope);
         // The resolvers of the object that were not run have nowhere to go.
         for [target, _, done] in self.ifuncs.items_mut().as_chunks_mut::<3>().0 {
             if *target >= range.0 && *target < range.1 {
@@ -1227,6 +1290,20 @@ impl<'a> Set<'a> {
         if let Some(slot) = self.objs.get_mut(object as usize) {
             *slot = None;
         }
+        // The index will name another object, and a scope without objects of its own is over: the number may be used for a new load.
+        let over = !self.objs.iter().flatten().any(|o| o.scope == scope);
+        let entries = self.sees.items_mut();
+        let mut kept = 0;
+        for i in (0..entries.len()).step_by(3) {
+            let Some(&[seq, by, seen]) = entries.get(i..i + 3).and_then(|e| <&[u64; 3]>::try_from(e).ok()) else { break };
+            if seen != object as u64 && !(over && by == scope as u64) {
+                if let Some(to) = entries.get_mut(kept..kept + 3) {
+                    to.copy_from_slice(&[seq, by, seen]);
+                }
+                kept += 3;
+            }
+        }
+        self.sees.truncate(kept);
         Ok(range)
     }
 }

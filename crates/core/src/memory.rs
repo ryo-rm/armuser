@@ -1055,8 +1055,13 @@ pub fn code_invalidate(e: &RawEngine, addr: u64, size: u64) {
 // The guest's ic ivau: the same without the collection, for a cpu inside an instruction (engine.rs). The address is the guest's, and
 // its top byte is ignored as that of a data access is (untag): the probe of the instruction looked at the address without the tag,
 // and with the tag left on the call would find no code, and the guest would go on running what it had just replaced.
+// The instruction cache is indexed by physical address (CTR_EL0.L1Ip), so this serves every address of the bytes: those of the alias range too.
 pub fn code_invalidate_running(e: &RawEngine, addr: u64, size: u64) {
     code_drop(e, untag(addr), size);
+    let (lo, hi) = (e.alias_lo.load(SeqCst), e.alias_hi.load(SeqCst));
+    if hi > lo {
+        code_drop(e, lo, hi - lo);
+    }
 }
 
 // A range without a decoded page tells nobody, as a guest store does (invalidate_pages): the attention bit costs a cpu the page its

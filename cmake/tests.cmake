@@ -321,9 +321,10 @@ if(ARMU_LLVM_BIN AND EXISTS ${ARMU_LLVM_BIN}/clang AND EXISTS ${ARMU_LLVM_BIN}/l
       add_custom_target(armuser_linux_sched_trace
         COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO} rustc -p armuser-linux --crate-type staticlib ${ARMU_SCHED_TRACE_ARGS} --target-dir ${ARMU_SCHED_TRACE_DIR}
           ${ARMU_LINUX_FEATURES} -- --cfg=armuser_sched_trace
-        BYPRODUCTS ${ARMU_SCHED_TRACE_LINUX} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the Linux layer with the record of its scheduling" VERBATIM)
+        BYPRODUCTS ${ARMU_SCHED_TRACE_LINUX} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} COMMENT "cargo: the Linux layer with the records of its scheduling and of its shared memory" VERBATIM)
       add_dependencies(armuser_linux_sched_trace armuser_rust)
-      add_executable(armuser_linux_unit_trace tests/unit/test_linux.cpp tests/unit/linux/workers.cpp)
+      add_executable(armuser_linux_unit_trace tests/unit/test_linux.cpp tests/unit/linux/workers.cpp tests/unit/linux/shared.cpp tests/unit/linux/shared_file.cpp
+        tests/unit/linux/futex_shared.cpp tests/unit/linux/memfd.cpp)
       add_dependencies(armuser_linux_unit_trace armuser_linux_sched_trace armuser_native_guest)
       target_include_directories(armuser_linux_unit_trace PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
       target_compile_definitions(armuser_linux_unit_trace PRIVATE ARMU_THREADS_GUEST="${ARMU_NATIVE_GUEST}" ${ARMU_COMPILED_DEFINITIONS})
@@ -659,6 +660,9 @@ if(EMSCRIPTEN)
   endif()
   # The packages the e2e tests unpack beyond those of busybox_fetched and so_fetched, and Arm's feature description: tests/e2e/inputs.cmake.
   include(${PROJECT_SOURCE_DIR}/tests/e2e/inputs.cmake)
+  if(ARMUSER_GVISOR_SYSCALLS)
+    include(${PROJECT_SOURCE_DIR}/tests/e2e/gvisor/tests.cmake)
+  endif()
   # One test list, run on the Emscripten module and on the plain one, and on each host: packages/linux/src/host-node (files of a directory) and packages/linux/src/host-memory (files in memory).
   foreach(name e2e e2e_plain e2e_memory)
     add_test(NAME ${name} COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/linux.test.mjs
@@ -889,7 +893,10 @@ if(NOT EMSCRIPTEN)
   # The order of a stop request and the end of a run on the board of the workers (crates/linux/src/board.rs).
   add_test(NAME rust_linux_board COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib board:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_report COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib report:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # The ranges of a process that show shared objects (crates/linux/src/shared.rs).
+  add_test(NAME rust_linux_shared COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib shared::tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_elf_profile COMMAND ${ARMU_RUST_TEST} test -p armuser-elf --lib profile:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  add_test(NAME rust_elf_loader COMMAND ${ARMU_RUST_TEST} test -p armuser-elf --lib loader_tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # The areas of the plain module's allocator on memory of this process (crates/wasm/tests/areas.rs), of its large path (crates/wasm/tests/large.rs) and its lock
   # under threads (crates/wasm/tests/lock.rs).
   add_test(NAME rust_wasm_areas COMMAND ${ARMU_RUST_TEST} test -p armuser-wasm --test areas --test large --test lock ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
@@ -897,9 +904,9 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set(ARMU_EMPTY_CARGO "(^|\n)test result: ok[.] 0 passed")
-  set_tests_properties(rust_core_epoch rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_elf_profile
+  set_tests_properties(rust_core_epoch rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_linux_shared rust_elf_profile rust_elf_loader
     PROPERTIES FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_CARGO}")
-  set_tests_properties(rust_core_epoch rust_safe_api rust_linux_notify rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_elf_profile rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
+  set_tests_properties(rust_core_epoch rust_safe_api rust_linux_notify rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_linux_shared rust_elf_profile rust_elf_loader rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
 
 if(ARMUSER_BUILD_PROOFS AND NOT EMSCRIPTEN)

@@ -212,6 +212,7 @@ pub(crate) struct Board<C> {
     taken: AtomicU32,    // the posts taken so far: written under the lock, read without it by take
     busy: AtomicU32,     // the slots that are Running: written under the lock, read without it by handled
     beside: AtomicU64,   // the system calls handled while a slot was Running (handled)
+    again: AtomicU64,    // the faults after which the thread ran its instruction again (ran_again)
     gens: [AtomicU32; SLOTS], // the assignments of each slot and the stops: written under the lock, read without it by its worker's spin
     work: [Condvar; SLOTS], // the worker of each slot waits on its own for an assignment
     posted: Condvar,     // the stepping thread waits here for a post
@@ -236,6 +237,7 @@ impl<C> Default for Board<C> {
             taken: AtomicU32::new(0),
             busy: AtomicU32::new(0),
             beside: AtomicU64::new(0),
+            again: AtomicU64::new(0),
             gens: core::array::from_fn(|_| AtomicU32::new(0)),
             work: core::array::from_fn(|_| Condvar::new()),
             posted: Condvar::new(),
@@ -375,6 +377,11 @@ impl<C: Cpu> Board<C> {
         self.attached.load(Ordering::Relaxed)
     }
 
+    // A fault of a slice was for memory that the pages had by then (touched_since).
+    pub(crate) fn ran_again(&self) {
+        self.again.fetch_add(1, Ordering::Relaxed);
+    }
+
     // A system call is handled beside the workers: counted when a worker runs a slice meanwhile.
     pub(crate) fn handled(&self) {
         if self.busy.load(Ordering::Relaxed) != 0 {
@@ -462,11 +469,11 @@ impl<C: Cpu> Board<C> {
         armuser_core::ffi::ARMU_ERR_UNIMPL
     }
 
-    // The workers attached, the slices handed out, the most slots that were Running at once and the system calls handled while one was
-    // (armu_linux_test_board).
-    pub(crate) fn counts(&self) -> (u32, u64, u32, u64) {
+    // The workers attached, the slices handed out, the most slots that were Running at once, the system calls handled while one was and the
+    // faults after which a thread ran again (armu_linux_test_board).
+    pub(crate) fn counts(&self) -> (u32, u64, u32, u64, u64) {
         let b = self.hold();
-        (self.attached.load(Ordering::Relaxed), b.slices, b.most, self.beside.load(Ordering::Relaxed))
+        (self.attached.load(Ordering::Relaxed), b.slices, b.most, self.beside.load(Ordering::Relaxed), self.again.load(Ordering::Relaxed))
     }
 
     // Serialize architecture selection with attachment. A worker sees only the board.
@@ -682,7 +689,7 @@ mod tests {
         board.drain();
         assert_eq!(board.take().map(|(t, e)| (t, e.kind)), Some((5, ARMU_EV_SYSCALL)));
         assert!(board.take().is_none());
-        assert_eq!(board.counts(), (1, 1, 1, 0));
+        assert_eq!(board.counts(), (1, 1, 1, 0, 0));
         board.stop();
         assert_eq!(worker.join().unwrap(), ARMU_OK);
     }

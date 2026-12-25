@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DriveHooks, Host, Outcome } from '@armuser/linux';
-import { errnoOf, nodeHost } from '@armuser/linux/host-node';
+import { errnoOf, nodeHost, type NodeHostOptions } from '@armuser/linux/host-node';
 import { HostError, MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 
 type HostKind = 'node' | 'memory';
@@ -29,8 +29,8 @@ export function loadTree(dir: string, mem: MemoryFs = new MemoryFs(), at = ''): 
 
 // A function that makes a host of the kind over the files of root (a directory; without it the guest sees no files).
 // The memory host copies the directory once, when this is called, and every host the function makes shares the copy, so the changes a run makes stay.
-export function hostFactory(kind: HostKind, root?: string): (io?: Io) => Host & DriveHooks {
-  if (kind !== 'memory') return (io = {}) => nodeHost({ root, ...io });
+export function hostFactory(kind: HostKind, root?: string, node: Pick<NodeHostOptions, 'fileIdentity'> = {}): (io?: Io) => Host & DriveHooks {
+  if (kind !== 'memory') return (io = {}) => nodeHost({ root, ...node, ...io });
   const mem = root === undefined ? new MemoryFs() : loadTree(root);
   return (io = {}) => memoryHost({ fs: mem, ...io });
 }

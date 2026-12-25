@@ -13,7 +13,10 @@ use crate::guest::Core;
 use crate::host::ARMU_HOST_CLOCK_MONOTONIC;
 use crate::thread::{Wait, Worker};
 use crate::{ArmuLinux, ARMU_LINUX_CALL_COST, ARMU_STOP_INTERNAL, FIRST_STRETCH, SLICE};
-use armuser_core::ffi::{ARMU_EV_FAULT, ARMU_EV_NO_FRAME, ARMU_EV_SYSCALL, ARMU_EV_YIELD, ARMU_OK, ARMU_YIELD_BUDGET};
+use armuser_core::ffi::{
+    ARMU_EV_FAULT, ARMU_EV_NO_FRAME, ARMU_EV_SYSCALL, ARMU_EV_YIELD, ARMU_FAULT_FETCH, ARMU_FAULT_KIND_MASK, ARMU_FAULT_PROT, ARMU_FAULT_READ,
+    ARMU_FAULT_WRITE, ARMU_OK, ARMU_YIELD_BUDGET,
+};
 use std::time::Duration;
 
 fn since(from: i64, now: i64) -> u64 {
@@ -56,6 +59,7 @@ impl ArmuLinux {
         self.board().is_some_and(|b| b.attached())
             && self.procs.get(self.cur).is_some_and(|p| !matches!(p.th.wait, Wait::Retry | Wait::Poll))
             && self.procs.len() == 1
+            && !self.procs.get(self.cur).is_some_and(|p| p.mem.writes_files())
             && !self.exact
             && !self.state.source.on()
             && self.state.source.limit.get() == 0
@@ -66,6 +70,7 @@ impl ArmuLinux {
     // Gives the current thread to a free worker for a slice, held against the budget from here until it ends, and the turn to the next thread. With no free worker the stepping thread
     // waits for one to post, and the thread keeps its turn (Dispatch of proofs/sched; FixSliceBudget, FixHandOut).
     pub(crate) fn dispatch(&mut self, budget: u64, used: &mut u64) {
+        self.drop_stale_code();
         let (Some(p), Some(board)) = (self.procs.get(self.cur), self.board()) else { return };
         let slice = if p.th.slice_rest != 0 { p.th.slice_rest } else { SLICE };
         let whole = if budget != 0 { slice.min(budget.saturating_sub(*used)) } else { slice };
@@ -238,6 +243,21 @@ impl ArmuLinux {
         self.next();
     }
 
+    // Whether the fault of a slice is for memory that the pages have by now: workers that run beside each other may fault on a page before the
+    // turn of the first of them gives it memory. The instruction changed nothing and runs again. A fault of permission is never one.
+    fn touched_since(&self, ev: &armuser_core::ffi::RawEvent) -> bool {
+        let kind = ev.code & ARMU_FAULT_KIND_MASK;
+        if !matches!(kind, ARMU_FAULT_FETCH | ARMU_FAULT_READ | ARMU_FAULT_WRITE)
+            || ev.code & ARMU_FAULT_PROT != 0
+            || (kind == ARMU_FAULT_FETCH && ev.size == 0)
+        {
+            return false;
+        }
+        // An address with bit 55 clear ignores its top byte (cpu.h).
+        let addr = if ev.addr >> 55 & 1 == 0 { ev.addr & 0x00ff_ffff_ffff_ffff } else { ev.addr };
+        self.procs.get(self.cur).is_some_and(|p| p.mem.touched(addr, u64::from(ev.size)))
+    }
+
     fn ended(&mut self, ended: Ended, ns: u64, left: u64, used: &mut u64) {
         let Some(p) = self.procs.get_mut(self.cur) else { return };
         let core = p.core;
@@ -287,7 +307,14 @@ impl ArmuLinux {
                 self.quiesce();
                 *used = used.saturating_add(ARMU_LINUX_CALL_COST);
                 (self.stretch, self.turn_ran, self.stretch_left) = (FIRST_STRETCH, 0, 0);
-                self.fault(&ev, core);
+                if self.touched_since(&ev) {
+                    self.waiting = 0;
+                    if let Some(b) = self.board() {
+                        b.ran_again();
+                    }
+                } else {
+                    self.fault(&ev, core);
+                }
             }
             k => self.stop(ARMU_STOP_INTERNAL, &format!("core: unexpected event {} on a worker", k)),
         }

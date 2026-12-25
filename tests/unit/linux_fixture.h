@@ -47,7 +47,7 @@ struct Fake {
   uint32_t last_open_flags = 0;
   uint64_t polls = 0;            // the times the layer asked what a stream is ready for
   uint64_t stats = 0, readlinks = 0;   // the times the layer asked for what a path is, and for where a link leads
-  uint64_t seeks = 0;
+  uint64_t seeks = 0, file_reads = 0;
   std::vector<int32_t> closed;   // the host fds the layer closed, in order
   uint64_t inos = 1;
   int64_t step_ns = 0;   // how far each read of the clock moves it, so that a thread that runs is seen to run
@@ -64,6 +64,12 @@ struct Fake {
   // Files whose contents are not at hand: a read or a write of a descriptor opened on such a path answers ARMU_HOST_FETCH_FIRST until the
   // embedder of the test fetched it (linux/fetch.cpp). A path of `lost` answers ARMU_ERRNO_EIO, as a host does for contents it cannot get.
   std::set<std::string> late, lost;
+  size_t late_from = 0;      // the contents of a path of `late` are not at hand from this offset of the file on
+  size_t longest_read = 0;   // the most bytes one read of a file opened by its path asked for
+  std::string once;          // the file of this path gives each byte past once_from one time: a read that goes back there answers ARMU_ERRNO_EIO
+  size_t once_from = 0, once_read = 0;
+  std::string failing;       // the read of the file of this path that failing_at counts, from 0, answers ARMU_ERRNO_EIO
+  size_t failing_at = SIZE_MAX, failing_reads = 0;
   bool file_again = false;   // a read of a file opened by its path answers ARMU_ERRNO_EAGAIN, which a host must not do (host.h)
   // A path whose open, stat or fstat (of the descriptor opened on it) answers broken_error, which a test sets to a value that is no errno.
   std::string broken_open, broken_stat, broken_fstat;
@@ -145,13 +151,18 @@ const armu_host kTable = {
     if (f.read_broken) return -5000;
     if (f.fetch_first > 0) { f.fetch_first--; f.fetch_asked++; return ARMU_HOST_FETCH_FIRST; }
     Open &o = f.opens.at(fd);
-    if (f.late.count(o.path)) { f.fetch_asked++; return ARMU_HOST_FETCH_FIRST; }
+    f.file_reads++;
+    f.longest_read = std::max(f.longest_read, n);
+    if (f.late.count(o.path) && o.pos >= f.late_from) { f.fetch_asked++; return ARMU_HOST_FETCH_FIRST; }
     if (f.lost.count(o.path)) return -ARMU_ERRNO_EIO;
+    if (o.path == f.failing && f.failing_reads++ == f.failing_at) return -ARMU_ERRNO_EIO;
+    if (o.path == f.once && o.pos >= f.once_from && o.pos < f.once_read) return -ARMU_ERRNO_EIO;
     const std::string &d = f.files.at(o.path).data;
     if (f.read_cap && n > f.read_cap) n = f.read_cap;
     const size_t k = o.pos < d.size() ? (n < d.size() - o.pos ? n : d.size() - o.pos) : 0;
     memcpy(buf, d.data() + o.pos, k);
     o.pos += k;
+    if (o.path == f.once) f.once_read = std::max(f.once_read, o.pos);
     if (f.during_read) f.during_read();
     return (int32_t) k;
   },
@@ -446,6 +457,19 @@ inline armu_linux_config config_for(const armu_host *table, uint64_t memory_byte
   return c;
 }
 
+struct ProgramSource {
+  std::vector<uint8_t> file;
+  size_t reads = 0, fails_at = SIZE_MAX, longest = 0, outside = 0;
+};
+inline int32_t source_read(void *u, uint64_t offset, void *dst, size_t n) {
+  ProgramSource &s = *(ProgramSource *) u;
+  s.longest = std::max(s.longest, n);
+  if (s.reads++ == s.fails_at) return ARMU_ERR_HOST;
+  if (offset > s.file.size() || n > s.file.size() - offset) { s.outside++; return ARMU_ERR_ARG; }
+  memcpy(dst, s.file.data() + offset, n);
+  return ARMU_OK;
+}
+
 struct Proc {
   Fake host;
   armu_host table = kTable;
@@ -463,6 +487,19 @@ struct Proc {
   ~Proc() { armu_linux_free(p); }
   // Makes the process and loads the file as the program. Returns the result of armu_linux_exec.
   int32_t exec_file(const std::vector<uint8_t> &file, uint64_t mem_size = kMemSize) {
+    make(mem_size);
+    const char *argv[] = {"guest", nullptr};
+    return armu_linux_exec(p, file.data(), file.size(), argv, argv + 1);
+  }
+  int32_t exec_source(ProgramSource &source, uint64_t mem_size = kMemSize) {
+    make(mem_size);
+    return exec_again(source);
+  }
+  int32_t exec_again(ProgramSource &source) {
+    const char *argv[] = {"guest", nullptr};
+    return armu_linux_exec_read(p, source.file.size(), source_read, &source, argv, argv + 1);
+  }
+  void make(uint64_t mem_size) {
     armu_linux_config cfg = config_for(&table, mem_size);
     cfg.uid = uid;
     cfg.first_touch_frames = first_touch_frames;
@@ -471,8 +508,6 @@ struct Proc {
     cfg.hostcall_region_size = hostcall_region_size;
     cfg.host_devices = host_devices;
     REQUIRE_EQ(armu_linux_new(&cfg, &p), ARMU_OK);
-    const char *argv[] = {"guest", nullptr};
-    return armu_linux_exec(p, file.data(), file.size(), argv, argv + 1);
   }
   void start(const Guest &g, uint64_t mem_size = kMemSize, uint64_t bss = 0, uint64_t least = kBrk0 - 0x400000) { REQUIRE_EQ(exec_file(elf_of(g.code, bss, least), mem_size), ARMU_OK); }
   void put(uint64_t addr, const void *data, size_t n) { REQUIRE_EQ(armu_mem_write(p->eng, addr, data, n), ARMU_OK); }

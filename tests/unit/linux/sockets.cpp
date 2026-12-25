@@ -30,14 +30,33 @@ int64_t socket_answer(Guest &c) {
 // A datagram socket of an internet family is in linux/datagrams.cpp.
 TEST_CASE("a_socket_of_a_kind_the_layer_does_not_have_is_refused") {
   const struct { uint64_t family, type; int64_t result; } cases[] = {
-      {kUnix, 5, -94},   // SOCK_SEQPACKET: ESOCKTNOSUPPORT
+      {kUnix, 4, -94},   // SOCK_RDM: ESOCKTNOSUPPORT
+      {kInet, 5, -94},   // SOCK_SEQPACKET of the internet family
       {17, 3, -1},       // AF_PACKET: EPERM
-      {kInet, 3, -1},    // SOCK_RAW
+      {kInet, 3, -93},   // SOCK_RAW without a protocol: EPROTONOSUPPORT
+      {kInet, 11, -22},  // past the socket types: EINVAL
       {40, 1, -97},      // AF_VSOCK: EAFNOSUPPORT
   };
   for (const auto &k : cases) {
     Guest c;
     c.sys(kSocket, {k.family, k.type, 0}, 19).finish();
+    CHECK_EQ(socket_answer(c), k.result);
+  }
+}
+
+TEST_CASE("a_socketpair_outside_the_local_family_is_refused_as_socket_refuses") {
+  const struct { uint64_t family, type, protocol; int64_t result; } cases[] = {
+      {kInet, kDatagram, 17, -95},
+      {kInet, kDatagram, 6, -93},
+      {kInet, kStream, 1, -93},
+      {kInet, 3, 0, -93},
+      {kInet, 3, 1, -1},    // a raw socket of a protocol: EPERM
+      {kInet, 5, 0, -94},
+      {40, kStream, 0, -97},
+  };
+  for (const auto &k : cases) {
+    Guest c;
+    c.sys(kSocketpair, {k.family, k.type, k.protocol, kBuf}, 19).finish();
     CHECK_EQ(socket_answer(c), k.result);
   }
 }
@@ -89,7 +108,7 @@ TEST_CASE("the_send_queue_request_is_enotty_and_a_shared_port_is_kept") {
 }
 
 TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {
-  Guest ancillary, unnamed, timed, truncated, whole;
+  Guest ancillary, timed, truncated, whole;
   // A control message of the IP level on an internet socket, which a kernel may act on.
   ancillary.sys(kSocket, {kInet, kDatagram, 0}).sys(kSendmsg, {3, kMessage, 0}).finish();
   {
@@ -100,16 +119,6 @@ TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {
     g.run();
     CHECK_EQ(g.result, ARMU_LINUX_STOP);
     CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented sendmsg with ancillary data");
-  }
-  unnamed.sys(kSocket, {kUnix, kStream, 0}).sys(kBind, {3, kBuf + 0x400, 2}).finish();
-  {
-    Proc g;
-    g.start(unnamed);
-    const uint16_t family = 1;
-    g.put(kBuf + 0x400, &family, 2);
-    g.run();
-    CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented bind of a local socket to a name the kernel chooses");
   }
   timed.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvmmsg, {3, kMessage, 1, 0, kBuf}).finish();
   socket_stops_with(timed, "unimplemented recvmmsg with a timeout");
@@ -266,6 +275,13 @@ TEST_CASE("a_splice_of_a_socket_stops_by_name") {
   socket_stops_with(to_socket, "unimplemented splice of a socket");
   from_socket.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(NR_pipe2, {kBuf + 0x310, 0}).sys(NR_splice, {3, 0, 6, 0, 1, 0}).finish();
   socket_stops_with(from_socket, "unimplemented splice of a socket");
+}
+
+// SOCK_PACKET (10) of the internet family is a packet socket, which needs a privilege. The kernel that records the oracle files runs as root.
+TEST_CASE("a_socket_of_the_packet_type_is_EPERM") {
+  Guest c;
+  c.sys(kSocket, {kInet, 10, 0}, 19).finish();
+  CHECK_EQ(socket_answer(c), -1);
 }
 
 // ---- Connections outside the run (host.h, "Streams"). The host table of these tests plays the outside (sockets.h): connect makes a stream whose
@@ -1112,10 +1128,8 @@ TEST_CASE("tcp_info_tells_the_state_of_a_connection_and_takes_the_length_as_a_ke
   CHECK_EQ(g.x(22), -kEinval);
 }
 
-// A datagram socket of the local family, as the C library's syslog uses one: it connects to /dev/log and goes on when nobody answers. No socket of the run has
-// a datagram name, so a name finds nothing, and the errno is the one the kernel gives for what the name is (tests/e2e/linux/sockets.c has the recording).
-// A bind, which would give the socket a name, stops by name.
-TEST_CASE("a_datagram_socket_of_the_local_family_finds_no_peer_and_stops_at_a_bind") {
+// No datagram socket here has a name: each errno is the one tests/e2e/linux/sockets.c records for what the name is.
+TEST_CASE("a_datagram_socket_of_the_local_family_finds_no_peer_at_a_name_nothing_holds") {
   Proc g;
   g.host.add("/", true);
   g.host.add("/f", false);
@@ -1146,8 +1160,8 @@ TEST_CASE("a_datagram_socket_of_the_local_family_finds_no_peer_and_stops_at_a_bi
   const uint32_t length = 128;
   g.put(kLength, &length, 4);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented bind of a datagram socket of the local family");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(22), -98);   // EADDRINUSE
   CHECK_EQ(g.x(12), 3);
   CHECK_EQ(g.x(13), -kEnoent);
   CHECK_EQ(g.x(14), -kEconnrefused);

@@ -180,3 +180,16 @@ export function stepPastYields(session: Session): ReturnType<Session['step']> {
   }
   throw new Error('the guest did not stop computing');
 }
+// ldr x1, [x20]; str w2, [x20, #8]; ldr w2, [x20, #8]
+const LOAD_X20 = 0xf9400281, STORE_DONE = 0xb9000a82, LOAD_DONE = 0xb9400a82;
+/**
+ * Two threads that each load from one page of a new mapping that nothing has touched, after a yield and a byte of their name: the thread writes
+ * "c", then the process writes "p". The process exits with 0 once the thread has loaded.
+ */
+export const FIRST_LOAD_BY_TWO = tinyElf(assemble([
+  movz(0, 0), movz(1, 0), movk(1, 8, 1), movz(2, 3), movz(3, 0x22), movn(4, 0), movz(5, 0), ...sys(222),   // mmap 512 KiB, private and anonymous: in the direct region
+  0x91410014,   // add x20, x0, #0x40000
+  movz(0, 0x0f00), movk(0, 1, 1), movz(1, 0), movz(2, 0), movz(3, 0), movz(4, 0), ...sys(220), ['cbnz', 0, 'parent'],   // a thread
+  movz(0, 1), ['adr', 1, 0], movz(2, 1), ...sys(64), ...sys(124), LOAD_X20, movz(2, 1), STORE_DONE, movz(0, 0), ...sys(93),
+  'parent:', ...sys(124), movz(0, 1), ['adr', 1, 1], movz(2, 1), ...sys(64), LOAD_X20, 'wait:', LOAD_DONE, ['cbz', 2, 'wait'], ...EXIT,
+]), 'cp');

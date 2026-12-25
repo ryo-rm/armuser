@@ -368,11 +368,15 @@ pub(crate) struct HostState {
     pub epoch: Cell<u32>,       // counts restores: a file whose epoch is not this one holds a handle of a host that is gone
     pub mono_offset: Cell<i64>, // added to the host's monotonic clock to give the guest a clock that a restore does not set back
     pub mono_last: Cell<i64>,   // the last value the guest's monotonic clock gave (Host::clock)
+    pub objects: Cell<u64>,     // the shared objects made since the run began (shared.rs)
     pub ran_ns: Cell<u64>,      // the host time every thread of every process has run since the run began (the user time of /proc/stat)
     pub(crate) locks: std::cell::RefCell<crate::lock::Locks>, // the record locks of every process
-    pub(crate) shared_maps: std::cell::RefCell<crate::lock::SharedMaps>, // the files that processes map MAP_SHARED
+    pub(crate) shared_maps: std::cell::RefCell<crate::lock::SharedMaps>, // the files that processes map MAP_SHARED as copies (mm.rs)
+    // The shared objects of files (shared_file.rs), one for each file that a mapping shares, and whether one could not be written back.
+    pub(crate) files: std::cell::RefCell<std::collections::BTreeMap<crate::shared_file::FileKey, std::rc::Weak<crate::shared::Object>>>,
+    pub(crate) lost_write: Cell<bool>,
     pub(crate) places: std::cell::RefCell<crate::place::Places>, // the names of the working directories and open files, which renames rewrite
-    pub(crate) busy: std::cell::RefCell<crate::lock::Busy>, // the files that are written or executed
+    pub(crate) busy: std::cell::RefCell<crate::lock::Busy>,      // the files that are written or executed
     pub(crate) ipc: std::cell::RefCell<crate::syscall::calls::ipc::Ipc>, // the System V objects of every process
     // What the processes share of the handles and of the queues (calls/handles_state.rs, calls/queues_state.rs).
     pub(crate) handles: std::cell::RefCell<crate::syscall::calls::handles_state::Global>,
@@ -396,6 +400,8 @@ pub(crate) struct HostState {
     pub(crate) profile_period: Cell<u64>,
     pub(crate) profile: std::cell::RefCell<Option<armuser_elf::Profile>>,
     pub(crate) spaces: Cell<u64>,
+    #[cfg(armuser_sched_trace)]
+    pub(crate) traced_key: Cell<Option<[u32; 4]>>,
     // The page source of the run and its counts, when the run has one (source.rs).
     pub(crate) source: crate::source::State,
     pub(crate) hostcall_region_size: Cell<u64>, // armu_linux_config.hostcall_region_size: every engine is made with the region (hostcall.rs)

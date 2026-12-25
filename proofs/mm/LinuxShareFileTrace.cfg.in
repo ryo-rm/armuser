@@ -1,0 +1,11 @@
+INIT TInit
+NEXT TNext
+CONSTANTS
+  Procs = {}
+  Keys = {}
+  Sizes = {}
+  Versions = {}
+  Mutation = "none"
+  Required = {@required@}
+INVARIANT FileAgree DirtyNotLost TraceNotDone
+CHECK_DEADLOCK FALSE

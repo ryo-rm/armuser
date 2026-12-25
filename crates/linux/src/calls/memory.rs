@@ -70,8 +70,7 @@ impl Proc {
             return 0;
         }
         match addr.checked_add(grown) {
-            Some(end) if self.mapped(addr, end) => 0,
-            // Only a shared mapping of a file has anything to write back, and the layer stops before it makes one that can be written.
+            Some(end) if self.mapped(addr, end) => self.settle_range(addr, end),
             _ => -(ARMU_ERRNO_ENOMEM as i64),
         }
     }
@@ -99,7 +98,7 @@ pub(crate) const ROWS: &[Call] = &[
         &[
             "over the image or the stack",
             "a shared mapping of a file that can be written",
-            "a shared mapping of a memory file",
+            "a shared mapping at a fixed address inside the direct region",
             "a private mapping of a device of the host",
             "at a fixed address outside the direct region and the lazy areas",
         ],

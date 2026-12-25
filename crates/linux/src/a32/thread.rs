@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn robust_exit_handles_tagged_and_pending_entries_after_a_broken_link() {
+    fn robust_exit_handles_tagged_entries_up_to_a_broken_link_and_leaves_the_pending_one() {
         let host = crate::host::Shared::new(Default::default());
         let mut p = crate::Proc::bare(host.host(), crate::ARMU_LINUX_MEMORY_BYTES_MIN, 0, 0, 32).unwrap();
         p.make_arm().unwrap();
@@ -182,7 +182,7 @@ mod tests {
         p.thread_leaves();
         assert_eq!(p.mem.read_u32(head + 16), Some(0x4000_0000));
         assert_eq!(p.mem.read_u32(head + 24), Some(owner + 1));
-        assert_eq!(p.mem.read_u32(head + 32), Some(0xc000_0000));
+        assert_eq!(p.mem.read_u32(head + 32), Some(owner | 0x8000_0000));
     }
 
     #[test]

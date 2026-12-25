@@ -657,7 +657,7 @@ interface Exports {
   armu_version(): number;
   // processors is a parameter of the module over a shared memory alone; another module drops it, as WebAssembly drops an argument a function does not declare.
   armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, profilePeriod: bigint, profileLimit: bigint, hostDevices: number, processors: number): Pointer;
-  armu_wasm_linux_exec(p: Pointer, elf: Pointer, elfLen: Pointer, strings: Pointer, argc: number, envc: number): number;
+  armu_wasm_linux_exec_source(p: Pointer, size: bigint, strings: Pointer, argc: number, envc: number): number;
   armu_wasm_linux_step(p: Pointer, budget: number, out: Pointer): number;
   armu_wasm_linux_charged(p: Pointer): bigint;
   armu_wasm_linux_host_failed?(p: Pointer): void;
@@ -717,6 +717,8 @@ interface ModBase extends Underscored<Exports> {
   coreSink?: ((offset: bigint, bytes: Uint8Array) => number) | null;
   // The read function of the core file the session started from (start with core): 0, or an ARMU_ERR_* code.
   coreSource?: ((offset: bigint, dst: Uint8Array) => number) | null;
+  // The read function of the program of start, for the call that loads it: 0, or an ARMU_ERR_* code.
+  programSource?: ((offset: bigint, dst: Uint8Array) => number) | null;
   // Whether a connection from outside is open (Session.holdsConnection): the host does not sleep inside a step then, and drive decides in waitForHost.
   holdsConnection?: (() => boolean) | null;
   // What the session makes of the 48 bytes of armu_host_ioctl_call that the module hands over: the IoctlCall of Host.ioctl.
@@ -917,6 +919,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
     },
     // Not of the host table either: the sink of the core file the session writes (Session.writeCore).
     armu_core_sink: (offset: bigint, bytes: Pointer, n: Pointer): number => (m.coreSink ? m.coreSink(offset, view(bytes, n)) : ARMU_ERR_HOST),
+    armu_program_source: (offset: bigint, dst: Pointer, n: Pointer): number => (m.programSource ? m.programSource(offset, view(dst, n)) : ARMU_ERR_HOST),
     // Nor is the read function of the core file the session started from (start with core).
     armu_core_source: (offset: bigint, dst: Pointer, n: Pointer): number => (m.coreSource ? m.coreSource(offset, view(dst, n)) : ARMU_ERR_HOST),
     // Not of the host table either: the place a run with swap writes pages to (linux.h, "Swap"; armu_swap_out_fn without its user argument). The
@@ -1003,7 +1006,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       return decodeText(heap, ptr, end);
     },
   } as PlainMod;
-  for (const name of ['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of ['new', 'exec', 'exec_source', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of [...INBOUND, ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of PAGE_SOURCE) (m as PlainMod & Dyn)[`_armu_wasm_${name}`] = x[`armu_wasm_${name}`];
   for (const name of FETCH) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
@@ -2138,18 +2141,18 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   }
   applyCompiled(s, code, true);
   const strings = new TextEncoder().encode([...argv, ...env].map((x) => x + '\0').join(''));
-  const elfPtr = m._malloc(elf.length), stringsPtr = m._malloc(strings.length);
-  // malloc answers 0 when the module has no memory for the program: address 0 is the module's own data, so nothing is written there.
-  if ((!elfPtr && elf.length !== 0) || (!stringsPtr && strings.length !== 0)) {
-    m._free(elfPtr);
-    m._free(stringsPtr);
-    throw refuse('ERR_ARMUSER_NOMEM', 'the module has no memory for the program and its arguments');
-  }
-  m.HEAPU8.set(elf, elfPtr);
+  const stringsPtr = m._malloc(strings.length);
+  // malloc answers 0 when the module has no memory: address 0 is the module's own data, so nothing is written there.
+  if (!stringsPtr && strings.length !== 0) throw refuse('ERR_ARMUSER_NOMEM', 'the module has no memory for the arguments of the program');
   m.HEAPU8.set(strings, stringsPtr);
+  m.programSource = (offset, dst) => {
+    const at = Number(offset);
+    dst.set(elf.subarray(at, at + dst.length));
+    return 0;
+  };
   let loaded;
   try {
-    loaded = m._armu_wasm_linux_exec(p, big(elfPtr), big(elf.length), big(stringsPtr), argv.length, env.length);
+    loaded = m._armu_wasm_linux_exec_source(p, BigInt(elf.length), big(stringsPtr), argv.length, env.length);
   } catch (e) {
     // A host function threw while the program was loaded (the layer reads the interpreter of a dynamically linked program through the host): the module
     // stopped in the middle of a call, as in a step, so nothing enters it again, its buffers included.
@@ -2157,7 +2160,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
     s.hostFailed = true;
     throw e;
   }
-  m._free(elfPtr);
+  m.programSource = null;
   m._free(stringsPtr);
   // Id 6 is a bad argument, which the checks above rule out: a TypeError names it should one get through.
   if (loaded === 6) throw new TypeError(messageOf(s));

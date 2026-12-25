@@ -1,0 +1,2 @@
+# The cases whose outcome differs between runs, "binary Suite.Case # reason" a line. See tests.cmake.
+epoll_test EpollTest.TimeoutNoFds # passes in some runs and not in others on one host

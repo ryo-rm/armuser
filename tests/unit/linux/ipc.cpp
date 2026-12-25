@@ -2,6 +2,7 @@
 // use the host table, assembler and process fixture of linux_fixture.h. The kernel's answers to what a program does with these calls are in
 // tests/e2e/linux/ipc.c. These tests hold what the layer stops at, by name.
 #include "../linux_fixture.h"
+#include "memory.h"
 
 namespace {
 
@@ -53,30 +54,98 @@ TEST_CASE("msgrcv_with_msg_copy_and_the_info_commands_stop_by_name") {
   stops_with(shm_lock, "unimplemented shmctl cmd 11 (SHM_LOCK)");
 }
 
-TEST_CASE("shmat_at_an_address_and_with_shm_remap_stop_by_name") {
+TEST_CASE("shmat_in_the_direct_region_and_with_shm_remap_stops_by_name") {
   Guest at, remap;
-  at.sys(NR_shmat, {0, 0x1000000, 0}, 19).finish();
-  stops_with(at, "unimplemented shmat at an address");
+  at.sys(NR_shmget, {0, 4096, kIpcCreat | 0600}, 19);
+  sys_on(at, NR_shmat, 19, {0x1000000, 0}, 20).finish();
+  stops_with(at, "unimplemented shmat at an address inside the direct region");
   remap.sys(NR_shmat, {0, 0, 040000}, 19).finish();
   stops_with(remap, "unimplemented shmat flags 040000 (SHM_REMAP)");
 }
 
-TEST_CASE("a_segment_attached_twice_or_by_a_process_that_did_not_make_it_stops_by_name") {
-  Guest twice, other, forked;
-  twice.sys(NR_shmget, {0, 4096, kIpcCreat | 0600}, 19);
-  sys_on(twice, NR_shmat, 19, {0, 0}, 20);
-  sys_on(twice, NR_shmat, 19, {0, 0}, 21).finish();
-  stops_with(twice, "unimplemented shmat of a segment that is attached already");
-  // The copies of two processes would not follow each other.
-  other.sys(NR_shmget, {0, 4096, kIpcCreat | 0600}, 19).fork(22);
-  sys_on(other, NR_shmat, 19, {0, 0}, 20).finish();
-  other.parent().sys(NR_wait4, {~0ull, 0, 0, 0}).finish();
-  stops_with(other, "unimplemented shmat of a segment made by another process");
-  // A fork of a process that has a segment attached would have to share it.
-  forked.sys(NR_shmget, {0, 4096, kIpcCreat | 0600}, 19);
-  sys_on(forked, NR_shmat, 19, {0, 0}, 20);
-  forked.fork(22).finish();
-  stops_with(forked, "unimplemented clone of a process with a shared mapping");
+constexpr uint64_t kSegment = 2 * kPage, kFirst = kLazyHi - kSegment, kSecond = kFirst - kSegment;
+
+// Makes a segment of two pages, its id in x19.
+void segment(Guest &c) { c.sys(NR_shmget, {0, kSegment, kIpcCreat | 0600}, 19); }
+void attach(Guest &c, unsigned save = 0, uint64_t flags = 0) { sys_on(c, NR_shmat, 19, {0, flags}, save); }
+void stat(Guest &c, uint64_t buf) { sys_on(c, NR_shmctl, 19, {2, buf}); }
+constexpr uint64_t kNattchInShmid = 88;
+constexpr uint64_t kIpcRmid = 0, kShmRdonly = 010000;
+constexpr int64_t kInvalid = -22;
+
+TEST_CASE("two_attaches_of_a_segment_show_the_same_bytes_and_both_count") {
+  Guest c;
+  segment(c);
+  attach(c, 20);
+  attach(c, 21);
+  poke(c, kFirst + kPage, 0x41);
+  c.sys(NR_write, {1, kSecond + kPage, 1});
+  stat(c, kBuf);
+  c.sys(NR_shmdt, {kFirst}, 22).sys(NR_write, {1, kSecond + kPage, 1});
+  stat(c, kBuf + 128);
+  c.sys(NR_shmdt, {kFirst}, 23).finish();
+  Proc g;
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), kFirst);
+  CHECK_EQ(g.x(21), kSecond);
+  CHECK_EQ(g.host.out, "AA");
+  CHECK_EQ(g.get64(kBuf + kNattchInShmid), 2);
+  CHECK_EQ(g.x(22), 0);
+  CHECK_EQ(g.get64(kBuf + 128 + kNattchInShmid), 1);
+  CHECK_EQ(g.x(23), kInvalid);
+}
+
+TEST_CASE("a_child_stores_into_a_segment_and_its_attaches_end_with_it") {
+  Guest c;
+  segment(c);
+  attach(c);
+  c.fork(22);
+  attach(c);
+  stat(c, kBuf + 256);
+  poke(c, kSecond, 0x42);
+  c.sys(NR_write, {1, kBuf + 256 + kNattchInShmid, 1}).finish().parent().sys(NR_wait4, {~0ull, 0, 0, 0});
+  stat(c, kBuf);
+  c.sys(NR_write, {1, kFirst, 1}).finish();
+  Proc g;
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, "\003B");
+  CHECK_EQ(g.get64(kBuf + kNattchInShmid), 1);
+}
+
+TEST_CASE("a_removed_segment_stays_until_its_last_attach_goes") {
+  Guest c;
+  segment(c);
+  attach(c);
+  sys_on(c, NR_shmctl, 19, {kIpcRmid, 0}, 20);
+  poke(c, kFirst, 0x43);
+  c.sys(NR_write, {1, kFirst, 1});
+  sys_on(c, NR_shmctl, 19, {2, kBuf}, 21);
+  c.sys(NR_shmdt, {kFirst});
+  sys_on(c, NR_shmctl, 19, {2, kBuf}, 22).finish();
+  Proc g;
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, "C");
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(g.x(22), kInvalid);
+}
+
+TEST_CASE("a_read_only_attach_takes_no_write_permission") {
+  Guest c;
+  segment(c);
+  attach(c, 20, kShmRdonly);
+  c.sys(NR_mprotect, {kFirst, kPage, 3}, 21).finish();
+  Proc g;
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), kFirst);
+  CHECK_EQ(g.x(21), -13);
 }
 
 // The namespace belongs to the run: a run that starts later, wherever its state lands in memory, finds no object of an earlier one.
@@ -140,14 +209,6 @@ TEST_CASE("a_process_that_exits_with_a_segment_attached_detaches_it") {
   CHECK_LE(0, g.x(19));
   CHECK_EQ(g.x(21), 0);
   CHECK_EQ(g.get64(kBuf + 88), 0);   // shm_nattch
-}
-
-TEST_CASE("a_fork_of_a_process_with_a_read_only_segment_stops_by_name") {
-  Guest c;
-  c.sys(NR_shmget, {0, 4096, kIpcCreat | 0600}, 19);
-  sys_on(c, NR_shmat, 19, {0, 010000}, 20);   // SHM_RDONLY
-  c.fork(22).finish();
-  stops_with(c, "unimplemented clone of a process with a shared mapping");
 }
 
 }  // namespace

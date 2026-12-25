@@ -1,6 +1,6 @@
 // The C entry of the loader of shared objects (include/armuser/so.h): pointers become slices and references here, and nowhere else.
 #![allow(unsafe_code)]
-use crate::so::{Config, Info, Object, Resolver, Set, Symbol, ARMU_SO_NONE, TLS_CONTROL};
+use crate::so::{Config, Info, Object, Resolver, Set, Symbol, ARMU_SO_NONE, GLOBAL, TLS_CONTROL};
 use crate::EngineMem;
 use armuser_core::ffi::{RawEngine, ARMU_ERR_ARG, ARMU_ERR_NOMEM, ARMU_ERR_SIZE, ARMU_OK};
 use core::ffi::{c_char, c_void};
@@ -252,14 +252,36 @@ pub unsafe extern "C" fn armu_so_add(
     addr: u64,
     object: *mut u32,
 ) -> i32 {
+    armu_so_add_scope(s, e, file, n, name, addr, GLOBAL, object)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn armu_so_add_scope(
+    s: *mut ArmuSo,
+    e: *mut RawEngine,
+    file: *const u8,
+    n: usize,
+    name: *const c_char,
+    addr: u64,
+    scope: u32,
+    object: *mut u32,
+) -> i32 {
     if s.is_null() || e.is_null() || (file.is_null() && n != 0) {
         return ARMU_ERR_ARG;
     }
-    code((*s).set.add(&EngineMem::new(e), bytes(file, n), c_string(name), addr).map(|index| {
+    code((*s).set.add(&EngineMem::new(e), bytes(file, n), c_string(name), addr, scope).map(|index| {
         if !object.is_null() {
             object.write(index);
         }
     }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn armu_so_scope_see(s: *mut ArmuSo, scope: u32, object: u32) -> i32 {
+    if s.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    code((*s).set.see(scope, object))
 }
 
 #[no_mangle]

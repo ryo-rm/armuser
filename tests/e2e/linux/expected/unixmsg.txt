@@ -1,0 +1,427 @@
+socket datagram = 3
+its type = 2
+its domain = 1
+its protocol = 0
+socket raw = 4
+its type = 2
+socket seqpacket = 5
+its type = 5
+accepting = 0
+socket of the protocol of the family = 6
+socket of another protocol = EPROTONOSUPPORT
+socket of another type = -94
+socketpair datagram = 0
+SO_PEERCRED = 0
+of this process = yes
+getpeername = 0
+the name of the peer = 2
+socketpair seqpacket = 0
+its type = 5
+socketpair raw = 0
+its type = 2
+socketpair with the flags = 0
+read without waiting = EAGAIN
+socketpair into a bad address = EFAULT
+send = 5
+write = 6
+send of nothing = 0
+writev = 4
+send with MSG_MORE = 4
+send with MSG_EOR = 3
+FIONREAD = 5
+events with messages = 0x5
+peek of part: 3 "fir" flags 0x20 name 0
+peek of part with its length: 5 "fir" flags 0x20 name 0
+first: 5 "first" flags 0x0 name 0
+second cut with its length: 6 "sec" flags 0x20 name 0
+the empty message: 0 "" flags 0x0 name 0
+readv of one message into two ranges = 4
+the fifth cut: 2 "mo" flags 0x20 name 0
+read of the last = 3
+nothing more: EAGAIN
+events with nothing = 0x4
+send with MSG_OOB = EOPNOTSUPP
+receive with MSG_OOB: EOPNOTSUPP
+read of no bytes = 0
+receive into no room: 0 "" flags 0x20 name 0
+after it: EAGAIN
+the longest = 212960
+its length = 212960
+a longer one = -90
+sendmsg with a bad buffer = EFAULT
+sendmmsg = 2
+recvmmsg = 2
+the first length = 3
+the second length = 5
+send = 5
+write = 6
+send of nothing = 0
+writev = 4
+send with MSG_MORE = 4
+send with MSG_EOR = 3
+FIONREAD = 22
+events with messages = 0x5
+peek of part: 3 "fir" flags 0x20 name 0
+peek of part with its length: 5 "fir" flags 0x20 name 0
+first: 5 "first" flags 0x0 name 0
+second cut with its length: 6 "sec" flags 0x20 name 0
+the empty message: 0 "" flags 0x0 name 0
+readv of one message into two ranges = 4
+the fifth cut: 2 "mo" flags 0x20 name 0
+read of the last = 3
+nothing more: EAGAIN
+events with nothing = 0x4
+send with MSG_OOB = EOPNOTSUPP
+receive with MSG_OOB: EOPNOTSUPP
+read of no bytes = 0
+receive into no room: 0 "" flags 0x20 name 0
+after it: EAGAIN
+the longest = 212960
+its length = 212960
+a longer one = -90
+sendmsg with a bad buffer = EFAULT
+sendmmsg = 2
+recvmmsg = 2
+the first length = 3
+the second length = 5
+bind of a path = 0
+a second bind = EINVAL
+bind of a taken path = -98
+getsockname = 0
+name = 10 /work/d
+listen = EOPNOTSUPP
+accept = EOPNOTSUPP
+send without a destination = ENOTCONN
+getpeername unconnected = ENOTCONN
+sendto from a socket with no name = 4
+receive: 4 "anon" flags 0x0 name 0
+bind of an abstract name = 0
+sendto from a named socket = 6
+recvfrom = 6
+source = 4 @s
+connect = 0
+getpeername = 0
+peer = 10 /work/d
+send = 9
+sendto elsewhere while connected = ECONNREFUSED
+receive: 9 "connected" flags 0x0 name 4
+bind of another = 0
+sendto a socket connected to another = EPERM
+connect to a socket connected to another = EPERM
+connect to nothing = ENOENT
+connect to a file = ENOENT
+sendto an abstract name nobody has = ECONNREFUSED
+a stream of the same abstract name = 0
+its listen = 0
+a stream bound to a path = 0
+sendto the path of a stream = -91
+connect to the path of a stream = -91
+a stream connect to the path of a datagram socket = -91
+a seqpacket connect to it = -91
+a seqpacket connect to the stream name = ECONNREFUSED
+disconnect = 0
+getpeername after it = ENOTCONN
+getsockname after it = 0
+name = 4 @s
+what waited: EAGAIN
+connect again = 0
+events of a sender whose receiver closed = 0x4
+send to a closed receiver = ECONNREFUSED
+send after it = ENOTCONN
+sendto the stale file = ECONNREFUSED
+connect to the stale file = ECONNREFUSED
+bind of the stale file = -98
+bind of no name = 0
+the length of the name = 8
+abstract = yes
+a second bind of no name = 0
+sendto with SO_PASSCRED and no name = 1
+the length of its name = 8
+kind = 2
+shutdown of the writing = 0
+send after it = EPIPE
+events of the peer = 0x5
+the peer reads: 6 "before" flags 0x0 name 0
+and again: EAGAIN
+the peer sends = 4
+receive: 4 "back" flags 0x0 name 0
+shutdown of the reading = 0
+events = 0x2015
+events of the peer = 0x4
+the peer sends to it = EPIPE
+receive after it: EAGAIN
+receive that would wait: 0 "" flags 0x0 name 0
+events after a close with unread data = 0x4
+send = ECONNREFUSED
+send again = ENOTCONN
+receive: EAGAIN
+events after the peer closed = 0x5
+what it left: 4 "left" flags 0x0 name 0
+then: EAGAIN
+send = ECONNREFUSED
+SO_ERROR = 0
+a reset and a message: 4 "left" flags 0x0 name 0
+then: EAGAIN
+signals of a broken pipe = 0
+kind = 5
+shutdown of the writing = 0
+send after it = EPIPE
+events of the peer = 0x2005
+the peer reads: 6 "before" flags 0x0 name 0
+and again: 0 "" flags 0x0 name 0
+the peer sends = 4
+receive: 4 "back" flags 0x0 name 0
+shutdown of the reading = 0
+events = 0x2015
+events of the peer = 0x2015
+the peer sends to it = EPIPE
+receive after it: 0 "" flags 0x0 name 0
+receive that would wait: 0 "" flags 0x0 name 0
+events after a close with unread data = 0x201d
+send = -104
+send again = EPIPE
+receive: 0 "" flags 0x0 name 0
+events after the peer closed = 0x2015
+what it left: 4 "left" flags 0x0 name 0
+then: 0 "" flags 0x0 name 0
+send = EPIPE
+SO_ERROR = 0
+a reset and a message: -104
+then: 4 "left" flags 0x0 name 0
+signals of a broken pipe = 0
+listen without a name = EINVAL
+send before connect = ENOTCONN
+sendto before connect = ENOTCONN
+receive before connect: ENOTCONN
+connect to nothing = ENOENT
+bind = 0
+connect before listen = ECONNREFUSED
+listen = 0
+accepting = 1
+events of the listener = 0x0
+connect = 0
+connect again = -106
+events of the listener = 0x1
+send before accept = 5
+accept = yes
+the name of the client = 2
+receive: 5 "early" flags 0x0 name 0
+getpeername = 0
+peer = 10 /work/q
+sendto with a name = 5
+receive: 5 "named" flags 0x0 name 0
+accept without a connection = EINVAL
+events after the close of the peer = 0x2015
+what it sent: 4 "last" flags 0x0 name 10
+the end: 0 "" flags 0x0 name 0
+the end without waiting: 0 "" flags 0x0 name 0
+send after it = EPIPE
+signals of a broken pipe = 0
+first connect = 0
+second connect = 0
+third connect = EAGAIN
+set SO_SNDTIMEO = 0
+a connect that waits for room with a timeout = EAGAIN
+events after the listener closed = 0x201d
+receive: -104
+send = EPIPE
+size = 0
+the send that found no room = EAGAIN
+messages that go = 278
+size = 1
+the send that found no room = EAGAIN
+messages that go = 278
+size = 192
+the send that found no room = EAGAIN
+messages that go = 278
+size = 193
+the send that found no room = EAGAIN
+messages that go = 167
+size = 704
+the send that found no room = EAGAIN
+messages that go = 167
+size = 705
+the send that found no room = EAGAIN
+messages that go = 93
+size = 1728
+the send that found no room = EAGAIN
+messages that go = 93
+size = 1729
+the send that found no room = EAGAIN
+messages that go = 49
+size = 3776
+the send that found no room = EAGAIN
+messages that go = 49
+size = 3777
+the send that found no room = EAGAIN
+messages that go = 26
+size = 7872
+the send that found no room = EAGAIN
+messages that go = 26
+size = 7873
+the send that found no room = EAGAIN
+messages that go = 13
+size = 16064
+the send that found no room = EAGAIN
+messages that go = 13
+size = 16065
+the send that found no room = EAGAIN
+messages that go = 11
+size = 20160
+the send that found no room = EAGAIN
+messages that go = 11
+size = 20161
+the send that found no room = EAGAIN
+messages that go = 9
+size = 65536
+the send that found no room = EAGAIN
+messages that go = 4
+size = 85696
+the send that found no room = EAGAIN
+messages that go = 3
+size = 85697
+the send that found no room = EAGAIN
+messages that go = 3
+size = 98000
+the send that found no room = EAGAIN
+messages that go = 3
+size = 140000
+the send that found no room = EAGAIN
+messages that go = 2
+the send that found no room = EAGAIN
+seqpacket messages of 1 byte = 278
+events of a sender without room = 0x0
+FIONREAD sums them = 278
+events after 70 receives = 0x0
+events after 139 more = 0x4
+SO_SNDBUF = 8192
+the send that found no room = EAGAIN
+messages that go = 11
+a message longer than the buffer = -90
+the smallest SO_SNDBUF = 4608
+the send that found no room = EAGAIN
+messages from one sender = 11
+the send that found no room = EAGAIN
+from another = 0
+events of a sender to a full queue = 0x4
+connect = 0
+events of a connected sender to a full queue = 0x0
+receive: 1 "l" flags 0x0 name 0
+events after a receive = 0x4
+fill again = 1
+set SO_SNDTIMEO = 0
+a send that waits with a timeout = EAGAIN
+a send that waits = 1
+kind = 1
+SO_RCVTIMEO before = 0
+seconds = 0
+set = 0
+receive with a timeout = EAGAIN
+read with a timeout = EAGAIN
+with data = 1
+set the new form = 0
+get = 0
+at least what was set = yes
+a signal during a receive with a timeout = EINTR
+set SO_SNDTIMEO = 0
+a send without room = EAGAIN
+kind = 2
+SO_RCVTIMEO before = 0
+seconds = 0
+set = 0
+receive with a timeout = EAGAIN
+read with a timeout = EAGAIN
+with data = 1
+set the new form = 0
+get = 0
+at least what was set = yes
+a signal during a receive with a timeout = EINTR
+set SO_SNDTIMEO = 0
+a send without room = EAGAIN
+kind = 5
+SO_RCVTIMEO before = 0
+seconds = 0
+set = 0
+receive with a timeout = EAGAIN
+read with a timeout = EAGAIN
+with data = 1
+set the new form = 0
+get = 0
+at least what was set = yes
+a signal during a receive with a timeout = EINTR
+set SO_SNDTIMEO = 0
+a send without room = EAGAIN
+kind = 1
+accept with a timeout = EAGAIN
+kind = 5
+accept with a timeout = EAGAIN
+kind = 2
+send a descriptor = 1
+receive = 1
+control = 56
+first type = 2
+credentials of nobody or of this process = yes
+second type = 1
+write through the passed descriptor = 7
+read = 7
+send another = 1
+the pipe ends = 0
+kind = 5
+send a descriptor = 1
+receive = 1
+control = 56
+first type = 2
+credentials of nobody or of this process = yes
+second type = 1
+write through the passed descriptor = 7
+read = 7
+send another = 1
+the pipe ends = 0
+kind = 2
+write of nothing = 0
+writev of an empty range = 0
+writev of no range = 0
+receive: 0 "" flags 0x0 name 0
+receive again: EAGAIN
+writev of nothing to a closed peer = 0
+kind = 5
+write of nothing = 0
+writev of an empty range = 0
+writev of no range = 0
+receive: 0 "" flags 0x0 name 0
+receive again: EAGAIN
+writev of nothing to a closed peer = 0
+sendto a socket whose peer closed = EPERM
+connect to it = EPERM
+send to the closed peer = ECONNREFUSED
+what the closed peer sent: EAGAIN
+connect away from the pair = 0
+bind of the former peer = 0
+peer = 12 @elsewhere
+kind = 2
+sendmsg with a negative range = EINVAL
+recvmsg with a negative range = EINVAL
+sendmsg with one negative range = EINVAL
+recvmsg with one negative range = EINVAL
+sendto with an address too long = EINVAL
+sendto with a bad address = EFAULT
+sendto with a short address = EINVAL
+sendmsg with a name too long = EINVAL
+sendmsg with a bad name = EFAULT
+sendmsg with a negative name length = EINVAL
+kind = 5
+sendmsg with a negative range = EINVAL
+recvmsg with a negative range = EINVAL
+sendmsg with one negative range = EINVAL
+recvmsg with one negative range = EINVAL
+sendto with an address too long = EINVAL
+sendto with a bad address = EFAULT
+sendto with a short address = 1
+sendmsg with a name too long = 1
+sendmsg with a bad name = EFAULT
+sendmsg with a negative name length = EINVAL
+kind = 2
+the length of the sender's name = 8
+kind = 5
+the length of the sender's name = 8
+exit 0

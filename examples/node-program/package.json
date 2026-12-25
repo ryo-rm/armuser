@@ -8,7 +8,7 @@
     "test": "npm run typecheck && vitest run"
   },
   "dependencies": {
-    "@armuser/linux": "^2.1.0"
+    "@armuser/linux": "^2.2.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

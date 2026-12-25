@@ -1,0 +1,378 @@
+round = 0
+size = 0
+size = 0
+0 map 0 file 1 page 1 -> 0 sum 0xfa7b07f52bda61ff
+0 map 2 file 1 page 1 -> 0 sum 0x64c0bf63b5b42241
+0 map 2 file 0 page 0 -> 0 sum 0xec20691d281b963f
+0 map 1 file 1 page 1 -> 0 sum 0x14f7417bbe7a4b3f
+0 map 1 file 0 page 0 -> 0 sum 0x76146c577758d77f
+0 map 3 file 0 page 0 -> 0 sum 0x2817de239cccbf
+0 map 2 file 0 page 2 -> 0 sum 0x1722c4a45dbd4c7f
+0 map 1 file 1 page 0 -> 0 sum 0x6e14dce36e5cc0a7
+0 probe 3 0
+  probe reads 0
+  probe status 0 sum 0x6e14dce36e5cc0a7
+1 msync 3 1 -> 0 sum 0x6e14dce36e5cc0a7
+2 store 2 0 sum 0xbe80346454b57c43
+1 store 0 0 read only sum 0xbe80346454b57c43
+1 probe 3 0
+  probe reads 0
+  probe status 0 sum 0xbe80346454b57c43
+0 remap 3 0 to 2 -> 0 sum 0xbe80346454b57c43
+1 truncate file 0 16384 -> 0 sum 0xc8481caf57334b83
+0 store 3 1 sum 0xdeeac1f1e36bb527
+1 unmap 0 0 -> 0 sum 0xbf4cc18bb7a10acd
+1 truncate file 0 4096 -> 0 sum 0x8135bc0b5dedf5d5
+2 pwrite file 0 9600 -> 8 sum 0x1ab82fb82f13029b
+1 map 1 file 1 page 0 -> 0 sum 0x4f91904284d09011
+0 msync 1 0 -> 0 sum 0x1ab82fb82f13029b
+0 probe 0 1
+  probe reads 0
+  probe status 0 sum 0x1ab82fb82f13029b
+2 store 2 0 sum 0x664f4cea92e8d8fd
+1 store 1 0 read only sum 0xd7cf5d841593285f
+2 probe 1 0
+  probe reads 0
+  probe status 0 sum 0x664f4cea92e8d8fd
+1 load 1 2 0 sum 0xd7cf5d841593285f
+0 probe 1 0
+  probe reads 0
+  probe status 0 sum 0x664f4cea92e8d8fd
+2 probe 0 1
+  probe reads 0
+  probe status 0 sum 0x664f4cea92e8d8fd
+refork
+worker status = 0
+worker status = 0
+1 map 0 file 0 page 0 -> 0 sum 0x994dd323aed3ce5f
+refork
+worker status = 0
+worker status = 0
+1 probe 3 1
+  probe reads 0
+  probe status 0 sum 0x664f4cea92e8d8fd
+2 store 3 1 sum 0x35adbcbc14d1886d
+0 store 1 1 sum 0x2adb2d9e04a7de67
+refork
+worker status = 0
+worker status = 0
+2 store 1 0 sum 0x48307df1cf463ccb
+2 store 1 2 sum 0xd1da6a3e9c3b24b6
+1 store 0 0 read only sum 0xd1da6a3e9c3b24b6
+0 load 0 1 0 sum 0xd1da6a3e9c3b24b6
+1 pread file 1 64 -> 8 0x0 sum 0xd1da6a3e9c3b24b6
+1 store 2 0 sum 0x1ab0a4ab0db172fe
+2 load 0 1 41 sum 0x1ab0a4ab0db172fe
+2 pwrite file 0 12608 -> 8 sum 0x199579b66dd91ed6
+2 pwrite file 1 4096 -> 8 sum 0xa317c4c285b96aac
+2 msync 0 1 -> 0 sum 0xa317c4c285b96aac
+1 pwrite file 0 7040 -> 8 sum 0xb39a1f47946a4018
+0 probe 0 1
+  probe reads 41
+  probe status 0 sum 0xb39a1f47946a4018
+0 msync 3 1 -> 0 sum 0xb39a1f47946a4018
+2 store 1 0 sum 0xa256222f2f9bd234
+0 pread file 0 15296 -> 0 0x0 sum 0xa256222f2f9bd234
+2 remap 3 0 to 5 -> 0 sum 0xcb98b1c2db32e45f
+0 pwrite file 0 576 -> 8 sum 0xdf62ada8c7ffbf9a
+2 truncate file 0 8192 -> 0 sum 0xc49f4721f79e7028
+2 pwrite file 0 14144 -> 8 sum 0x25b4ddc3ff32b08c
+0 load 1 2 0 sum 0xee4c5b867e2e2340
+2 store 0 1 read only sum 0x25b4ddc3ff32b08c
+2 map 1 file 0 page 2 -> 0 sum 0x7dece21b14910660
+2 remap 3 2 to 1 -> 0 sum 0xc0d714fe94473301
+0 protect 0 1 -> 0 sum 0xee4c5b867e2e2340
+2 store 3 0 sum 0xbb2b590feda75f67
+refork
+worker status = 0
+worker status = 0
+0 pwrite file 1 13440 -> 8 sum 0x2ca3d9e3622bcac4
+1 load 2 0 0 sum 0x2ca3d9e3622bcac4
+refork
+worker status = 0
+worker status = 0
+refork
+worker status = 0
+worker status = 0
+2 read into 1 1 -> 8 sum 0x16810f0b4e1fd172
+0 protect 3 1 -> 0 sum 0x16810f0b4e1fd172
+1 store 0 0 read only sum 0x16810f0b4e1fd172
+worker status = 0
+worker status = 0
+round = 1
+size = 0
+size = 0
+0 map 2 file 0 page 1 -> 0 sum 0x348492be4f08cca9
+0 map 1 file 1 page 2 -> 0 sum 0x19c49f50fe960534
+0 map 2 file 0 page 0 -> 0 sum 0x1285e0fba9638c86
+0 map 3 file 0 page 2 -> 0 sum 0x4a5b456d09e13306
+0 map 0 file 1 page 0 -> 0 sum 0xa5fbad4de19a9558
+0 map 1 file 1 page 0 -> 0 sum 0x5efe560e557f017
+0 map 1 file 1 page 1 -> 0 sum 0xc188bc6139b6cf21
+0 map 1 file 0 page 0 -> 0 sum 0x96bf68a454b36174
+0 unmap 1 0 -> 0 sum 0xd3d909c6d38f7c5
+1 remap 1 0 to 1 -> 0 sum 0x96bf68a454b36174
+1 truncate file 0 7552 -> 0 sum 0x2f6b3035f2558574
+0 read into 2 0 -> EFAULT sum 0xedac813939a7f345
+0 store 2 0 read only sum 0xedac813939a7f345
+0 pread file 1 13888 -> 0 0x0 sum 0xedac813939a7f345
+2 load 2 0 0 sum 0x2f6b3035f2558574
+2 store 1 0 read only sum 0x2f6b3035f2558574
+0 pwrite file 0 5184 -> 8 sum 0xaee981e4a88a9525
+1 load 2 0 0 sum 0x7e037a9c8fc20754
+2 map 2 file 0 page 1 -> 0 sum 0xd74ebba05ea9b222
+0 truncate file 1 0 -> 0 sum 0x9b449d1d3eb70502
+0 load 2 0 0 sum 0x9b449d1d3eb70502
+2 read into 2 0 -> 8 sum 0xa244535fb0369228
+1 probe 0 1
+  probe reads  signal 7 code 2 at 0
+  probe status 768 sum 0x5db3ae3301474b7
+0 store 2 0 read only sum 0x7e6f422030e2ad8a
+2 probe 3 1
+  probe reads  signal 7 code 2 at 0
+  probe status 768 sum 0xa244535fb0369228
+0 store 2 0 read only sum 0x7e6f422030e2ad8a
+1 map 3 file 1 page 1 -> 0 sum 0x5db3ae3301474b7
+2 store 2 0 sum 0xe13c3c6da39d26b2
+2 store 2 0 sum 0xe92a496ebb9ed5d6
+2 store 2 0 sum 0x3b7fd1650fc86aa6
+2 load 1 0 0 sum 0x3b7fd1650fc86aa6
+0 write from 2 0 -> 8 0x0 sum 0xa994ee0674cfd2c3
+1 write from 1 0 -> 8 0x0 sum 0xc8dc8b941ee1d53a
+2 protect 3 1 -> 0 sum 0x3b7fd1650fc86aa6
+0 map 3 file 1 page 1 -> 0 sum 0xa994ee0674cfd2c3
+1 store 1 0 read only sum 0xc8dc8b941ee1d53a
+1 load 1 0 0 sum 0xc8dc8b941ee1d53a
+0 probe 2 0
+  probe reads 3
+  probe status 0 sum 0xa994ee0674cfd2c3
+2 msync 2 0 -> 0 sum 0x3b7fd1650fc86aa6
+2 protect 3 1 -> 0 sum 0x3b7fd1650fc86aa6
+2 probe 0 1
+  probe reads  signal 7 code 2 at 0
+  probe status 768 sum 0x3b7fd1650fc86aa6
+1 probe 2 0
+  probe reads 3
+  probe status 0 sum 0xc8dc8b941ee1d53a
+2 load 2 0 0 sum 0x3b7fd1650fc86aa6
+1 remap 3 0 to 1 -> 0 sum 0xc8dc8b941ee1d53a
+0 probe 2 0
+  probe reads 3
+  probe status 0 sum 0xa994ee0674cfd2c3
+1 load 1 0 0 sum 0xc8dc8b941ee1d53a
+1 store 2 0 read only sum 0xc8dc8b941ee1d53a
+0 load 2 0 0 sum 0xa994ee0674cfd2c3
+0 probe 3 0
+  probe reads  signal 7 code 2 at 0
+  probe status 768 sum 0xa994ee0674cfd2c3
+0 probe 2 0
+  probe reads 3
+  probe status 0 sum 0xa994ee0674cfd2c3
+0 remap 2 0 to 3 -> 0 sum 0xff9965e3b0fb015e
+2 map 0 file 1 page 2 -> 0 sum 0x3b7fd1650fc86aa6
+1 pwrite file 0 11264 -> 8 sum 0x51a9bb9b74faf77a
+2 remap 2 0 to 2 -> 0 sum 0xea0b6ee6fd8e7f31
+0 store 2 1 read only sum 0xfae134e02938390d
+2 write from 2 0 -> 8 0x0 sum 0xea0b6ee6fd8e7f31
+1 load 1 0 0 sum 0x51a9bb9b74faf77a
+1 dontneed 1 0 -> 0 sum 0x51a9bb9b74faf77a
+2 load 2 0 0 sum 0xea0b6ee6fd8e7f31
+0 remap 2 1 to 3 -> 0 sum 0xfae134e02938390d
+2 msync 3 2 -> 0 sum 0xea0b6ee6fd8e7f31
+2 store 3 0 sum 0x23f7a920900b680
+0 store 2 2 read only sum 0x8ed92806bc1eb015
+0 unmap 2 0 -> 0 sum 0x448c71fadd42d9de
+2 pread file 1 8256 -> 0 0x0 sum 0x23f7a920900b680
+2 pread file 1 12992 -> 0 0x0 sum 0x23f7a920900b680
+2 store 1 0 read only sum 0x23f7a920900b680
+1 remap 2 0 to 4 -> 0 sum 0x9d9f719f9db370b2
+worker status = 0
+worker status = 0
+round = 2
+size = 0
+size = 0
+0 map 2 file 0 page 1 -> 0 sum 0xc380fa178457c466
+0 map 1 file 0 page 2 -> 0 sum 0x5c4f010811151332
+0 map 0 file 0 page 0 -> 0 sum 0x6be3c8f408bbaf88
+0 map 2 file 1 page 1 -> 0 sum 0xbf1b54d29a1ab1a3
+0 map 1 file 0 page 2 -> 0 sum 0xbf1b54d29a1ab1a3
+0 map 3 file 1 page 2 -> 0 sum 0x391c1c95bd388023
+0 map 2 file 0 page 1 -> 0 sum 0x1982db44db5be644
+0 map 2 file 1 page 1 -> 0 sum 0x391c1c95bd388023
+1 probe 0 1
+  probe reads 0
+  probe status 0 sum 0x391c1c95bd388023
+2 remap 0 0 to 5 -> 0 sum 0x5ca82ed0d9c46ffb
+2 unmap 1 2 -> 0 sum 0x5ca82ed0d9c46ffb
+2 truncate file 1 4096 -> 0 sum 0xfa8e337903318f71
+2 pwrite file 0 4480 -> 8 sum 0x5af7591b8bb38aa9
+1 truncate file 0 0 -> 0 sum 0x8228807b4d03fed
+2 truncate file 1 7680 -> 0 sum 0xba61bec940a713ed
+1 probe 0 0
+  probe reads  signal 7 code 2 at 0
+  probe status 768 sum 0xba61bec940a713ed
+2 read into 2 0 -> 8 sum 0x9a7af53debe73ea9
+1 store 2 0 sum 0xbbcb3fa7b7fbf659
+0 load 2 0 0 sum 0xbbcb3fa7b7fbf659
+1 store 2 0 sum 0x8030ec246b3ea02b
+0 store 2 0 sum 0x181f1183a9b0f50b
+0 protect 3 0 -> 0 sum 0x181f1183a9b0f50b
+2 map 1 file 1 page 0 -> 0 sum 0x1331ef7442404823
+1 store 2 0 sum 0xf9d82efbcaa16349
+2 map 2 file 1 page 2 -> 0 sum 0x98b4a3160df75d7
+2 store 1 1 sum 0xdb8a8826211ea2eb
+2 probe 2 0
+  probe reads  signal 7 code 2 at 0
+  probe status 768 sum 0xdb8a8826211ea2eb
+1 pread file 1 11008 -> 0 0x0 sum 0x69bd68721e7b7871
+1 dontneed 3 0 -> 0 sum 0x69bd68721e7b7871
+0 store 2 0 sum 0x90fcb03f917e3f91
+0 store 2 0 sum 0xae53831dd86e73e9
+0 probe 0 0
+  probe reads  signal 7 code 2 at 0
+  probe status 768 sum 0xae53831dd86e73e9
+1 store 2 0 sum 0xa2a2feffea4b93a9
+2 pwrite file 0 9152 -> 8 sum 0x9f30eb9494fc3560
+0 remap 2 1 to 4 -> 0 sum 0x7a77c5dd14cefdea
+2 store 0 0 read only sum 0x9f30eb9494fc3560
+0 load 2 0 0 sum 0x7a77c5dd14cefdea
+0 store 0 1 read only sum 0x7a77c5dd14cefdea
+0 dontneed 3 0 -> 0 sum 0x7a77c5dd14cefdea
+1 probe 2 1
+  probe reads  signal 7 code 2 at 0
+  probe status 768 sum 0x7a77c5dd14cefdea
+0 store 1 0 sum 0x948ff015fe25ddbe
+0 truncate file 1 7744 -> 0 sum 0x823fc6f0f92f5cb6
+1 store 0 0 read only sum 0x823fc6f0f92f5cb6
+refork
+worker status = 0
+worker status = 0
+1 pread file 1 8640 -> 0 0x0 sum 0x823fc6f0f92f5cb6
+0 unmap 1 2 -> 0 sum 0x823fc6f0f92f5cb6
+0 unmap 3 0 -> 0 sum 0x823fc6f0f92f5cb6
+2 truncate file 0 12608 -> 0 sum 0x943e6cd5733c9fc3
+1 read into 2 0 -> 8 sum 0x812eb4103acff786
+1 dontneed 3 0 -> 0 sum 0x812eb4103acff786
+refork
+worker status = 0
+worker status = 0
+2 probe 1 0
+  probe reads 0
+  probe status 0 sum 0x812eb4103acff786
+2 remap 0 0 to 1 -> 0 sum 0x8d67968471595e46
+0 map 3 file 1 page 1 -> 0 sum 0x170b0258f7dcb09a
+2 probe 2 0
+  probe reads 187
+  probe status 0 sum 0x8d67968471595e46
+1 read into 0 0 -> EFAULT sum 0x812eb4103acff786
+2 load 2 0 0 sum 0x8d67968471595e46
+refork
+worker status = 0
+worker status = 0
+0 store 3 0 sum 0x3eda69ef9f1b407
+1 load 0 1 0 sum 0x3eda69ef9f1b407
+1 store 2 0 sum 0x2a26ec7facf69cc6
+2 pwrite file 0 12160 -> 8 sum 0xda907059affbc5b3
+0 dontneed 1 1 -> 0 sum 0xda907059affbc5b3
+1 read into 3 0 -> 8 sum 0x5de588f717035202
+1 store 0 0 read only sum 0x5de588f717035202
+2 write from 2 0 -> 8 0x0 sum 0x5de588f717035202
+0 map 0 file 1 page 2 -> 0 sum 0xef340c06e2d798c2
+1 store 3 0 sum 0xf8d4757cbc8a5dc0
+worker status = 0
+worker status = 0
+round = 3
+size = 0
+size = 0
+0 map 3 file 0 page 0 -> 0 sum 0xdaf445a30b6165f
+0 map 3 file 0 page 2 -> 0 sum 0x8627df7a229e0f53
+0 map 2 file 0 page 0 -> 0 sum 0x3bef9ac820218b53
+0 map 2 file 0 page 2 -> 0 sum 0xbf666b3f11fb769
+0 map 0 file 0 page 2 -> 0 sum 0x97bff129ee11c5b7
+0 map 0 file 1 page 0 -> 0 sum 0xe7d1acdd50b0b858
+0 map 3 file 1 page 1 -> 0 sum 0xdb27b1dfd0421d5b
+0 map 1 file 1 page 2 -> 0 sum 0x33e00609353fe47
+2 pwrite file 1 13376 -> 8 sum 0x53a500617e901eed
+2 store 3 0 sum 0x39840dc3e026675f
+2 unmap 2 1 -> 0 sum 0x39840dc3e026675f
+1 protect 0 1 -> 0 sum 0x39840dc3e026675f
+0 msync 3 1 -> 0 sum 0x39840dc3e026675f
+0 store 3 1 sum 0xadf9ac6b483221ce
+2 protect 0 1 -> 0 sum 0xadf9ac6b483221ce
+2 store 3 0 sum 0x62ea3a25e77adcd4
+1 read into 0 1 -> 8 sum 0xedf6b247ed19410a
+2 load 0 0 0 sum 0xedf6b247ed19410a
+0 store 0 0 sum 0xa98a57df876fdb5e
+0 truncate file 1 12224 -> 0 sum 0xafa49972e4377bf5
+2 map 1 file 1 page 2 -> 0 sum 0xafa49972e4377bf5
+2 remap 0 0 to 3 -> 0 sum 0x3656aefc08f4519a
+0 store 2 0 read only sum 0xafa49972e4377bf5
+0 protect 1 1 -> 0 sum 0xafa49972e4377bf5
+1 unmap 1 0 -> 0 sum 0x3f2d8462103cb248
+0 pwrite file 1 16064 -> 8 sum 0xb812b977114200f0
+0 pwrite file 1 4608 -> 8 sum 0xe1590cbd2de579fa
+0 unmap 0 0 -> 0 sum 0x428ab23e3f4f2d61
+1 read into 0 0 -> 8 sum 0x998348444c61494e
+1 truncate file 0 4608 -> 0 sum 0x333dc5ebd303a742
+2 pwrite file 0 4736 -> 8 sum 0xd18e95b5d1625fd2
+0 read into 3 0 -> 8 sum 0x6d2e5da35d7ef4f5
+0 pread file 1 5440 -> 8 0x0 sum 0x6d2e5da35d7ef4f5
+2 remap 1 0 to 1 -> 0 sum 0xe1f075846ec4ffc4
+0 pwrite file 1 8448 -> 8 sum 0xa77e56abd79b3ea5
+0 pwrite file 1 1344 -> 8 sum 0xb597f64e3998a005
+2 store 1 0 sum 0xa210de4eb216c5be
+0 probe 1 1
+  probe reads 0
+  probe status 0 sum 0x844cbfbaf0fe7709
+0 read into 1 0 -> EFAULT sum 0x844cbfbaf0fe7709
+0 store 1 1 read only sum 0x844cbfbaf0fe7709
+0 remap 2 0 to 3 -> 0 sum 0x844cbfbaf0fe7709
+2 dontneed 0 0 -> 0 sum 0xa210de4eb216c5be
+1 pread file 0 5120 -> 0 0x0 sum 0x8b2628f297daa688
+0 load 1 1 0 sum 0x844cbfbaf0fe7709
+1 read into 0 0 -> 8 sum 0xea734d678bee312b
+1 unmap 2 1 -> 0 sum 0xea734d678bee312b
+1 pwrite file 0 1472 -> 8 sum 0x67a4a94a588d00b3
+2 probe 3 0
+  probe reads 187
+  probe status 0 sum 0xd2e961398ce54c41
+1 pwrite file 1 3200 -> 8 sum 0x57f2d6b55a99fe63
+2 truncate file 0 7872 -> 0 sum 0xad045ca5db377a9
+1 pwrite file 1 12480 -> 8 sum 0xc01fb78ffc0b5c41
+2 store 3 0 sum 0x63c9c37fe3fef59a
+0 pwrite file 0 16320 -> 8 sum 0x6bdd07ef288d7f48
+1 write from 0 0 -> 8 0x0 sum 0x30eaa804f1e2b6aa
+0 probe 1 0
+  probe reads 0
+  probe status 0 sum 0x6bdd07ef288d7f48
+0 store 1 0 read only sum 0x6bdd07ef288d7f48
+0 map 1 file 1 page 1 -> 0 sum 0xf12d90a86559acec
+2 remap 3 1 to 2 -> 0 sum 0x3a016f1d0ba6f83a
+1 store 0 0 sum 0x46ec2f529b9a53e
+0 msync 3 1 -> 0 sum 0x8925130bb5b05352
+0 dontneed 1 1 -> 0 sum 0x8925130bb5b05352
+0 map 1 file 1 page 1 -> 0 sum 0x8925130bb5b05352
+1 map 2 file 0 page 0 -> 0 sum 0x561d44b5a5f757b3
+2 store 0 1 read only sum 0x72d1e5312c05b496
+0 truncate file 1 13248 -> 0 sum 0x1a0bd9ecf0663528
+2 load 1 0 20 sum 0xd75639697b7e630e
+0 read into 3 0 -> 8 sum 0x74d80dcdec0fd5ea
+0 truncate file 0 11712 -> 0 sum 0xe67479302f7930f
+worker status = 0
+worker status = 0
+map = 15
+unmap = 10
+store = 55
+load = 22
+remap = 16
+pwrite = 22
+pread = 9
+truncate = 15
+msync = 8
+dontneed = 7
+protect = 8
+read into = 13
+write from = 5
+probe = 26
+refork = 9
+exit 0

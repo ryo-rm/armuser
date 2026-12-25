@@ -85,6 +85,38 @@ fn helpers_are_reserved_above_lazy_areas() {
     assert_eq!(p.mem.read_u32(USER_TOP), Some(0));
 }
 
+#[test]
+fn kuser_compare_exchange_works_on_shared_memory() {
+    let h = host::Shared::new(Default::default());
+    for framed in [false, true] {
+        let mut p = Proc::bare(h.host(), ARMU_LINUX_MEMORY_BYTES_MIN, 0, 0, 32).unwrap();
+        if framed {
+            let mut mem = GuestMem::alloc_frames(GUEST_LO, p.size, h.host()).unwrap();
+            mem.arm_pages().unwrap();
+            p.machine = Machine::new(&mut mem, 32, 0, None).unwrap();
+            p.core = p.machine.core();
+            p.th.core = p.core;
+            p.mem = mem;
+        } else {
+            p.make_arm().unwrap();
+        }
+        let at = p.sys_mmap(0, PAGE, 3, 0x21, u64::MAX, 0) as u64;
+        p.mem.write(at, &7u32.to_le_bytes()).unwrap();
+        assert_eq!(p.compare_exchange(0xffff0fc0, 7, 9, at as u32).ok(), Some(0));
+        assert_eq!(p.mem.read_u32(at), Some(9));
+    }
+}
+
+#[test]
+fn a_small_shared_mapping_is_granted_when_the_lazy_range_is_full() {
+    let h = host::Shared::new(Default::default());
+    let mut p = Proc::bare(h.host(), ARMU_LINUX_MEMORY_BYTES_MIN, 0, 0, 32).unwrap();
+    p.make_arm().unwrap();
+    p.stack_lo = GUEST_LO + p.size;
+    p.mem.lazy_place(USER_TOP - p.mem.lazy_lo()).unwrap();
+    assert!(p.sys_mmap(0, PAGE, 3, 0x21, u64::MAX, 0) > 0);
+}
+
 // Same direct region and Linux mapping in each ABI. A64 keeps the region's
 // uniform RWX for CPU accesses. Its syscall copies check ownership only.
 #[test]

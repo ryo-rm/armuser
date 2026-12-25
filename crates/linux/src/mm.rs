@@ -4,7 +4,9 @@ use crate::host::{
     ARMU_ERRNO_EACCES, ARMU_ERRNO_EBADF, ARMU_ERRNO_EEXIST, ARMU_ERRNO_EFAULT, ARMU_ERRNO_EINVAL, ARMU_ERRNO_ENOMEM, ARMU_ERRNO_EOVERFLOW,
     ARMU_ERRNO_EPERM, ARMU_HOST_SEEK_CUR, ARMU_HOST_SEEK_SET,
 };
-use crate::report::{Seg, PROT_READ, PROT_WRITE};
+use crate::report::{Seg, PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::shared::{span, Object, ObjectAt};
+use crate::shared_file::{self, Backing};
 use crate::syscall::calls::identity_state;
 use crate::syscall::O_PATH;
 use crate::{page_up, Proc, GUEST_LO, PAGE};
@@ -15,10 +17,10 @@ use std::collections::BTreeMap;
 const ARMU_ERRNO_ENODEV: i32 = 19;
 use crate::syscall::ARMU_ERRNO_EOPNOTSUPP;
 // Linux mmap constants (include/uapi/asm-generic/mman-common.h values, the ABI of AArch64).
-const MAP_SHARED: u64 = 1;
+pub(crate) const MAP_SHARED: u64 = 1;
 const MAP_PRIVATE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
-const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+pub(crate) const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_NORESERVE: u64 = 0x4000;
 const MAP_HUGETLB: u64 = 0x4_0000;
@@ -197,11 +199,6 @@ impl Proc {
             if device && !shared {
                 return self.limit("mmap", "a private mapping of a device of the host", "");
             }
-            // A shared mapping is the file itself: a write to the file shows in it and a store through it reaches the file. The mapping here is a copy,
-            // so one that can be written stops the run, and so does a write to the file while a mapping of it lives (write_stales).
-            if shared && prot & 2 != 0 && !device {
-                return self.limit("mmap", "a shared mapping of a file that can be written", "");
-            }
         }
         // No address space holds more. What the process may hold is not asked here: a kernel grants a mapping its memory cannot back (linux.h).
         if len > USER_SPACE {
@@ -215,8 +212,18 @@ impl Proc {
         if self.vm.len() > MAPPINGS_MOST {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
+        // A shared mapping of a regular file is the file itself, which a shared object holds (shared_file.rs). Where there is none for it, a mapping
+        // is a copy: one that can be written stops the run, and so does a write to the file while the copy lives (write_stales).
+        let key = file.as_ref().filter(|_| shared && !contents && !device).and_then(|f| shared_file::key(f));
+        let written = shared && prot & 2 != 0 && !device && file.as_ref().is_some_and(|f| !f.chr);
+        if written && key.is_none() {
+            let unnamed = file.as_ref().is_some_and(|f| f.reopen && f.file_identity.is_some());
+            return self.limit("mmap", "a shared mapping of a file that can be written", if unnamed { "that the host does not name" } else { "" });
+        }
         let fd_is_file = file.is_some();
         let file_is_zero = file.as_ref().is_some_and(|f| f.chr);
+        // Of /dev/zero only a descriptor that is open for writing shares. Through any other the mapping is zero memory that can never be written.
+        let read_only = shared && !device && file.as_ref().is_some_and(|f| f.chr && f.status.get() & 3 != 2);
         // A reservation (PROT_NONE, private, anonymous) is address space only: the pages are handed out when mprotect opens them (linux.h, "Memory
         // report").
         let reserve = prot & 7 == 0 && !fd_is_file && !shared && !contents;
@@ -239,11 +246,47 @@ impl Proc {
         // host.h), where the call has changed nothing and can be made again. Any other failure is answered
         // after the placement.
         let replaces = fixed && addr.checked_add(len).is_some_and(|end| self.overlaps(addr, end));
-        let first = match file.as_ref().filter(|f| !f.chr).map(|f| self.read_first(f, len, offset)) {
+        // The handle and the size of a shared object are asked before anything is mapped. Its pages are read at their first use, so the first one
+        // alone is read here, and a host that has to fetch is asked for the whole mapping.
+        let backing = match file.as_ref().zip(key) {
+            Some((f, key)) => {
+                let mut st = crate::host::ArmuHostStat::default();
+                let hfd = f.handle();
+                let r = if hfd < 0 { hfd } else { self.h.fstat(hfd, &mut st) };
+                if r < 0 {
+                    return r as i64;
+                }
+                match self.writing_handle(f, &key, prot & 2 != 0) {
+                    Ok(handle) => Some((handle, key, st.size)),
+                    Err(r) => return r,
+                }
+            }
+            None => None,
+        };
+        // A private mapping is a copy of the file with what its shared mappings stored.
+        if let Some(f) = file.as_ref().filter(|f| !shared && !f.chr) {
+            let r = self.file_settle(f);
+            if r < 0 {
+                return r;
+            }
+        }
+        let probe = if backing.is_some() { PAGE } else { len };
+        let first = match file.as_ref().filter(|f| !f.chr).map(|f| self.read_first(f, probe, len, offset)) {
             Some(Err(r)) if r == crate::fetch::AGAIN as i64 => return r,
             other => other,
         };
-        let hint = if fixed { None } else { self.hinted(addr, len, file.is_none() && len >= LAZY_MIN, reserve) };
+        // Shared memory of no file is a shared object (shared.rs), which lies in the lazy areas whatever its size: a mapping of /dev/zero is one too.
+        // At a fixed address inside the direct region it is the process's own memory, which a fork cannot share.
+        let object = shared && !contents && !device && !read_only && file.as_ref().is_none_or(|_| file_is_zero || backing.is_some());
+        // A mapping of a file that can be written has to share it: it cannot at a fixed address inside the direct region, which the page map cannot
+        // overlap, or without room among the lazy areas.
+        if written && fixed && !addr.checked_add(len).is_some_and(|end| self.mem.lazy_range(addr, end)) {
+            return self.limit("mmap", "a shared mapping of a file that can be written", "at a fixed address inside the direct region");
+        }
+        if written && !fixed && self.mem.lazy_gap(len).is_none() {
+            return -(ARMU_ERRNO_ENOMEM as i64);
+        }
+        let hint = if fixed { None } else { self.hinted(addr, len, object || (file.is_none() && len >= LAZY_MIN), reserve) };
         let (addr, fixed) = hint.map_or((addr, fixed), |at| (at, true));
         let prefer_direct = self.h.state().direct_mmap.get()
             && addr == 0
@@ -262,7 +305,7 @@ impl Proc {
                 return -(ARMU_ERRNO_ENOMEM as i64);
             }
             addr
-        } else if !fixed && file.is_none() && len >= LAZY_MIN && !prefer_direct {
+        } else if !fixed && ((object && self.mem.lazy_gap(len).is_some()) || (file.is_none() && len >= LAZY_MIN && !prefer_direct)) {
             match self.mem.lazy_place(len) {
                 Some(at) => at,
                 None => return -(ARMU_ERRNO_ENOMEM as i64),
@@ -270,8 +313,8 @@ impl Proc {
         } else {
             match self.place(addr, len, fixed, reserve) {
                 Ok(at) => at,
-                // A mapping that finds no room or no pages in the direct region is lazy: its pages are asked for one by one. A shared one too: no
-                // other process has its pages (a fork of its holder stops the run), so it is the process's own memory like a private one.
+                // A mapping that finds no room or no pages in the direct region is lazy: its pages are asked for one by one. A shared one of a file
+                // or a device too: no other process has its pages (a fork of its holder stops the run), so it is the process's own memory.
                 Err(r) if r == -(ARMU_ERRNO_ENOMEM as i64) && !fixed && self.stopped.is_none() => match self.mem.lazy_place(len) {
                     Some(at) => at,
                     None => return r,
@@ -282,7 +325,7 @@ impl Proc {
         if at < self.mem.lazy_lo() {
             self.core.invalidate(at, len);
         }
-        if let Some(first) = first {
+        if let Some(first) = first.filter(|first| backing.is_none() || at < self.mem.lazy_lo() || first.is_err()) {
             #[cfg(feature = "aarch32")]
             self.mem.protect(at, at + len, 2);
             let r = match first {
@@ -299,9 +342,32 @@ impl Proc {
                 return if self.mem.take_short() { -(ARMU_ERRNO_ENOMEM as i64) } else { r };
             }
         }
-        if shared {
+        let of_file = backing.is_some() && at >= self.mem.lazy_lo();
+        let read_only = read_only || (of_file && file.as_ref().is_some_and(|f| f.status.get() & 3 != 2));
+        let object = (object && at >= self.mem.lazy_lo()).then(|| {
+            let shared_object = match backing {
+                Some((handle, key, size)) => match shared_file::object_of(self.h, &key) {
+                    Some(o) => {
+                        o.offer(&handle);
+                        o
+                    }
+                    None => {
+                        let o = Object::of_file(self.h, self.size, Backing::new(handle, size, key));
+                        self.h.state().files.borrow_mut().insert(key, std::rc::Rc::downgrade(&o));
+                        o
+                    }
+                },
+                None => Object::new(self.h, self.size, len),
+            };
+            ObjectAt { object: shared_object, offset: if fd_is_file { offset } else { 0 } }
+        });
+        if let Some(o) = &object {
+            self.mem.share(at, at + len, o.clone(), prot as u8 & PROT_WRITE != 0, prot as u8 & PROT_EXEC != 0, !read_only);
+        }
+        if shared && object.is_none() {
             if prot & 2 != 0 { &mut self.shared } else { &mut self.shared_ro }.push((at, at + len));
-            if let Some(f) = file.as_ref().filter(|f| f.reopen && !device) {
+            // A mapping of /dev/zero that shares no object is zero memory, which no write to a file shows in.
+            if let Some(f) = file.as_ref().filter(|f| f.reopen && !device && !f.chr) {
                 // Settled here, so that a later open for O_TRUNC finds it by the path without links. A name that leads nowhere stays.
                 if let Some(name) = f.name.as_ref() {
                     let _ = self.settle_name(name);
@@ -311,17 +377,61 @@ impl Proc {
         }
         #[cfg(feature = "aarch32")]
         self.mem.protect(at, at + len, prot as u8 & 7);
-        if fd_is_file && !file_is_zero {
+        if fd_is_file && !file_is_zero && !of_file {
             self.filed.push((at, at + len));
         }
-        let name: Option<std::rc::Rc<[u8]>> = if path.is_empty() { None } else { Some(std::rc::Rc::from(path.as_slice())) };
+        let name: Option<std::rc::Rc<[u8]>> =
+            if path.is_empty() || (object.is_some() && !of_file) { None } else { Some(std::rc::Rc::from(path.as_slice())) };
         let dev = file.as_ref().filter(|_| device).map(|f| crate::report::DevMap {
             rdev: f.rdev,
             ino: f.ino,
             granted: (prot & 7) as u8,
             writable: f.status.get() & 3 == 2,
         });
-        self.vm.map(at, at + len, Seg { end: 0, prot: (prot & 7) as u8, shared, offset: if fd_is_file { offset } else { 0 }, name, dev });
+        let offset = if fd_is_file && (object.is_none() || of_file) { offset } else { 0 };
+        self.vm.map(at, at + len, Seg { end: 0, prot: (prot & 7) as u8, shared, offset, name, dev, object, read_only });
+        at as i64
+    }
+
+    // len > 0. The mapping lies where the lazy areas lie, since the page map of the engine cannot overlap the direct region: a fixed address there stops
+    // the run, naming `of`. read_only: PROT_WRITE can never be added.
+    pub(crate) fn map_object(&mut self, addr: u64, len: u64, prot: u64, flags: u64, object: ObjectAt, read_only: bool, of: &str) -> i64 {
+        let nomem = -(ARMU_ERRNO_ENOMEM as i64);
+        if len > USER_SPACE {
+            return nomem;
+        }
+        let len = page_up(len);
+        if !identity_state::address_space(self, len) || self.vm.len() > MAPPINGS_MOST {
+            return nomem;
+        }
+        if flags & MAP_FIXED_NOREPLACE != 0 && addr.is_multiple_of(PAGE) && addr.checked_add(len).is_some_and(|end| self.overlaps(addr, end)) {
+            return -(ARMU_ERRNO_EEXIST as i64);
+        }
+        let at = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+            if !addr.is_multiple_of(PAGE) {
+                return -(ARMU_ERRNO_EINVAL as i64);
+            }
+            let Some(end) = addr.checked_add(len) else { return nomem };
+            if !self.mem.lazy_range(addr, end) {
+                return self.limit("mmap", "a shared mapping at a fixed address inside the direct region", of);
+            }
+            if self.sys_munmap(addr, len) != 0 || !self.mem.lazy_map(addr, end) {
+                return nomem;
+            }
+            addr
+        } else {
+            let hint = self.hinted(addr, len, true, false).filter(|&at| self.mem.lazy_map(at, at + len));
+            match hint.or_else(|| self.mem.lazy_place(len)) {
+                Some(at) => at,
+                None => return nomem,
+            }
+        };
+        let prot = (prot & 7) as u8;
+        self.mem.share(at, at + len, object.clone(), prot & PROT_WRITE != 0, prot & PROT_EXEC != 0, !read_only);
+        #[cfg(feature = "aarch32")]
+        self.mem.protect(at, at + len, prot);
+        let offset = object.offset;
+        self.vm.map(at, at + len, Seg { end: 0, prot, shared: true, offset, name: None, dev: None, object: Some(object), read_only });
         at as i64
     }
 
@@ -456,7 +566,11 @@ impl Proc {
                 let reserve = a[2] & 7 == 0 && a[3] & (MAP_SHARED | MAP_ANONYMOUS) == MAP_ANONYMOUS;
                 if fixed && below(self, a[0]) {
                     self.mem.name_lent(a[0], len);
-                } else if !fixed && !reserve && (len < LAZY_MIN || a[3] & MAP_ANONYMOUS == 0) {
+                } else if !fixed
+                    && !reserve
+                    && (a[3] & (MAP_SHARED | MAP_ANONYMOUS) != MAP_SHARED | MAP_ANONYMOUS || self.mem.lazy_gap(len).is_none())
+                    && (len < LAZY_MIN || a[3] & MAP_ANONYMOUS == 0)
+                {
                     let at = self.hinted(a[0], len, false, false).or_else(|| self.gap(len).map(|hi| hi - len));
                     if let Some(at) = at.filter(|&at| below(self, at)) {
                         self.mem.name_lent(at, len);
@@ -543,7 +657,7 @@ impl Proc {
     // The first piece of the len bytes of the file at offset, read through the host position of the file before the mapping exists: the
     // piece, the host fd and the position to go back to. Err is the negated errno, or AGAIN (fetch.rs) for a host that has to fetch the
     // contents, with the position back where it was and the whole range named as what the call wants.
-    fn read_first(&mut self, f: &crate::File, len: u64, offset: u64) -> Result<FirstPiece, i64> {
+    fn read_first(&mut self, f: &crate::File, len: u64, needed: u64, offset: u64) -> Result<FirstPiece, i64> {
         // After a restore the file opens again here; the number it had belongs to the old host.
         let hfd = f.handle();
         if hfd < 0 {
@@ -557,7 +671,7 @@ impl Proc {
         let mut chunk = vec![0u8; len.min(1 << 20) as usize];
         let got = if r < 0 || chunk.is_empty() { r.min(0) } else { self.h.read(hfd, &mut chunk) as i64 };
         if got == crate::fetch::AGAIN as i64 {
-            self.h.state().source.fetch.file_range(offset, len, None);
+            self.h.state().source.fetch.file_range(offset, needed, None);
         }
         // The position goes back at once: the call may still fail before it maps.
         if self.h.seek(hfd, was, ARMU_HOST_SEEK_SET) < 0 {
@@ -651,9 +765,7 @@ impl Proc {
         if len == 0 {
             return 0;
         }
-        let Some(end) = addr.checked_add(len).and_then(|e| e.checked_add(PAGE - 1)).map(|e| e & !(PAGE - 1)) else {
-            return -(ARMU_ERRNO_ENOMEM as i64);
-        };
+        let Some((_, end)) = span(addr, len) else { return -(ARMU_ERRNO_ENOMEM as i64) };
         // Over a range with a hole a kernel changes what is mapped before the hole, then answers ENOMEM.
         let whole = self.mapped(addr, end);
         let reach = if whole { end } else { self.mapped_parts(addr, end).iter().next().filter(|part| part.0 == addr).map_or(addr, |part| part.1) };
@@ -664,6 +776,9 @@ impl Proc {
         // A device mapping can be written only as far as the descriptor and the host allowed when it was made.
         if prot & 2 != 0 {
             for (_, _, s) in self.vm.slice(addr, end) {
+                if s.read_only {
+                    return -(ARMU_ERRNO_EACCES as i64);
+                }
                 match s.dev {
                     Some(d) if !d.writable => return -(ARMU_ERRNO_EACCES as i64),
                     Some(d) if d.granted & 2 == 0 => {
@@ -687,7 +802,15 @@ impl Proc {
         #[cfg(feature = "aarch32")]
         self.mem.protect(addr, end, prot as u8 & 7);
         self.vm.protect(addr, end, (prot & 7) as u8);
+        self.mem.share_protect(addr, end, prot as u8 & PROT_WRITE != 0, prot as u8 & PROT_EXEC != 0);
+        // What another process stored while the range could not be executed dropped no decoded code here.
+        if prot as u8 & PROT_EXEC != 0 && self.mem.any_shared(addr, end) {
+            self.core.invalidate(addr, end - addr);
+        }
         if prot & 2 != 0 {
+            if self.mem.files_in(addr, end).iter().any(|(o, ..)| o.file.as_ref().is_some_and(|b| b.appends())) {
+                return self.limit("mprotect", "PROT_WRITE over a shared mapping of a file", "read through a descriptor that appends");
+            }
             if self.holds_shared_file(addr, end) {
                 return self.limit("mprotect", "PROT_WRITE over a shared mapping of a file", "");
             }
@@ -700,6 +823,38 @@ impl Proc {
         } else {
             -(ARMU_ERRNO_ENOMEM as i64)
         }
+    }
+
+    // The bytes changed beside the cpu. Another process drops its own decoded code when it next runs.
+    pub(crate) fn shared_bytes_changed(&mut self, object: &std::rc::Rc<Object>) {
+        if self.mem.shows(object) {
+            for (at, n) in self.mem.shared_code() {
+                self.core.invalidate(at, n);
+            }
+        }
+    }
+
+    pub(crate) fn may_map_writably(&self, object: &std::rc::Rc<Object>) -> bool {
+        let shows =
+            |p: &Proc| p.vm.iter().any(|s| s.shared && !s.read_only && s.object.as_ref().is_some_and(|o| std::rc::Rc::ptr_eq(&o.object, object)));
+        shows(self) || self.world.peers.iter().any(|p| shows(p)) || self.lent.iter().any(|p| shows(p))
+    }
+
+    // Writes what the mappings of files in [lo, hi) stored to the files: msync. 0, or the errno of the host, negated.
+    pub(crate) fn settle_range(&mut self, lo: u64, hi: u64) -> i64 {
+        for (object, first, end) in self.mem.files_in(lo, hi) {
+            if let Err(e) = self.flush_pages(&object, first, end) {
+                return e;
+            }
+        }
+        0
+    }
+
+    // Whether the access of n bytes at addr is a first store to pages of files (guest/shared.rs): every page of it may be written.
+    pub(crate) fn first_store(&mut self, addr: u64, n: u64) -> bool {
+        let Some(end) = addr.checked_add(n.max(1)) else { return false };
+        let (lo, hi) = (addr & !(PAGE - 1), page_up(end));
+        self.mapped(lo, hi) && self.vm.slice(lo, hi).iter().all(|s| s.2.prot & PROT_WRITE != 0) && self.mem.first_store(addr, n)
     }
 
     // Whether [lo, hi) holds a shared mapping of a file.
@@ -725,14 +880,19 @@ impl Proc {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
         // A range that wraps past 2^64 or past the last page is no range: Linux answers EINVAL too.
-        let Some(end) = addr.checked_add(len).and_then(|e| e.checked_add(PAGE - 1)).map(|e| e & !(PAGE - 1)) else {
-            return -(ARMU_ERRNO_EINVAL as i64);
-        };
+        let Some((_, end)) = span(addr, len) else { return -(ARMU_ERRNO_EINVAL as i64) };
         if self.mem.lazy_range(addr, end) {
+            let gone = self.mem.objects_in(addr, end);
             if !self.mem.lazy_unmap(addr, end) {
                 return -(ARMU_ERRNO_ENOMEM as i64);
             }
             self.forget(addr, end);
+            if !gone.is_empty() {
+                let (pid, now) = (self.pid, self.h.clock(crate::host::ARMU_HOST_CLOCK_REALTIME).max(0) / 1_000_000_000);
+                let mut ipc = self.h.state().ipc.borrow_mut();
+                ipc.stamp_segments(&gone, pid, now, false);
+                ipc.sweep_segments();
+            }
             return 0;
         }
         if (addr < page_up(self.brk) && (addr < self.lo() || end > self.image.lo)) || end > self.stack_lo {
@@ -767,22 +927,23 @@ impl Proc {
     // and MADV_WIPEONFORK are kept for the next fork (snapshot). DONTNEED of pages of a file, of the program or of its interpreter stops the run: the
     // kernel would read the file again (the mapping is a copy made when mmap ran, and the layer keeps no descriptor of the file to read it with).
     pub(crate) fn sys_madvise(&mut self, addr: u64, len: u64, advice: u64) -> i64 {
-        // Linux knows the values 0 to 4, 8, and 10 to 24 here; the others are EINVAL.
-        if !matches!(advice, 0..=4 | 8 | 10..=24) {
+        // Linux knows the values 0 to 4 and 8 to 24 here; the others are EINVAL.
+        if !matches!(advice, 0..=4 | 8..=24) {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
         if !addr.is_multiple_of(PAGE) {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
-        let Some(end) = addr.checked_add(len).and_then(|e| e.checked_add(PAGE - 1)).map(|e| e & !(PAGE - 1)) else {
-            return -(ARMU_ERRNO_EINVAL as i64);
-        };
+        let Some((_, end)) = span(addr, len) else { return -(ARMU_ERRNO_EINVAL as i64) };
         if len == 0 {
             return 0;
         }
-        // The advice of the reported release and MADV_POPULATE_READ and WRITE. 9 (MADV_REMOVE) needs a shared mapping the layer can write back,
-        // and every other number is EINVAL.
-        if !matches!(advice, 0..=4 | 8 | 10..=23) || advice == 9 {
+        // The advice of the reported release and MADV_POPULATE_READ and WRITE; every other number is EINVAL.
+        if !matches!(advice, 0..=4 | 8..=23) {
+            return -(ARMU_ERRNO_EINVAL as i64);
+        }
+        // MADV_FREE and MADV_WIPEONFORK are for private memory of no file.
+        if matches!(advice, 8 | 18) && self.mem.any_shared(addr, end) {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
         // Over a range with a hole a kernel takes the advice for every mapped part, then answers ENOMEM.
@@ -802,6 +963,29 @@ impl Proc {
     // madvise of a mapped range [addr, end).
     fn advise(&mut self, addr: u64, end: u64, advice: u64) -> i64 {
         const MADV_DONTNEED: u64 = 4;
+        const MADV_REMOVE: u64 = 9;
+        // MADV_REMOVE zeroes shared objects, and the files of the ones that hold a file. It is EACCES for a mapping that can never be written and EINVAL
+        // for any other memory, which the layer cannot punch.
+        if advice == MADV_REMOVE {
+            if self.vm.slice(addr, end).iter().any(|s| s.2.read_only) {
+                return -(ARMU_ERRNO_EACCES as i64);
+            }
+            for (object, first, end) in self.mem.files_in(addr, end) {
+                if let Err(e) = object.punch(first, end) {
+                    return e;
+                }
+            }
+            let zeroed = self.mem.share_zero(addr, end);
+            // The bytes changed beside the cpu, and any view of them may be executed.
+            for (at, n) in self.mem.shared_code() {
+                self.core.invalidate(at, n);
+            }
+            return zeroed;
+        }
+        // MADV_POPULATE_READ and WRITE cannot make a page that lies past its object.
+        if matches!(advice, 22 | 23) && self.mem.share_bound(addr, end) < end {
+            return -(ARMU_ERRNO_EFAULT as i64);
+        }
         // The advice about a fork is kept per range: the opposite advice takes the range out again. A kernel keeps it per mapping and refuses to
         // split one more when the process has as many as it may (guest.rs, MAX_AREAS).
         if matches!(advice, 10 | 11 | 18 | 19) && if advice < 18 { &self.dontfork } else { &self.wipefork }.len() >= MAX_AREAS {
@@ -899,6 +1083,7 @@ impl Proc {
         }
         if lazy {
             if self.mem.lazy_range(end, grown) && self.mem.lazy_vacant(end, grown) && self.mem.lazy_map(end, grown) {
+                self.mem.share_grow(end, grown);
                 self.vm.extend(addr, end, grown);
                 self.grown(end, grown);
                 return addr as i64;
@@ -920,6 +1105,7 @@ impl Proc {
             if !self.mem.lazy_move(addr, to, old) {
                 return self.stop(ARMU_STOP_MEMORY, "mremap: the page map of the core has no memory for the pages that move");
             }
+            self.mem.share_grow(to + old, to + new);
             // The mapping keeps what the layer knows of it (shared, of a file, the advice about a fork) at its new address.
             let carried = self.carried(addr, end, to);
             self.vm.copy_to(addr, end, to);

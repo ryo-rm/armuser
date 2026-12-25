@@ -118,7 +118,10 @@ impl Proc {
                 again.special = Some(Special::Mem(memfd.share()));
                 let again = Rc::new(again);
                 if flags & O_TRUNC != 0 && flags & O_PATH == 0 {
-                    memfd.clear(self);
+                    let r = memfd.clear(self);
+                    if r != 0 {
+                        return r;
+                    }
                 }
                 again
             }

@@ -10,7 +10,14 @@ impl GuestMem {
         }
         // The address-space check has already acquired the page. Use the backing
         // word itself for both direct and lent pages.
-        let ptr = if self.framed() {
+        let ptr = if let Some(shared) = self.share_frame(addr) {
+            if self.holds_unwritable(addr, size) {
+                return None;
+            }
+            let at = shared.ok()?.wrapping_add((addr % PAGE) as usize);
+            self.mark_at(addr);
+            at
+        } else if self.framed() {
             // An aligned word fits in one frame. fr_need also clears the clean bit.
             self.fr_need(addr / PAGE)?.wrapping_add((addr % PAGE) as usize)
         } else {

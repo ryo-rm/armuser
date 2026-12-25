@@ -5,6 +5,8 @@ pub(crate) mod layout;
 pub(crate) mod signal;
 pub(crate) mod thread;
 use super::*;
+use crate::program;
+use armuser_elf::ElfSource;
 
 #[derive(Clone, Copy)]
 pub(super) enum Diagnostic {
@@ -15,7 +17,8 @@ pub(super) enum Diagnostic {
 pub(super) const USER_TOP: u64 = 0xffff0000;
 /// The first address after the kuser page.
 pub const HOSTCALL_LO: u64 = USER_TOP + PAGE;
-pub(super) fn cross_class(arm: bool, file: &[u8]) -> bool {
+pub(super) fn cross_class(arm: bool, file: &dyn ElfSource) -> bool {
+    let file = program::head(file, 5);
     file.starts_with(b"\x7fELF") && matches!(file.get(4), Some(1 | 2)) && (file[4] == 1) != arm
 }
 
@@ -66,15 +69,7 @@ fn image_error(e: armuser_elf::__a32::LoadError) -> (i32, String) {
         _ => (ARMU_ERR_FORMAT, "invalid ARM EABI executable".into()),
     }
 }
-pub(super) fn interpreter(file: &[u8]) -> Result<Option<&[u8]>, ()> {
-    if is_arm(file) {
-        armuser_elf::__a32::linux_image(file).map(|i| i.interpreter).map_err(|_| ())
-    } else {
-        armuser_elf::interpreter(file)
-    }
-}
-
-type Image<'a> = armuser_elf::__a32::Image<'a>;
+type Image<'a> = armuser_elf::__a32::Image<'a, dyn ElfSource + 'a>;
 type Error = (i32, String);
 
 // Place both images before changing any mappings. Keep the Thumb bit in AT_ENTRY.
@@ -103,13 +98,18 @@ fn started(mut state: armuser_core::__private::a32::State) -> armuser_core::__pr
     state
 }
 
-fn images<'a>(elf: &'a [u8], interp: Option<&'a [u8]>, size: u64, stack: u64) -> Result<(Image<'a>, Option<Image<'a>>), Error> {
-    let main = armuser_elf::__a32::linux_image(elf).map_err(image_error)?;
+fn images<'a>(
+    elf: &'a (dyn ElfSource + 'a),
+    interp: Option<&'a (dyn ElfSource + 'a)>,
+    size: u64,
+    stack: u64,
+) -> Result<(Image<'a>, Option<Image<'a>>), Error> {
+    let main = armuser_elf::__a32::linux_image_from(elf).map_err(image_error)?;
     if main.interpreter.is_some() != interp.is_some() {
         return Err((ARMU_ERR_FORMAT, "missing or unexpected ARM interpreter".into()));
     }
     let loader = if let Some(file) = interp {
-        let image = armuser_elf::__a32::linux_image(file).map_err(image_error)?;
+        let image = armuser_elf::__a32::linux_image_from(file).map_err(image_error)?;
         if !image.pie || image.interpreter.is_some() {
             return Err((ARMU_ERR_FORMAT, "expected ARM ET_DYN interpreter without PT_INTERP".into()));
         }
@@ -124,14 +124,28 @@ fn images<'a>(elf: &'a [u8], interp: Option<&'a [u8]>, size: u64, stack: u64) ->
 }
 
 impl Proc {
-    pub(super) fn load_arm(&mut self, file: &[u8], interp: Option<&[u8]>, loaded: &mut Option<ArmuElfImage>) -> Result<ArmuElfImage, Error> {
+    pub(super) fn load_arm(
+        &mut self,
+        file: &dyn ElfSource,
+        interp: Option<&dyn ElfSource>,
+        loaded: &mut Option<ArmuElfImage>,
+    ) -> Result<ArmuElfImage, Error> {
         let (main, loader) = images(file, interp, self.size, self.stack_lo)?;
         self.mem.protect(0, 1 << 32, 0);
         self.mem.helpers(&HELPERS).ok_or((ARMU_ERR_NOMEM, "no memory for kuser".into()))?;
         self.vm.map(
             USER_TOP,
             USER_TOP + PAGE,
-            report::Seg { end: USER_TOP + PAGE, prot: 5, shared: false, offset: 0, name: Some(Rc::from(&b"[vectors]"[..])), dev: None },
+            report::Seg {
+                end: USER_TOP + PAGE,
+                prot: 5,
+                shared: false,
+                offset: 0,
+                name: Some(Rc::from(&b"[vectors]"[..])),
+                dev: None,
+                object: None,
+                read_only: false,
+            },
         );
         self.map_arm(&main, false)?;
         if let Some(image) = &loader {
@@ -144,12 +158,18 @@ impl Proc {
 
     fn map_arm(&mut self, image: &Image<'_>, interpreter: bool) -> Result<(), Error> {
         let base = image.info.base;
+        let mut piece = vec![0; program::PIECE];
         for s in image.segments() {
             let s = s.map_err(image_error)?;
             let (lo, end, addr) = segment_range(base, s.page, s.end, s.addr);
-            if !self.mem.take(lo, end - lo) || self.mem.write(addr, s.data).is_none() {
-                return Err((ARMU_ERR_NOMEM, "no memory for ELF32 segment".into()));
+            let full = || (ARMU_ERR_NOMEM, "no memory for ELF32 segment".to_string());
+            if !self.mem.take(lo, end - lo) {
+                return Err(full());
             }
+            armuser_elf::copy(image.source(), s.mapping.offset, s.mapping.filesz, &mut piece, |at, bytes| {
+                addr.checked_add(at).and_then(|to| self.mem.write(to, bytes)).ok_or_else(full)
+            })
+            .map_err(|_| image_error(armuser_elf::__a32::LoadError::Unread))??;
             // The program lies below brk. Only the interpreter occupies mmap
             // space, and holes between its PT_LOAD pages remain unmapped.
             if interpreter {
@@ -175,12 +195,13 @@ impl ArmuLinux {
         }
     }
 }
-pub(super) fn is_arm(file: &[u8]) -> bool {
+pub(super) fn is_arm(file: &dyn ElfSource) -> bool {
+    let file = program::head(file, 20);
     file.starts_with(b"\x7fELF\x01\x01") && file.get(18..20) == Some(&[40, 0])
 }
 impl Proc {
-    pub(super) fn check_arm_image(&self, elf: &[u8], top: u64) -> Result<(), (i32, String)> {
-        let arm = elf.get(4) == Some(&1);
+    pub(super) fn check_arm_image(&self, elf: &dyn ElfSource, top: u64) -> Result<(), (i32, String)> {
+        let arm = program::head(elf, 5).get(4) == Some(&1);
         if arm && top > USER_TOP {
             return Err((ARMU_ERR_UNIMPL, "ELF32 requires an address space below the kuser page".into()));
         }
@@ -195,7 +216,7 @@ impl Proc {
             if self.h.state().profile_period.get() != 0 || self.h.state().touch.borrow().frames != 0 {
                 return Err((ARMU_ERR_UNIMPL, "profiling ARM EABI thread state is unsupported".into()));
             }
-            armuser_elf::__a32::linux_image(elf).map_err(image_error)?;
+            armuser_elf::__a32::linux_image_from(elf).map_err(image_error)?;
         }
         Ok(())
     }
@@ -215,21 +236,21 @@ impl Proc {
         self.th.core = self.core;
         Ok((std::mem::replace(&mut self.machine, machine), std::mem::replace(&mut self.mem, mem)))
     }
-    pub(super) fn select_abi(&mut self, elf: &[u8], top: u64) -> Result<(), (i32, String)> {
+    pub(super) fn select_abi(&mut self, elf: &dyn ElfSource, top: u64) -> Result<(), (i32, String)> {
         self.check_arm_image(elf, top)?;
         if is_arm(elf) != self.mem.is_arm() {
             return Err((ARMU_ERR_UNIMPL, "cross-architecture exec".into()));
         }
         Ok(())
     }
-    pub(super) fn skip_interpreter(&self, elf: &[u8]) -> Result<bool, proc::Refused> {
+    pub(super) fn skip_interpreter(&self, elf: &dyn ElfSource) -> Result<bool, proc::Refused> {
         if self.has_program() && cross_class(self.mem.is_arm(), elf) {
             self.abi_diagnostic.set(Some(Diagnostic::CrossClassExec));
             return Err(proc::Refused::Errno(-i64::from(proc::ENOEXEC)));
         }
-        Ok(!elf.starts_with(b"\x7fELF"))
+        Ok(!program::head(elf, 4).starts_with(b"\x7fELF"))
     }
-    pub(super) fn arm_exec_refusal(&self, elf: &[u8], interp: Option<&[u8]>, stack_lo: u64) -> Option<i64> {
+    pub(super) fn arm_exec_refusal(&self, elf: &dyn ElfSource, interp: Option<&dyn ElfSource>, stack_lo: u64) -> Option<i64> {
         images(elf, interp, self.size, stack_lo)
             .err()
             .map(|(code, _)| -i64::from(if code == ARMU_ERR_UNMAPPED { host::ARMU_ERRNO_ENOMEM } else { proc::ENOEXEC }))
@@ -329,7 +350,13 @@ impl ArmuLinux {
             }
         }
     }
-    pub(super) fn load_initial(&mut self, file: &[u8], interp: Option<&[u8]>, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Result<(), (i32, String)> {
+    pub(super) fn load_initial(
+        &mut self,
+        file: &dyn ElfSource,
+        interp: Option<&dyn ElfSource>,
+        argv: &[Vec<u8>],
+        envp: &[Vec<u8>],
+    ) -> Result<(), (i32, String)> {
         let arm = is_arm(file);
         if arm && self.board().is_some_and(|b| !b.select_arm(true)) {
             return Err((ARMU_ERR_UNIMPL, "AArch32 workers are unsupported".into()));
@@ -342,7 +369,13 @@ impl ArmuLinux {
         }
         result
     }
-    fn load_on_engine(&mut self, file: &[u8], interp: Option<&[u8]>, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Result<(), (i32, String)> {
+    fn load_on_engine(
+        &mut self,
+        file: &dyn ElfSource,
+        interp: Option<&dyn ElfSource>,
+        argv: &[Vec<u8>],
+        envp: &[Vec<u8>],
+    ) -> Result<(), (i32, String)> {
         let first = self.procs.first_mut().ok_or((ARMU_ERR_STATE, "no process".into()))?;
         let host = first.h;
         let session = &host.state().jit;
@@ -379,10 +412,21 @@ impl Proc {
     }
 }
 impl Proc {
-    pub(crate) fn arm_segments(&self, file: &[u8], segs: &mut Vec<armuser_elf::Segment>) {
-        if let Ok(image) = armuser_elf::__a32::linux_image(file) {
-            segs.extend(image.segments().flatten().map(|s| s.mapping));
+    pub(crate) fn arm_segments(&self, file: &dyn ElfSource, segs: &mut Vec<armuser_elf::Segment>) -> Result<(), armuser_elf::Unread> {
+        use armuser_elf::__a32::LoadError;
+        let image = match armuser_elf::__a32::linux_image_from(file) {
+            Ok(image) => image,
+            Err(LoadError::Unread) => return Err(armuser_elf::Unread),
+            Err(_) => return Ok(()),
+        };
+        for s in image.segments() {
+            match s {
+                Ok(s) => segs.push(s.mapping),
+                Err(LoadError::Unread) => return Err(armuser_elf::Unread),
+                Err(_) => {}
+            }
         }
+        Ok(())
     }
 }
 
@@ -439,8 +483,16 @@ impl Proc {
             return Err(fault(addr, ARMU_FAULT_WRITE, true));
         }
         self.mem.permit(addr, size, 3).ok_or_else(|| fault(addr, ARMU_FAULT_WRITE, false))?;
-        if matches!(self.mem.touch(addr, size), guest::Touch::Short | guest::Touch::Failed | guest::Touch::Fetch) {
-            return Err(None);
+        match self.mem.touch(addr, size) {
+            guest::Touch::Short | guest::Touch::Failed | guest::Touch::Fetch => return Err(None),
+            // Past the end of a shared object: a fault that is not one of permission, which the handler finds to be SIGBUS.
+            guest::Touch::Beyond(_) => {
+                return Err(fault(addr, ARMU_FAULT_WRITE, false).map(|mut e| {
+                    e.code = ARMU_FAULT_WRITE;
+                    e
+                }))
+            }
+            _ => {}
         }
         let value = self.mem.kuser_cas(addr, size, old, new).ok_or(None)?;
         if value == old {

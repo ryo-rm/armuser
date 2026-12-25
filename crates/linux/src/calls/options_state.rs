@@ -1,9 +1,10 @@
 // The socket options that a kernel takes and that change nothing a guest can see inside one machine: the layer keeps the value and reads it back, or
 // answers the errno the kernel answers (the Raspberry Pi 5's kernel recorded them: tests/e2e/a32/syscalls/sockets.c). An option whose value a guest could see
-// act (a filter, a timestamp or packet information in the ancillary data of a receive, a timeout of a wait that blocks, UDP_CORK, multicast groups) is kept
+// act (a filter, a timestamp or packet information in the ancillary data of a receive, UDP_CORK, multicast groups) is kept
 // only at its default, and any other value is ENOPROTOOPT. SO_REUSEPORT is kept and read back, but shares no port: a second bind of it is EADDRINUSE. The options with a state of their own (SO_LINGER, the buffer sizes, TCP_NODELAY) are
 // in sockets.rs.
 use super::sockets_state::Sock;
+use crate::events::Parked;
 use crate::syscall::*;
 use crate::Proc;
 use std::rc::Rc;
@@ -28,7 +29,9 @@ const SO_PEERNAME: u64 = 28;
 const SO_SNDBUFFORCE: u64 = 32;
 const SO_RCVBUFFORCE: u64 = 33;
 const TCP_CONGESTION: u64 = 13;
-pub(crate) const TIMEOUT_WAIT: &str = "that waits on a socket with a timeout";
+const SO_RCVTIMEO_NEW: u64 = 66;
+const SO_SNDTIMEO_NEW: u64 = 67;
+const NANOS: i64 = 1_000_000_000;
 
 // What a kernel does with a value.
 #[derive(Clone, Copy)]
@@ -144,9 +147,9 @@ impl Sock {
             };
         });
     }
-    // Whether a receive or a send of the socket has a timeout that is not 0 (which is none).
-    pub(crate) fn has_timeout(&self) -> bool {
-        self.with(|st| st.timeouts.iter().any(|t| t.iter().any(|&b| b != 0)))
+    // How long a send or a receive of the socket may wait, in nanoseconds: None is for ever.
+    fn timeout(&self, send: bool) -> Option<i64> {
+        self.with(|st| st.timeouts[send as usize])
     }
 }
 
@@ -155,7 +158,7 @@ impl Proc {
     pub(crate) fn kept_option(&mut self, s: &Rc<Sock>, level: u64, option: u64, value: u64, len: u64) -> Option<i64> {
         if level == SOL_SOCKET {
             match option {
-                SO_RCVTIMEO | SO_SNDTIMEO => return Some(self.set_timeout(s, option, value, len)),
+                SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => return Some(self.set_timeout(s, option, value, len)),
                 SO_BINDTODEVICE => return Some(self.set_device(s, value, len)),
                 SO_PEERNAME => return Some(err(ENOPROTOOPT)),
                 SO_SNDBUFFORCE | SO_RCVBUFFORCE => return Some(self.force_buffer(s, option, value, len)),
@@ -209,8 +212,8 @@ impl Proc {
 
     // getsockopt of an option this file knows: Some is the answer of the call.
     pub(crate) fn kept_answer(&mut self, s: &Rc<Sock>, level: u64, option: u64, value: u64, length: u64) -> Option<i64> {
-        let answer: Result<Vec<u8>, i32> = if level == SOL_SOCKET && matches!(option, SO_RCVTIMEO | SO_SNDTIMEO) {
-            Ok(s.with(|st| st.timeouts[(option == SO_SNDTIMEO) as usize].clone()))
+        let answer: Result<Vec<u8>, i32> = if level == SOL_SOCKET && matches!(option, SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW) {
+            Ok(self.timeout_value(s, option))
         } else if (level, option) == (SOL_SOCKET, SO_BINDTODEVICE) {
             Ok(s.with(|st| st.device.clone()))
         } else if (level, option) == (SOL_SOCKET, SO_PEERNAME) {
@@ -260,25 +263,43 @@ impl Proc {
         0
     }
 
-    // The timeout of a receive or a send: the two words of a timeval, 64 or 32 bits each as the guest's ABI has them. A wait on a socket that has one stops.
+    fn timeval_word(&self, option: u64) -> usize {
+        if matches!(option, SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW) {
+            8
+        } else {
+            crate::abi!(self, 4, 8)
+        }
+    }
+
     fn set_timeout(&mut self, s: &Rc<Sock>, option: u64, value: u64, len: u64) -> i64 {
-        let size = crate::abi!(self, 8, 16);
-        if (len as i32) < size {
+        let word = self.timeval_word(option);
+        if (len as i32) < 2 * word as i32 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let Some(raw) = self.mem.read_vec(value, size as u64) else { return err(ARMU_ERRNO_EFAULT) };
-        let micro = raw.get(raw.len() / 2..).unwrap_or_default();
-        // The microseconds are a signed word of the guest's width.
-        let micro = if micro.len() == 4 {
-            u32::from_le_bytes(micro.try_into().unwrap_or([0; 4])) as i32 as i64
-        } else {
-            i64::from_le_bytes(micro.try_into().unwrap_or([0; 8]))
+        let Some(raw) = self.mem.read_vec(value, 2 * word as u64) else { return err(ARMU_ERRNO_EFAULT) };
+        let signed = |b: &[u8]| {
+            let negative = b.last().is_some_and(|&top| top >= 0x80);
+            let mut wide = [if negative { 0xff } else { 0 }; 8];
+            wide.iter_mut().zip(b).for_each(|(to, from)| *to = *from);
+            i64::from_le_bytes(wide)
         };
+        let (seconds, micro) = (signed(raw.get(..word).unwrap_or_default()), signed(raw.get(word..).unwrap_or_default()));
         if !(0..1_000_000).contains(&micro) {
             return err(EDOM);
         }
-        s.with(|st| st.timeouts[(option == SO_SNDTIMEO) as usize] = raw);
+        let span = match (seconds, micro) {
+            (0, 0) => None,
+            (..0, _) => Some(0),
+            _ => Some(seconds.saturating_mul(NANOS).saturating_add(micro * 1000)),
+        };
+        s.with(|st| st.timeouts[matches!(option, SO_SNDTIMEO | SO_SNDTIMEO_NEW) as usize] = span);
         0
+    }
+
+    fn timeout_value(&self, s: &Sock, option: u64) -> Vec<u8> {
+        let span = s.timeout(matches!(option, SO_SNDTIMEO | SO_SNDTIMEO_NEW)).unwrap_or(0);
+        let word = self.timeval_word(option);
+        [span / NANOS, span % NANOS / 1000].iter().flat_map(|v| v.to_le_bytes().into_iter().take(word)).collect()
     }
 
     // SO_BINDTODEVICE: the only device the run has is lo, which every datagram of the run uses anyway.
@@ -328,7 +349,7 @@ impl Proc {
             return err(ARMU_ERRNO_EINVAL);
         }
         let Some(v) = self.mem.read_u32(value).map(|v| v as i32) else { return err(ARMU_ERRNO_EFAULT) };
-        if v > 1 && s.datagram.is_none() {
+        if v > 1 && s.datagram.is_none() && !(s.kind == super::sockets_state::SOCK_DGRAM) {
             return err(ENOPROTOOPT);
         }
         s.keep_value(SOL_SOCKET, 18, v.max(1));
@@ -347,11 +368,13 @@ impl Proc {
         0
     }
 
-    // The wait of a call on a socket that has a timeout: the layer has no deadline for it, so the run stops where a kernel would end the call.
-    pub(crate) fn socket_wait(&mut self, s: &Sock, call: &str) -> i64 {
-        if s.has_timeout() {
-            return self.limit(call, TIMEOUT_WAIT, "");
+    // EAGAIN once the socket's timeout for the direction has passed; accept counts as a receive, connect as a send.
+    pub(crate) fn socket_wait(&mut self, s: &Sock, send: bool) -> i64 {
+        let until = if self.th.resumed { self.th.deadline } else { s.timeout(send).map(|span| self.deadline(span)) };
+        let Some(until) = until else { return self.wait_for(crate::thread::Wait::Retry, None) };
+        match self.park(Some(until)) {
+            Parked::Waiting => 0,
+            Parked::Expired => err(ARMU_ERRNO_EAGAIN),
         }
-        self.wait_for(crate::thread::Wait::Retry, None)
     }
 }

@@ -1,0 +1,5 @@
+# The cases that pass on a Linux host only, beside those of passing.txt.
+link_test LinkTest.LinkDoesNotFollowSymlinks
+link_test LinkTest.LinkatDoesNotFollowSymlinkByDefault
+stat_test StatTest.LinkCountsWithRegularFileChild
+stat_test StatTest.Nlinks

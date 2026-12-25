@@ -1,8 +1,8 @@
 # Builds the system-call test programs of this directory for AArch64 Linux with the clang and lld that come with Emscripten. The CTest entries of the native
 # preset and `node tests/e2e/linux/oracle.mjs` (the JavaScript test and the recording) both run this script, so the flags that the recorded output depends on live here.
 # Arguments: -DLLVM_BIN=<directory of clang and lld> -DEXT=<directory of the pinned downloads> -DSRC=<this directory> -DOUT=<output directory> -DNAMES=<program,...>
-# A name is a C file of this directory, cxx (C++, linked against the shared libstdc++ and musl, with the library cxxplug it loads) or auxv_dyn (auxv, as a
-# position-independent file with the interpreter of musl).
+# A name is a C file of this directory, cxx (C++, linked against the shared libstdc++ and musl, with the library cxxplug it loads), pshared (C, linked
+# against the shared musl) or auxv_dyn (auxv, as a position-independent file with the interpreter of musl).
 function(run)
   execute_process(COMMAND ${ARGV} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
   if(NOT rc EQUAL 0)
@@ -38,10 +38,29 @@ function(build_cxx)
   run(${LINK} -pie --dynamic-linker /lib/ld-musl-aarch64.so.1 -o ${OUT}/cxx ${LIB}/Scrt1.o ${LIB}/crti.o ${OUT}/cxx.o ${LIBS} ${LIB}/crtn.o)
 endfunction()
 
+# pshared.c uses the threads of the C library.
+function(build_musl name)
+  set(SYSROOT ${OUT}/sysroot-${name})
+  file(REMOVE_RECURSE ${SYSROOT})
+  file(MAKE_DIRECTORY ${SYSROOT})
+  foreach(p alpine-musl-1.2.6-r3.apk alpine-musl-dev-1.2.6-r3.apk)
+    run(tar -xzf ${EXT}/${p} -C ${SYSROOT} --exclude ".*")
+  endforeach()
+  set(LIB ${SYSROOT}/usr/lib)
+  run(${LLVM_BIN}/clang --target=aarch64-linux-musl --sysroot=${SYSROOT} -std=gnu11 -O1 -fPIE -mno-outline-atomics -Wall -Wextra -Werror
+    -c ${SRC}/${name}.c -o ${OUT}/${name}.o)
+  run(${LLVM_BIN}/lld -flavor gnu --build-id=none -pie --dynamic-linker /lib/ld-musl-aarch64.so.1 -o ${OUT}/${name} ${LIB}/Scrt1.o ${LIB}/crti.o
+    ${OUT}/${name}.o -L${SYSROOT}/lib -l:libc.musl-aarch64.so.1 ${LIB}/crtn.o)
+endfunction()
+
 string(REPLACE "," ";" NAMES "${NAMES}")
 foreach(name IN LISTS NAMES)
   if(name STREQUAL "cxx")
     build_cxx()
+    continue()
+  endif()
+  if(name STREQUAL "pshared")
+    build_musl(pshared)
     continue()
   endif()
   set(source ${name})

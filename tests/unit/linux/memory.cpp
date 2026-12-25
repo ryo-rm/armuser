@@ -735,21 +735,21 @@ TEST_CASE("test_madv_wipeonfork_stays_with_the_child_for_its_own_children") {
   CHECK_EQ(g.host.out == std::string("\0\0\0\0AB", 6), true);   // the child, its child, the parent
 }
 
-// A mapping that mremap moves or grows is the same mapping: what the layer knows of it goes with it. A shared one still stops a fork by name.
-TEST_CASE("test_a_shared_mapping_that_mremap_moved_still_stops_a_fork") {
+// A mapping that mremap moves or grows is the same mapping: a shared one still shows the child what it stores.
+TEST_CASE("test_a_shared_mapping_that_mremap_moved_is_still_shared_with_a_child") {
   Proc g;
   Guest c;
-  c.sys(NR_mmap, {0, 2 * kPage, 3, 0x21, ~0ull, 0}, 19)                       // below the stack: it cannot grow where it is
-      .sys(NR_mremap, {kStackLo - 2 * kPage, 2 * kPage, 4 * kPage, 1}, 20)   // MREMAP_MAYMOVE
-      .fork()
-      .sys(NR_exit_group, {0})
-      .parent()
-      .finish();
+  const uint64_t a = kLazyHi - 2 * kPage, to = a - 4 * kPage;
+  c.sys(NR_mmap, {0, 2 * kPage, 3, 0x21, ~0ull, 0}, 19)         // at the top: it cannot grow where it is
+      .sys(NR_mremap, {a, 2 * kPage, 4 * kPage, 1}, 20)         // MREMAP_MAYMOVE
+      .fork();
+  poke(c, to, 0x54);
+  c.sys(NR_exit_group, {0}).parent().sys(NR_wait4, {~0ull, 0, 0, 0}).sys(NR_write, {1, to, 1}).finish();
   g.start(c);
   g.run();
-  CHECK_EQ(g.x(20), kStackLo - 6 * kPage);
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), kSharedFork);
+  CHECK_EQ(g.x(20), to);
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, "T");
 }
 
 TEST_CASE("test_madv_wipeonfork_goes_with_a_mapping_that_mremap_moved") {
@@ -799,7 +799,7 @@ TEST_CASE("test_mremap_that_grows_a_mapping_of_a_file_stops_by_name") {
 TEST_CASE("test_a_shared_mapping_that_mremap_grew_in_place_is_shared_to_its_new_end") {
   Proc g;
   Guest c;
-  const uint64_t a = kStackLo - 2 * kPage;
+  const uint64_t a = kLazyHi - 2 * kPage;
   c.sys(NR_mmap, {0, 2 * kPage, 3, 0x21, ~0ull, 0}, 19).sys(NR_munmap, {a + kPage, kPage}).sys(NR_mremap, {a, kPage, 2 * kPage, 0}, 20);
   poke(c, a + kPage, 0x55);
   c.sys(NR_madvise, {a, 2 * kPage, kMadvDontneed}, 21);
@@ -819,7 +819,7 @@ TEST_CASE("test_growing_a_mapping_page_by_page_does_not_fill_the_list_of_its_adv
   Proc g;
   Guest c;
   const uint64_t a = kLazyHi - 1024 * kMiB;
-  c.sys(NR_mmap, {a, kPage, 3, 0x31, ~0ull, 0}, 19)       // MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, in the range of the lazy areas
+  c.sys(NR_mmap, {a, kPage, 3, 0x32, ~0ull, 0}, 19)       // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, in the range of the lazy areas
       .sys(NR_madvise, {a, kPage, kMadvWipeonfork}, 21);
   c.mov(19, a);
   c.mov(20, kPage);
@@ -975,28 +975,24 @@ TEST_CASE("test_mincore_of_a_large_lazy_area_reports_the_touched_pages_of_every_
   for (uint64_t t : touched) CHECK_EQ(v[t], 1);
 }
 
-// A shared anonymous mapping is granted whatever its size, like a private one (linux.h: mmap fails for the address space, not for memory): it is a
-// lazy area when it is large or the direct region has no room. It keeps its contents over MADV_DONTNEED, stops a fork by name while it is
-// mapped, and no longer does once it is unmapped.
+// A shared anonymous mapping is granted whatever its size, like a private one (linux.h: mmap fails for the address space, not for memory). It
+// keeps its contents over MADV_DONTNEED and across a fork.
 TEST_CASE("test_a_shared_anonymous_mapping_larger_than_the_free_memory_is_granted_as_a_lazy_area") {
   const uint64_t len = 2 * kSmallMem, a = kLazyHi - len;
-  for (int unmap = 0; unmap < 2; unmap++) {
-    Proc g;
-    Guest c;
-    c.sys(NR_mmap, {0, len, 3, 0x21, ~0ull, 0}, 19);
-    poke(c, a + 5 * kPage, 0x66);
-    c.sys(NR_madvise, {a, len, kMadvDontneed}, 20);
-    peek(c, a + 5 * kPage, 21);
-    if (unmap) c.sys(NR_munmap, {a, len}, 22);
-    c.fork().sys(NR_exit_group, {0}).parent().sys(NR_wait4, {~0ull, 0, 0, 0}).finish();
-    g.start(c, kSmallMem);
-    g.run();
-    CHECK_EQ(g.x(19), a);
-    CHECK_EQ(g.x(20), 0);
-    CHECK_EQ(g.x(21), 0x66);
-    CHECK_EQ(g.result, unmap ? ARMU_LINUX_EXIT : ARMU_LINUX_STOP);
-    if (!unmap) CHECK_EQ(std::string(armu_linux_message(g.p)), kSharedFork);
-  }
+  Proc g;
+  Guest c;
+  c.sys(NR_mmap, {0, len, 3, 0x21, ~0ull, 0}, 19);
+  poke(c, a + 5 * kPage, 0x66);
+  c.sys(NR_madvise, {a, len, kMadvDontneed}, 20);
+  peek(c, a + 5 * kPage, 21);
+  c.fork().sys(NR_write, {1, a + 5 * kPage, 1}).sys(NR_exit_group, {0}).parent().sys(NR_wait4, {~0ull, 0, 0, 0}).finish();
+  g.start(c, kSmallMem);
+  g.run();
+  CHECK_EQ(g.x(19), a);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), 0x66);
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, "f");
 }
 
 // A system call that writes to a page of a lazy area when no page is free kills the process in that call (linux.h, "Memory"), also when the write

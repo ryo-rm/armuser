@@ -105,8 +105,8 @@ ${DEVICES.map(([n, major, minor]) => `    $b mknod -m 666 /r/dev/${n} c ${major}
     $b ln -s /proc/self/fd/1 /r/dev/stdout
     $b ln -s /proc/self/fd/2 /r/dev/stderr
   fi
-  # smaps, procfs, proctree and sigoutside read /proc, and procfs and proctree files of /sys, which the root of the program has to hold.
-  if [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ]; then
+  # dev, memfd, shared, sharedfile, shm, smaps, procfs, proctree and sigoutside read /proc, and procfs and proctree files of /sys, which the root of the program has to hold.
+  if [ $p = dev ] || [ $p = shared ] || [ $p = sharedfile ] || [ $p = memfd ] || [ $p = shm ] || [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ]; then
     $b mkdir -m 555 /r/proc
     $b mount -t proc proc /r/proc
   fi
@@ -116,7 +116,7 @@ ${DEVICES.map(([n, major, minor]) => `    $b mknod -m 666 /r/dev/${n} c ${major}
   fi
   $b env -i $b chroot /r /bin/$p > /out 2>&1
   echo "exit $?" >> /out
-  if [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ]; then $b umount /r/proc; fi
+  if [ $p = dev ] || [ $p = shared ] || [ $p = sharedfile ] || [ $p = memfd ] || [ $p = shm ] || [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ]; then $b umount /r/proc; fi
   if [ $p = procfs ] || [ $p = proctree ]; then $b umount /r/sys; fi
   $b rm -rf /r
   echo "BEGIN $p"

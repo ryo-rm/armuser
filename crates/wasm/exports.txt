@@ -3,6 +3,7 @@ _free
 _armu_wasm_linux_new
 _armu_wasm_linux_set_direct_mmap
 _armu_wasm_linux_exec
+_armu_wasm_linux_exec_source
 _armu_wasm_linux_step
 _armu_wasm_linux_free
 _armu_wasm_linux_message

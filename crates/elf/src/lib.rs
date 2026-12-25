@@ -5,7 +5,8 @@
 //! `include/armuser/so.h`, whose `armu_so_*` functions this crate defines for the linker and does not name in Rust. The headers hold the contract; they are in `include/armuser/` of the armuser repository, not in this package.
 //!
 //! The one piece with a Rust form is the static loader, which the Linux layer uses: [`load`] places a file in the memory of an engine
-//! ([`EngineMem`]) and returns its [`ArmuElfImage`]; [`extent`], [`segments`] and [`interpreter`] read a file without loading it. The writer of
+//! ([`EngineMem`]) and returns its [`ArmuElfImage`]; [`extent`], [`segments`] and [`interpreter`] read a file without loading it. Each takes the
+//! file as a slice and has a form that reads it in pieces through an [`ElfSource`], such as [`load_from`]. The writer of
 //! core files, `armu_elf_core_write`, has a Rust form too: [`write_core`] writes the threads and the memory ranges of a guest as an ELF core file.
 //!
 //! ```
@@ -33,6 +34,8 @@
 pub mod __a32;
 mod core_file;
 mod core_read;
+#[cfg(test)]
+mod loader_tests;
 mod profile;
 mod profile_api;
 mod so;
@@ -45,6 +48,10 @@ pub use core_read::{
     zero_state, CFile, CoreFile, CoreNoteAt, CoreReader, CoreSegment, CoreThreadState, CORE_NAME_MAX, CORE_NOTES_MAX, CORE_SEGMENTS_MAX,
 };
 mod so_link;
+mod source;
+
+pub use source::{copy, ElfSource, Unread};
+use source::{fill, inside, Window};
 
 pub use profile::{Profile, Sample, PROFILE_BUILD_ID_MAX, PROFILE_FRAMES_MAX, PROFILE_STRING_MAX, PROFILE_TYPES_MAX};
 pub use profile_api::ArmuProfileSample;
@@ -130,6 +137,8 @@ pub(crate) const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_NOTE: u32 = 4;
 const NT_GNU_BUILD_ID: u32 = 3;
+// The notes looked at for a build id, over all PT_NOTE segments: the file sizes both, and many headers may name the same bytes.
+const BUILD_ID_NOTES_MAX: u32 = 1024;
 pub(crate) const PT_TLS: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 1;
@@ -179,54 +188,121 @@ const BAD_HEADERS: &str = "ELF program header table is missing or outside the fi
 const BAD_SEGMENT: &str = "PT_LOAD segment is outside the file";
 const OUTSIDE_MEMORY: &str = "PT_LOAD segment is outside guest memory";
 
-/// The program's interpreter: the path in `PT_INTERP`, without its NUL. `None` for a file without the header, and for a file whose header table is
-/// not usable, which the loader reports. `Err` is a `PT_INTERP` header that holds no path.
-pub fn interpreter(file: &[u8]) -> Result<Option<&[u8]>, ()> {
-    let phoff = le64(file, 32).unwrap_or(0);
-    let phnum = le16(file, 56).unwrap_or(0);
+struct Head {
+    bytes: [u8; EHDR_SIZE],
+    n: usize,
+}
+impl Head {
+    fn of<S: ElfSource + ?Sized>(file: &S) -> Result<Head, Unread> {
+        let mut head = Head { bytes: [0; EHDR_SIZE], n: usize::try_from(file.size()).unwrap_or(EHDR_SIZE).min(EHDR_SIZE) };
+        if let Some(out) = head.bytes.get_mut(..head.n) {
+            fill(file, 0, out)?;
+        }
+        Ok(head)
+    }
+    fn get(&self) -> &[u8] {
+        self.bytes.get(..self.n).unwrap_or(&[])
+    }
+    fn table(&self) -> (u64, u16) {
+        (le64(self.get(), 32).unwrap_or(0), le16(self.get(), 56).unwrap_or(0))
+    }
+}
+
+fn entry<S: ElfSource + ?Sized>(table: &mut Window, file: &S, phoff: u64, i: u16) -> Result<Option<Phdr>, Unread> {
+    let Some(at) = phoff.checked_add(u64::from(i) * PHDR_SIZE as u64) else { return Ok(None) };
+    Ok(table.get(file, at, PHDR_SIZE)?.and_then(|b| phdr(b, 0)))
+}
+
+/// Why [`interpreter_from`] gives no range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterpreterError {
+    /// The `PT_INTERP` header names bytes outside the file.
+    Outside,
+    /// The source failed.
+    Unread,
+}
+
+/// The bytes that `PT_INTERP` names, as `(offset, length)` inside the file, which [`interpreter_path`] reads as a path. `None` for a file without
+/// the header, and for a file whose header table is not usable, which the loader reports.
+pub fn interpreter_from<S: ElfSource + ?Sized>(file: &S) -> Result<Option<(u64, u64)>, InterpreterError> {
+    let unread = |_| InterpreterError::Unread;
+    let (phoff, phnum) = Head::of(file).map_err(unread)?.table();
+    let mut table = Window::new();
     for i in 0..phnum {
-        let at = usize::try_from(phoff).ok().and_then(|o| o.checked_add(usize::from(i).checked_mul(PHDR_SIZE)?));
-        let Some(ph) = at.and_then(|at| phdr(file, at)) else { return Ok(None) };
+        let Some(ph) = entry(&mut table, file, phoff, i).map_err(unread)? else { return Ok(None) };
         if ph.kind != PT_INTERP {
             continue;
         }
-        let bytes =
-            usize::try_from(ph.offset).ok().zip(usize::try_from(ph.filesz).ok()).and_then(|(o, n)| file.get(o..o.checked_add(n)?)).ok_or(())?;
-        return match bytes.split_last() {
-            Some((0, path)) if !path.is_empty() && !path.contains(&0) => Ok(Some(path)),
-            _ => Err(()),
-        };
+        return if inside(file, ph.offset, ph.filesz) { Ok(Some((ph.offset, ph.filesz))) } else { Err(InterpreterError::Outside) };
     }
     Ok(None)
 }
 
+/// The path in the bytes that `PT_INTERP` names, without its NUL. `Err` for bytes that hold no path.
+pub fn interpreter_path(bytes: &[u8]) -> Result<&[u8], ()> {
+    match bytes.split_last() {
+        Some((0, path)) if !path.is_empty() && !path.contains(&0) => Ok(path),
+        _ => Err(()),
+    }
+}
+
+/// The program's interpreter: the path in `PT_INTERP`, without its NUL. `None` for a file without the header, and for a file whose header table is
+/// not usable, which the loader reports. `Err` is a `PT_INTERP` header that holds no path.
+pub fn interpreter(file: &[u8]) -> Result<Option<&[u8]>, ()> {
+    let Some((at, n)) = interpreter_from(file).map_err(|_| ())? else { return Ok(None) };
+    let bytes = usize::try_from(n).ok().and_then(|n| file.held(at, n)).ok_or(())?;
+    interpreter_path(bytes).map(Some)
+}
+
 /// The GNU build id of a file: the descriptor of its `NT_GNU_BUILD_ID` note in a `PT_NOTE` segment, 1 to `PROFILE_BUILD_ID_MAX` bytes. `None` for a
-/// file without one, or whose headers or notes are not usable.
+/// file without one among its first 1024 notes, or whose headers or notes are not usable.
 pub fn build_id(file: &[u8]) -> Option<&[u8]> {
-    let phoff = usize::try_from(le64(file, 32)?).ok()?;
-    for i in 0..le16(file, 56)? {
-        let ph = phdr(file, phoff.checked_add(usize::from(i).checked_mul(PHDR_SIZE)?)?)?;
+    let (at, n) = build_id_at(file).ok()??;
+    file.held(at, n)
+}
+
+/// [`build_id`] of a file that is read in pieces: copies the id to the front of `out` and returns its length. `Err` is a source that failed.
+pub fn build_id_from<S: ElfSource + ?Sized>(file: &S, out: &mut [u8; PROFILE_BUILD_ID_MAX]) -> Result<Option<usize>, Unread> {
+    let Some((at, n)) = build_id_at(file)? else { return Ok(None) };
+    let Some(out) = out.get_mut(..n) else { return Ok(None) };
+    Ok(fill(file, at, out)?.then_some(n))
+}
+
+fn build_id_at<S: ElfSource + ?Sized>(file: &S) -> Result<Option<(u64, usize)>, Unread> {
+    let (phoff, phnum) = Head::of(file)?.table();
+    let (mut table, mut notes, mut left) = (Window::new(), Window::new(), BUILD_ID_NOTES_MAX);
+    for i in 0..phnum {
+        let Some(ph) = entry(&mut table, file, phoff, i)? else { return Ok(None) };
         if ph.kind != PT_NOTE {
             continue;
         }
-        let mut at = usize::try_from(ph.offset).ok()?;
-        let end = at.checked_add(usize::try_from(ph.filesz).ok()?)?;
+        let Some(end) = ph.offset.checked_add(ph.filesz) else { return Ok(None) };
+        let mut at = ph.offset;
         // Each note: its name's size, its descriptor's size, its type, then the name and the descriptor, each padded to 4 bytes.
-        while at.checked_add(12)? <= end {
-            let (namesz, descsz) = (usize::try_from(le32(file, at)?).ok()?, usize::try_from(le32(file, at + 4)?).ok()?);
+        while at.checked_add(12).is_some_and(|header| header <= end) {
+            let Some(rest) = left.checked_sub(1) else { return Ok(None) };
+            left = rest;
+            let Some(note) = notes.get(file, at, 12)? else { return Ok(None) };
+            let (Some(namesz), Some(descsz), Some(kind)) = (le32(note, 0), le32(note, 4), le32(note, 8)) else { return Ok(None) };
+            let (namesz, descsz) = (u64::from(namesz), u64::from(descsz));
             let name = at + 12;
-            let desc = name.checked_add(namesz.checked_add(3)? & !3)?;
-            let next = desc.checked_add(descsz.checked_add(3)? & !3)?;
+            let Some(desc) = name.checked_add((namesz + 3) & !3) else { return Ok(None) };
+            let Some(next) = desc.checked_add((descsz + 3) & !3) else { return Ok(None) };
             if next > end {
                 break;
             }
-            if le32(file, at + 8)? == NT_GNU_BUILD_ID && bytes(file, name, namesz)? == b"GNU\0" && (1..=PROFILE_BUILD_ID_MAX).contains(&descsz) {
-                return bytes(file, desc, descsz);
+            if kind == NT_GNU_BUILD_ID {
+                if !inside(file, name, namesz) {
+                    return Ok(None);
+                }
+                if namesz == 4 && notes.get(file, name, 4)? == Some(&b"GNU\0"[..]) && (1..=PROFILE_BUILD_ID_MAX as u64).contains(&descsz) {
+                    return Ok(inside(file, desc, descsz).then_some((desc, descsz as usize)));
+                }
             }
             at = next;
         }
     }
-    None
+    Ok(None)
 }
 
 /// A `PT_LOAD` segment as the file states it, before any base is added.
@@ -246,28 +322,38 @@ pub struct Segment {
 
 /// Calls `f` for each `PT_LOAD` segment of the file in the order of its header table, for a caller that reports what the loader mapped. A file
 /// whose table is unusable has none.
-pub fn segments(file: &[u8], mut f: impl FnMut(Segment)) {
-    let phoff = le64(file, 32).unwrap_or(0);
-    let phnum = le16(file, 56).unwrap_or(0);
+pub fn segments(file: &[u8], f: impl FnMut(Segment)) {
+    // A slice does not fail to give its bytes.
+    let _ = segments_from(file, f);
+}
+
+/// [`segments`] of a file that is read in pieces. `Err` is a source that failed, after the calls for the segments read until then.
+pub fn segments_from<S: ElfSource + ?Sized>(file: &S, mut f: impl FnMut(Segment)) -> Result<(), Unread> {
+    let (phoff, phnum) = Head::of(file)?.table();
+    let mut table = Window::new();
     for i in 0..phnum {
-        let at = usize::try_from(phoff).ok().and_then(|o| o.checked_add(usize::from(i).checked_mul(PHDR_SIZE)?));
-        let Some(ph) = at.and_then(|at| phdr(file, at)) else { return };
+        let Some(ph) = entry(&mut table, file, phoff, i)? else { break };
         if ph.kind == PT_LOAD && ph.memsz != 0 {
             f(Segment { vaddr: ph.vaddr, memsz: ph.memsz, filesz: ph.filesz, offset: ph.offset, flags: ph.flags });
         }
     }
+    Ok(())
 }
 
 /// The page-aligned extent of the `PT_LOAD` segments before any base is added, as `(lo, hi, align)`: `[lo, hi)` of the addresses in the file, and
 /// the largest alignment. A caller that places a position-independent image needs the size before it calls [`load`]. `Err` is an `ARMU_ERR_*`
 /// code and the reason.
 pub fn extent(file: &[u8]) -> Result<(u64, u64, u64), (i32, &'static str)> {
-    let phoff = le64(file, 32).unwrap_or(0);
-    let phnum = le16(file, 56).unwrap_or(0);
+    extent_from(file)
+}
+
+/// [`extent`] of a file that is read in pieces.
+pub fn extent_from<S: ElfSource + ?Sized>(file: &S) -> Result<(u64, u64, u64), (i32, &'static str)> {
+    let (phoff, phnum) = Head::of(file)?.table();
     let (mut lo, mut hi, mut align) = (u64::MAX, 0u64, PAGE);
+    let mut table = Window::new();
     for i in 0..phnum {
-        let at = usize::try_from(phoff).ok().and_then(|o| o.checked_add(usize::from(i).checked_mul(PHDR_SIZE)?));
-        let ph = at.and_then(|at| phdr(file, at)).ok_or((ARMU_ERR_FORMAT, BAD_HEADERS))?;
+        let ph = entry(&mut table, file, phoff, i)?.ok_or((ARMU_ERR_FORMAT, BAD_HEADERS))?;
         if ph.kind != PT_LOAD || ph.memsz == 0 {
             continue;
         }
@@ -287,20 +373,27 @@ pub fn extent(file: &[u8]) -> Result<(u64, u64, u64), (i32, &'static str)> {
 /// `load` would return for the same `dyn_base`, except that its entry point is not looked at (a kernel replaces the program for an entry that is inside the address space but outside the segments, and `load` finds it); `Err` is the `ARMU_ERR_*` code and the reason `load` would give, except that a segment that lies outside
 /// guest memory is only found by `load`. A caller that must refuse a file before it gives up the program it replaces asks first.
 pub fn check(file: &[u8], dyn_base: u64) -> Result<ArmuElfImage, (i32, &'static str)> {
-    inspect(file, dyn_base)
+    check_from(file, dyn_base)
+}
+
+/// [`check`] of a file that is read in pieces.
+pub fn check_from<S: ElfSource + ?Sized>(file: &S, dyn_base: u64) -> Result<ArmuElfImage, (i32, &'static str)> {
+    let head = Head::of(file)?;
+    inspect(&head, file, dyn_base)
 }
 
 // The entry point of the file, with the base of the image added, lies in the segments.
-fn entry_inside(file: &[u8], im: &ArmuElfImage) -> Result<(), (i32, &'static str)> {
-    match le64(file, 24).unwrap_or(0).checked_add(im.base) {
+fn entry_inside(head: &Head, im: &ArmuElfImage) -> Result<(), (i32, &'static str)> {
+    match le64(head.get(), 24).unwrap_or(0).checked_add(im.base) {
         Some(e) if e >= im.lo && e < im.hi => Ok(()),
         _ => Err((ARMU_ERR_FORMAT, "ELF entry point is outside the loaded segments")),
     }
 }
 
 // Everything `check` finds but the entry point: the image with its entry as the file states it.
-fn inspect(file: &[u8], dyn_base: u64) -> Result<ArmuElfImage, (i32, &'static str)> {
-    let n = file.len() as u64;
+fn inspect<S: ElfSource + ?Sized>(head: &Head, source: &S, dyn_base: u64) -> Result<ArmuElfImage, (i32, &'static str)> {
+    let n = source.size();
+    let file = head.get();
     if file.len() < EHDR_SIZE {
         return Err((ARMU_ERR_FORMAT, "not an ELF file: shorter than the ELF header"));
     }
@@ -315,7 +408,7 @@ fn inspect(file: &[u8], dyn_base: u64) -> Result<ArmuElfImage, (i32, &'static st
     if etype != ET_EXEC && etype != ET_DYN {
         return Err((ARMU_ERR_UNIMPL, "ELF type is neither ET_EXEC nor ET_DYN"));
     }
-    let entry = le64(file, 24).unwrap_or(0);
+    let start = le64(file, 24).unwrap_or(0);
     let phoff = le64(file, 32).unwrap_or(0);
     let phentsize = le16(file, 54).unwrap_or(0);
     let phnum = le16(file, 56).unwrap_or(0);
@@ -323,14 +416,13 @@ fn inspect(file: &[u8], dyn_base: u64) -> Result<ArmuElfImage, (i32, &'static st
     if phentsize as usize != PHDR_SIZE || phnum == 0 || !table_fits {
         return Err((ARMU_ERR_FORMAT, BAD_HEADERS));
     }
-    let phat = |i: u16| -> Option<Phdr> { phdr(file, usize::try_from(phoff).ok()?.checked_add(usize::from(i).checked_mul(PHDR_SIZE)?)?) };
-
     let pie = etype == ET_DYN;
     let bias = if pie { dyn_base } else { 0 };
     let mut im = ArmuElfImage { pie: pie as u8, base: bias, exec_stack: 1, phent: phentsize, phnum, lo: u64::MAX, ..Default::default() };
     // First pass: check the segments and find the range of the image.
+    let mut table = Window::new();
     for i in 0..phnum {
-        let ph = phat(i).ok_or((ARMU_ERR_FORMAT, BAD_HEADERS))?;
+        let ph = entry(&mut table, source, phoff, i)?.ok_or((ARMU_ERR_FORMAT, BAD_HEADERS))?;
         if ph.kind == PT_INTERP {
             im.has_interp = 1;
         }
@@ -368,17 +460,23 @@ fn inspect(file: &[u8], dyn_base: u64) -> Result<ArmuElfImage, (i32, &'static st
     if im.hi == 0 {
         return Err((ARMU_ERR_FORMAT, "ELF file has no PT_LOAD segment"));
     }
-    im.entry = entry.wrapping_add(bias);
+    im.entry = start.wrapping_add(bias);
     Ok(im)
 }
 
 /// `armu_elf_load`: writes the image into guest memory that is already mapped, with an `ET_DYN` file at `dyn_base`. `Err` is an `ARMU_ERR_*` code
 /// and the reason. The file is untrusted: every offset and size is checked before use.
 pub fn load(mem: &EngineMem, file: &[u8], dyn_base: u64) -> Result<ArmuElfImage, (i32, &'static str)> {
-    let im = inspect(file, dyn_base)?;
-    let (phoff, phnum) = (le64(file, 32).unwrap_or(0), le16(file, 56).unwrap_or(0));
+    load_from(mem, file, dyn_base, &mut [])
+}
+
+/// [`load`] of a file that is read in pieces: the bytes of a segment go from the source to guest memory through `piece`, which a source that
+/// holds its bytes does not use. A source that fails, or holds nothing while `piece` is empty, gives `ARMU_ERR_HOST`, with the image partly written.
+pub fn load_from<S: ElfSource + ?Sized>(mem: &EngineMem, file: &S, dyn_base: u64, piece: &mut [u8]) -> Result<ArmuElfImage, (i32, &'static str)> {
+    let head = Head::of(file)?;
+    let im = inspect(&head, file, dyn_base)?;
+    let (phoff, phnum) = head.table();
     let bias = im.base;
-    let phat = |i: u16| -> Option<Phdr> { phdr(file, usize::try_from(phoff).ok()?.checked_add(usize::from(i).checked_mul(PHDR_SIZE)?)?) };
     // Second pass: zero the range, then copy the file bytes of each segment.
     static ZEROS: [u8; PAGE as usize] = [0; PAGE as usize];
     let mut a = im.lo;
@@ -386,8 +484,9 @@ pub fn load(mem: &EngineMem, file: &[u8], dyn_base: u64) -> Result<ArmuElfImage,
         mem.write(a, &ZEROS).map_err(|_| (ARMU_ERR_UNMAPPED, OUTSIDE_MEMORY))?;
         a = a.checked_add(PAGE).ok_or((ARMU_ERR_UNMAPPED, OUTSIDE_MEMORY))?;
     }
+    let mut table = Window::new();
     for i in 0..phnum {
-        let ph = phat(i).ok_or((ARMU_ERR_FORMAT, BAD_HEADERS))?;
+        let ph = entry(&mut table, file, phoff, i)?.ok_or((ARMU_ERR_FORMAT, BAD_HEADERS))?;
         if ph.kind != PT_LOAD {
             continue;
         }
@@ -395,13 +494,14 @@ pub fn load(mem: &EngineMem, file: &[u8], dyn_base: u64) -> Result<ArmuElfImage,
         if ph.memsz == 0 {
             continue;
         }
-        let start = usize::try_from(ph.offset).map_err(|_| (ARMU_ERR_FORMAT, BAD_SEGMENT))?;
-        let len = usize::try_from(ph.filesz).map_err(|_| (ARMU_ERR_FORMAT, BAD_SEGMENT))?;
-        let bytes = start.checked_add(len).and_then(|e| file.get(start..e)).ok_or((ARMU_ERR_FORMAT, BAD_SEGMENT))?;
-        let va = ph.vaddr.checked_add(bias).ok_or((ARMU_ERR_UNMAPPED, OUTSIDE_MEMORY))?;
-        mem.write(va, bytes).map_err(|_| (ARMU_ERR_UNMAPPED, OUTSIDE_MEMORY))?;
+        if !inside(file, ph.offset, ph.filesz) {
+            return Err((ARMU_ERR_FORMAT, BAD_SEGMENT));
+        }
+        let outside = (ARMU_ERR_UNMAPPED, OUTSIDE_MEMORY);
+        let va = ph.vaddr.checked_add(bias).ok_or(outside)?;
+        copy(file, ph.offset, ph.filesz, piece, |at, bytes| mem.write(va.checked_add(at).ok_or(outside)?, bytes).map_err(|_| outside))??;
     }
-    entry_inside(file, &im)?;
+    entry_inside(&head, &im)?;
     Ok(im)
 }
 

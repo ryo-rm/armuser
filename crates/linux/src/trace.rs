@@ -22,9 +22,14 @@ pub(crate) const TURN: u32 = 8; // the first three call_words (end, x8, x1): a s
 pub(crate) const DELIVER: u32 = 9; // a signal was acted on
 pub(crate) const QUIESCE: u32 = 10; // the workers are stopped (ArmuLinux::quiesce)
 pub(crate) const QUIESCE_END: u32 = 11;
-pub(crate) const NEW: u32 = 12; // tid: clone made a thread
+pub(crate) const NEW: u32 = 12; // tid, 1 for the thread of a new process: clone made a thread
 pub(crate) const REFUND: u32 = 13; // what the step was charged goes down by this (not 0, two's complement), the sum of the POST refunds since the last
 pub(crate) const SEND: u32 = 14; // pid (resolved), tid, signal: the embedder sent a signal (armu_linux_send_signal)
+
+// What a futex wait, or a FUTEX_WAKE or FUTEX_WAKE_BITSET, named: tid, the kind of its key (0 an address with FUTEX_PRIVATE_FLAG, 1 a word of
+// shared memory, 2 an address without the flag), the low and the high word of the address, and the waiters a wake took, or -1 for a wait that
+// parks. No other futex operation records one.
+pub(crate) const KEY: u32 = 15;
 
 // What ended a run of the core: 1 a system call, 2 the end of its budget, 3 another yield (a stop request), 4 a fault, 5 an error of the core, 6 any other.
 pub(crate) fn end_code(result: i32, ev: &armuser_core::ffi::RawEvent) -> u32 {
@@ -71,7 +76,7 @@ pub(crate) fn wait_code(t: Option<&Thread>) -> u32 {
 struct Run {
     id: usize,
     events: Vec<Event>,
-    had_workers: bool,
+    written: bool,
     dropped: u32,
     // The open iteration: its thread and what the step was charged when it began.
     open: Option<(i64, u64)>,
@@ -85,7 +90,7 @@ fn with_run<R>(p: *const ArmuLinux, f: impl FnOnce(&mut Run) -> R) -> R {
     let at = match runs.iter().position(|r| r.id == id) {
         Some(at) => at,
         None => {
-            runs.push(Run { id, events: Vec::new(), had_workers: false, dropped: 0, open: None });
+            runs.push(Run { id, events: Vec::new(), written: false, dropped: 0, open: None });
             runs.len() - 1
         }
     };
@@ -111,7 +116,10 @@ fn word(v: u64) -> u32 {
 
 impl ArmuLinux {
     pub(crate) fn trace(&self, kind: u32, v: &[u32]) {
-        with_run(self, |r| append(r, kind, v));
+        with_run(self, |r| {
+            r.written |= kind == NEW && v.get(1) == Some(&1);
+            append(r, kind, v);
+        });
     }
 
     fn thread_of(&self, tid: i64) -> Option<&Thread> {
@@ -122,7 +130,7 @@ impl ArmuLinux {
         let attached = self.board().map_or(0, |b| b.counts().0);
         let tid = self.procs.get(self.cur).map_or(0, |p| p.th.tid);
         with_run(self, |r| {
-            r.had_workers |= attached != 0;
+            r.written |= attached != 0;
             append(r, STEP, &[budget as u32, (budget >> 32) as u32, attached, tid as u32]);
         });
     }
@@ -159,7 +167,7 @@ pub(crate) fn flush(p: *const ArmuLinux) {
         runs.swap_remove(at)
     };
     let Some(to) = std::env::var_os("ARMUSER_SCHED_TRACE") else { return };
-    if let Err(e) = sched_log::write(to.as_ref(), &run.events, run.dropped, run.had_workers) {
+    if let Err(e) = sched_log::write(to.as_ref(), &run.events, run.dropped, run.written) {
         eprintln!("armuser: could not write scheduler trace: {e}");
         std::process::exit(1);
     }

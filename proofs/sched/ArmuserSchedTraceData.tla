@@ -9,7 +9,7 @@ Lines == 1..Len(Order)
 Positions == [i \in Lines |-> i]
 Args(i) == Raw(i).args
 EventNames == <<"STEP", "STEP_END", "BEGIN", "END", "POST", "ENDED", "DISPATCH", "TURN",
-                "DELIVER", "QUIESCE", "QUIESCE_END", "NEW", "REFUND", "SEND">>
+                "DELIVER", "QUIESCE", "QUIESCE_END", "NEW", "REFUND", "SEND", "KEY">>
 Kind(i) == EventNames[Raw(i).kind]
 Positive(n) == IF n > 0 THEN n ELSE 0
 EndName(n) == IF n \in 1..5 THEN <<"svc","yield","stop","fault","error">>[n] ELSE "other"
@@ -19,9 +19,9 @@ Outcome(n, reason) == CASE n = 0 -> "run" [] n \in {1,2} -> "exit" [] n = 3 /\ r
 \* ENDED carries the call number, flags or futex operation, both halves of x0, x2 and both halves of x4.
 LoggedSyscall(v) ==
     CASE v[2] \in {64,113,172,178} -> "nop" [] v[2] = 73 -> "ppoll" [] v[2] = 93 -> "exit"
-      [] v[2] = 94 -> "exit_group" [] v[2] = 101 -> "nanosleep" [] v[2] = 124 -> "sched_yield" [] v[2] = 220 -> "clone_thread"
+      [] v[2] = 94 -> "exit_group" [] v[2] = 101 -> "nanosleep" [] v[2] = 124 -> "sched_yield" [] v[2] = 220 -> "clone_thread" [] v[2] = 222 -> "mmap" [] v[2] = 260 -> "wait"
       [] v[2] = 98 /\ v[3] % 128 \in {0,9} -> "futex_wait"
-      [] v[2] = 98 /\ v[3] % 256 \in {129,138} -> "futex_wake" [] OTHER -> "unknown"
+      [] v[2] = 98 /\ v[3] % 128 \in {1,10} -> "futex_wake" [] OTHER -> "unknown"
 
 \* Find the handling turn even if it falls beyond the prefix being checked.
 PostedTurns == SelectSeq(Positions, LAMBDA i : Kind(i) = "BEGIN" /\ Args(i)[2] = 2)
@@ -42,8 +42,8 @@ Handling(i, t) == LET turns == TurnsByThread[t]
 \* Allocate model thread numbers in clone order and word numbers in first-post order.
 Rank(seq, v) == LET hits == {i \in DOMAIN seq : seq[i] = v} IN IF hits = {} THEN 0 ELSE CHOOSE i \in hits : TRUE
 EmptyIter == [tid |-> 0, worker |-> 0, wait |-> 0, ended |-> "", dispatch |-> -1,
-              turn |-> "", op |-> "", deliver |-> FALSE, qb |-> 0, beside |-> -1]
-Initial == [ids |-> <<>>, addrs |-> <<>>, budget |-> -1, workers |-> 0, back |-> 0, stopping |-> FALSE,
+              turn |-> "", op |-> "", deliver |-> FALSE, qb |-> 0, beside |-> -1, key |-> <<>>]
+Initial == [ids |-> <<>>, addrs |-> <<>>, shared |-> {}, budget |-> -1, workers |-> 0, back |-> 0, stopping |-> FALSE,
             iter |-> EmptyIter, later |-> <<>>, before |-> <<>>, pending |-> <<>>, result |-> "run", emitted |-> 0, at |-> 0]
 Pair(s, out) == [s |-> s, out |-> out]
 \* Posts seen during a turn follow its action (later). Posts from the quiesce at step end precede the last turn (before).
@@ -80,6 +80,8 @@ FinishIter(s, i, v) ==
               g |-> IF k = "dispatch" /\ s.budget = 1 THEN it.dispatch ELSE -1,
               ch |-> IF s.budget = 0 THEN -1 ELSE IF v[5] = 0 THEN 0 ELSE 1,
               qb |-> IF s.budget = 0 THEN -1 ELSE it.qb, bs |-> it.beside,
+              ka |-> IF it.key = <<>> THEN 0 ELSE it.key[1], ks |-> IF it.key = <<>> THEN 0 ELSE it.key[2],
+              kn |-> IF it.key = <<>> THEN -1 ELSE it.key[3],
               w |-> v[1], r |-> Outcome(v[2], v[3]), wk |-> WaitName(v[4])]
         u == [s EXCEPT !.iter = EmptyIter, !.result = x.r, !.later = <<>>]
     IN IF k = "" THEN Pair([u EXCEPT !.pending = @ \o s.later], <<>>)
@@ -111,7 +113,12 @@ Advance(s, i) ==
                [] k = "QUIESCE" -> [s EXCEPT !.stopping = TRUE]
                [] k = "QUIESCE_END" -> [s EXCEPT !.stopping = FALSE]
                [] k = "SEND" -> Push(s, [raw |-> i, kind |-> "send", g |-> Rank(s.ids, v[1]), t |-> IF v[2] = 0 THEN 0 ELSE Rank(s.ids, v[2]), sig |-> v[3]])
-               [] k = "NEW" -> [s EXCEPT !.ids = Append(@, v[1])]
+               [] k = "NEW" -> [s EXCEPT !.ids = Append(@, v[1]), !.iter.op = IF v[2] = 1 THEN "clone" ELSE @]
+               [] k = "KEY" ->
+                     LET word == <<v[3], v[4]>>
+                         words == IF Rank(s.addrs, word) # 0 THEN s.addrs ELSE Append(s.addrs, word)
+                         a == Rank(words, word)
+                     IN [s EXCEPT !.addrs = words, !.shared = IF v[2] = 1 THEN @ \cup {a} ELSE @, !.iter.key = <<a, v[2], v[5]>>]
                [] k = "REFUND" -> IF Assert(s.back = v[1], <<"refund differs from posts at raw event", i>>) THEN [s EXCEPT !.back = 0] ELSE s
     IN IF k = "END" THEN IF Assert(it.tid # 0, <<"END outside iteration at raw event", i>>) THEN FinishIter(s, i, v) ELSE Pair(s, <<>>)
        ELSE Pair(u,<<>>)

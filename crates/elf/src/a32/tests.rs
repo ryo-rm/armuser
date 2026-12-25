@@ -2,11 +2,53 @@ extern crate std;
 use super::*;
 use armuser_core::ffi::*;
 
+struct Pieces<'a>(&'a [u8]);
+
+impl ElfSource for Pieces<'_> {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        self.0.read(offset, out)
+    }
+}
+
 fn load(file: &[u8]) -> Result<(Engine, State), LoadError> {
-    let image = inspect(file)?;
+    let pieces = Pieces(file);
+    let read = load_source(&pieces);
+    let held = load_source(file);
+    assert_eq!(read.as_ref().err(), held.as_ref().err());
+    if let (Ok((read, _)), Ok((held, _))) = (&read, &held) {
+        for segment in inspect(file)?.segments() {
+            let s = segment?;
+            let (mut a, mut b) = (std::vec![0; (s.end - u64::from(s.page)) as usize], std::vec![0; (s.end - u64::from(s.page)) as usize]);
+            read.read(u64::from(s.page), &mut a).unwrap();
+            held.read(u64::from(s.page), &mut b).unwrap();
+            assert_eq!(a, b);
+        }
+    }
+    held
+}
+
+fn load_source<S: ElfSource + ?Sized>(file: &S) -> Result<(Engine, State), LoadError> {
+    let image = inspect_from(file)?;
     let mut space = Engine::new_a32().unwrap();
     image.load_into(&mut space)?;
     Ok((space, image.entry))
+}
+
+type Linux = Result<(super::super::ArmuElfImage, Option<(u64, u64)>, bool), LoadError>;
+fn linux(file: &[u8]) -> Linux {
+    fn summary<S: ElfSource + ?Sized>(image: Result<Image<'_, S>, LoadError>) -> Linux {
+        image.map(|i| (i.info, i.interpreter, i.pie))
+    }
+    let held = summary(linux_image(file));
+    let read = summary(linux_image_from(&Pieces(file)));
+    assert_eq!(
+        read.as_ref().map(|r| (r.1, r.2, r.0.entry, r.0.phdr, r.0.lo, r.0.hi)),
+        held.as_ref().map(|r| (r.1, r.2, r.0.entry, r.0.phdr, r.0.lo, r.0.hi))
+    );
+    held
 }
 
 fn image() -> [u8; 96] {
@@ -244,14 +286,14 @@ fn linux_startup_metadata() {
             dst.copy_from_slice(&u32::to_le_bytes(v));
         }
     }
-    let info = linux_image(&f).unwrap().info;
+    let info = linux(&f).unwrap().0;
     assert_eq!((info.phdr, info.phent, info.phnum, info.entry), (0x1034, 32, 4, 0x10b4));
     assert_eq!((info.lo, info.hi, info.has_tls, info.exec_stack), (0x1000, 0x2000, 1, 0));
     assert!(inspect(&f).is_err());
     for (at, bad) in [(84, 3), (88, 192), (92, 0x2000), (100, 9), (112, 3)] {
         let mut copy = f;
         copy[at..at + 4].copy_from_slice(&u32::to_le_bytes(bad));
-        assert!(linux_image(&copy).is_err());
+        assert!(linux(&copy).is_err());
     }
 }
 
@@ -266,16 +308,65 @@ fn linux_interp_path_and_bias_constraints() {
         f[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
     f[160..164].copy_from_slice(b"/ld\0");
-    let im = linux_image(&f).unwrap();
-    assert_eq!(im.interpreter, Some(&b"/ld"[..]));
-    assert_eq!((im.info.has_interp, im.info.phdr, im.info.entry), (1, 0x1034, 0x10c1));
-    assert!(im.pie);
+    let (info, interpreter, pie) = linux(&f).unwrap();
+    assert_eq!(interpreter, Some((160, 3)));
+    assert_eq!((info.has_interp, info.phdr, info.entry), (1, 0x1034, 0x10c1));
+    assert!(pie);
     for (at, value) in [(7, 4), (161, 0), (163, 1), (116, 3), (88, 254), (100, 1)] {
         let mut bad = f;
         if at == 116 {
             bad.copy_within(84..116, 116);
         }
         bad[at] = value;
-        assert!(linux_image(&bad).is_err());
+        assert!(linux(&bad).is_err());
     }
+}
+
+struct Failing {
+    file: [u8; 96],
+    reads: std::cell::Cell<usize>,
+    fails_at: usize,
+}
+
+impl ElfSource for Failing {
+    fn size(&self) -> u64 {
+        self.file.len() as u64
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        self.reads.replace(self.reads.get() + 1) != self.fails_at && self.file[..].read(offset, out)
+    }
+}
+
+#[test]
+fn a_read_that_fails_is_unread() {
+    let source = |fails_at| Failing { file: image(), reads: Default::default(), fails_at };
+    let all = source(usize::MAX);
+    assert!(load_source(&all).is_ok());
+    for fails_at in 0..all.reads.get() {
+        assert_eq!(load_source(&source(fails_at)).err(), Some(LoadError::Unread), "read {fails_at}");
+    }
+}
+
+struct Counted<'a>(&'a [u8], core::cell::Cell<usize>);
+
+impl ElfSource for Counted<'_> {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        self.1.set(self.1.get() + 1);
+        self.0.read(offset, out)
+    }
+}
+
+#[test]
+fn a_pass_over_many_program_headers_reads_them_in_few_pieces() {
+    let image = image();
+    // The one PT_LOAD of the image, then PT_NULL headers.
+    let mut file = image[..84].to_vec();
+    file[44..46].copy_from_slice(&2000u16.to_le_bytes());
+    file.resize(52 + 2000 * 32, 0);
+    let source = Counted(&file, core::cell::Cell::new(0));
+    assert_eq!(inspect_from(&source).map(|_| ()), inspect(&file).map(|_| ()));
+    assert!(source.1.get() <= 80, "{}", source.1.get());
 }

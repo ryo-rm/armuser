@@ -257,6 +257,10 @@ macro_rules! check_attn {
     };
 }
 
+// Re-enter long loops periodically so the WebAssembly engine can switch to optimized code on the next call.
+#[cfg(feature = "aot")]
+const ACTIVATION_BUDGET: u64 = 1 << 20;
+
 // With compiled code (jit/): at a block boundary of a run that is not exact, enter the compiled code of the cursor's page, if pc is in it. Then the
 // loop goes on at st.pc, after the boundary check when the function left at a boundary, or without it when the instruction at pc is left to
 // the interpreter (skip keeps the loop from entering again before it ran).
@@ -271,10 +275,11 @@ macro_rules! jit_enter {
 #[cfg(feature = "aot")]
 macro_rules! jit_try {
     ($arch:ident,$on:ident, $st:ident, $m:ident, $cur:ident, $chunk:ident, $cbase:ident, $pc:ident, $used:ident, $bstart:ident, $limit:ident, $skip:ident, $run:lifetime) => {
-        $on.is_some() && $pc != $skip && {
+        $on.is_some() && $pc != $skip && loop {
+            let activation_limit = $limit.min($used.saturating_add(ACTIVATION_BUDGET));
             let hit = match ($cur.page_of(), $on.as_deref_mut()) {
                 (Some((page, base)), Some(cache)) if A::aligned($st, $pc) && $pc.wrapping_sub(base) < PAGE => {
-                    $arch.compiled($st, $m, page, base, $pc, &mut $used, $limit, cache)
+                    $arch.compiled($st, $m, page, base, $pc, &mut $used, activation_limit, cache)
                 }
                 _ => Entered::No,
             };
@@ -299,9 +304,12 @@ macro_rules! jit_try {
                     if is_hostcall::<A>($st, $m.latest(), $pc) {
                         return A::hostcall($st, $m, $pc, $used);
                     }
+                    if $used >= activation_limit {
+                        continue;
+                    }
                 }
             }
-            !matches!(hit, Entered::No)
+            break !matches!(hit, Entered::No);
         }
     };
 }
@@ -612,6 +620,10 @@ pub(crate) fn run_loop<A: Arch, const EXACT: bool>(
     let mut jit_skip = u64::MAX;
     #[cfg(feature = "aot")]
     let mut jit_on = (!EXACT && m.engine().jit.on.load(core::sync::atomic::Ordering::Relaxed)).then_some(cache);
+    #[cfg(all(feature = "aot", feature = "aarch32"))]
+    if let Some(cache) = jit_on.as_deref_mut() {
+        cache.run_limit = limit;
+    }
 
     let exit = 'run: {
         // A pending stop request is consumed by one YIELD before any instruction runs. attn is the word as the start of the run saw it

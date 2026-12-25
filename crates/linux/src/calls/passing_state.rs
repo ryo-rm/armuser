@@ -1,10 +1,11 @@
-// What a message of a local stream carries beside its bytes (unix(7)): descriptors (SCM_RIGHTS) and the credentials of its sender
+// What a message of a local socket carries beside its bytes (unix(7)): descriptors (SCM_RIGHTS) and the credentials of its sender
 // (SCM_CREDENTIALS). This file has the control messages of both ABIs, the queue of a stream with what rides on it, the descriptors in flight and the
 // sweep of those that nothing can receive any more. The kernel's answers are in tests/e2e/linux/passing.c.
 //
 // A descriptor in flight is the open file itself (Rc<File>), owned by the queue of the socket that will receive it.
 use super::identity_state;
-use super::sockets_state::{Cred, Sock};
+use super::packets_state::Packet;
+use super::sockets_state::{Addr, Cred, Sock};
 use crate::host::{HostState, ARMU_ERRNO_EBADF, ARMU_ERRNO_EFAULT, ARMU_ERRNO_EINVAL};
 use crate::syscall::err;
 use crate::{File, Proc};
@@ -242,9 +243,11 @@ struct Segment {
     len: usize,
     cred: Option<Cred>,
     files: Vec<InFlight>,
+    // Some: the segment is exactly one message. None: bytes of a stream.
+    packet: Option<Packet>,
 }
 
-// The queue of one direction of a stream.
+// What the queue of one direction of a connection, or of a datagram socket, holds: bytes of a stream, or whole messages.
 #[derive(Default)]
 pub(crate) struct Queue {
     bytes: VecDeque<u8>,
@@ -255,8 +258,36 @@ impl Queue {
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
     }
+    // An empty message counts as something to receive.
     pub(crate) fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.segments.is_empty()
+    }
+    // The number of messages, in a queue of messages.
+    pub(crate) fn count(&self) -> usize {
+        self.segments.len()
+    }
+    // What the queue holds of the budget: its bytes, and a fixed cost for each message.
+    pub(crate) fn cost(&self) -> u64 {
+        let messages = self.segments.iter().filter(|s| s.packet.is_some()).count() as u64;
+        self.bytes.len() as u64 + messages * super::packets_state::MESSAGE_COST
+    }
+    pub(crate) fn first_len(&self) -> usize {
+        self.segments.front().map_or(0, |s| s.len)
+    }
+    pub(crate) fn push_packet(&mut self, data: &[u8], cred: Option<Cred>, files: Vec<InFlight>, packet: Packet) {
+        self.bytes.extend(data);
+        self.segments.push_back(Segment { len: data.len(), cred, files, packet: Some(packet) });
+    }
+    pub(crate) fn peek_packet(&self) -> Option<(Vec<u8>, Cred, Addr, Vec<Rc<File>>)> {
+        let s = self.segments.front()?;
+        let from = s.packet.as_ref()?.from.clone();
+        Some((self.copy(0, s.len), s.cred.unwrap_or(NOBODY), from, s.files.iter().map(|f| f.file.clone()).collect()))
+    }
+    #[must_use]
+    pub(crate) fn pop_packet(&mut self) -> Vec<InFlight> {
+        let Some(s) = self.segments.pop_front() else { return Vec::new() };
+        self.bytes.drain(..s.len.min(self.bytes.len()));
+        s.files
     }
     // No bytes carry nothing: the files are given back.
     #[must_use]
@@ -267,7 +298,7 @@ impl Queue {
         self.bytes.extend(data);
         match self.segments.back_mut() {
             Some(last) if last.files.is_empty() && files.is_empty() && last.cred == cred => last.len += data.len(),
-            _ => self.segments.push_back(Segment { len: data.len(), cred, files }),
+            _ => self.segments.push_back(Segment { len: data.len(), cred, files, packet: None }),
         }
         Vec::new()
     }
@@ -362,6 +393,9 @@ pub(crate) struct Attachment {
 pub(crate) struct Delivery {
     pub files: Vec<Rc<File>>,
     pub cred: Option<Cred>,
+    // Of a message: the address it came from, and whether it was longer than the room for it.
+    pub from: Option<Addr>,
+    pub cut: bool,
 }
 
 impl Sock {
@@ -377,8 +411,8 @@ impl Sock {
     fn purge(&self, state: &HostState) -> Vec<InFlight> {
         let mut files = Vec::new();
         let drop_queue = |s: &Sock, files: &mut Vec<InFlight>| {
-            let (held, mut taken) = s.with(|st| (st.rx.len(), st.rx.clear()));
-            state.release(held as u64);
+            let (held, mut taken) = s.with(|st| (st.rx.cost(), st.rx.clear()));
+            state.release(held);
             files.append(&mut taken);
         };
         drop_queue(self, &mut files);

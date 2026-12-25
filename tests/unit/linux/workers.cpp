@@ -16,11 +16,11 @@ namespace {
 // What the board of a run counted (armu_linux_test_board).
 struct Counts {
   uint32_t attached = 0, most = 0;
-  uint64_t slices = 0, beside = 0;
+  uint64_t slices = 0, beside = 0, again = 0;
 };
 Counts counts_of(const armu_linux *p) {
   Counts c;
-  armu_linux_test_board(p, &c.attached, &c.slices, &c.most, &c.beside);
+  armu_linux_test_board(p, &c.attached, &c.slices, &c.most, &c.beside, &c.again);
   return c;
 }
 
@@ -295,6 +295,60 @@ TEST_CASE("test_a_fault_in_a_thread_on_a_worker_ends_the_program_by_sigsegv") {
   CHECK_GT(run_guest(g, {"threads", "crash"}, 2).slices, 0u);
   CHECK_EQ(g.result, ARMU_LINUX_SIGNAL);
   CHECK_EQ(g.out.signal, 11);
+}
+
+namespace {
+
+constexpr uint64_t kLazy = 1ull << 40;   // MAP_FIXED in the range of the lazy areas
+
+// A guest of two threads that each load from one page without memory, after a yield and a byte of their name: the thread writes "c", then the
+// process writes "p". The process ends once the thread has loaded.
+Guest lazy_page_guest() {
+  constexpr uint32_t kLoad = 0xf9400281u;                      // ldr x1, [x20]
+  Guest c;
+  c.sys(NR_mmap, {kLazy, 4096, 3, 0x32, ~0ull, 0});            // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS
+  c.mov(20, kLazy);
+  c.fork(0, 0x10f00);                                          // a thread
+  c.sys(NR_write, {1, kPath, 1}).sys(NR_sched_yield, {});
+  c.raw({kLoad, 0x52800022u, 0xb9000a82u});                    // mov w2, #1; str w2, [x20, #8]
+  c.sys(NR_exit, {0});
+  c.parent();
+  c.sys(NR_sched_yield, {}).sys(NR_write, {1, kPath2, 1});
+  c.raw({kLoad, 0xb9400a82u, 0x34ffffe2u}).finish();           // until the thread has loaded: ldr w2, [x20, #8]; cbz w2, .-4
+  return c;
+}
+void start_lazy_page_guest(Proc &g) {
+  g.start(lazy_page_guest());
+  g.put_str(kPath, "c");
+  g.put_str(kPath2, "p");
+}
+
+}  // namespace
+
+TEST_CASE("test_threads_on_workers_that_fault_on_one_page_without_memory_both_load_it") {
+  constexpr uint64_t kSlice = 1ull << 20;                      // the most one slice is given (lib.rs, SLICE)
+  Proc g;
+  start_lazy_page_guest(g);
+  // Without workers and in steps of one instruction, up to where each thread is at its load.
+  while (g.host.out != "cp") REQUIRE_EQ(g.step(1), ARMU_LINUX_YIELD);
+  Workers w(g.p, 2);
+  // The budget is one slice and a part: each thread gets a slice, and the step waits for both ends, two faults, before it handles one.
+  REQUIRE_EQ(g.step(kSlice + 1000), ARMU_LINUX_YIELD);
+  g.run();
+  w.stop();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.status, 0);
+  CHECK_GE(counts_of(g.p).again, 1u);                          // both faulted before the page had memory
+}
+
+TEST_CASE("test_threads_on_workers_touch_a_page_without_memory") {
+  Proc g;
+  start_lazy_page_guest(g);
+  Workers w(g.p, 2);
+  g.run();
+  w.stop();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.status, 0);
 }
 
 TEST_CASE("test_a_signal_from_outside_reaches_a_thread_that_ran_on_a_worker") {

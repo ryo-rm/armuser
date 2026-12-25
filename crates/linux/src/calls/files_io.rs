@@ -1,13 +1,12 @@
 // The calls that reserve, flush or move bytes of files, and the pipe calls that go with them: fallocate, sync_file_range, readahead, openat2, mknodat, splice,
 // tee and vmsplice. The call table has their rows (files.rs); the answers for bad arguments are the ones a Linux kernel gave in tests/e2e/linux/files.c.
+use crate::syscall::calls::handles_state::{FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE};
 use crate::syscall::*;
 use crate::ARMU_STOP_HOST;
 
 const E2BIG: i32 = 7;
 const ENODEV: i32 = 19;
 const EFBIG: i32 = 27;
-const FALLOC_KEEP_SIZE: u64 = 1;
-const FALLOC_PUNCH_HOLE: u64 = 2;
 // The most bytes a call writes as zeros inside a file to punch a hole.
 const PUNCH_MAX: i64 = 1 << 20;
 const FALLOC_ZERO_RANGE: u64 = 16;
@@ -33,9 +32,11 @@ fn can_read(f: &File) -> bool {
 fn can_write(f: &File) -> bool {
     f.status.get() & 3 != 0
 }
-// A host file with a position that data can be moved at: not a directory, a device or a standard stream.
-fn plain_file(f: &File) -> bool {
-    f.reopen && !f.dir && !f.chr && f.pipe.is_none() && f.special.is_none()
+impl File {
+    // A host file with a position that data can be moved at: not a directory, a device or a standard stream.
+    pub(crate) fn plain(&self) -> bool {
+        self.reopen && !self.dir && !self.chr && self.pipe.is_none() && self.special.is_none()
+    }
 }
 
 impl Proc {
@@ -57,10 +58,13 @@ impl Proc {
         if pipe_of(&f).is_some() {
             return err(ARMU_ERRNO_ESPIPE);
         }
-        if !plain_file(&f) {
+        if f.memfd().is_none() && !f.plain() {
             return err(ENODEV);
         }
         let Some(end) = offset.checked_add(len) else { return err(EFBIG) };
+        if let Some(memfd) = f.memfd() {
+            return memfd.allocate(self, mode, offset as u64, end as u64);
+        }
         if mode > FALLOC_KEEP_SIZE && mode != FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE {
             return self.limit("fallocate", "a mode other than 0, KEEP_SIZE and PUNCH_HOLE with KEEP_SIZE", "");
         }
@@ -75,7 +79,12 @@ impl Proc {
         }
         let size = i64::try_from(s.size).unwrap_or(i64::MAX);
         if mode == 0 {
-            return if end > size { self.h.ftruncate(hfd, end) as i64 } else { 0 };
+            if end <= size {
+                return 0;
+            }
+            let r = self.h.ftruncate(hfd, end);
+            self.file_changed(crate::shared_file::key(&f), 0, 0);
+            return r as i64;
         }
         if mode == FALLOC_KEEP_SIZE || offset >= size {
             return 0;
@@ -97,6 +106,8 @@ impl Proc {
             if self.h.ftruncate(hfd, size) < 0 {
                 return self.stop(ARMU_STOP_HOST, "fallocate: the host did not grow the file back to its size");
             }
+            // The pages of shared mappings read the hole as the file does.
+            self.file_changed(crate::shared_file::key(&f), offset as u64, size as u64);
             return 0;
         }
         if end - offset > PUNCH_MAX {
@@ -123,6 +134,7 @@ impl Proc {
             return self.stop(ARMU_STOP_HOST, "fallocate: the host did not move the file back to its position");
         }
         f.seek_done(was);
+        self.file_changed(crate::shared_file::key(&f), offset as u64, (end.min(size) - left) as u64);
         result
     }
 
@@ -134,8 +146,10 @@ impl Proc {
         }
         let Some(f) = self.data_file(fd) else { return err(ARMU_ERRNO_EBADF) };
         // Only a file, a directory and a link can be synced: a pipe, a device and the rest are no files for it.
-        if f.dir || plain_file(&f) {
+        if f.memfd().is_some() {
             0
+        } else if f.dir || f.plain() {
+            self.file_settle(&f)
         } else {
             err(ARMU_ERRNO_ESPIPE)
         }
@@ -147,7 +161,7 @@ impl Proc {
         if !can_read(&f) {
             return err(ARMU_ERRNO_EBADF);
         }
-        if plain_file(&f) {
+        if f.plain() || f.memfd().is_some() {
             0
         } else {
             err(ARMU_ERRNO_EINVAL)
@@ -237,6 +251,15 @@ impl Proc {
         }
     }
 
+    // A kernel refuses a transfer whose end is no file offset. Without an offset pointer it starts at the position of the file.
+    fn splice_range(file: &File, off: Option<i64>, len: u64) -> Result<(), i64> {
+        let start = off.unwrap_or_else(|| file.pos.get());
+        match i64::try_from(len).ok().and_then(|len| start.checked_add(len)) {
+            Some(_) => Ok(()),
+            None => Err(err(ARMU_ERRNO_EINVAL)),
+        }
+    }
+
     // What a splice or a tee does when the pipe it takes from has nothing: the end of the data when no writer is left, else a wait or EAGAIN.
     fn pipe_idle(&mut self, nonblock: bool, writers: u32) -> i64 {
         if writers == 0 {
@@ -283,27 +306,34 @@ impl Proc {
                 if a[1] != 0 {
                     return err(ARMU_ERRNO_ESPIPE);
                 }
-                let stream = !fout.reopen && fout.special.is_none() && fout.hfd.get() >= 0;
-                if (!stream && !plain_file(&fout)) || fout.status.get() as u64 & O_APPEND != 0 {
-                    return err(ARMU_ERRNO_EINVAL);
-                }
+                // A kernel reads the offset before it looks at the file.
                 let off = match self.splice_offset(a[3]) {
                     Ok(o) => o,
                     Err(e) => return e,
                 };
+                let stream = !fout.reopen && fout.special.is_none() && fout.hfd.get() >= 0;
+                if (!stream && !fout.plain() && fout.memfd().is_none()) || fout.status.get() as u64 & O_APPEND != 0 {
+                    return err(ARMU_ERRNO_EINVAL);
+                }
+                if let Err(e) = Self::splice_range(&fout, off, len) {
+                    return e;
+                }
                 self.pipe_to_file(&i, &fout, off, a[3], len, nonblock)
             }
             (None, Some(o)) => {
                 if a[3] != 0 {
                     return err(ARMU_ERRNO_ESPIPE);
                 }
-                if !plain_file(&fin) {
+                if !fin.plain() && fin.memfd().is_none() {
                     return err(ARMU_ERRNO_EINVAL);
                 }
                 let off = match self.splice_offset(a[1]) {
                     Ok(o) => o,
                     Err(e) => return e,
                 };
+                if let Err(e) = Self::splice_range(&fin, off, len) {
+                    return e;
+                }
                 self.file_to_pipe(&fin, off, a[1], &o, len, nonblock)
             }
             (None, None) => err(ARMU_ERRNO_EINVAL),
@@ -346,6 +376,9 @@ impl Proc {
             }
             from.iter().take(len.min(IO_MAX) as usize).copied().collect()
         };
+        if out.memfd().is_some() {
+            return self.limit("splice", "of a memfd", "");
+        }
         if self.write_stales("splice", out) {
             return 0;
         }
@@ -357,6 +390,7 @@ impl Proc {
             None => {
                 let w = self.h.write(hfd, &data);
                 out.write_done(w);
+                self.file_written(out, w.into());
                 w
             }
             Some(at) => {
@@ -370,6 +404,9 @@ impl Proc {
                     return self.stop(ARMU_STOP_HOST, "splice: the host did not move the file back to its position");
                 }
                 out.seek_done(was);
+                if w > 0 {
+                    self.file_changed(crate::shared_file::key(out), at as u64, (at as u64).saturating_add(w as u64));
+                }
                 w
             }
         };
@@ -401,9 +438,16 @@ impl Proc {
         if room == 0 {
             return if nonblock { err(ARMU_ERRNO_EAGAIN) } else { self.wait_for(Wait::Retry, None) };
         }
+        if let Some(memfd) = inp.memfd() {
+            return if off.unwrap_or(inp.pos.get()) as u64 >= memfd.size() { 0 } else { self.limit("splice", "of a memfd", "") };
+        }
         let hfd = inp.handle();
         if hfd < 0 {
             return hfd as i64;
+        }
+        let settled = self.file_settle(inp);
+        if settled < 0 {
+            return settled;
         }
         let mut data = vec![0u8; (len.min(IO_MAX) as usize).min(room)];
         let r = match off {

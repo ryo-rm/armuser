@@ -38,7 +38,7 @@ fn an_executable_may_start_at_the_first_page_a_kernel_maps() {
         let mut elf = seed(false, false);
         elf[24..28].copy_from_slice(&(at + 120).to_le_bytes());
         elf[60..64].copy_from_slice(&at.to_le_bytes());
-        assert_eq!(images(&elf, None, ARMU_LINUX_MEMORY_BYTES_MIN, stack).is_ok(), loads, "{at:x}");
+        assert_eq!(images(&&elf[..], None, ARMU_LINUX_MEMORY_BYTES_MIN, stack).is_ok(), loads, "{at:x}");
     }
 }
 
@@ -49,8 +49,9 @@ fn miri_arm_placement_mapping_and_kuser() {
     p.make_arm().unwrap();
     let stack = GUEST_LO + p.size - PAGE;
     let (elf, ld) = (seed(true, true), seed(true, false));
-    assert!(images(&elf, Some(&ld), p.size, GUEST_LO + PAGE).is_err());
-    let (main, loader) = images(&elf, Some(&ld), p.size, stack).unwrap();
+    assert!(images(&&elf[..], Some(&&ld[..]), p.size, GUEST_LO + PAGE).is_err());
+    let (main_file, loader_file) = (&elf[..], &ld[..]);
+    let (main, loader) = images(&main_file, Some(&loader_file), p.size, stack).unwrap();
     let loader = loader.unwrap();
     assert!(main.info.hi <= loader.info.lo);
     assert_eq!(loader.info.hi, stack);
@@ -126,7 +127,7 @@ fn hostile_elf32_headers() {
                     }
                 }
             }
-            match images(&m, Some(&l), size, stack) {
+            match images(&&m[..], Some(&&l[..]), size, stack) {
                 Err(_) => err += 1,
                 Ok((main, loader)) => {
                     ok += 1;

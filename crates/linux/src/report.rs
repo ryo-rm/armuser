@@ -2,7 +2,9 @@
 // and what the layer holds for each. The bookkeeping of mm.rs says where memory is; this says what the guest asked it to be, which nothing else keeps
 // (prot is not enforced), so every call that changes the address space also changes the Vm here.
 use crate::guest::GuestMem;
+use crate::shared::ObjectAt;
 use crate::{ArmuLinux, Proc, GUEST_LO, PAGE};
+use armuser_elf::{ElfSource, Unread};
 use std::collections::BTreeMap;
 use std::ffi::c_char;
 use std::rc::Rc;
@@ -20,8 +22,18 @@ pub(crate) struct Seg {
     pub prot: u8,
     pub shared: bool,
     pub offset: u64,
-    pub name: Option<Rc<[u8]>>, // the path of a file mapping
-    pub dev: Option<DevMap>,    // the device of the host that the mapping maps (device.rs)
+    pub name: Option<Rc<[u8]>>,   // the path of a file mapping
+    pub dev: Option<DevMap>,      // the device of the host that the mapping maps (device.rs)
+    pub object: Option<ObjectAt>, // the shared object the mapping shows, and where it begins in it (shared.rs)
+    pub read_only: bool,          // PROT_WRITE can never be added
+}
+
+impl Seg {
+    // The mapping from by bytes further on: what is left of one that is cut there.
+    fn advanced(&self, by: u64) -> Seg {
+        let offset = if self.name.is_some() { self.offset.saturating_add(by) } else { self.offset };
+        Seg { offset, object: self.object.as_ref().map(|o| o.advanced(by)), ..self.clone() }
+    }
 }
 
 // A device of the host that a mapping maps: its identity as the host stat gave it, the protection mappable granted, and whether the descriptor was open for writing.
@@ -42,6 +54,9 @@ pub(crate) struct Vm {
 }
 
 impl Vm {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Seg> + '_ {
+        self.segs.values()
+    }
     pub fn clear(&mut self) {
         if self.segs.values().any(|s| s.prot & PROT_EXEC != 0) {
             self.changes = self.changes.wrapping_add(1);
@@ -78,8 +93,7 @@ impl Vm {
             .into_iter()
             .map(|(k, s)| {
                 let (a, b) = (k.max(lo), s.end.min(hi));
-                let offset = if s.name.is_some() { s.offset.saturating_add(a - k) } else { s.offset };
-                (a, b, Seg { end: b, offset, ..s })
+                (a, b, Seg { end: b, ..s.advanced(a - k) })
             })
             .collect();
         out.reverse();
@@ -100,8 +114,7 @@ impl Vm {
                 self.segs.insert(k, Seg { end: lo, ..s.clone() });
             }
             if s.end > hi {
-                let offset = if s.name.is_some() { s.offset.saturating_add(hi - k) } else { s.offset };
-                self.segs.insert(hi, Seg { offset, ..s });
+                self.segs.insert(hi, s.advanced(hi - k));
             }
         }
     }
@@ -149,8 +162,7 @@ impl Vm {
     // The part of the mapping that ends at `end` (the last one in [lo, end)), grown to `grown`: mremap in place gives the new pages its attributes.
     pub fn extend(&mut self, lo: u64, end: u64, grown: u64) {
         if let Some((a, _, s)) = self.slice(lo, end).pop() {
-            let offset = if s.name.is_some() { s.offset.saturating_add(end - a) } else { s.offset };
-            self.map(end, grown, Seg { offset, ..s });
+            self.map(end, grown, s.advanced(end - a));
         }
     }
 }
@@ -162,7 +174,13 @@ fn joins(a_start: u64, a: &Seg, b_start: u64, b: &Seg) -> bool {
         && a.shared == b.shared
         && a.name == b.name
         && a.dev == b.dev
+        && a.read_only == b.read_only
         && (a.name.is_none() || a.offset.saturating_add(b_start - a_start) == b.offset)
+        && match (&a.object, &b.object) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.continues(b_start - a_start, y),
+            _ => false,
+        }
 }
 
 // What the report says of a mapping. kind: 0 a mapping of the guest, 1 the heap, 2 the stack.
@@ -174,6 +192,8 @@ pub(crate) struct Mapping {
     pub offset: u64,
     pub name: Option<Rc<[u8]>>,
     pub kind: u8,
+    pub object: u64, // names the shared object the mapping shows, 0 for none: two of them are two mappings
+    pub shown: Option<(u64, Rc<[u8]>)>,
 }
 
 const HEAP: &[u8] = b"[heap]";
@@ -187,7 +207,17 @@ impl Proc {
             .vm
             .segs
             .iter()
-            .map(|(&start, s)| Mapping { start, end: s.end, prot: s.prot, shared: s.shared, offset: s.offset, name: s.name.clone(), kind: 0 })
+            .map(|(&start, s)| Mapping {
+                start,
+                end: s.end,
+                prot: s.prot,
+                shared: s.shared,
+                offset: s.object.as_ref().map_or(s.offset, |o| o.offset),
+                name: s.name.clone(),
+                kind: 0,
+                object: s.object.as_ref().filter(|o| o.object.file.is_none()).map_or(0, |o| o.object.ino),
+                shown: s.object.as_ref().and_then(|o| o.object.shown.clone()),
+            })
             .collect();
         let heap = crate::page_up(self.brk);
         // A mapping at a fixed address inside the heap is a mapping of its own, listed above: the heap is what lies beside it, as a kernel cuts the
@@ -195,13 +225,33 @@ impl Proc {
         let mut at = self.brk_lo;
         for (lo, hi) in self.vm.slice(self.brk_lo, heap).into_iter().map(|(lo, hi, _)| (lo, hi)).chain(std::iter::once((heap, heap))) {
             if lo > at {
-                all.push(Mapping { start: at, end: lo, prot: PROT_READ | PROT_WRITE, shared: false, offset: 0, name: None, kind: 1 });
+                all.push(Mapping {
+                    start: at,
+                    end: lo,
+                    prot: PROT_READ | PROT_WRITE,
+                    shared: false,
+                    offset: 0,
+                    name: None,
+                    kind: 1,
+                    object: 0,
+                    shown: None,
+                });
             }
             at = at.max(hi);
         }
         let top = GUEST_LO + self.size;
         if self.stack_lo != 0 && self.stack_lo < top {
-            all.push(Mapping { start: self.stack_lo, end: top, prot: PROT_READ | PROT_WRITE, shared: false, offset: 0, name: None, kind: 2 });
+            all.push(Mapping {
+                start: self.stack_lo,
+                end: top,
+                prot: PROT_READ | PROT_WRITE,
+                shared: false,
+                offset: 0,
+                name: None,
+                kind: 2,
+                object: 0,
+                shown: None,
+            });
         }
         all.sort_by_key(|m| m.start);
         let mut out: Vec<Mapping> = Vec::with_capacity(all.len());
@@ -213,7 +263,8 @@ impl Proc {
                     && l.prot == m.prot
                     && l.shared == m.shared
                     && l.name == m.name
-                    && (l.name.is_none() || l.offset.saturating_add(l.end - l.start) == m.offset)
+                    && l.object == m.object
+                    && (l.name.is_none() && l.object == 0 || l.offset.saturating_add(l.end - l.start) == m.offset)
             });
             match out.last_mut().filter(|_| joins) {
                 Some(l) => l.end = m.end,
@@ -248,12 +299,13 @@ impl Proc {
 
     // The mappings of a program the loader placed: each segment as a kernel maps it, the part the file holds under the file's name and the zeros past
     // it anonymous.
-    pub(crate) fn map_image(&mut self, file: &[u8], bias: u64, name: Option<&Rc<[u8]>>) {
-        if let (Some(name), Some(id)) = (name, crate::abi!(self, None, armuser_elf::build_id(file))) {
-            self.vm.ids.push((name.clone(), Rc::from(id)));
+    pub(crate) fn map_image(&mut self, file: &dyn ElfSource, bias: u64, name: Option<&Rc<[u8]>>) -> Result<(), Unread> {
+        let mut id = [0; armuser_elf::PROFILE_BUILD_ID_MAX];
+        if let (Some(name), Some(n)) = (name, crate::abi!(self, None, armuser_elf::build_id_from(file, &mut id)?)) {
+            self.vm.ids.push((name.clone(), Rc::from(id.get(..n).unwrap_or(&[]))));
         }
         let mut segs = Vec::new();
-        crate::abi!(self, self.arm_segments(file, &mut segs), armuser_elf::segments(file, |s| segs.push(s)));
+        crate::abi!(self, self.arm_segments(file, &mut segs)?, armuser_elf::segments_from(file, |s| segs.push(s))?);
         for s in segs {
             let prot = (if s.flags & 4 != 0 { PROT_READ } else { 0 })
                 | (if s.flags & 2 != 0 { PROT_WRITE } else { 0 })
@@ -264,14 +316,19 @@ impl Proc {
             let end = crate::page_up(va.saturating_add(s.memsz));
             if s.filesz != 0 {
                 let offset = s.offset & !(PAGE - 1);
-                self.vm.map(lo, file_end.min(end), Seg { end: 0, prot, shared: false, offset, name: name.cloned(), dev: None });
+                self.vm.map(
+                    lo,
+                    file_end.min(end),
+                    Seg { end: 0, prot, shared: false, offset, name: name.cloned(), dev: None, object: None, read_only: false },
+                );
             }
             // A segment the file holds nothing of is anonymous from its first page; one it holds some of has the zeros after the last page of the file.
             let zeros = if s.filesz == 0 { lo } else { file_end };
             if end > zeros {
-                self.vm.map(zeros, end, Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None });
+                self.vm.map(zeros, end, Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None, object: None, read_only: false });
             }
         }
+        Ok(())
     }
 }
 
@@ -538,7 +595,7 @@ mod tests {
     use super::*;
 
     fn seg(prot: u8) -> Seg {
-        Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None }
+        Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None, object: None, read_only: false }
     }
 
     #[test]

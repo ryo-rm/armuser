@@ -1,0 +1,44 @@
+a memory file
+the second mapping is elsewhere = yes
+the wait = 0
+a wake through the first mapping = 1
+status = 0
+a System V segment
+the second mapping is elsewhere = yes
+the wait = 0
+a wake through the first mapping = 1
+status = 0
+a memory file truncated under a waiter
+ftruncate to one page = 0
+a wake past the end of the file = EFAULT
+a wait past the end of the file = EFAULT
+ftruncate back = 0
+the wait = 0
+a wake of the new page = 1
+status = 0
+a lock that was cut, before another
+status = 0
+ftruncate back = 0
+the lock of b is marked = no
+the pending lock is marked = no
+a lock that was cut, after another
+status = 0
+ftruncate back = 0
+the lock of b is marked = yes
+the pending lock is marked = no
+a pending lock that was cut
+status = 0
+ftruncate back = 0
+the lock of b is marked = yes
+a pending lock beside a whole list
+status = 0
+ftruncate back = 0
+the lock of b is marked = yes
+the pending lock is marked = yes
+an entry that was cut
+status = 0
+ftruncate back = 0
+the lock of the entry that was cut is marked = yes
+the lock of b is marked = yes
+the pending lock is marked = no
+exit 0

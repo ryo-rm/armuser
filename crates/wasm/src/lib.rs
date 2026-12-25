@@ -5,7 +5,7 @@ use armuser_core::ffi::armu_strerror;
 use armuser_core::ffi::{ARMU_ERR_BUSY, ARMU_ERR_FORMAT, ARMU_ERR_HOST, ARMU_ERR_NOMEM, ARMU_ERR_STATE, ARMU_ERR_UNIMPL, ARMU_OK};
 use armuser_linux::host::{ArmuHost, ArmuHostIoctlCall, ArmuHostStat, ArmuHostStatfs};
 use armuser_linux::{
-    armu_linux_after_restore, armu_linux_charged, armu_linux_drop_code_cache, armu_linux_exec, armu_linux_first_touch_chain,
+    armu_linux_after_restore, armu_linux_charged, armu_linux_drop_code_cache, armu_linux_exec, armu_linux_exec_read, armu_linux_first_touch_chain,
     armu_linux_first_touch_totals, armu_linux_free, armu_linux_memory_mapping_name, armu_linux_memory_mappings, armu_linux_memory_process,
     armu_linux_memory_run, armu_linux_message, armu_linux_new, armu_linux_notify, armu_linux_step, ArmuFirstTouchChain, ArmuFirstTouchTotals,
     ArmuLinux, ArmuLinuxConfig, ArmuMemoryMapping, ArmuMemoryProcess, ArmuMemoryRun,
@@ -307,6 +307,29 @@ pub unsafe extern "C" fn armu_wasm_linux_exec(
     argc: u32,
     envc: u32,
 ) -> i32 {
+    let (argv, envp) = argument_tables(strings, argc, envc);
+    let code = armu_linux_exec(p, elf, elf_len, argv.as_ptr(), envp.as_ptr());
+    loaded(p, code)
+}
+
+// As armu_wasm_linux_exec, of a program of size bytes that is read through the import armu_program_source, the read function without its user
+// argument: the n bytes at offset of the file to dst, and 0 or an ARMU_ERR_* code. It is called only during this call.
+#[cfg_attr(target_os = "unknown", link(wasm_import_module = "armuser_host"))]
+extern "C" {
+    fn armu_program_source(offset: u64, dst: *mut c_void, n: usize) -> i32;
+}
+unsafe extern "C" fn program_source(_: *mut c_void, offset: u64, dst: *mut c_void, n: usize) -> i32 {
+    armu_program_source(offset, dst, n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_exec_source(p: *mut ArmuLinux, size: u64, strings: *const c_char, argc: u32, envc: u32) -> i32 {
+    let (argv, envp) = argument_tables(strings, argc, envc);
+    let code = armu_linux_exec_read(p, size, Some(program_source), std::ptr::null_mut(), argv.as_ptr(), envp.as_ptr());
+    loaded(p, code)
+}
+
+// argv and envp, each ended by a null, of the argc and then envc NUL-terminated strings at strings.
+unsafe fn argument_tables(strings: *const c_char, argc: u32, envc: u32) -> (Vec<*const c_char>, Vec<*const c_char>) {
     let (mut argv, mut envp): (Vec<*const c_char>, Vec<*const c_char>) = (Vec::new(), Vec::new());
     let mut s = strings;
     for k in 0..argc as u64 + envc as u64 {
@@ -315,12 +338,15 @@ pub unsafe extern "C" fn armu_wasm_linux_exec(
     }
     argv.push(std::ptr::null());
     envp.push(std::ptr::null());
-    let code = armu_linux_exec(p, elf, elf_len, argv.as_ptr(), envp.as_ptr());
+    (argv, envp)
+}
+
+// The module's own small ids for the code of armu_linux_exec, so that the JavaScript side names a refusal without the numbers of the ARMU_ERR_* codes.
+unsafe fn loaded(p: *mut ArmuLinux, code: i32) -> i32 {
     if code == ARMU_OK {
         return 0;
     }
     set_message("cannot load the program: ", armu_linux_message(p));
-    // The module's own small ids, so that the JavaScript side names a refusal without knowing the numbers of the ARMU_ERR_* codes.
     match code {
         ARMU_ERR_FORMAT => 1,
         ARMU_ERR_UNIMPL => 2,

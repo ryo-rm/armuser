@@ -111,14 +111,12 @@ TEST_CASE("test_futex_checks_the_value_the_alignment_the_pointers_and_the_operat
       .sys(NR_futex, {kBuf, kFutexWake | 256, 1}, 16)                // FUTEX_CLOCK_REALTIME on a wake
       .sys(NR_futex, {kBuf, 77, 1}, 15)                              // no such operation
       .sys(NR_futex, {kBuf, 6 | 128, 0}, 13)                         // FUTEX_LOCK_PI
-      .sys(NR_futex, {kBuf, 5, 1}, 0)                                // FUTEX_WAKE_OP
       .finish();
   g.start(c);
   const uint64_t bad[2] = {0, 1000000000};
   g.put(kBuf + 0x40, bad, 16);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented futex operation 5 (FUTEX_WAKE_OP)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(13), -38);
   CHECK_EQ(g.x(19), -kEagain);
   CHECK_EQ(g.x(20), -kEinval);
@@ -168,9 +166,9 @@ TEST_CASE("test_futex_wake_wakes_the_number_asked_for_in_the_order_the_threads_b
       .sys(NR_futex, {kBuf, kFutexWake | 128, 2}, 19)
       .sys(NR_sched_yield, {})
       .sys(NR_write, {1, kBuf + 0x103, 1})
-      .sys(NR_futex, {kBuf, kFutexWake, 5}, 20)            // without the private flag: the same futex
+      .sys(NR_futex, {kBuf, kFutexWake, 5}, 20)            // without the private flag: another futex
+      .sys(NR_futex, {kBuf, kFutexWake | 128, 5}, 21)
       .sys(NR_sched_yield, {})
-      .sys(NR_futex, {kBuf, kFutexWake, 1}, 21)
       .finish();
   g.start(c);
   g.put_str(kBuf + 0x100, "123-");
@@ -178,9 +176,32 @@ TEST_CASE("test_futex_wake_wakes_the_number_asked_for_in_the_order_the_threads_b
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(std::string(g.host.out.c_str()), "12-3");
   CHECK_EQ(g.x(19), 2);
-  CHECK_EQ(g.x(20), 1);
-  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), 1);
   CHECK_EQ(g.x(22), 0);
+}
+
+// On a word that is not shared, too, a wake or a requeue reaches the waits of its own kind only, with or without the private flag.
+TEST_CASE("test_a_futex_wake_takes_no_waiter_of_the_other_kind_on_private_memory") {
+  for (const uint64_t flag : {uint64_t(0), uint64_t(128)}) {
+    CAPTURE(flag);
+    Proc g;
+    Guest c;
+    thread(c, 0, kStacks);
+    c.sys(NR_futex, {kBuf, kFutexWait | flag, 0, 0}).sys(NR_exit, {0}).parent();
+    c.sys(NR_sched_yield, {})
+        .sys(NR_futex, {kBuf, kFutexWake | (flag ^ 128), 1}, 19)
+        .sys(NR_futex, {kBuf, kFutexRequeue | (flag ^ 128), 0, 1, kBuf + 8, 0}, 20)
+        .sys(NR_futex, {kBuf, kFutexWake | flag, 1}, 21)
+        .sys(NR_sched_yield, {})
+        .finish();
+    g.start(c);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), 0);
+    CHECK_EQ(g.x(20), 0);
+    CHECK_EQ(g.x(21), 1);
+  }
 }
 
 TEST_CASE("test_futex_bitsets_choose_the_waiters_and_cmp_requeue_moves_one_to_another_word") {

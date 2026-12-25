@@ -8,6 +8,7 @@ import { hostFactory } from '../../../tests/support/hosts.ts';
 import { sharedRun, type SharedExports } from '../dist/shared.js';
 import { ATTACH, CANARY, ENTERED, FAILED, LEFT, POSTED, PROTOCOL } from '../dist/workers.js';
 import { finish, sinks, text, tinyRun } from './snapshot_run.ts';
+import { FIRST_LOAD_BY_TWO } from './step_guests.ts';
 
 // A worker whose whole script is the entry of the package, and one that takes messages and answers none.
 const WORKER = `import(${JSON.stringify(import.meta.resolve('@armuser/linux/worker'))});`;
@@ -131,6 +132,17 @@ describe('guest threads on workers', () => {
     expect(alone.out).toBe('compute 30065456937504674 30063214671258683 30066306754395360 30066957148619156\n');
     expect(four.out).toBe(alone.out);
     await annotate(`0 workers ${alone.seconds} s, 4 workers ${four.seconds} s`);
+  });
+
+  test('two threads on workers that fault on one page nothing has touched both load it', async ({ workers, sharedLinux: shared }) => {
+    const { out, io } = sinks();
+    using session = await start({ module: shared.module, fingerprint: shared.fingerprint, elf: FIRST_LOAD_BY_TWO, argv: ['load'], host: hostFactory('memory')(io), processors: 2 });
+    // Without workers and in steps of one instruction, up to where each thread is at its load.
+    while (text(out) !== 'cp') expect(session.step(1)).toEqual({ kind: 'yield' });
+    await session.attachWorkers(workers(2));
+    // The budget is one slice of a thread and a part: each gets a slice, and the step waits for both ends before it handles one.
+    expect(session.step((1 << 20) + 1000)).toEqual({ kind: 'yield' });
+    expect(await drive(session)).toEqual({ kind: 'exit', code: 0 });
   });
 
   test('attach, leave and attach again, to the same session and to another one', async ({ workers, sharedLinux: shared }) => {

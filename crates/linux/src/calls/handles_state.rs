@@ -7,15 +7,18 @@
 use super::hooks::{Hooks, Kind};
 use crate::events::POLLIN;
 use crate::host::*;
+use crate::report::PROT_WRITE;
+use crate::shared::{inside, Object, ObjectAt};
 use crate::syscall::{err, O_PATH};
 use crate::thread::Wait;
 use crate::{page_up, After, ArmuLinux, File, Proc, Special, CALLS_PER_TURN};
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
 const ESRCH: i32 = 3;
 const EOPNOTSUPP: i32 = 95;
+pub(crate) const FALLOC_KEEP_SIZE: u64 = 1;
+pub(crate) const FALLOC_PUNCH_HOLE: u64 = 2;
 const POLLRDNORM: u16 = 0x40;
 const PIDFS_MAGIC: u64 = 0x5049_4446;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
@@ -38,11 +41,25 @@ const LOCK_UN: u64 = 8;
 // LOCK_MAND: the kernel ignores it and answers 0 before it looks at anything else (the recording shows it).
 const LOCK_MAND: u64 = 32;
 const MFD_CLOEXEC: u64 = 1;
+const MFD_ALLOW_SEALING: u64 = 2;
 const MFD_HUGETLB: u64 = 4;
 const MFD_NOEXEC_SEAL: u64 = 8;
 const MFD_EXEC: u64 = 0x10;
 // The longest name, not counting the NUL (the kernel puts "memfd:" before it in a name of at most 255 bytes).
 const MFD_NAME_MAX: u64 = 249;
+const MFD_HUGE_MASK: u64 = 0x3f << 26;
+const ENOSYS: i32 = 38;
+const EBUSY: i32 = 16;
+const F_ADD_SEALS: u64 = 1033;
+const F_SEAL_SEAL: u32 = 1;
+const F_SEAL_SHRINK: u32 = 2;
+const F_SEAL_GROW: u32 = 4;
+const F_SEAL_WRITE: u32 = 8;
+const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+// The seals under which no call changes a byte of the file.
+pub(crate) const F_SEALS_AGAINST_WRITING: u32 = F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+const F_SEAL_EXEC: u32 = 0x20;
+const F_ALL_SEALS: u32 = 0x3f;
 
 // What every process shares: HostState::handles, reached as p.h.state().handles or f.host.state().handles. It must own no File (a Weak names one):
 // it is dropped after the processes, and the hooks of a file dropped then would find it half gone.
@@ -100,75 +117,23 @@ impl Kind for PidFd {
     }
 }
 
-// The bytes of a memfd: a size, and the pages that something wrote. A page that is not there reads as zeros and costs nothing, so that a file made
-// large by ftruncate is not charged until it is written.
-#[derive(Default)]
 struct Data {
-    size: u64,
-    pages: BTreeMap<u64, Box<[u8; PAGE_BYTES]>>,
-    mtime: i64,
+    object: Rc<Object>,
+    mtime: Cell<i64>,
+    mode: Cell<u32>,
 }
-impl Data {
-    // Copies the bytes at pos into out; pos + out.len() is within the size.
-    fn read_at(&self, pos: u64, out: &mut [u8]) {
-        let mut done = 0usize;
-        while done < out.len() {
-            let at = pos.saturating_add(done as u64);
-            let (idx, off) = (at / PAGE_BYTES as u64, (at % PAGE_BYTES as u64) as usize);
-            let take = (PAGE_BYTES - off).min(out.len() - done);
-            if let Some(dst) = out.get_mut(done..done + take) {
-                match self.pages.get(&idx).and_then(|pg| pg.get(off..off + take)) {
-                    Some(src) => dst.copy_from_slice(src),
-                    None => dst.fill(0),
-                }
-            }
-            done += take;
+
+impl File {
+    pub(crate) fn memfd(&self) -> Option<&MemFd> {
+        match &self.special {
+            Some(Special::Mem(m)) => Some(m),
+            _ => None,
         }
-    }
-    // Writes the bytes at pos, taking a page of the budget for each page that is new. Returns how many bytes were written: fewer when the budget ran out.
-    fn write_at(&mut self, p: &Proc, pos: u64, bytes: &[u8]) -> usize {
-        let mut done = 0usize;
-        while done < bytes.len() {
-            let at = pos.saturating_add(done as u64);
-            let (idx, off) = (at / PAGE_BYTES as u64, (at % PAGE_BYTES as u64) as usize);
-            let take = (PAGE_BYTES - off).min(bytes.len() - done);
-            if let std::collections::btree_map::Entry::Vacant(e) = self.pages.entry(idx) {
-                if !p.charge(PAGE_BYTES as u64) {
-                    break;
-                }
-                e.insert(Box::new([0; PAGE_BYTES]));
-            }
-            if let (Some(dst), Some(src)) = (self.pages.get_mut(&idx).and_then(|pg| pg.get_mut(off..off + take)), bytes.get(done..done + take)) {
-                dst.copy_from_slice(src);
-            }
-            done += take;
-        }
-        if done > 0 {
-            self.size = self.size.max(pos.saturating_add(done as u64));
-        }
-        done
-    }
-    // Sets the size: the pages past it go back to the budget, and the part of the last page past it is zeros again.
-    fn set_size(&mut self, h: &Host, length: u64) {
-        let keep = length.div_ceil(PAGE_BYTES as u64);
-        let gone: Vec<u64> = self.pages.range(keep..).map(|(i, _)| *i).collect();
-        for idx in &gone {
-            self.pages.remove(idx);
-        }
-        h.state().release(gone.len() as u64 * PAGE_BYTES as u64);
-        let tail = (length % PAGE_BYTES as u64) as usize;
-        if tail != 0 {
-            if let Some(page) = self.pages.get_mut(&(length / PAGE_BYTES as u64)).and_then(|pg| pg.get_mut(tail..)) {
-                page.fill(0);
-            }
-        }
-        self.size = length;
     }
 }
 
-// A file in the memory of the layer: the state of the open file (Special::Mem). Its pages are charged to the budget (Proc::charge in hooks.rs).
 pub(crate) struct MemFd {
-    data: Rc<RefCell<Data>>, // shared by the open files of one memory file
+    data: Rc<Data>,
     ino: u64,
     ctime: i64,
     name: Vec<u8>, // the name memfd_create was given
@@ -181,11 +146,66 @@ impl MemFd {
     pub(crate) fn share(&self) -> MemFd {
         MemFd { data: self.data.clone(), ino: self.ino, ctime: self.ctime, name: self.name.clone() }
     }
-    // Takes the contents away: an open with O_TRUNC.
-    pub(crate) fn clear(&self, p: &Proc) {
-        let mut data = self.data.borrow_mut();
-        data.set_size(&p.h, 0);
-        data.mtime = p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
+    // 0, or -EPERM where a seal keeps the file from shrinking.
+    pub(crate) fn clear(&self, p: &mut Proc) -> i64 {
+        self.set_size(p, 0)
+    }
+    fn set_size(&self, p: &mut Proc, length: u64) -> i64 {
+        let (size, seals) = (self.data.object.size(), self.data.object.seals.get());
+        if (length < size && seals & F_SEAL_SHRINK != 0) || (length > size && seals & F_SEAL_GROW != 0) {
+            return err(ARMU_ERRNO_EPERM);
+        }
+        p.resize_object(&self.data.object, length);
+        self.changed(p);
+        0
+    }
+    fn changed(&self, p: &mut Proc) {
+        p.shared_bytes_changed(&self.data.object);
+        self.data.mtime.set(p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0));
+    }
+    pub(crate) fn size(&self) -> u64 {
+        self.data.object.size()
+    }
+    // fallocate of the range [offset, end), as tmpfs answers it.
+    pub(crate) fn allocate(&self, p: &mut Proc, mode: u64, offset: u64, end: u64) -> i64 {
+        if mode & !(FALLOC_KEEP_SIZE | FALLOC_PUNCH_HOLE) != 0 {
+            return err(EOPNOTSUPP);
+        }
+        let (object, seals) = (&self.data.object, self.data.object.seals.get());
+        if mode & FALLOC_PUNCH_HOLE != 0 {
+            if seals & F_SEALS_AGAINST_WRITING != 0 {
+                return err(ARMU_ERRNO_EPERM);
+            }
+            object.zero(offset, end);
+            self.changed(p);
+            return 0;
+        }
+        if seals & F_SEAL_GROW != 0 && end > object.size() {
+            return err(ARMU_ERRNO_EPERM);
+        }
+        if mode & FALLOC_KEEP_SIZE == 0 && end > object.size() {
+            return self.set_size(p, end);
+        }
+        0
+    }
+    // fchmod: the seal on execution keeps the bits of execution as they are.
+    pub(crate) fn chmod(&self, mode: u64) -> i64 {
+        let mode = mode as u32 & 0o7777;
+        if self.data.object.seals.get() & F_SEAL_EXEC != 0 && (self.data.mode.get() ^ mode) & 0o111 != 0 {
+            return err(ARMU_ERRNO_EPERM);
+        }
+        self.data.mode.set(mode);
+        0
+    }
+    // fchown: the file keeps the owner of the process. A change of owner clears the set-id bits, as for any file.
+    pub(crate) fn chown(&self, p: &mut Proc, uid: u32, gid: u32) -> i64 {
+        if (uid != ARMU_HOST_ID_KEEP && uid != p.uid) || (gid != ARMU_HOST_ID_KEEP && gid != p.gid) {
+            return p.limit("fchown", "that gives a memfd another owner", "");
+        }
+        let mode = self.data.mode.get();
+        let group = if mode & 0o010 != 0 { 0o2000 } else { 0 };
+        self.data.mode.set(mode & !0o4000 & !group);
+        0
     }
     // The whole of read, and of pread64 at pos: a count, or the negated errno.
     fn read_from(&self, p: &mut Proc, f: &File, addr: u64, n: u64, pos: i64) -> i64 {
@@ -199,12 +219,11 @@ impl MemFd {
         if (pos as i128) + (n as i128) > i64::MAX as i128 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let data = self.data.borrow();
-        let pos = pos as u64;
-        if pos >= data.size {
+        let (object, pos) = (&self.data.object, pos as u64);
+        if pos >= object.size() {
             return 0;
         }
-        let n = p.mem.reach(addr, n.min(IO_MAX).min(data.size - pos));
+        let n = p.mem.reach(addr, n.min(IO_MAX).min(object.size() - pos));
         if n == 0 {
             return err(ARMU_ERRNO_EFAULT);
         }
@@ -213,7 +232,7 @@ impl MemFd {
         while done < n {
             let take = (n - done).min(PIECE as u64) as usize;
             let Some(buf) = piece.get_mut(..take) else { break };
-            data.read_at(pos + done, buf);
+            object.copy_out(pos + done, buf);
             if p.put(addr + done, buf).is_none() {
                 return if done == 0 { err(ARMU_ERRNO_EFAULT) } else { done as i64 };
             }
@@ -225,7 +244,7 @@ impl MemFd {
     // Where a write goes: at pos, or at the end of a file opened to append (pwrite64 too, as Linux does).
     fn write_at(&self, f: &File, pos: i64) -> i64 {
         if f.status.get() as u64 & O_APPEND != 0 {
-            i64::try_from(self.data.borrow().size).unwrap_or(i64::MAX)
+            i64::try_from(self.data.object.size()).unwrap_or(i64::MAX)
         } else {
             pos
         }
@@ -242,17 +261,31 @@ impl MemFd {
         if (pos as i128) + (n as i128) > i64::MAX as i128 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let n = p.mem.reach(addr, n.min(IO_MAX));
+        let (object, seals) = (&self.data.object, self.data.object.seals.get());
+        if seals & F_SEALS_AGAINST_WRITING != 0 {
+            return err(ARMU_ERRNO_EPERM);
+        }
+        let mut n = n.min(IO_MAX);
+        // A kernel writes page by page of the file: a file that may not grow takes the pages of the write that end inside it.
+        if seals & F_SEAL_GROW != 0 && n > 0 {
+            n = inside(object.size(), pos as u64, n);
+            if n == 0 {
+                return err(ARMU_ERRNO_EPERM);
+            }
+        }
+        let n = p.mem.reach(addr, n);
         if n == 0 {
             return err(ARMU_ERRNO_EFAULT);
         }
-        let mut data = self.data.borrow_mut();
         let mut done = 0u64;
         while done < n {
             let take = (n - done).min(PIECE as u64);
             let Some(bytes) = p.mem.read_vec(addr + done, take) else { return if done == 0 { err(ARMU_ERRNO_EFAULT) } else { done as i64 } };
-            let wrote = data.write_at(p, pos as u64 + done, &bytes) as u64;
+            let wrote = object.copy_in(pos as u64 + done, &bytes) as u64;
             done += wrote;
+            if wrote > 0 {
+                object.extend_to(pos as u64 + done);
+            }
             if wrote < take {
                 // The budget is out: what was written stays, and a call that wrote nothing says the file system is full.
                 if done == 0 {
@@ -261,7 +294,8 @@ impl MemFd {
                 break;
             }
         }
-        data.mtime = p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
+        p.shared_bytes_changed(object);
+        self.data.mtime.set(p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0));
         done as i64
     }
 }
@@ -290,15 +324,14 @@ impl Kind for MemFd {
     }
     // A regular file of tmpfs, with no name: mode 0777, no links.
     fn stat(&self, p: &Proc, _f: &File) -> Option<ArmuHostStat> {
-        let data = self.data.borrow();
-        let changed = data.mtime.max(self.ctime);
+        let changed = self.data.mtime.get().max(self.ctime);
         Some(ArmuHostStat {
             ino: self.ino,
-            size: data.size,
+            size: self.data.object.size(),
             atime_ns: self.ctime,
             mtime_ns: changed,
             ctime_ns: changed,
-            mode: S_IFREG | 0o777,
+            mode: S_IFREG | self.data.mode.get(),
             nlink: 0,
             uid: p.uid,
             gid: p.gid,
@@ -315,7 +348,7 @@ impl Kind for MemFd {
         let to = match whence {
             0 => Some(offset),
             1 => f.pos.get().checked_add(offset),
-            2 => (self.data.borrow().size as i64).checked_add(offset),
+            2 => (self.data.object.size() as i64).checked_add(offset),
             _ => return p.limit("lseek", "SEEK_DATA or SEEK_HOLE of a memory file", ""),
         };
         match to {
@@ -330,20 +363,26 @@ impl Kind for MemFd {
         if f.status.get() & 3 == 0 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let mut data = self.data.borrow_mut();
-        data.set_size(&p.h, length as u64);
-        data.mtime = p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
-        0
+        self.set_size(p, length as u64)
     }
-    // A private mapping is a copy of the pages as they are now, as a mapping of a host file is. A shared one would have to follow the file both
-    // ways, whatever its protection: the file is written through its descriptors, and unlike a host file the layer does not stop those writes
-    // (mm.rs, write_stales), so the reason is the memory file's own.
     fn mmap(&self, p: &mut Proc, f: &Rc<File>, addr: u64, len: u64, prot: u64, flags: u64, offset: u64) -> i64 {
         if f.writes() {
             return err(ARMU_ERRNO_EACCES);
         }
         if flags & MAP_SHARED != 0 {
-            return p.limit("mmap", "a shared mapping of a memory file", "");
+            let writable = f.status.get() & 3 == 2;
+            if prot & PROT_WRITE as u64 != 0 && !writable {
+                return err(ARMU_ERRNO_EACCES);
+            }
+            if offset.checked_add(page_up(len)).is_none_or(|e| e > i64::MAX as u64) {
+                return err(ARMU_ERRNO_EOVERFLOW);
+            }
+            let sealed = self.data.object.seals.get() & F_SEALS_AGAINST_WRITING != 0;
+            if sealed && prot & PROT_WRITE as u64 != 0 {
+                return err(ARMU_ERRNO_EPERM);
+            }
+            let at = ObjectAt { object: self.data.object.clone(), offset };
+            return p.map_object(addr, len, prot, flags, at, sealed || !writable, "of a memory file");
         }
         let span = page_up(len);
         if offset.checked_add(span).is_none_or(|e| e > i64::MAX as u64) {
@@ -357,20 +396,16 @@ impl Kind for MemFd {
             return at;
         }
         let at = at as u64;
-        let data = self.data.borrow();
-        for (idx, page) in data.pages.range(offset / PAGE_BYTES as u64..(offset + span) / PAGE_BYTES as u64) {
-            if p.put(at + (idx * PAGE_BYTES as u64 - offset), &page[..]).is_none() {
+        let (object, page_bytes) = (&self.data.object, PAGE_BYTES as u64);
+        let mut page = vec![0u8; PAGE_BYTES];
+        for index in object.residents(offset / page_bytes, (offset + span) / page_bytes) {
+            object.copy_out(index * page_bytes, &mut page);
+            if p.put(at + (index * page_bytes - offset), &page).is_none() {
                 return err(ARMU_ERRNO_EFAULT);
             }
         }
         p.filed.push((at, at + span));
         at as i64
-    }
-    // The last descriptor of the last open file is closed: the pages go back to the budget.
-    fn close(&self, f: &File) {
-        if let Some(Ok(data)) = (Rc::strong_count(&self.data) == 1).then(|| self.data.try_borrow()) {
-            f.host.state().release(data.pages.len() as u64 * PAGE_BYTES as u64);
-        }
     }
 }
 
@@ -550,19 +585,21 @@ fn pidfd_getfd(k: &mut ArmuLinux, a: [u64; 6]) -> i64 {
     caller.install(file, true, 0)
 }
 
-// memfd_create: the order of the kernel is the flags, then the name.
+// memfd_create: the order of the kernel is the flags, then the name, then the file.
 pub(crate) fn memfd_create(p: &mut Proc, name: u64, flags: u64) -> i64 {
     let flags = flags as u32 as u64;
-    if (flags & MFD_HUGETLB == 0 && flags & !0x1f != 0) || (flags & MFD_EXEC != 0 && flags & MFD_NOEXEC_SEAL != 0) {
+    let huge = flags & MFD_HUGETLB != 0;
+    let known = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB | MFD_NOEXEC_SEAL | MFD_EXEC | if huge { MFD_HUGE_MASK } else { 0 };
+    if flags & !known != 0 || (flags & MFD_EXEC != 0 && flags & MFD_NOEXEC_SEAL != 0) {
         return err(ARMU_ERRNO_EINVAL);
     }
     let name = match p.string_max(name, MFD_NAME_MAX + 1, ARMU_ERRNO_EINVAL) {
         Ok(n) => n,
         Err(e) => return e,
     };
-    // Sealing and huge pages need more than the file does.
-    if flags & !(MFD_CLOEXEC | MFD_EXEC) != 0 {
-        return err(ARMU_ERRNO_EINVAL);
+    // A kernel built without huge pages.
+    if huge {
+        return err(ENOSYS);
     }
     let ino = {
         let mut g = p.h.state().handles.borrow_mut();
@@ -570,9 +607,66 @@ pub(crate) fn memfd_create(p: &mut Proc, name: u64, flags: u64) -> i64 {
         g.next_ino
     };
     let now = p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
+    let noexec = flags & MFD_NOEXEC_SEAL != 0;
+    let seals = if noexec {
+        F_SEAL_EXEC
+    } else if flags & MFD_ALLOW_SEALING != 0 {
+        0
+    } else {
+        F_SEAL_SEAL
+    };
+    let shown = [b"/memfd:".as_slice(), &name, b" (deleted)"].concat();
+    let object = Object::named(p.h, p.size, 0, ino, shown);
+    object.seals.set(seals);
+    let data = Data { object, mtime: Cell::new(0), mode: Cell::new(if noexec { 0o666 } else { 0o777 }) };
     let mut f = File::new(p.h, -1, 2 | O_LARGEFILE);
-    f.special = Some(Special::Mem(MemFd { data: Rc::default(), ino, ctime: now, name }));
+    f.special = Some(Special::Mem(MemFd { data: Rc::new(data), ino, ctime: now, name }));
     p.install(Rc::new(f), flags & MFD_CLOEXEC != 0, 0)
+}
+
+// The seals of a file: those of a memory file, the seal against seals of any other regular file of a tmpfs, and none (EINVAL) of the rest.
+fn held_seals(p: &mut Proc, f: &File) -> Result<u32, i64> {
+    if let Some(m) = f.memfd() {
+        return Ok(m.data.object.seals.get());
+    }
+    if f.plain() && p.statfs_of(f).is_ok_and(|s| s.kind == TMPFS_MAGIC) {
+        return Ok(F_SEAL_SEAL);
+    }
+    Err(err(ARMU_ERRNO_EINVAL))
+}
+
+pub(crate) fn seals(p: &mut Proc, f: &File, cmd: u64, arg: u64) -> i64 {
+    if cmd != F_ADD_SEALS {
+        return held_seals(p, f).map_or_else(|e| e, i64::from);
+    }
+    // The order of a kernel: the descriptor can write, the file has seals, the seals exist, more may be added.
+    if !matches!(f.status.get() & 3, 1 | 2) {
+        return err(ARMU_ERRNO_EPERM);
+    }
+    let held = match held_seals(p, f) {
+        Ok(held) => held,
+        Err(e) => return e,
+    };
+    let mut add = arg as u32;
+    if add & !F_ALL_SEALS != 0 {
+        return err(ARMU_ERRNO_EINVAL);
+    }
+    // A file that is no memory file holds the seal against seals.
+    let Some(memfd) = f.memfd().filter(|_| held & F_SEAL_SEAL == 0) else { return err(ARMU_ERRNO_EPERM) };
+    let data = &memfd.data;
+    // The seal on execution of a file that may be executed keeps its bytes too.
+    if add & F_SEAL_EXEC != 0 && data.mode.get() & 0o111 != 0 {
+        add |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+    }
+    if add & F_SEAL_WRITE != 0 && held & F_SEAL_WRITE == 0 && p.may_map_writably(&data.object) {
+        return err(EBUSY);
+    }
+    #[cfg(armuser_sched_trace)]
+    if add & !held & F_SEAL_WRITE != 0 {
+        data.object.record_seal();
+    }
+    data.object.seals.set(held | add);
+    0
 }
 
 // flock. The lock belongs to the open file, not to a descriptor or a process, so a duplicate and a child share it and the last close of the file

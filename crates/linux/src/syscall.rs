@@ -57,6 +57,8 @@ const F_DUPFD_CLOEXEC: u64 = 1030;
 const F_GETLK: u64 = 5;
 const F_SETLK: u64 = 6;
 const F_SETLKW: u64 = 7;
+const F_ADD_SEALS: u64 = 1033;
+const F_GET_SEALS: u64 = 1034;
 const F_SETOWN: u64 = 8;
 const F_GETOWN: u64 = 9;
 const F_SETSIG: u64 = 10;
@@ -940,6 +942,9 @@ impl Proc {
         if s.mode & 0o170000 == 0o100000 && flags & O_PATH == 0 && flags & O_ACCMODE != 0 {
             f.writing = Some(self.h.state().busy.borrow_mut().write(s.ino));
         }
+        if flags & O_TRUNC != 0 {
+            self.file_changed(crate::shared_file::key(&f), 0, 0);
+        }
         // Retained paths and directory records count against the run budget.
         if !f.dir {
             self.h.state().release(DIR_BYTES);
@@ -1154,6 +1159,10 @@ impl Proc {
         if hfd < 0 {
             return hfd as i64;
         }
+        let settled = self.file_settle(&f);
+        if settled < 0 {
+            return settled;
+        }
         let h = self.h;
         // A short transfer ends the call, including when the next piece has no room.
         let want = self.mem.reach(addr, asked.min(IO_MAX));
@@ -1311,7 +1320,16 @@ impl Proc {
         }
     }
 
+    // write to a file, then the pages of its shared mappings take the new bytes.
     fn write(&mut self, fd: u64, addr: u64, n: u64) -> i64 {
+        let r = self.write_bytes(fd, addr, n);
+        if let Some(f) = self.data_file(fd).filter(|_| r > 0) {
+            self.file_written(&f, r);
+        }
+        r
+    }
+
+    fn write_bytes(&mut self, fd: u64, addr: u64, n: u64) -> i64 {
         let Some(f) = self.data_file(fd) else { return err(ARMU_ERRNO_EBADF) };
         if f.pipe.is_some() && !f.writes() {
             return err(ARMU_ERRNO_EBADF);
@@ -1500,6 +1518,20 @@ impl Proc {
             Ok(p) => p,
             Err(e) => return e,
         };
+        // A vector that holds no byte sends nothing to a socket, not even an empty message.
+        if is_write && f.socket().is_some() && parts.iter().all(|p| p.1 == 0) {
+            return 0;
+        }
+        // One message fills the whole vector: a receive for each range would take a message each.
+        if !is_write {
+            if let Some(socket) = f.socket().filter(|s| s.packets()) {
+                let nonblock = f.status.get() as u64 & O_NONBLOCK != 0;
+                return match parts.iter().all(|p| p.1 == 0) {
+                    true => 0,
+                    false => self.socket_receive(socket, &parts, nonblock, 0),
+                };
+            }
+        }
         // A pipe and a socket take the whole vector as one write, so that a short vector goes in whole and a long one waits for room once.
         if is_write && (f.out_pipe().is_some() || f.socket().is_some()) {
             let nonblock = f.status.get() as u64 & O_NONBLOCK != 0;
@@ -1628,6 +1660,10 @@ impl Proc {
             }
             return got as i64;
         }
+        let r = self.file_settle(&input);
+        if r < 0 {
+            return r;
+        }
         self.copy_files(&input, inf, &output, outf, n)
     }
 
@@ -1670,6 +1706,7 @@ impl Proc {
                 total = total.saturating_add(w as i64);
             }
         }
+        self.file_written(output, total);
         total
     }
 
@@ -1724,6 +1761,10 @@ impl Proc {
         }
         if self.write_stales("copy_file_range", &output) {
             return 0;
+        }
+        let r = self.file_settle(&input);
+        if r < 0 {
+            return r;
         }
         // The same file, and ranges that overlap: a kernel refuses to copy a file over itself.
         if same_file(&input, &output) {
@@ -1783,6 +1824,7 @@ impl Proc {
             }
             input.seek_done(end);
             if total > 0 {
+                self.file_changed(crate::shared_file::key(&output), b.saturating_sub(total) as u64, b as u64);
                 for (at, off) in [(off_in, offsets[0]), (off_out, offsets[1])] {
                     if let (true, Some(off)) = (at != 0, off) {
                         if self.put(at, &((off + total) as u64).to_le_bytes()).is_none() {
@@ -2138,6 +2180,7 @@ impl Proc {
                 0
             }
             F_GETSIG => f.signum.get() as i64,
+            F_ADD_SEALS | F_GET_SEALS => calls::handles_state::seals(self, &f, cmd, arg),
             F_GETPIPE_SZ | F_SETPIPE_SZ if f.pipe.is_none() => err(ARMU_ERRNO_EBADF),
             F_GETPIPE_SZ => PIPE_CAP as i64,
             F_SETPIPE_SZ if arg as u32 as usize <= PIPE_CAP => PIPE_CAP as i64,
@@ -2285,6 +2328,8 @@ impl Proc {
             return err(ARMU_ERRNO_EINVAL);
         } else if f.dir {
             return err(ARMU_ERRNO_ENOTTY);
+        } else if let Some(memfd) = f.memfd() {
+            (memfd.size() as i64).saturating_sub(f.pos.get())
         } else if f.reopen {
             let hfd = f.handle();
             if hfd < 0 {
@@ -2760,8 +2805,9 @@ impl Proc {
     fn sync(&mut self, fd: u64) -> i64 {
         match self.data_file(fd) {
             None => err(ARMU_ERRNO_EBADF),
+            Some(f) if f.memfd().is_some() => 0,
             Some(f) if f.pipe.is_some() || f.special.is_some() => err(ARMU_ERRNO_EINVAL),
-            Some(_) => 0,
+            Some(f) => self.file_settle(&f),
         }
     }
 
@@ -2967,10 +3013,18 @@ impl Proc {
             let s = ArmuHostStatfs { bsize: PAGE, namelen: 255, frsize: PAGE as u32, ..ArmuHostStatfs::default() };
             return self.put_statfs(buf, special.kind().map_or(ANON_INODE_FS_MAGIC, |k| k.fs_magic()), &s);
         }
+        match self.statfs_of(&f) {
+            Ok(out) => self.put_statfs(buf, out.kind, &out),
+            Err(e) => e,
+        }
+    }
+
+    // What the host says of the file system of a file of its own, or the negated errno.
+    pub(crate) fn statfs_of(&mut self, f: &File) -> Result<ArmuHostStatfs, i64> {
         if f.reopen {
             let handle = f.named_handle();
             if handle < 0 {
-                return i64::from(handle);
+                return Err(i64::from(handle));
             }
         }
         let mut path = Some(f.path()).filter(|p| f.reopen && !p.is_empty()).unwrap_or_else(|| vec![b'/']);
@@ -2981,12 +3035,12 @@ impl Proc {
                 break;
             }
             if path.len() <= 1 {
-                return r as i64;
+                return Err(r as i64);
             }
             let cut = path.iter().rposition(|&c| c == b'/').unwrap_or(0);
             path.truncate(cut.max(1));
         }
-        self.put_statfs(buf, out.kind, &out)
+        Ok(out)
     }
 
     // mincore: which pages are in memory. A page of a lazy area is once it was touched, as a kernel reports it; a page of the direct region that
@@ -3411,6 +3465,9 @@ impl Proc {
     // fchmod and fchown on a descriptor. A pipe or a socket keeps no mode or owner of its own, and the call is taken as done, as utimensat takes it.
     fn fchmod(&mut self, fd: u64, mode: u64) -> i64 {
         let Some(f) = self.data_file(fd) else { return err(ARMU_ERRNO_EBADF) };
+        if let Some(memfd) = f.memfd() {
+            return memfd.chmod(mode);
+        }
         if f.special.is_some() && f.socket().is_none() {
             return err(ARMU_ERRNO_EOPNOTSUPP); // an anonymous inode takes no mode and no owner
         }
@@ -3430,6 +3487,9 @@ impl Proc {
 
     fn fchown(&mut self, fd: u64, uid: u64, gid: u64) -> i64 {
         let Some(f) = self.data_file(fd) else { return err(ARMU_ERRNO_EBADF) };
+        if let Some(memfd) = f.memfd() {
+            return memfd.chown(self, uid as u32, gid as u32);
+        }
         if f.special.is_some() && f.socket().is_none() {
             return err(ARMU_ERRNO_EOPNOTSUPP); // an anonymous inode takes no mode and no owner
         }
@@ -3643,7 +3703,11 @@ impl Proc {
         if hfd < 0 {
             return hfd as i64;
         }
-        self.h.ftruncate(hfd, length) as i64
+        let r = self.h.ftruncate(hfd, length);
+        if r >= 0 {
+            self.file_changed(crate::shared_file::key(&f), 0, 0);
+        }
+        r as i64
     }
 
     // truncate: the same by name, through a descriptor of its own that the call closes.
@@ -3678,6 +3742,10 @@ impl Proc {
                 self.h.close(old);
             }
             return r as i64;
+        }
+        let mut s = ArmuHostStat::default();
+        if r >= 0 && !self.h.state().files.borrow().is_empty() && self.h.fstat(hfd, &mut s) >= 0 {
+            self.file_changed(crate::shared_file::key_of(s.ino, s.file_identity), 0, 0);
         }
         self.h.close(hfd);
         r as i64

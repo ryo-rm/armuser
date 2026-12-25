@@ -38,8 +38,13 @@
                        did not run and the step has not yet taken back.
      YieldFull         a step returns ARMU_LINUX_YIELD only when its charges, with that taken back, have reached its budget: a step at its
                        budget lets its slices run out, and goes on if they did not use it up.
+     WakeSound         a futex wake or requeue takes the waiters that Linux takes: a word is named by its process, its address and the
+                       private flag, except that a word of shared memory without the flag is named by its place in that memory, wherever a
+                       process maps it (SharedWords, "mremap" in Ops; futex_shared.cfg, futex_private.cfg).
      Quiet             no worker runs a cpu between two steps or after the run has ended: every end of a step stops the workers or, at
                        the budget, waits for them, and so does the end of the process.
+     TouchSound        with workers and "touch" in Ops, no thread dies by a fault on a page that has memory: of threads that faulted on a page
+                       before the turn of the first gave it memory, the later ones run their instruction again (touched_since).
      Settles           with workers, from a state where no thread can make progress, the run stops or waits for the host in every order of
                        the posts, when steps, posts and the host's calls go on (fairness).
    DeadlockSound and WaitSound also say that no thread is with a worker or has an end from one to handle (Home).
@@ -50,6 +55,9 @@
    Settles is DeadlockComplete in every order of the posts, under fairness. workers_retry.cfg checks it on threads that wait in ppoll for
    nothing, and workers_retry_no_retry_home.cfg shows that a thread inside such a call given to a worker violates it. workers.cfg leaves it
    out: it holds there too, but takes minutes where the invariants take seconds.
+
+   With "touch" in Ops the guest has one page that gets memory at its first touch: user code of a thread on a worker may fault on it while it
+   has none. A touch on the stepping thread changes nothing that is modelled.
 
    NOT IN THE MODEL. What the loop does besides: a step that ends to fetch contents and is repeated (ARMU_LINUX_FETCH), a process that
    runs out of memory, a page source that fails, the stretches a slice is made of and armu_linux_config.exact_budget, and the timers (A8).
@@ -87,6 +95,9 @@
      A9  The robust list is guest memory: at the exit of a thread any futex word may be a lock the walk marks and wakes one waiter of, or a
          pending lock it finds free and wakes one waiter of (Proc::robust_walk, with "robust" in Ops). A futex word holds 0 or 1 (any other value).
          The exclusive monitor, which ArmuLinux::run clears when a slice ends, is not modelled.
+     A15 The words of SharedWords lie in memory that every process of the run maps, one word of it at each of those addresses; "mremap" moves the
+         mapping of the calling process, so that its two addresses show each other's word. The robust walk at the end of a process is not
+         modelled (tests/unit/linux/futex_shared.cpp).
      A10 The host has one stream (standard input) or one device, which holds bytes or not: a read takes all of them
          ("hread"), a wait for events sees them ("hpoll"). The host supplies bytes inside a step, from one of its
          functions, and then calls armu_linux_notify (HostSupply), or between two steps, and then only calls
@@ -144,7 +155,8 @@ CONSTANTS MaxTasks, NPipes, Cap, PipeBuf, MaxLen, MaxBytes, MaxDup, Calls, MaxFr
           FixQuiesce,    \* ArmuLinux::exit and ArmuLinux::run: the end of the process and every other end of a step stop the workers
           FixLentOut,    \* ArmuLinux::pass: the run is not idle while a thread is with a worker or has an end from one to handle
           FixRetryHome,  \* ArmuLinux::dispatches: a thread inside a call that runs again makes it on the stepping thread, not on a worker
-          FixRefund      \* ArmuLinux::collect: a slice that ended gives back to the step what it was given and did not run (armu_event.ran)
+          FixRefund,     \* ArmuLinux::collect: a slice that ended gives back to the step what it was given and did not run (armu_event.ran)
+          FixTouched     \* ArmuLinux::touched_since: a fault of a worker on a page that has memory by now is no fault; the instruction runs again
 
 VARIABLES procs,    \* ArmuLinux.procs: the pids of the live processes in the order of their turns
           cur,      \* ArmuLinux.cur, counted from 1
@@ -180,29 +192,34 @@ VARIABLES procs,    \* ArmuLinux.procs: the pids of the live processes in the or
           ev,       \* the event that ended the slice of a worker: a system call, the end of the slice, a stop request, a fault
           given,    \* the units the slice of a worker was given (Worker::Running.given), 0 for none
           refund,   \* ArmuLinux.refund: what the slices that ended were given and did not run, not yet taken off the charges of the step
-          faddr,    \* Wait::Futex.addr
+          faddr,    \* Wait::Futex.key: <<pid, address, without the flag>>, or <<0, word of the shared memory, TRUE>>
           fbits,    \* Wait::Futex.bitset
-          fq,       \* per process, its threads whose wait is a futex, in the order of Wait::Futex.seq
+          fq,       \* the threads whose wait is a futex, in the order of Wait::Futex.seq
           wrote,    \* Thread.wrote
           call,     \* the system call the pc of a thread stands at, or none
           frames,   \* the signal frames on the stack of a thread: the mask and the call to go back to
           ctid,     \* Thread.clear_tid
-          word,     \* the futex words of a process: guest memory
+          word,     \* the futex words of a process: guest memory; word[0] holds those of the shared memory
+          remapped, \* the processes whose mapping of the shared memory is at the other addresses
+          fword,    \* ghost: the word a futex wait is on, as Linux names it
+          astray,   \* ghost: a wake or requeue took other waiters than Linux takes
           buf,      \* Pipe.buf
           readers,  \* Pipe.readers
           writers,  \* Pipe.writers
           made,     \* pipes created so far
           sent,     \* ghost: bytes that entered a pipe. The bytes of a pipe are numbered in the order they enter.
           recv,     \* ghost: bytes that left a pipe
-          ran       \* ghost: what the last iteration of the loop did, the call it made, and the thread and process whose turn it was
+          ran,      \* ghost: what the last iteration of the loop did, the call it made, and the thread and process whose turn it was
+          page      \* GuestMem: the page of "touch": "none" (no memory), "mapped", or "segv" (ghost: a thread died by a fault on it once mapped)
 
 vars == <<procs, cur, th, rest, turn, waiting, calls, result, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
-          fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, ran, hostw, hready, used, work, out, ev, given, refund>>
+          fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, ran, hostw, hready, used, work, out, ev, given, refund,
+          remapped, fword, astray, page>>
 
 ASSUME Ops \subseteq {"nop", "pipe2", "close", "dup", "read", "write", "sendfile", "ppoll", "clone", "clone_thread", "wait", "kill", "tkill", "exit",
                      "exit_group", "sched_yield", "set_tid", "sigaction", "sigmask", "sigreturn", "execve", "futex_wait", "futex_wake",
-                     "futex_requeue", "nanosleep", "hread", "hpoll", "store", "fault", "robust", "timeout", "bitset", "cmp", "fork_ctid",
-                     "hsupply", "hsleep", "hostcall", "profile", "hsignal", "sigwait"}
+                     "futex_requeue", "mremap", "nanosleep", "hread", "hpoll", "store", "fault", "robust", "timeout", "bitset", "cmp", "fork_ctid",
+                     "hsupply", "hsleep", "hostcall", "profile", "hsignal", "sigwait", "touch", "mmap"}
 ASSUME KillSigs \subseteq {10, 11, 13, 17} /\ CatchSigs \subseteq {10, 11, 13, 17} /\ Dispositions \subseteq {"dfl", "ign", "h", "hr"}
 ASSUME Workers \in Nat
 
@@ -215,10 +232,17 @@ SIGPIPE == 13
 SIGCHLD == 17
 Sig == {SIGUSR, SIGSEGV, SIGPIPE, SIGCHLD}
 NoAddr == 0
+NoKey == <<0, 0, FALSE>>
+\* What a configuration or a trace overrides: the addresses whose words are in shared memory, and the mutations of the key and of the wake.
+SharedWords == {}
+BothWords == {1, 2}
+OwnProcessOnly == FALSE
+KeyByAddress == FALSE
+KeyWithoutFlag == FALSE
 NoCmp == 2  \* no value to compare: a futex word holds 0 or 1
 NoFds == [d \in Desc |-> 0]
 \* a, b: addresses, pids or pipes; n: a count or a value; lim, cmp: of a requeue; tm: a timeout is given.
-Call(op) == [op |-> op, a |-> 0, b |-> 0, n |-> 0, lim |-> 0, cmp |-> NoCmp, tm |-> FALSE, bits |-> {}, ds |-> {}, ss |-> {}, disp |-> "dfl"]
+Call(op) == [op |-> op, sh |-> FALSE, a |-> 0, b |-> 0, n |-> 0, lim |-> 0, cmp |-> NoCmp, tm |-> FALSE, bits |-> {}, ds |-> {}, ss |-> {}, disp |-> "dfl"]
 NoCall == Call("none")
 NoRan == [k |-> "none", op |-> "none", t |-> 0, g |-> 0, n |-> 0]
 NoEv == [k |-> "none", c |-> NoCall]
@@ -237,7 +261,7 @@ S == [procs |-> procs, cur |-> cur, th |-> th, rest |-> rest, turn |-> turn, wai
       wait |-> wait, timed |-> timed, done |-> done, faddr |-> faddr, fbits |-> fbits, fq |-> fq, wrote |-> wrote, call |-> call,
       frames |-> frames, ctid |-> ctid, word |-> word, buf |-> buf, readers |-> readers, writers |-> writers, made |-> made, sent |-> sent,
       recv |-> recv, ran |-> ran, hostw |-> hostw, hready |-> hready, out |-> out, ev |-> ev, given |-> given, refund |-> refund,
-      halt |-> 0]
+      remapped |-> remapped, fword |-> fword, astray |-> astray, page |-> page, halt |-> 0]
 \* halt is no variable: what the slices stopped in an iteration ran, which Took adds to work.
 Commit(n) ==
   /\ procs' = n.procs /\ cur' = n.cur /\ th' = n.th /\ rest' = n.rest /\ turn' = n.turn /\ waiting' = n.waiting /\ calls' = n.calls
@@ -246,6 +270,7 @@ Commit(n) ==
   /\ fbits' = n.fbits /\ fq' = n.fq /\ wrote' = n.wrote /\ call' = n.call /\ frames' = n.frames /\ ctid' = n.ctid /\ word' = n.word
   /\ buf' = n.buf /\ readers' = n.readers /\ writers' = n.writers /\ made' = n.made /\ sent' = n.sent /\ recv' = n.recv /\ ran' = n.ran
   /\ hostw' = n.hostw /\ hready' = n.hready /\ out' = n.out /\ ev' = n.ev /\ given' = n.given /\ refund' = n.refund
+  /\ remapped' = n.remapped /\ fword' = n.fword /\ astray' = n.astray /\ page' = n.page
 
 Live(s) == {t \in Ids : s.tg[t] # 0}
 Group(s, g) == {t \in Ids : s.tg[t] = g}
@@ -313,27 +338,45 @@ KillReady(s, t) == {sig \in Ready(s, t) : s.act[s.tg[t]][sig] = "dfl" /\ sig # S
 Acts(s, t) == IF s.wait[t] = "held" THEN KillReady(s, t) ELSE Ready(s, t)
 InHostcall(s, t) == s.wait[t] \in {"hostcall", "held"}
 
-\* The threads Proc::futex_wake looks at: parked on a, with a bitset that meets bits, not woken yet, in the order they began to wait.
-Waiters(s, g, a, bits) == SelectSeq(s.fq[g], LAMBDA u : s.faddr[u] = a /\ s.done[u] = "none" /\ s.fbits[u] \cap bits # {})
-\* Proc::futex_wake: wakes the first n and moves the next lim to wait on the word to (NoAddr: none). A thread that moves takes a new
+ObjAt(s, g, a) == IF g \in s.remapped THEN 3 - a ELSE a
+Word(s, g, a) == IF a \in SharedWords THEN s.word[0][ObjAt(s, g, a)] ELSE s.word[g][a]
+SetWord(s, g, a, v) == IF a \in SharedWords THEN [s EXCEPT !.word[0][ObjAt(s, g, a)] = v] ELSE [s EXCEPT !.word[g][a] = v]
+\* Call.sh: the operation is without FUTEX_PRIVATE_FLAG.
+\* Proc::futex_key. TrueKey is the word as Linux names it: the flag is part of the name of an address, and only without it is a word of shared
+\* memory named by the memory.
+TrueKey(s, g, a, sh) == IF sh /\ a \in SharedWords THEN <<0, ObjAt(s, g, a), TRUE>> ELSE <<g, a, sh>>
+Key(s, g, a, sh) ==
+  IF sh /\ a \in SharedWords /\ KeyByAddress THEN <<0, a, TRUE>>
+  ELSE IF KeyWithoutFlag /\ ~(sh /\ a \in SharedWords) THEN <<g, a, FALSE>>
+  ELSE TrueKey(s, g, a, sh)
+\* The threads Proc::futex_wake of the process g looks at.
+Waiters(s, g, k, bits) ==
+  SelectSeq(s.fq, LAMBDA u : s.faddr[u] = k /\ s.done[u] = "none" /\ s.fbits[u] \cap bits # {} /\ (OwnProcessOnly => s.tg[u] = g))
+First(w, n) == {w[j] : j \in 1..Min2(n, Len(w))}
+Next2(w, n, lim) == {w[j] : j \in (n + 1)..Min2(Len(w), n + lim)}
+\* Proc::futex_wake: wakes the first n and moves the next lim to wait on the address to (NoAddr: none). A thread that moves takes a new
 \* Wait::Futex.seq, so it goes to the end of the order, behind the threads that wait on the word already.
-FutexWake(s, g, a, bits, n, to, lim) ==
-  LET w == Waiters(s, g, a, bits)
-      W == {w[j] : j \in 1..Min2(n, Len(w))}
-      M == IF to = NoAddr THEN {} ELSE {w[j] : j \in (n + 1)..Min2(Len(w), n + lim)}
+FutexWake(s, g, a, sh, bits, n, to, lim) ==
+  LET w == Waiters(s, g, Key(s, g, a, sh), bits)
+      W == First(w, n)
+      M == IF to = NoAddr THEN {} ELSE Next2(w, n, lim)
+      right == SelectSeq(s.fq, LAMBDA u : s.fword[u] = TrueKey(s, g, a, sh) /\ s.done[u] = "none" /\ s.fbits[u] \cap bits # {})
+      wrong == W # First(right, n) \/ M # (IF to = NoAddr THEN {} ELSE Next2(right, n, lim))
   IN [s EXCEPT !.done = [u \in Ids |-> IF u \in W THEN "woken" ELSE @[u]],
-               !.faddr = [u \in Ids |-> IF u \in M THEN to ELSE @[u]],
-               !.fq[g] = Without(@, M) \o SelectSeq(w, LAMBDA u : u \in M)]
+               !.faddr = [u \in Ids |-> IF u \in M THEN Key(s, g, to, sh) ELSE @[u]],
+               !.fword = [u \in Ids |-> IF u \in M THEN TrueKey(s, g, to, sh) ELSE @[u]],
+               !.fq = Without(@, M) \o SelectSeq(w, LAMBDA u : u \in M),
+               !.astray = @ \/ wrong]
 \* The wait of the thread t is over, whatever it was.
 EndWait(s, t) ==
-  [s EXCEPT !.fq = [g \in Ids |-> Without(@[g], {t})], !.wait[t] = "none", !.timed[t] = FALSE, !.done[t] = "none", !.faddr[t] = NoAddr,
+  [s EXCEPT !.fq = Without(@, {t}), !.wait[t] = "none", !.timed[t] = FALSE, !.done[t] = "none", !.faddr[t] = NoKey, !.fword[t] = NoKey,
             !.fbits[t] = {}, !.hostw[t] = FALSE]
 
 \* What is left of threads and processes that are gone: nothing.
 WipeTasks(s, T) ==
   LET Keep(f, v) == [x \in Ids |-> IF x \in T THEN v ELSE f[x]]
-  IN [s EXCEPT !.fq = [g \in Ids |-> Without(@[g], T)], !.tg = Keep(@, 0), !.mask = Keep(@, {}), !.tpend = Keep(@, {}), !.wait = Keep(@, "none"),
-               !.timed = Keep(@, FALSE), !.done = Keep(@, "none"), !.faddr = Keep(@, NoAddr), !.fbits = Keep(@, {}), !.wrote = Keep(@, 0),
+  IN [s EXCEPT !.fq = Without(@, T), !.tg = Keep(@, 0), !.mask = Keep(@, {}), !.tpend = Keep(@, {}), !.wait = Keep(@, "none"),
+               !.timed = Keep(@, FALSE), !.done = Keep(@, "none"), !.faddr = Keep(@, NoKey), !.fword = Keep(@, NoKey), !.fbits = Keep(@, {}), !.wrote = Keep(@, 0),
                !.call = Keep(@, NoCall), !.frames = Keep(@, <<>>), !.ctid = Keep(@, NoAddr), !.hostw = Keep(@, FALSE),
                \* The end of a thread that ended meanwhile goes with it (ArmuLinux::collect); a worker that still runs its cpu is not stopped by this.
                !.out = [x \in Ids |-> IF x \in T /\ @[x] # "run" THEN "none" ELSE @[x]],
@@ -341,7 +384,8 @@ WipeTasks(s, T) ==
                !.given = [x \in Ids |-> IF x \in T /\ s.out[x] # "run" THEN 0 ELSE @[x]]]
 WipeGroups(s, G) ==
   LET Keep(f, v) == [x \in Ids |-> IF x \in G THEN v ELSE f[x]]
-  IN [s EXCEPT !.ppid = Keep(@, 0), !.act = Keep(@, [x \in Sig |-> "dfl"]), !.word = Keep(@, [a \in Addrs |-> 0]), !.fq = Keep(@, <<>>),
+  IN [s EXCEPT !.ppid = Keep(@, 0), !.act = Keep(@, [x \in Sig |-> "dfl"]),
+               !.word = [x \in DOMAIN @ |-> IF x \in G THEN [a \in Addrs |-> 0] ELSE @[x]], !.remapped = @ \ G,
                !.th = Keep(@, 0), !.rest = Keep(@, <<>>), !.turn = Keep(@, 0), !.ppend = Keep(@, {})]
 
 \* ArmuLinux::exit for the current process g, with all its threads. It first stops the workers.
@@ -370,8 +414,8 @@ RECURSIVE Robust(_, _, _, _)
 Robust(s, g, f, A) ==
   IF A = {} THEN s
   ELSE LET a == Lowest(A)
-           s1 == IF f[a] = "mark" THEN [s EXCEPT !.word[g][a] = 1] ELSE s
-       IN Robust(IF f[a] = "none" THEN s ELSE FutexWake(s1, g, a, Bits, 1, NoAddr, 0), g, f, A \ {a})
+           s1 == IF f[a] = "mark" THEN SetWord(s, g, a, 1) ELSE s
+       IN Robust(IF f[a] = "none" THEN s ELSE FutexWake(s1, g, a, TRUE, Bits, 1, NoAddr, 0), g, f, A \ {a})
 \* ArmuLinux::exit_thread for the current thread t of a process with other threads: Proc::thread_leaves (the robust list, then the
 \* clear-child-tid word is zeroed and one waiter on it is woken), then Proc::drop_thread.
 ThreadExit(s, t) ==
@@ -380,7 +424,7 @@ ThreadExit(s, t) ==
       r == s.rest[g]
       more == s.turn[g] < Len(r)
       Left(u) ==
-        LET s1 == IF a = NoAddr THEN u ELSE FutexWake([u EXCEPT !.word[g][a] = 0], g, a, Bits, 1, NoAddr, 0)
+        LET s1 == IF a = NoAddr THEN u ELSE FutexWake(SetWord(u, g, a, 0), g, a, TRUE, Bits, 1, NoAddr, 0)
             s2 == [WipeTasks(s1, {t}) EXCEPT !.th[g] = Head(r), !.rest[g] = Tail(r), !.turn[g] = IF more THEN @ ELSE 0, !.calls = 0,
                                              !.waiting = IF FixThreadExit THEN 0 ELSE @]
         IN IF more THEN s2 ELSE NextProc(s2)
@@ -415,6 +459,12 @@ Fault(s) ==
       g == s.tg[t]
   IN IF SIGSEGV \in s.mask[t] \/ s.act[g][SIGSEGV] \notin {"h", "hr"} THEN GroupExit(s, g) ELSE Fresh(EnterHandler(s, t, SIGSEGV))
 
+\* A fault of the current thread t on the page of "touch": the first handled gives the page memory, and the thread keeps its turn. touched_since:
+\* a later one finds the memory and runs again. Without FixTouched it is the fault of a page that no mapping holds.
+Touched(s, t) ==
+  IF s.page = "none" THEN [Fresh(s) EXCEPT !.page = "mapped"]
+  ELSE IF FixTouched THEN Fresh(s) ELSE [Fault(s) EXCEPT !.page = "segv"]
+
 Appended(s, i, k) == IF k = 0 THEN s ELSE [s EXCEPT !.buf[i] = @ \o [j \in 1..k |-> s.sent[i] + j], !.sent[i] = @ + k]
 \* Proc::pipe_write: how many bytes the write c of thread t moves now.
 WriteMoves(s, t, c) ==
@@ -438,6 +488,7 @@ Block(s, t) == Out(s, t, "block")
 Do(s, t, c) ==
   LET g == s.tg[t] IN
   CASE c.op = "nop" -> {Ret(s, t)}
+    [] c.op = "mmap" -> {Ret(s, t)}  \* a call that changes mappings: not one of Alongside
     [] c.op = "pipe2" ->  \* Proc::pipe2, File::pipe_end
          LET i == s.made + 1
          IN {Ret([s EXCEPT !.made = i, !.fds[g][<<i, "r">>] = 1, !.fds[g][<<i, "w">>] = 1, !.readers[i] = 1, !.writers[i] = 1], t)}
@@ -467,12 +518,13 @@ Do(s, t, c) ==
                           \* clear-child-tid word (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID), in its own copy of the memory.
          LET k == s.nextId
              s1 == [s EXCEPT !.nextId = k + 1, !.procs = Append(@, k), !.tg[k] = k, !.th[k] = k, !.ppid[k] = g, !.fds[k] = s.fds[g],
-                             !.act[k] = s.act[g], !.mask[k] = s.mask[t], !.frames[k] = s.frames[t], !.word[k] = s.word[g], !.ctid[k] = c.a]
-         IN {Ret(IF c.a = NoAddr THEN s1 ELSE [s1 EXCEPT !.word[k][c.a] = 1], t)}
+                             !.act[k] = s.act[g], !.mask[k] = s.mask[t], !.frames[k] = s.frames[t], !.word[k] = s.word[g], !.ctid[k] = c.a,
+                             !.remapped = IF g \in @ THEN @ \cup {k} ELSE @]
+         IN {Ret(IF c.a = NoAddr THEN s1 ELSE SetWord(s1, k, c.a, 1), t)}
     [] c.op = "clone_thread" ->  \* ArmuLinux::clone_thread. c.a is the clear-child-tid word, which holds the tid while the thread lives.
          LET k == s.nextId
              s1 == AddThread([s EXCEPT !.nextId = k + 1, !.tg[k] = g, !.mask[k] = s.mask[t], !.ctid[k] = c.a], g, k)
-         IN {Ret(IF c.a = NoAddr THEN s1 ELSE [s1 EXCEPT !.word[g][c.a] = 1], t)}
+         IN {Ret(IF c.a = NoAddr THEN s1 ELSE SetWord(s1, g, c.a, 1), t)}
     [] c.op = "wait" ->  \* ArmuLinux::wait. c.a is a pid or 0 for any child, c.n = 1 is WNOHANG.
          LET zs == {z \in s.zombies : z.ppid = g /\ (c.a = 0 \/ z.pid = c.a)}
              kids == {h \in Groups(s) : s.ppid[h] = g /\ (c.a = 0 \/ h = c.a)}
@@ -496,14 +548,17 @@ Do(s, t, c) ==
              s2 == [s1 EXCEPT !.th[g] = g, !.rest[g] = <<>>, !.turn[g] = 0, !.tg[g] = g, !.mask[g] = s.mask[t], !.tpend[g] = s.tpend[t],
                               !.call[g] = s.call[t]]
              s3 == [(IF t = g THEN s2 ELSE WipeTasks(s2, {t})) EXCEPT !.act[g] = [x \in Sig |-> IF @[x] = "ign" THEN "ign" ELSE "dfl"],
-                                                                       !.frames[g] = <<>>, !.ctid[g] = NoAddr]
+                                                                       !.frames[g] = <<>>, !.ctid[g] = NoAddr,
+                                                                       !.remapped = @ \ {g}]
          IN {Ret(Closed(s3, [s.fds EXCEPT ![g] = [d \in Desc |-> IF d \in c.ds THEN 0 ELSE @[d]]]), g)}
     [] c.op = "futex_wait" ->  \* Proc::futex, FUTEX_WAIT and FUTEX_WAIT_BITSET: the word is compared and the thread parks in one call
-         IF s.word[g][c.a] # c.n THEN {Ret(s, t)}
-         ELSE {[Out([s EXCEPT !.faddr[t] = c.a, !.fbits[t] = c.bits, !.fq[g] = Append(@, t)], t, "block") EXCEPT !.w = "futex", !.timed = c.tm]}
-    [] c.op = "futex_wake" -> {Ret(FutexWake(s, g, c.a, c.bits, c.n, NoAddr, 0), t)}  \* FUTEX_WAKE and FUTEX_WAKE_BITSET
+         IF Word(s, g, c.a) # c.n THEN {Ret(s, t)}
+         ELSE {[Out([s EXCEPT !.faddr[t] = Key(s, g, c.a, c.sh), !.fword[t] = TrueKey(s, g, c.a, c.sh), !.fbits[t] = c.bits,
+                              !.fq = Append(@, t)], t, "block") EXCEPT !.w = "futex", !.timed = c.tm]}
+    [] c.op = "futex_wake" -> {Ret(FutexWake(s, g, c.a, c.sh, c.bits, c.n, NoAddr, 0), t)}  \* FUTEX_WAKE and FUTEX_WAKE_BITSET
     [] c.op = "futex_requeue" ->  \* FUTEX_REQUEUE, and FUTEX_CMP_REQUEUE when c.cmp is a value: wakes c.n waiters of c.a, moves c.lim to c.b
-         IF c.cmp # NoCmp /\ s.word[g][c.a] # c.cmp THEN {Ret(s, t)} ELSE {Ret(FutexWake(s, g, c.a, Bits, c.n, c.b, c.lim), t)}
+         IF c.cmp # NoCmp /\ Word(s, g, c.a) # c.cmp THEN {Ret(s, t)} ELSE {Ret(FutexWake(s, g, c.a, c.sh, Bits, c.n, c.b, c.lim), t)}
+    [] c.op = "mremap" -> {Ret([s EXCEPT !.remapped = IF g \in @ THEN @ \ {g} ELSE @ \cup {g}], t)}
     [] c.op = "nanosleep" -> {[Out(s, t, "block") EXCEPT !.w = "sleep", !.timed = TRUE]}  \* Proc::sleep_until
     [] c.op = "hread" ->  \* Proc::read of a stream of the host, Proc::host_waits: the host answers ARMU_ERRNO_EAGAIN when it has nothing
          IF s.hready THEN {Ret([s EXCEPT !.hready = FALSE], t)} ELSE {[Block(s, t) EXCEPT !.host = TRUE]}
@@ -597,17 +652,21 @@ UserCalls(s, t) ==
      \cup On("tkill", {[Call("tkill") EXCEPT !.a = x[1], !.n = x[2]] : x \in Live(s) \X KillSigs})
      \cup On("exit", {Call("exit")})
      \cup On("exit_group", {Call("exit_group")})
+     \cup On("mmap", {Call("mmap")})
      \cup On("sched_yield", {Call("sched_yield")})
      \cup On("set_tid", {[Call("set_tid") EXCEPT !.a = a] : a \in {x \in Addrs \cup {NoAddr} : x # s.ctid[t]}})
      \cup On("sigaction", {[Call("sigaction") EXCEPT !.a = x[1], !.disp = x[2]] : x \in {y \in CatchSigs \X Dispositions : s.act[g][y[1]] # y[2]}})
      \cup On("sigmask", {[Call("sigmask") EXCEPT !.ss = m] : m \in {m \in SUBSET CatchSigs : m # s.mask[t]}})
      \cup On("sigreturn", IF s.frames[t] # <<>> THEN {Call("sigreturn")} ELSE {})
      \cup On("execve", {[Call("execve") EXCEPT !.ds = ds] : ds \in SUBSET held})
-     \cup On("futex_wait", {[Call("futex_wait") EXCEPT !.a = x[1], !.n = x[2], !.tm = x[3], !.bits = x[4]]
-                            : x \in Addrs \X (0..1) \X ({FALSE} \cup On("timeout", {TRUE})) \X SomeBits})
-     \cup On("futex_wake", {[Call("futex_wake") EXCEPT !.a = x[1], !.n = x[2], !.bits = x[3]] : x \in Addrs \X {1, MaxTasks} \X SomeBits})
-     \cup On("futex_requeue", {[Call("futex_requeue") EXCEPT !.a = x[1], !.b = x[2], !.n = x[3], !.lim = x[4], !.cmp = x[5]]
-                               : x \in {y \in Addrs \X Addrs \X (0..1) \X {1, MaxTasks} \X ({NoCmp} \cup On("cmp", 0..1)) : y[1] # y[2]}})
+     \cup On("futex_wait", {[Call("futex_wait") EXCEPT !.a = x[1], !.n = x[2], !.tm = x[3], !.bits = x[4], !.sh = x[5]]
+                            : x \in Addrs \X (0..1) \X ({FALSE} \cup On("timeout", {TRUE})) \X SomeBits \X BOOLEAN})
+     \cup On("futex_wake", {[Call("futex_wake") EXCEPT !.a = x[1], !.n = x[2], !.bits = x[3], !.sh = x[4]]
+                            : x \in Addrs \X {1, MaxTasks} \X SomeBits \X BOOLEAN})
+     \cup On("futex_requeue", {[Call("futex_requeue") EXCEPT !.a = x[1], !.b = x[2], !.n = x[3], !.lim = x[4], !.cmp = x[5], !.sh = x[6]]
+                               : x \in {y \in Addrs \X Addrs \X (0..1) \X {1, MaxTasks} \X ({NoCmp} \cup On("cmp", 0..1)) \X BOOLEAN
+                                        : y[1] # y[2]}})
+     \cup On("mremap", {Call("mremap")})
      \cup On("nanosleep", {Call("nanosleep")})
      \cup On("hread", {Call("hread")})
      \cup On("hpoll", {Call("hpoll")})
@@ -629,11 +688,13 @@ Dispatch(s, t, left) ==
   IN {NextTurn([Fresh(s) EXCEPT !.out[t] = "run", !.given[t] = x]) : x \in IF "profile" \in Ops THEN 1..g ELSE {g}}
 \* What can end the slice of the thread t on a worker: a thread whose pc stands at a system call makes it (A7); user code makes any call, runs
 \* out its slice or faults; the host may stop it.
+TouchFault == [k |-> "fault", c |-> Call("touch")]
 Events(s, t) ==
   IF s.tg[t] = 0 THEN {Stop}
   ELSE (IF s.call[t].op # "none" THEN {[k |-> "svc", c |-> s.call[t]]}
         ELSE {[k |-> "svc", c |-> c] : c \in UserCalls(s, t)} \cup {[k |-> "yield", c |-> NoCall]} \cup On("fault", {[k |-> "fault", c |-> NoCall]}))
        \cup (IF HostStops THEN {Stop} ELSE {})
+       \cup (IF s.tg[t] # 0 /\ s.call[t].op = "none" /\ s.page = "none" THEN On("touch", {TouchFault}) ELSE {})
 \* ArmuLinux::ended: the turn of a thread t that a worker handed back, before any signal is acted on. A system call is handled as the stepping
 \* thread handles one, after the workers stop unless it is one of Alongside; a fault stops them first; the end of the slice passes the turn, or
 \* with a profile may leave it to the thread, whose next slice is the rest of the one the profile cut (A13).
@@ -645,13 +706,13 @@ Ended(s, t) ==
       c == IF s.call[t].op # "none" \/ e.c \in UserCalls(s, t) THEN e.c ELSE Call("nop")
       stopped == UNION {Syscall(q, t, c) : q \in Quiesces(s1)}
   IN CASE e.k = "svc" -> IF Alongside(c) THEN Syscall(s1, t, c) ELSE IF c.op = "futex_wait" THEN Syscall(s1, t, c) \cup stopped ELSE stopped
-       [] e.k = "fault" -> {Fault(q) : q \in Quiesces(s1)}
+       [] e.k = "fault" -> IF e.c.op = "touch" THEN {Touched(q, t) : q \in Quiesces(s1)} ELSE {Fault(q) : q \in Quiesces(s1)}
        [] OTHER -> {NextTurn(Fresh(s1))} \cup On("profile", {Fresh(s1)})
 
 \* ARMU_EV_YIELD in ArmuLinux::run: the slice ended, or the host stopped the core
 Yielded(s) == NextTurn(Fresh(s))
 \* User code stores to a futex word: no event of the core, so nothing of the scheduler changes.
-Stores(s, t) == On("store", {[s EXCEPT !.word[s.tg[t]][a] = 1 - @, !.ran = [NoRan EXCEPT !.k = "store"]] : a \in Addrs})
+Stores(s, t) == On("store", {[SetWord(s, s.tg[t], a, 1 - Word(s, s.tg[t], a)) EXCEPT !.ran = [NoRan EXCEPT !.k = "store"]] : a \in Addrs})
 
 \* One iteration of the loop of ArmuLinux::run. A parked thread is looked at by ArmuLinux::unpark. A signal is acted on when its thread is about to
 \* run and is not inside a call that runs again; a thread whose pc stands at a system call makes that call; user code makes any call, ends its
@@ -689,14 +750,15 @@ Init ==
   /\ act = [g \in Ids |-> [x \in Sig |-> "dfl"]]
   /\ mask = [t \in Ids |-> {}] /\ tpend = [t \in Ids |-> {}] /\ ppend = [g \in Ids |-> {}]
   /\ wait = [t \in Ids |-> "none"] /\ timed = [t \in Ids |-> FALSE] /\ done = [t \in Ids |-> "none"]
-  /\ faddr = [t \in Ids |-> NoAddr] /\ fbits = [t \in Ids |-> {}] /\ fq = [g \in Ids |-> <<>>]
+  /\ faddr = [t \in Ids |-> NoKey] /\ fbits = [t \in Ids |-> {}] /\ fq = <<>>
+  /\ fword = [t \in Ids |-> NoKey] /\ remapped = {} /\ astray = FALSE
   /\ wrote = [t \in Ids |-> 0]
   /\ call = [t \in Ids |-> NoCall] /\ frames = [t \in Ids |-> <<>>] /\ ctid = [t \in Ids |-> NoAddr]
-  /\ word = [g \in Ids |-> [a \in Addrs |-> 0]]
+  /\ word = [g \in 0..MaxTasks |-> [a \in Addrs |-> 0]]
   /\ buf = [i \in Pipes |-> <<>>] /\ readers = [i \in Pipes |-> 0] /\ writers = [i \in Pipes |-> 0]
   /\ sent = [i \in Pipes |-> 0] /\ recv = [i \in Pipes |-> 0]
   /\ hostw = [t \in Ids |-> FALSE] /\ hready = FALSE /\ used = 0 /\ work = 0
-  /\ out = [t \in Ids |-> "none"] /\ ev = [t \in Ids |-> NoEv] /\ given = [t \in Ids |-> 0] /\ refund = 0
+  /\ out = [t \in Ids |-> "none"] /\ ev = [t \in Ids |-> NoEv] /\ given = [t \in Ids |-> 0] /\ refund = 0 /\ page = "none"
 
 \* ArmuLinux::run: what an iteration is charged, and the return of the step when the charges reach the budget. A store of user code is no
 \* iteration. Without FixCharge only the end of a slice is charged.
@@ -745,7 +807,7 @@ PostOf(t, e, r) ==
 WorkerPost == \E t \in Running(S) : \E e \in Events(S, t) : \E r \in RanOf(S, t, e.k) : PostOf(t, e, r)
 \* The user code a worker runs stores to a futex word. A slice that begins at a system call makes it first (A7).
 StoreOf(t, a) ==
-  /\ Commit([S EXCEPT !.word[tg[t]][a] = 1 - @, !.ran = [NoRan EXCEPT !.k = "store", !.t = t]])
+  /\ Commit([SetWord(S, tg[t], a, 1 - Word(S, tg[t], a)) EXCEPT !.ran = [NoRan EXCEPT !.k = "store", !.t = t]])
   /\ UNCHANGED <<used, work>>
 Storing(s) == {u \in Running(s) : s.call[u].op = "none"}
 WorkerStore == "store" \in Ops /\ \E t \in Storing(S), a \in Addrs : StoreOf(t, a)
@@ -764,7 +826,8 @@ HostResume ==
      \/ result = "wait" /\ (\E u \in Live(S) : Timed(S, u)) /\ hready' = hready
   /\ result' = "run" /\ used' = 0 /\ work' = 0 /\ ran' = [NoRan EXCEPT !.k = "host"]
   /\ UNCHANGED <<procs, cur, th, rest, turn, waiting, calls, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
-                 fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, hostw, out, ev, given, refund>>
+                 fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, hostw, out, ev, given, refund, remapped, fword,
+                 astray, page>>
 \* The embedder between two steps, and its next call of armu_linux_step (A12). After a host call it calls again, and may first hold the thread of
 \* the event (armu_linux_hostcall_hold); whenever it calls again it may resume threads it holds (armu_linux_hostcall_resume, which starts the count
 \* of waiting turns again); after "waiting for the host" this is a reason to call again, beside those of HostResume.
@@ -834,6 +897,8 @@ StepBound == work <= Budget
 ChargeExact == Budget > 0 /\ result # "exit" => used = work + Total(given, Running(S)) + refund
 \* A step returns ARMU_LINUX_YIELD only when its charges have reached its budget, with what its slices did not run taken back (linux.h).
 YieldFull == result = "yield" /\ Budget > 0 => used >= Budget
+TouchSound == page # "segv"
+WakeSound == ~astray
 \* No guest code runs between two steps, nor after the run has ended.
 Quiet == result \notin {"run", "drain", "ending"} => Running(S) = {}
 

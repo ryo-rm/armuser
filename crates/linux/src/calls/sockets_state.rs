@@ -1,5 +1,5 @@
-// The state of the sockets: stream sockets of the local family and of the two internet families, where one process of the run listens and the
-// processes of the same run connect (rows and handlers in sockets.rs). The shared code holds one Global and calls Kind for a descriptor (hooks.rs).
+// The state of the sockets: stream sockets of the local family and of the two internet families, and sequenced-packet sockets of the local family,
+// where one process of the run listens and the processes of the same run connect (rows and handlers in sockets.rs). The shared code holds one Global and calls Kind for a descriptor (hooks.rs).
 //
 // A socket is the state of an open file (Special::Socket), shared by dup and fork. A connection is two sockets that name each other weakly; the bytes
 // one writes go to the queue the other reads, which holds at most CAP bytes, each charged to the budget of hooks.rs while it waits. A connection that
@@ -35,6 +35,9 @@ use std::rc::{Rc, Weak};
 pub(crate) const AF_UNIX: u16 = 1;
 pub(crate) const AF_INET: u16 = 2;
 pub(crate) const AF_INET6: u16 = 10;
+pub(crate) const SOCK_STREAM: u8 = 1;
+pub(crate) const SOCK_DGRAM: u8 = 2;
+pub(crate) const SOCK_SEQPACKET: u8 = 5;
 const POLLERR: u16 = 8;
 const POLLHUP: u16 = 16;
 const POLLRDHUP: u16 = 0x2000;
@@ -196,22 +199,26 @@ pub(crate) struct State {
     pub phase: Phase,
     pub local: Addr,
     pub remote: Addr,
-    peer: Weak<Sock>,
+    pub(super) peer: Weak<Sock>,
     pub(super) rx: Queue,
     // SO_PASSCRED: the receives of the socket tell who sent what they take.
     pub passcred: bool,
     // The side of a connection that accept has not handed out: what is sent to it records its sender, whatever it will ask for.
     pub unaccepted: bool,
     // Each direction a shutdown of this socket or of its peer ended.
-    rd_shut: bool,
-    wr_shut: bool,
-    peer_rd_shut: bool,
+    pub(super) rd_shut: bool,
+    pub(super) wr_shut: bool,
+    pub(super) peer_rd_shut: bool,
     // The peer will send no more: it shut its writing down or closed. The reads end when the queue is empty.
-    fin: bool,
+    pub(super) fin: bool,
     // The peer is closed.
-    gone: bool,
+    pub(super) gone: bool,
     // The connection was reset, or refused: nothing more is read or written.
     pub(super) broken: bool,
+    // A datagram socket of the local family that a connect or a socketpair gave a destination, which may have closed since.
+    pub linked: bool,
+    // The open file of the socket closed.
+    pub closed: bool,
     // A connect that did not wait was refused: the socket is not connected, and reads as one that ended.
     pub refused: bool,
     // A connect that did not wait made the connection: the next connect says so with 0, the ones after it with EISCONN.
@@ -238,9 +245,9 @@ pub(crate) struct State {
     // TCP_FASTOPEN_CONNECT: the first send opens the connection (Proc::fast_open in sockets.rs).
     pub fastopen: bool,
     // The options that are only kept (options_state.rs): the level, the option and the value as the guest set it, and the other values of options that have more
-    // than an int: the timeouts of a receive and a send as the guest gave them, the device the socket is bound to, and the congestion control of a stream.
+    // than an int: the timeouts of a receive and a send in nanoseconds (None is none), the device the socket is bound to, and the congestion control of a stream.
     pub kept: Vec<(u16, u16, i32)>,
-    pub timeouts: [Vec<u8>; 2],
+    pub timeouts: [Option<i64>; 2],
     pub device: Vec<u8>,
     pub congestion: Vec<u8>,
 }
@@ -266,7 +273,7 @@ impl State {
         };
         let flags =
             [self.rd_shut, self.wr_shut, self.peer_rd_shut, self.fin, self.gone, self.broken, self.refused, self.err != 0, self.stream.is_some()];
-        (self.rx.len(), queued, flags.iter().fold(phase, |bits, &on| bits << 1 | on as u16))
+        (self.rx.len() + self.rx.count(), queued, flags.iter().fold(phase, |bits, &on| bits << 1 | on as u16))
     }
     // struct tcp_info as far as the layer knows it: only the state, which a program tests to find a peer that went away (tcpi_state), and a listener's queue and
     // backlog (tcpi_unacked and tcpi_sacked there). The timers, sizes, windows and counters a kernel fills (tcpi_rto, tcpi_snd_mss, tcpi_pmtu, tcpi_rtt, tcpi_snd_cwnd and
@@ -303,6 +310,11 @@ impl State {
 // A socket. Global and a peer name it weakly; the open file, or the queue of a listener, owns it.
 pub(crate) struct Sock {
     pub family: u16,
+    // SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET of a socket of the local family; SOCK_STREAM for every other socket, whose datagram field
+    // says what else it may be.
+    pub kind: u8,
+    // What the messages this socket sent and nobody received yet take of its send buffer (packets_state.rs).
+    pub(super) wmem: Cell<u64>,
     st: RefCell<State>,
     // The wake-ups of the socket so far (events::wakes): what woke its readers (bytes or a connection arrived, the peer shut down or closed, a
     // connect ended), what woke its writers (the same changes of state), and the times bytes left its queue, which is room for the peer's writers.
@@ -320,7 +332,7 @@ pub(crate) struct Global {
     // The path names: the inode number of the file bind made, the absolute path bind made it at, and the socket. A name outlives its socket, as the
     // file does. The path is what a restore checks the number against: the host table reports no device, and another host numbers its files its own way.
     paths: Vec<(u64, Vec<u8>, Weak<Sock>)>,
-    // The abstract names.
+    // The abstract names, which each kind of socket has of its own.
     names: Vec<(Vec<u8>, Weak<Sock>)>,
     // The sockets of the internet families that have a port.
     ports: Vec<Weak<Sock>>,
@@ -344,6 +356,8 @@ impl Sock {
         let bufs = if family == AF_UNIX { [212992; 2] } else { [16384, 131072] };
         Rc::new(Sock {
             family,
+            kind: SOCK_STREAM,
+            wmem: Cell::new(0),
             st: RefCell::new(State {
                 phase: Phase::Fresh,
                 local: Addr::None,
@@ -358,6 +372,8 @@ impl Sock {
                 fin: false,
                 gone: false,
                 broken: false,
+                linked: false,
+                closed: false,
                 refused: false,
                 told: false,
                 err: 0,
@@ -375,7 +391,7 @@ impl Sock {
                 bufs,
                 fastopen: false,
                 kept: Vec::new(),
-                timeouts: [Vec::new(), Vec::new()],
+                timeouts: [None, None],
                 device: Vec::new(),
                 congestion: Vec::new(),
             }),
@@ -424,6 +440,20 @@ impl Sock {
     }
     pub(crate) fn local(&self) -> bool {
         self.family == AF_UNIX
+    }
+    pub(crate) fn new_local(kind: u8, cred: Cred) -> Rc<Sock> {
+        let mut s = Sock::new(AF_UNIX, cred);
+        if let Some(own) = Rc::get_mut(&mut s) {
+            own.kind = kind;
+        }
+        s
+    }
+    pub(crate) fn packets(&self) -> bool {
+        self.kind != SOCK_STREAM
+    }
+    pub(super) fn wake_writers(&self) {
+        let (reads, writes, drains) = self.woke.get();
+        self.woke.set((reads, writes.wrapping_add(1), drains));
     }
     pub(crate) fn listening(&self) -> bool {
         self.with(|st| matches!(st.phase, Phase::Listening { .. }))
@@ -523,6 +553,9 @@ impl Sock {
         if self.datagram.is_some() {
             return self.poll_datagram(h, events);
         }
+        if self.packets() {
+            return self.poll_packets(events);
+        }
         self.settle(h);
         let Some(fd) = self.stream(h.state()) else { return self.poll(events) };
         // The host can end a wait for this descriptor, whatever was asked of it.
@@ -551,11 +584,15 @@ impl Sock {
     }
 
     // Two connected sockets of the local family, as socketpair makes them.
-    pub(crate) fn pair(cred: Cred) -> (Rc<Sock>, Rc<Sock>) {
-        let (a, b) = (Sock::new(AF_UNIX, cred), Sock::new(AF_UNIX, cred));
+    pub(crate) fn pair(kind: u8, cred: Cred) -> (Rc<Sock>, Rc<Sock>) {
+        let (a, b) = (Sock::new_local(kind, cred), Sock::new_local(kind, cred));
         for (this, other) in [(&a, &b), (&b, &a)] {
             this.with(|st| {
-                st.phase = Phase::Connected;
+                if kind == SOCK_DGRAM {
+                    st.linked = true;
+                } else {
+                    st.phase = Phase::Connected;
+                }
                 st.peer = Rc::downgrade(other);
                 st.peer_cred = Some(cred);
             });
@@ -567,7 +604,10 @@ impl Sock {
     // client asked for), and the client is named `from`. The cost of the new socket is the caller's to charge.
     fn establish(client: &Rc<Sock>, listener: &Rc<Sock>, at: Addr, from: Addr) {
         let cred = client.with(|c| c.cred);
-        let server = Sock::new(listener.family, cred);
+        let server = match listener.family {
+            AF_UNIX => Sock::new_local(listener.kind, cred),
+            family => Sock::new(family, cred),
+        };
         let inherited = listener.with(|l| (l.reuseaddr, l.keepalive, l.nodelay, l.cork, l.keep, l.linger, l.v6only, l.bufs, l.cred));
         let passcred = listener.with(|l| l.passcred);
         server.with(|s| {
@@ -688,7 +728,8 @@ impl Sock {
 
     // The bytes a read would find (FIONREAD).
     pub(crate) fn held(&self) -> usize {
-        self.with(|st| st.rx.len())
+        let first_alone = self.kind == SOCK_DGRAM;
+        self.with(|st| if first_alone { st.rx.first_len() } else { st.rx.len() })
     }
 
     fn gate(&self) -> Gate {
@@ -722,10 +763,11 @@ impl Sock {
 
     // shutdown of a connected socket: way has 1 for the reading and 2 for the writing.
     pub(crate) fn shut_down(&self, way: u8) {
+        let alone = self.kind == SOCK_DGRAM;
         let peer = self.with(|st| {
             st.rd_shut |= way & 1 != 0;
             st.wr_shut |= way & 2 != 0;
-            st.peer.upgrade()
+            st.peer.upgrade().filter(|_| !alone)
         });
         if let Some(peer) = peer {
             peer.with(|st| {
@@ -737,14 +779,14 @@ impl Sock {
 
     // The peer of this socket closed: with a reset, or as the end of what it sends.
     fn peer_closed(&self, reset: bool) {
+        let messages = self.packets();
         self.with(|st| {
             st.gone = true;
             if reset {
-                st.broken = true;
+                st.broken = !messages;
                 st.err = ECONNRESET;
-            } else {
-                st.fin = true;
             }
+            st.fin |= messages || !reset;
         });
     }
 
@@ -760,7 +802,7 @@ impl Sock {
         for waiting in queue {
             // The queue is dropped here, outside the borrow: the files in it close.
             let (peer, unread) = waiting.with(|st| (std::mem::take(&mut st.peer).upgrade(), std::mem::take(&mut st.rx)));
-            state.release(unread.len() as u64 + SOCKET_COST);
+            state.release(unread.cost() + SOCKET_COST);
             if let Some(peer) = peer {
                 peer.peer_closed(true);
             }
@@ -776,13 +818,15 @@ impl Sock {
         self.stop_listening(state);
         let (peer, held, unreceived, reset, prepaid) = self.with(|st| {
             st.phase = Phase::Fresh;
-            let held = st.rx.len();
-            let unreceived = st.rx.clear();
+            st.closed = true;
+            let held = st.rx.cost();
             // A close with data nobody read is a reset, and so is one that lingers for 0 seconds on a connection of the internet families.
-            let reset = held != 0 || (!self.local() && st.linger == [1, 0]);
-            (std::mem::take(&mut st.peer).upgrade(), held, unreceived, reset, std::mem::take(&mut st.prepaid))
+            let reset = !st.rx.is_empty() || (!self.local() && st.linger == [1, 0]);
+            let unreceived = st.rx.clear();
+            let peer = std::mem::take(&mut st.peer).upgrade().filter(|_| self.kind != SOCK_DGRAM);
+            (peer, held, unreceived, reset, std::mem::take(&mut st.prepaid))
         });
-        state.release(held as u64 + SOCKET_COST + if prepaid { SOCKET_COST } else { 0 });
+        state.release(held + SOCKET_COST + if prepaid { SOCKET_COST } else { 0 });
         if let Some(peer) = peer {
             peer.peer_closed(reset);
         }
@@ -875,8 +919,8 @@ impl Global {
         });
         state.release(freed);
     }
-    pub(crate) fn at_name(&self, name: &[u8]) -> Option<Rc<Sock>> {
-        self.names.iter().find(|(n, s)| n == name && s.strong_count() != 0).and_then(|(_, s)| s.upgrade())
+    pub(crate) fn at_name(&self, name: &[u8], kind: u8) -> Option<Rc<Sock>> {
+        self.names.iter().filter(|(n, _)| n == name).filter_map(|(_, s)| s.upgrade()).find(|s| s.kind == kind)
     }
     // Gives the socket an abstract name of five hexadecimal digits that no socket has, as a kernel does for a socket with SO_PASSCRED that
     // connects without a name.
@@ -884,7 +928,7 @@ impl Global {
         let name = loop {
             self.chosen = (self.chosen + 1) & 0xfffff;
             let name = format!("{:05x}", self.chosen).into_bytes();
-            if self.at_name(&name).is_none() {
+            if self.at_name(&name, s.kind).is_none() {
                 break name;
             }
         };
@@ -1011,11 +1055,15 @@ pub(crate) fn connect_local(client: &Rc<Sock>, listener: &Rc<Sock>) -> bool {
     true
 }
 
-// A socket of the local family that is connected takes a name: its peer shows it from then on.
+// A socket of the local family that is connected takes a name: a peer that is connected back to it shows it from then on.
 pub(crate) fn renamed(s: &Rc<Sock>) {
     let (name, peer) = s.with(|st| (st.local.clone(), st.peer.upgrade()));
     if let Some(peer) = peer {
-        peer.with(|st| st.remote = name);
+        peer.with(|st| {
+            if st.peer.upgrade().is_some_and(|back| Rc::ptr_eq(&back, s)) {
+                st.remote = name;
+            }
+        });
     }
 }
 
@@ -1037,6 +1085,9 @@ impl Proc {
         if s.datagram.is_some() {
             return self.datagram_receive(s, parts, nonblock, flags);
         }
+        if s.packets() {
+            return self.packet_receive(s, parts, nonblock, flags, got);
+        }
         let passcred = s.with(|st| st.passcred);
         if let Some(fd) = s.live(&self.h) {
             let r = self.stream_receive(s, fd, parts, nonblock);
@@ -1051,7 +1102,7 @@ impl Proc {
                     answer
                 }
                 None if nonblock => err(ARMU_ERRNO_EAGAIN),
-                None => self.socket_wait(s, "recvfrom"),
+                None => self.socket_wait(s, false),
             };
         }
         let (span, sender) = s.with(|st| (st.rx.span(passcred), Some(st.rx.sender())));
@@ -1104,6 +1155,9 @@ impl Proc {
         // The parts of a write to a datagram socket are one datagram to the destination of its connect.
         if s.datagram.is_some() {
             return self.datagram_send(s, parts, None, nonblock, "sendto");
+        }
+        if s.packets() {
+            return self.packet_send(s, parts, None, nonblock, with, "sendto");
         }
         let total = parts.iter().fold(0u64, |t, p| t.saturating_add(p.1)).min(1 << 30);
         if let Some(fd) = s.live(&self.h).filter(|_| !s.with(|st| st.wr_shut)) {
@@ -1159,7 +1213,7 @@ impl Proc {
             return if done != 0 || total == 0 { done as i64 } else { err(ARMU_ERRNO_EAGAIN) };
         }
         self.th.wrote = done;
-        self.wait_for(Wait::Retry, None)
+        self.socket_wait(s, true)
     }
 
     // The credentials bytes from s to peer are sent with: the sender's while either end asks for them.
@@ -1209,7 +1263,7 @@ impl Proc {
                     return err(ARMU_ERRNO_EAGAIN);
                 }
                 self.h.state().host_wait.set(true);
-                return self.wait_for(Wait::Retry, None);
+                return self.socket_wait(s, false);
             }
             self.h.close(fd);
             s.over_host(r);
@@ -1248,7 +1302,7 @@ impl Proc {
                     }
                     self.th.wrote = done;
                     self.h.state().host_wait.set(true);
-                    return self.wait_for(Wait::Retry, None);
+                    return self.socket_wait(s, true);
                 }
                 self.h.close(fd);
                 s.over_host(r);
@@ -1263,6 +1317,9 @@ impl Proc {
     // count and calls again.
     pub(crate) fn socket_sendfile(&mut self, f: &File, s: &Rc<Sock>, input: &File, inf: i32, n: u64) -> i64 {
         inbound_state::watch(s, self.h.state());
+        if s.packets() {
+            return self.limit("sendfile", "to a datagram or sequenced-packet socket", "");
+        }
         if s.carried(self.h.state()) {
             return self.limit("sendfile", "to a connection outside the run", "");
         }

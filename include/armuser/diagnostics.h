@@ -111,7 +111,8 @@ int32_t armu_linux_memory_mapping_name(const armu_linux *p, size_t process, uint
    run goes on. The record belongs to the run, not to a process, and is in the snapshot like the rest of its state.
    armu_linux_first_touch_totals and armu_linux_first_touch_chain return ARMU_OK, or ARMU_ERR_ARG for NULL and for an index past the last chain; with
    first_touch_frames 0 there is nothing recorded, and ARMU_ERR_BUSY from a function of the host table or of the page source. The second copies the first `cap` addresses of the chain into `addresses` and tells its length in out->frames.
-   pages counts every first touched page, those of the dropped chains too. */
+   pages counts every first touched page, those of the dropped chains too. A page of a shared object (linux.h, "Shared memory") is one page, touched
+   first by whichever process makes it. */
 enum { ARMU_FIRST_TOUCH_INSN = 0, ARMU_FIRST_TOUCH_CALL = 1, ARMU_FIRST_TOUCH_MMAP = 2, ARMU_FIRST_TOUCH_BRK = 3, ARMU_FIRST_TOUCH_MREMAP = 4 };
 typedef struct {
   uint32_t frames;               /* armu_linux_config.first_touch_frames */

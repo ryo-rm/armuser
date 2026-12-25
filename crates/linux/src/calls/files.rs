@@ -23,7 +23,7 @@ pub(crate) const ROWS: &[Call] = &[
     call("dup3", "", &[], &[], |p, a| p.dup3(a[0], a[1], a[2])),
     // F_SETOWN and F_SETSIG are kept for the guest to read back: no SIGIO is sent, so turning on O_ASYNC stops the run. A pipe holds 65536 bytes whatever is asked, so F_SETPIPE_SZ
     // answers that and is EPERM past it. Every other command, the locks of an open file and the seals among them, is EINVAL.
-    call("fcntl", "", &[], &["F_SETFL that changes O_APPEND of a host file", ASYNC_SET], |p, a| p.fcntl(a[0], a[1], a[2])),
+    call("fcntl", "statfs", &[], &["F_SETFL that changes O_APPEND of a host file", ASYNC_SET], |p, a| p.fcntl(a[0], a[1], a[2])),
     // No fd is a terminal in this layer, unless the host serves it (host_devices): the terminal requests fail with ENOTTY, as every request the layer does
     // not have does. A request that changes a network interface is EPERM. FIOASYNC that turns on O_ASYNC of a pipe, a socket, a device or a stream stops the run.
     call("ioctl", "", &[], &[ASYNC_REQUEST], |p, a| {
@@ -111,7 +111,12 @@ pub(crate) const ROWS: &[Call] = &[
         "sendfile",
         "read write",
         &[],
-        &["a write to a file that a shared mapping holds", "of a memfd", "to a connection outside the run"],
+        &[
+            "a write to a file that a shared mapping holds",
+            "of a memfd",
+            "to a connection outside the run",
+            "to a datagram or sequenced-packet socket",
+        ],
         |p, a| p.sendfile(a[0], a[1], a[2], a[3]),
     ),
     call(
@@ -152,8 +157,11 @@ pub(crate) const ROWS: &[Call] = &[
         &[],
         |p, a| p.pipe2(a[0], a[1]),
     ),
-    call("sync", "", &[], &[], |_, _| 0),
-    call("syncfs", "", &[], &[], |p, a| if p.file(a[0]).is_some() { 0 } else { err(ARMU_ERRNO_EBADF) }),
+    call("sync", "", &[], &[], |p, _| {
+        p.files_settle();
+        0
+    }),
+    call("syncfs", "", &[], &[], |p, a| if p.file(a[0]).is_some() { p.files_settle() } else { err(ARMU_ERRNO_EBADF) }),
     // The descriptors of the range that are open, closed or marked close-on-exec. The table is the process's own, so CLOSE_RANGE_UNSHARE (a table of its own
     // for a thread) stops the run.
     call("close_range", "", &[bits("flags", 16, &[("CLOSE_RANGE_CLOEXEC", 4)], &[("CLOSE_RANGE_UNSHARE", 2)])], &[], |p, a| {
@@ -162,7 +170,7 @@ pub(crate) const ROWS: &[Call] = &[
     // The advice is a hint a kernel may ignore, and the layer does.
     call("fadvise64", "", &[], &[], |p, a| match p.data_file(a[0]) {
         None => err(ARMU_ERRNO_EBADF),
-        Some(f) if f.pipe.is_some() || f.special.is_some() => err(ARMU_ERRNO_ESPIPE),
+        Some(f) if f.pipe.is_some() || (f.special.is_some() && f.memfd().is_none()) => err(ARMU_ERRNO_ESPIPE),
         Some(_) if a[3] > 5 => err(ARMU_ERRNO_EINVAL),
         Some(_) => 0,
     }),
@@ -197,7 +205,7 @@ pub(crate) const ROWS: &[Call] = &[
     call("readlinkat", "readlink", &[], &[], |p, a| p.readlinkat(sign(a[0]), a[1], a[2], a[3])),
     call("fchmod", "fchmod", &[], &[], |p, a| p.fchmod(a[0], a[1])),
     call("fchmodat", "chmod", &[], &[], |p, a| p.chmodat(sign(a[0]), a[1], a[2])),
-    call("fchown", "fchown", &[], &[], |p, a| p.fchown(a[0], a[1], a[2])),
+    call("fchown", "fchown", &[], &["that gives a memfd another owner"], |p, a| p.fchown(a[0], a[1], a[2])),
     call(
         "fchownat",
         "chown fchown",
@@ -277,7 +285,7 @@ pub(crate) const ROWS: &[Call] = &[
     call("readahead", "", &[], &[], |p, a| p.readahead(a[0])),
     call("openat2", "stat open fstat fchown", &[], &[], |p, a| p.openat2(sign(a[0]), a[1], a[2], a[3])),
     call("mknodat", "stat open fchown close", &[], &[], |p, a| p.mknodat(sign(a[0]), a[1], a[2])),
-    call("splice", "read write seek", &[], &["a write to a file that a shared mapping holds", "of a socket"], |p, a| p.splice(a)),
+    call("splice", "read write seek", &[], &["a write to a file that a shared mapping holds", "of a memfd", "of a socket"], |p, a| p.splice(a)),
     call("tee", "", &[], &[], |p, a| p.tee(a[0], a[1], a[2], a[3])),
     call("vmsplice", "", &[], &[], |p, a| p.vmsplice(a[0], a[1], a[2], a[3])),
 ];
