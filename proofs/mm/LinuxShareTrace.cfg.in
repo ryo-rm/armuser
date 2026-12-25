@@ -1,0 +1,12 @@
+INIT TInit
+NEXT TNext
+CONSTANTS
+  Procs = {}
+  Slots = {}
+  Objects = {}
+  Pages = {}
+  Memory = TRUE
+  Mutation = "none"
+  Required = {@required@}
+INVARIANT NoFreeWhileShown OneBacking NoViewPastEnd SealHolds TraceNotDone
+CHECK_DEADLOCK FALSE

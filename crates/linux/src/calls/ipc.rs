@@ -4,9 +4,12 @@
 // per host state (below), shared by every process of the run, as the kernel's IPC namespace is.
 use super::queues_state;
 use crate::events::Parked;
+use crate::mm::{MAP_FIXED_NOREPLACE, MAP_SHARED};
+use crate::shared::{self, ObjectAt};
 use crate::syscall::*;
 use crate::{page_up, Proc, PAGE};
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 const IPC_CREAT: u64 = 0o1000;
 const IPC_EXCL: u64 = 0o2000;
@@ -17,9 +20,6 @@ const SHM_RDONLY: u64 = 0o10000;
 const SHM_RND: u64 = 0o20000;
 const SHM_DEST: u32 = 0o1000; // in the mode of a segment that is removed and still attached
 
-pub(crate) const SEGMENTS_OVER: &str = "when a process ends holding copies of segments larger than the memory of the guest";
-const NOT_MINE: i64 = i64::MIN; // inside a table: the call must stop, which the table cannot do
-const TWICE: i64 = i64::MIN + 1;
 const ARMU_E2BIG: i32 = 7;
 const ENOMSG: i32 = 42;
 const EIDRM: i32 = 43;
@@ -116,8 +116,8 @@ struct Set {
 struct Segment {
     perm: Perm,
     size: u64,
-    data: Vec<u8>,             // what the segment holds while it is detached; empty is all zeros
-    attached: Vec<(i64, u64)>, // the process and the address of each attach
+    // Every mapping holds a reference too, which is how sweep_segments knows that a removed segment is unused.
+    bytes: Rc<shared::Object>,
     cpid: i32,
     lpid: i32,
     atime: i64,
@@ -178,7 +178,7 @@ impl<T: Object> Table<T> {
         }
     }
     // Makes the object: build gets the permissions it starts with. Err is the errno.
-    fn create(&mut self, key: i32, flg: u64, who: &Who, build: impl FnOnce(Perm) -> T) -> Result<i32, i64> {
+    fn create(&mut self, key: i32, flg: u64, who: &Who, build: impl FnOnce(Perm, i32) -> T) -> Result<i32, i64> {
         if self.objs.len() >= self.cap {
             return Err(err(ARMU_ERRNO_ENOSPC));
         }
@@ -196,11 +196,12 @@ impl<T: Object> Table<T> {
         }
         self.next = idx + 1;
         let perm = Perm { key, uid: who.uid, gid: who.gid, cuid: who.uid, cgid: who.gid, mode: (flg & 0o777) as u32, seq: self.seq };
-        self.objs.insert(idx, build(perm));
-        Ok(self.id_of(idx))
+        let id = (self.seq * IDS_PER_SEQ + idx) as i32;
+        self.objs.insert(idx, build(perm, id));
+        Ok(id)
     }
     // msgget, semget and shmget: the id of the object of a key, made when the flags say so. check sees an object that exists.
-    fn get_or_create(&mut self, key: i32, flg: u64, who: &Who, check: impl FnOnce(&T) -> i64, build: impl FnOnce(Perm) -> T) -> i64 {
+    fn get_or_create(&mut self, key: i32, flg: u64, who: &Who, check: impl FnOnce(&T) -> i64, build: impl FnOnce(Perm, i32) -> T) -> i64 {
         if key != 0 {
             if let Some(id) = self.find_key(key) {
                 if flg & IPC_CREAT != 0 && flg & IPC_EXCL != 0 {
@@ -238,32 +239,30 @@ pub(crate) struct Ipc {
 }
 
 impl Ipc {
-    // Whether the namespace stays within cap when the segment id holds data.
-    fn fits(&mut self, id: i32, data: &[u8], cap: u64) -> bool {
-        let old = self.segments.as_mut().and_then(|t| t.get(id)).map_or(0, |s| s.data.len() as u64);
-        let new = if data.iter().all(|&b| b == 0) { 0 } else { data.len() as u64 };
-        (self.held() - old).saturating_add(new) <= cap
-    }
-    // The end of an attach: the bytes go back into the segment, and a removed segment that nobody holds is destroyed.
-    fn detach(&mut self, id: i32, at: (i64, u64), data: Vec<u8>, who: &Who) {
-        let Some(t) = self.segments.as_mut() else { return };
-        let Some(s) = t.get(id) else { return };
-        s.attached.retain(|&x| x != at);
-        s.data = if data.iter().all(|&b| b == 0) { Vec::new() } else { data };
-        s.lpid = who.pid as i32;
-        s.dtime = who.now;
-        if s.attached.is_empty() && s.perm.mode & SHM_DEST != 0 {
-            t.remove(id);
+    pub(crate) fn stamp_segments(&mut self, inos: &[u64], pid: i64, now: i64, attach: bool) {
+        for s in self.segments.iter_mut().flat_map(|t| t.objs.values_mut()).filter(|s| inos.contains(&s.bytes.ino)) {
+            s.lpid = pid as i32;
+            *if attach { &mut s.atime } else { &mut s.dtime } = now;
         }
     }
-    // The host memory the objects hold: the semaphore arrays, the queued message bytes and the copies of segments. A call that would grow it past the
-    // memory of the guest, less what the other groups charged to the same budget (hooks.rs), is refused, so that a guest cannot make the layer allocate
-    // without bound.
+    pub(crate) fn sweep_segments(&mut self) {
+        if let Some(t) = self.segments.as_mut() {
+            t.objs.retain(|_, s| s.perm.mode & SHM_DEST == 0 || Rc::strong_count(&s.bytes) > 1);
+        }
+    }
+    // Before the state of the run goes: a segment gives its pages back to it.
+    pub(crate) fn drop_segments(&mut self) {
+        self.segments = None;
+    }
+    pub(crate) fn forget_waiters(&mut self, pid: i64) {
+        self.waiters.retain(|w| w.0 != pid);
+    }
+    // The host memory outside the budget's own count. A call that would grow it past the memory of the guest, less what the other groups charged to the
+    // same budget (hooks.rs), is refused, so that a guest cannot make the layer allocate without bound.
     pub(crate) fn held(&self) -> u64 {
         let sets: u64 = self.sets.as_ref().map_or(0, |t| t.objs.values().map(|s| s.vals.len() as u64 * 6).sum());
         let queues: u64 = self.queues.as_ref().map_or(0, |t| t.objs.values().map(|q| q.cbytes).sum());
-        let segments: u64 = self.segments.as_ref().map_or(0, |t| t.objs.values().map(|s| s.data.len() as u64).sum());
-        sets + queues + segments
+        sets + queues
     }
 }
 
@@ -319,7 +318,7 @@ impl Proc {
                 flg,
                 &who,
                 |_| 0,
-                |perm| Queue { perm, msgs: VecDeque::new(), cbytes: 0, qbytes: MSGMNB, stime: 0, rtime: 0, ctime: who.now, lspid: 0, lrpid: 0 },
+                |perm, _| Queue { perm, msgs: VecDeque::new(), cbytes: 0, qbytes: MSGMNB, stime: 0, rtime: 0, ctime: who.now, lspid: 0, lrpid: 0 },
             )
         })
     }
@@ -519,7 +518,7 @@ impl Proc {
             if fresh && (key == 0 || flg & IPC_CREAT != 0) && held.saturating_add(nsems as u64 * 6) > cap {
                 return err(ARMU_ERRNO_ENOSPC);
             }
-            t.get_or_create(key, flg, &who, check, |perm| Set {
+            t.get_or_create(key, flg, &who, check, |perm, _| Set {
                 perm,
                 vals: vec![0; nsems as usize],
                 pids: vec![0; nsems as usize],
@@ -730,17 +729,18 @@ impl Proc {
             return 0;
         }
         let who = self.who();
+        let (host, budget) = (self.h, self.size);
         self.with_ipc(|ipc| {
+            ipc.sweep_segments();
             let t = ipc.segments.get_or_insert_with(|| Table::new(SHMMNI));
             let check = |s: &Segment| if size > s.size { err(ARMU_ERRNO_EINVAL) } else { 0 };
             if (key == 0 || (t.find_key(key).is_none() && flg & IPC_CREAT != 0)) && !(1..=SHMMAX).contains(&size) {
                 return err(ARMU_ERRNO_EINVAL);
             }
-            t.get_or_create(key, flg, &who, check, |perm| Segment {
+            t.get_or_create(key, flg, &who, check, |perm, id| Segment {
                 perm,
                 size,
-                data: Vec::new(),
-                attached: Vec::new(),
+                bytes: shared::Object::named(host, budget, size, id as u64, format!("/SYSV{:08x} (deleted)", key as u32).into_bytes()),
                 cpid: who.pid as i32,
                 lpid: 0,
                 atime: 0,
@@ -750,9 +750,14 @@ impl Proc {
         })
     }
 
-    // A segment is memory that two processes see as one. The memories of the layer's processes are separate, so a segment is a copy that goes into the
-    // address space at shmat and back at shmdt, which is right for what one process does with it and for the processes that take turns with a detach
-    // between. A process that attaches a segment another one made, or one that holds it twice, would see a copy that does not follow: the run stops.
+    pub(crate) fn segments_detached(&mut self, inos: &[u64]) {
+        let who = self.who();
+        self.with_ipc(|ipc| {
+            ipc.stamp_segments(inos, who.pid, who.now, false);
+            ipc.sweep_segments();
+        });
+    }
+
     pub(crate) fn shmat(&mut self, a: [u64; 6]) -> i64 {
         let (id, mut addr, flg) = (a[0] as i32, a[1], a[2] as u32 as u64);
         if !self.takes("shmat", "flags", flg) {
@@ -767,9 +772,6 @@ impl Proc {
         if id < 0 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        if addr != 0 {
-            return self.limit("shmat", "at an address", "");
-        }
         let who = self.who();
         let read_only = flg & SHM_RDONLY != 0;
         let found = self.with_ipc(|ipc| {
@@ -777,84 +779,48 @@ impl Proc {
             if !s.perm.allows(&who, if read_only { 4 } else { 6 }) {
                 return Err(err(ARMU_ERRNO_EACCES));
             }
-            if s.cpid as i64 != who.pid {
-                return Err(NOT_MINE);
-            }
-            if !s.attached.is_empty() {
-                return Err(TWICE);
-            }
-            Ok((s.size, s.data.clone()))
+            Ok((s.size, s.bytes.clone()))
         });
-        let (size, data) = match found {
+        let (size, bytes) = match found {
             Ok(f) => f,
-            Err(NOT_MINE) => return self.limit("shmat", "of a segment made by another process", ""),
-            Err(TWICE) => return self.limit("shmat", "of a segment that is attached already", ""),
             Err(e) => return e,
         };
-        let len = page_up(size);
-        let at = self.sys_mmap(0, len, if read_only { 1 } else { 3 }, 0x21, u64::MAX, 0);
-        if at <= 0 {
-            return if at == 0 { 0 } else { err(ARMU_ERRNO_ENOMEM) };
+        let (len, ino) = (page_up(size), bytes.ino);
+        // Without SHM_REMAP an attach at an address replaces nothing.
+        if addr != 0 && !addr.checked_add(len).is_some_and(|end| self.mem.lazy_range(addr, end)) {
+            return self.limit("shmat", "at an address inside the direct region", "");
         }
-        let at = at as u64;
-        if self.put(at, &data).is_none() {
-            self.sys_munmap(at, len);
-            return err(ARMU_ERRNO_ENOMEM);
+        let flags = MAP_SHARED | if addr != 0 { MAP_FIXED_NOREPLACE } else { 0 };
+        let object = ObjectAt { object: bytes, offset: 0 };
+        let at = self.map_object(addr, len, if read_only { 1 } else { 3 }, flags, object, read_only, "of a System V segment");
+        if at == -(ARMU_ERRNO_EEXIST as i64) {
+            return err(ARMU_ERRNO_EINVAL);
         }
-        self.with_ipc(|ipc| {
-            if let Some(s) = ipc.segments.as_mut().and_then(|t| t.get(id)) {
-                s.attached.push((who.pid, at));
-                s.lpid = who.pid as i32;
-                s.atime = who.now;
-            }
-        });
-        at as i64
+        if at > 0 {
+            self.with_ipc(|ipc| ipc.stamp_segments(&[ino], who.pid, who.now, true));
+        }
+        at
     }
 
+    // Unmaps what is left of the attach that began at addr: the views of its segment from there on that show the bytes an attach at addr would.
     pub(crate) fn shmdt(&mut self, addr: u64) -> i64 {
-        let who = self.who();
-        let found = self.with_ipc(|ipc| {
-            let t = ipc.segments.as_mut()?;
-            t.objs.iter().find(|(_, s)| s.attached.contains(&(who.pid, addr))).map(|(&i, s)| (t.id_of(i), s.size))
+        if !addr.is_multiple_of(PAGE) {
+            return err(ARMU_ERRNO_EINVAL);
+        }
+        let views: Vec<(u64, u64, u64)> =
+            self.mem.views_from(addr).into_iter().filter(|v| v.start - addr == v.offset).map(|v| (v.start, v.end, v.ino)).collect();
+        let found = self.with_ipc_ref(|ipc| {
+            let t = ipc.segments.as_ref()?;
+            views.iter().find_map(|v| t.objs.values().find(|s| s.bytes.ino == v.2).map(|s| (v.2, page_up(s.size))))
         });
-        let Some((id, size)) = found.filter(|_| addr != 0) else { return err(ARMU_ERRNO_EINVAL) };
-        let len = page_up(size);
-        // What the process wrote goes back into the segment. A memory the guest unmapped itself has nothing to give back.
-        let data = self.mem.read_vec(addr, size).unwrap_or_default();
-        // A copy that would take the namespace past the memory of the guest is refused before the segment goes: the process keeps what it wrote.
-        if !self.with_ipc(|ipc| ipc.fits(id, &data, self.ipc_cap())) {
-            return err(ARMU_ERRNO_ENOMEM);
+        let Some((ino, len)) = found else { return err(ARMU_ERRNO_EINVAL) };
+        for (start, end, _) in views.into_iter().filter(|v| v.2 == ino && v.0 - addr < len) {
+            let r = self.sys_munmap(start, end - start);
+            if r != 0 {
+                return r;
+            }
         }
-        let r = self.sys_munmap(addr, len);
-        if r != 0 {
-            return r;
-        }
-        self.with_ipc(|ipc| ipc.detach(id, (who.pid, addr), data, &who));
         0
-    }
-
-    // A process that ends or runs another program holds its segments no longer, and a kernel keeps what it wrote in them. Returns false when a copy
-    // does not fit the budget of the namespace: the caller stops the run, because the bytes have nowhere to go.
-    pub(crate) fn detach_all(&mut self) -> bool {
-        let who = self.who();
-        let mine = self.with_ipc(|ipc| {
-            ipc.waiters.retain(|w| w.0 != who.pid);
-            let Some(t) = ipc.segments.as_ref() else { return Vec::new() };
-            t.objs.iter().flat_map(|(&i, s)| s.attached.iter().filter(|a| a.0 == who.pid).map(move |&a| (t.id_of(i), a, s.size))).collect::<Vec<_>>()
-        });
-        let mut fits = true;
-        for (id, at, size) in mine {
-            let data = self.mem.read_vec(at.1, size).unwrap_or_default();
-            let ok = self.with_ipc(|ipc| ipc.fits(id, &data, self.ipc_cap()));
-            fits &= ok;
-            self.with_ipc(|ipc| ipc.detach(id, at, if ok { data } else { Vec::new() }, &who));
-        }
-        fits
-    }
-
-    // Whether a process holds a segment: a fork would have to share it, which copies of memory cannot do.
-    pub(crate) fn holds_segment(&self) -> bool {
-        self.with_ipc_ref(|ipc| ipc.segments.as_ref().is_some_and(|t| t.objs.values().any(|s| s.attached.iter().any(|a| a.0 == self.pid))))
     }
 
     pub(crate) fn shmctl(&mut self, a: [u64; 6]) -> i64 {
@@ -879,7 +845,11 @@ impl Proc {
         } else {
             Vec::new()
         };
+        // shm_nattch counts the mappings of every process of the run.
+        let bytes = self.with_ipc(|ipc| ipc.segments.as_mut().and_then(|t| t.get(id)).map(|s| s.bytes.clone()));
+        let attached: u64 = bytes.map_or(0, |b| self.memories().map(|m| m.views_of(&b)).sum());
         let out = self.with_ipc(|ipc| {
+            ipc.sweep_segments();
             let Some(t) = ipc.segments.as_mut() else { return Err(err(ARMU_ERRNO_EINVAL)) };
             let Some(s) = t.get(id) else { return Err(err(ARMU_ERRNO_EINVAL)) };
             match cmd {
@@ -895,7 +865,7 @@ impl Proc {
                     }
                     b[80..84].copy_from_slice(&s.cpid.to_le_bytes());
                     b[84..88].copy_from_slice(&s.lpid.to_le_bytes());
-                    b[88..96].copy_from_slice(&(s.attached.len() as u64).to_le_bytes());
+                    b[88..96].copy_from_slice(&attached.to_le_bytes());
                     Ok(Some(b))
                 }
                 1 => {
@@ -911,12 +881,9 @@ impl Proc {
                         return Err(err(ARMU_ERRNO_EPERM));
                     }
                     // A segment that is attached stays until the last detach, with no key that finds it.
-                    if s.attached.is_empty() {
-                        t.remove(id);
-                    } else {
-                        s.perm.key = 0;
-                        s.perm.mode |= SHM_DEST;
-                    }
+                    s.perm.key = 0;
+                    s.perm.mode |= SHM_DEST;
+                    ipc.sweep_segments();
                     Ok(None)
                 }
             }
@@ -1027,8 +994,8 @@ pub(crate) const ROWS: &[Call] = &[
         "shmat",
         "clock",
         &[bits("flags", 8, &[("SHM_RDONLY", SHM_RDONLY), ("SHM_RND", SHM_RND)], &[("SHM_REMAP", 0o40000), ("SHM_EXEC", 0o100000)])],
-        &["at an address", "of a segment made by another process", "of a segment that is attached already"],
+        &["at an address inside the direct region"],
         |p, a| p.shmat(a),
     ),
-    call("shmdt", "clock", &[], &[SEGMENTS_OVER], |p, a| p.shmdt(a[0])),
+    call("shmdt", "clock", &[], &[], |p, a| p.shmdt(a[0])),
 ];

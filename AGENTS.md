@@ -57,9 +57,11 @@ mise exec -- hk check --all
 - For core or `crates/linux/src/guest.rs` changes, run `proofs-core` and the Kani, Miri
   and decoder checks in [ci.yml](.github/workflows/ci.yml). For scheduler, host-call or
   notification changes, run `proofs-sched` and the notification Miri check. Update the
-  corresponding TLA+ model in `proofs/` when a modeled operation changes. The `sched-trace` label runs the six native worker recordings against that model.
+  corresponding TLA+ model in `proofs/` when a modeled operation changes. The `sched-trace` label runs the nine native worker recordings against that model.
+- For changes to `crates/linux/src/shared.rs`, `shared_file.rs`, `guest/shared.rs` or the mappings of `mm.rs`, run `proofs-mm`
+  (`proofs/mm/LinuxShare.tla` and `LinuxShareFile.tla`; the `mm-trace` label runs native recordings against them) and the `shared_pages` Miri check.
 - Configure and build with `cmake --preset proofs && cmake --build --preset proofs`.
-  Use `ctest --preset proofs -L proofs-core` or `-L proofs-sched` for the selected family.
+  Use `ctest --preset proofs -L proofs-core`, `-L proofs-mm` or `-L proofs-sched` for the selected family.
 - Before release, run `ctest --preset proofs` and the full hardware gate with `ARMUSER_DIFFTEST_REQUIRE_ALL=ON` and both replays.
   Choose a host using the [feature list generated from the baseline](CONTRIBUTING.md#release-comparison).
   Run `cmake --preset native -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=ON -DARMUSER_DIFFTEST_NATIVE_ONLY=OFF && cmake --build --preset native && ctest --preset native -L "difftest-full|difftest-wasm" --no-tests=error -j 2 -V`.

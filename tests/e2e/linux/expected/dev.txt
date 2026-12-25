@@ -253,6 +253,15 @@ map of zero at an unaligned offset = EINVAL
 private map of null = ENODEV
 private map of urandom = ENODEV
 private map of full = ENODEV
+the store of a child in a shared map of zero = 122
+status of a store in a page of a shared map of zero at an offset = 0
+status of a store in a page of a shared map of zero at an offset = 7
+the second page of a map of zero opened to read = 0
+MADV_FREE of it = 0
+MADV_REMOVE of it = EACCES
+mprotect to write = EACCES
+maps: r--s 00001000 /dev/zero
+maps of a shared map of zero: rw-s 00001000 /dev/zero (deleted)
 /dev/tty = mode 020666 rdev 0x500 size 0 nlink 1 uid 0 gid 0 blocks 0
 open /dev/tty = ENXIO
 open /dev/tty read-only = ENXIO

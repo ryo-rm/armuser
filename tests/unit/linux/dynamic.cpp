@@ -187,7 +187,7 @@ TEST_CASE("test_mmap_of_a_file_checks_the_descriptor_and_takes_a_growing_mapping
       .sys(NR_mmap, {0, 0x1000, kProtRead, kMapPrivate, 6, 0}, 24)    // fd 6, the read end of the pipe
       .sys(NR_mmap, {0, 0x2000, 3, kMapPrivate, 3, 1ull << 63}, 25)  // an offset no file has
       .sys(NR_mmap, {0, 0x1000, kProtRead, kMapPrivate | kMapAnonymous, 5, 0}, 26)   // an anonymous mapping takes no descriptor
-      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 27)              // MAP_SHARED of a file for reading: a copy, as a private mapping is
+      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 27)              // MAP_SHARED of a file for reading
       .sys(NR_mmap, {0, 0x1000, kProtRead, 0x102, 3, 0}, 28)          // MAP_GROWSDOWN
       .finish();
   g.start(c);
@@ -196,7 +196,7 @@ TEST_CASE("test_mmap_of_a_file_checks_the_descriptor_and_takes_a_growing_mapping
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(28) > 0, true);
-  CHECK_EQ(g.x(27), kStackLo - 0x2000);
+  CHECK_EQ(g.x(27) > 0, true);
   CHECK_EQ(g.x(22), -kEnodev);
   CHECK_EQ(g.x(23), -kEacces);
   CHECK_EQ(g.x(24), -kEnodev);
@@ -230,20 +230,20 @@ TEST_CASE("test_mmap_of_a_file_opened_before_a_restore_reads_that_file") {
   CHECK_EQ(memcmp(g.get((uint64_t) g.x(22), 4).data(), "aaaa", 4), 0);
 }
 
-// A shared mapping of a file is a copy made by mmap, so what would go around it stops the run by name: writing the mapping (mmap, mprotect), and writing
-// the file while the mapping lives. Once it is unmapped the file can be written.
+// A shared mapping at a fixed address inside the direct region is a copy made by mmap, so what would go around it stops the run by name: writing the
+// mapping (mmap, mprotect), and writing the file while the mapping lives. Once it is unmapped the file can be written.
 TEST_CASE("test_a_shared_mapping_of_a_file_that_can_be_written_stops_by_name") {
   Proc g;
   g.host.add("/f", false, "file");
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)                       // fd 3, read and write
-      .sys(NR_mmap, {0, 0x1000, 3, 1, 3, 0}, 20)                      // MAP_SHARED, PROT_WRITE
+      .sys(NR_mmap, {0x1000000, 0x1000, 3, 0x11, 3, 0}, 20)                      // MAP_SHARED, PROT_WRITE
       .finish();
   g.start(c);
   g.put_str(kPath, "/f");
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mmap a shared mapping of a file that can be written");
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mmap at a fixed address inside the direct region: a shared mapping of a file that can be written");
 }
 
 TEST_CASE("test_mprotect_to_writing_a_shared_mapping_of_a_file_stops_by_name") {
@@ -251,14 +251,14 @@ TEST_CASE("test_mprotect_to_writing_a_shared_mapping_of_a_file_stops_by_name") {
   g.host.add("/f", false, "file");
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
-      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)              // MAP_SHARED, PROT_READ
-      .sys(NR_mprotect, {kStackLo - 0x1000, 0x1000, 3}, 21)
+      .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 20)              // MAP_SHARED, PROT_READ
+      .sys(NR_mprotect, {0x1000000, 0x1000, 3}, 21)
       .finish();
   g.start(c);
   g.put_str(kPath, "/f");
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(g.x(20), kStackLo - 0x1000);
+  CHECK_EQ(g.x(20), 0x1000000);
   CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mprotect PROT_WRITE over a shared mapping of a file");
 }
 
@@ -267,10 +267,10 @@ TEST_CASE("test_a_write_to_a_file_that_a_shared_mapping_holds_stops_by_name_unti
   g.host.add("/f", false, "file");
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
-      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)
-      .sys(NR_munmap, {kStackLo - 0x1000, 0x1000}, 21)
+      .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 20)
+      .sys(NR_munmap, {0x1000000, 0x1000}, 21)
       .sys(NR_write, {3, kBuf, 1}, 22)                                // nothing maps the file now
-      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 23)
+      .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 23)
       .sys(NR_write, {3, kBuf, 1}, 24)
       .finish();
   g.start(c);
@@ -288,7 +288,7 @@ TEST_CASE("test_a_write_to_a_mapped_file_whose_name_was_removed_stops_by_name") 
   g.host.add("/f", false, "file");
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
-      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)
+      .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 20)
       .sys(NR_unlinkat, {kAtFdcwd, kPath, 0}, 21)
       .sys(NR_write, {3, kBuf, 1}, 22)
       .finish();
@@ -306,7 +306,7 @@ TEST_CASE("test_a_write_to_a_mapped_file_that_a_rename_replaced_stops_by_name") 
   g.host.add("/other", false, "other");
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
-      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)
+      .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 20)
       .sys(NR_renameat, {kAtFdcwd, kPath + 0x20, kAtFdcwd, kPath}, 21)
       .sys(NR_write, {3, kBuf, 1}, 22)
       .finish();
@@ -348,7 +348,7 @@ TEST_CASE("test_a_truncating_open_of_a_mapped_file_through_a_link_stops_by_name"
   g.host.files["/via"] = Node{false, "d", g.host.inos++, true};
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19)
-      .sys(NR_mmap, {0, 0x1000, kProtRead, 1, 3, 0}, 20)
+      .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 20)
       .sys(NR_openat, {kAtFdcwd, kPath + 0x20, 01001, 0}, 21)          // O_WRONLY | O_TRUNC
       .finish();
   g.start(c);
@@ -364,7 +364,7 @@ TEST_CASE("test_madvise_dontneed_over_the_program_stops_by_name_and_accepts_shar
   Proc g;
   Guest c;
   c.sys(NR_mmap, {0, 0x1000, 3, 0x21, ~0ull, 0}, 19)                // MAP_SHARED | MAP_ANONYMOUS
-      .sys(NR_madvise, {kStackLo - 0x1000, 0x1000, 4}, 20)           // MADV_DONTNEED
+      .sys(NR_madvise, {(1ull << 47) - 0x1000, 0x1000, 4}, 20)        // MADV_DONTNEED
       .sys(NR_madvise, {0x400000, 0x1000, 4}, 21)                    // the image
       .finish();
   g.start(c);

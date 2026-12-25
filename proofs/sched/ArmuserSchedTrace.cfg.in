@@ -12,7 +12,7 @@ CONSTANTS
   MaxDup = 1
   Calls = 256
   MaxFrames = 0
-  Ops = {"nop", "ppoll", "clone_thread", "exit", "exit_group", "sched_yield", "futex_wait", "futex_wake", "nanosleep", "fault", "store"}
+  Ops = {"nop", "ppoll", "clone_thread", "exit", "exit_group", "sched_yield", "futex_wait", "futex_wake", "nanosleep", @fault_op@"store", "touch", "mmap", "clone", "wait"}
   KillSigs = {}
   CatchSigs = {}
   Dispositions = {"dfl"}
@@ -22,6 +22,7 @@ CONSTANTS
   FixNotify = TRUE
   FixCharge = TRUE
   Addrs <- TraceAddrs
+  SharedWords <- TraceShared
   Bits = {1}
   Workers <- TraceWorkers
   FixSliceBudget = TRUE
@@ -31,5 +32,6 @@ CONSTANTS
   FixLentOut = TRUE
   FixRetryHome = TRUE
   FixRefund = TRUE
+  FixTouched = TRUE
 INVARIANT TraceNotDone
 CHECK_DEADLOCK FALSE

@@ -146,6 +146,7 @@ enum Bound {
 
 struct Link<'s, 'r> {
     objs: &'s [Option<Object>],
+    sees: &'s [u64],
     cfg: Config,
     unresolved: &'s mut Unresolved,
     ifuncs: &'s mut Grow<u64>,
@@ -162,16 +163,14 @@ impl<'s> Link<'s, '_> {
         objs.get(i as usize).and_then(|o| o.as_ref()).ok_or(bad("no such object"))
     }
 
-    // The definition of a name in the set: the referencing object first if it was linked with DT_SYMBOLIC, then every object in the order added.
     fn search(&self, from: u32, name: &Name) -> Option<(u32, Sym)> {
-        if let Ok(o) = self.obj(from) {
-            if o.symbolic {
-                if let Some((_, s)) = o.lookup(name) {
-                    return Some((from, s));
-                }
+        let o = self.obj(from).ok()?;
+        if o.symbolic {
+            if let Some((_, s)) = o.lookup(name) {
+                return Some((from, s));
             }
         }
-        crate::so::in_order(self.objs).find_map(|(i, o)| o.lookup(name).map(|(_, s)| (i as u32, s)))
+        crate::so::visible(self.objs, self.sees, o.scope).find_map(|(i, o)| o.lookup(name).map(|(_, s)| (i as u32, s)))
     }
 
     // The address of an unresolved symbol: the one it has if it was met before, else the next of the range.
@@ -490,8 +489,16 @@ impl Set<'_> {
             if self.objs.get(from).and_then(|o| o.as_ref()).is_none_or(|o| o.state != State::Added) {
                 continue;
             }
-            let mut link =
-                Link { objs: self.objs, cfg: self.cfg, unresolved: &mut self.unresolved, ifuncs: &mut self.ifuncs, mem, resolver, last: None };
+            let mut link = Link {
+                objs: self.objs,
+                sees: self.sees.items(),
+                cfg: self.cfg,
+                unresolved: &mut self.unresolved,
+                ifuncs: &mut self.ifuncs,
+                mem,
+                resolver,
+                last: None,
+            };
             let result = link.object(from as u32);
             if let Some(Some(o)) = self.objs.get_mut(from) {
                 o.state = if result.is_ok() { State::Relocated } else { State::Failed };
@@ -520,11 +527,10 @@ impl Set<'_> {
         }
     }
 
-    // dlsym: in one object, or in every object in the order added.
     pub fn sym(&self, object: u32, name: &[u8]) -> Result<Option<Symbol>, Fail> {
         let name = Name::new(name);
         let found = if object == ANY {
-            crate::so::in_order(self.objs).find_map(|(i, o)| o.lookup(&name).map(|(_, s)| (i as u32, s)))
+            crate::so::visible(self.objs, self.sees.items(), GLOBAL).find_map(|(i, o)| o.lookup(&name).map(|(_, s)| (i as u32, s)))
         } else {
             self.object(object)?.lookup(&name).map(|(_, s)| (object, s))
         };

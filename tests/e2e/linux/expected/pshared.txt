@@ -1,0 +1,43 @@
+robust = 0
+counter = 150
+status = 0
+status = 0
+status = 0
+woken = 3
+sem_open = yes
+ping 0
+pong 0
+ping 1
+pong 1
+ping 2
+pong 2
+status = 0
+a semaphore nobody posts = ETIMEDOUT
+barrier passed = yes
+status = 0
+status = 0
+the owner is killed
+lock = EOWNERDEAD
+consistent = 0
+unlock = 0
+status = 9
+lock again = 0
+the owner exits
+lock = EOWNERDEAD
+consistent = 0
+unlock = 0
+status = 0
+the owner execs
+lock = EOWNERDEAD
+consistent = 0
+unlock = 0
+status = 0
+a timed lock of a held mutex = ETIMEDOUT
+status = 0
+the state is not made consistent
+lock = EOWNERDEAD
+unlock = 0
+status = 9
+lock again = ENOTRECOVERABLE
+a condition nobody signals = ETIMEDOUT
+exit 0

@@ -1,0 +1,8 @@
+# The cases that pass on a macOS host only, beside those of passing.txt.
+memfd_test MemfdTest.TmpfsFilesHaveSealSeal
+posix_acl_test All/PosixACLTest.GetAccessACLNoData/Tmpfs
+posix_acl_test All/PosixACLTest.SetACLWrongVersion/Tmpfs
+stat_times_test StatTimesTest.DirList
+stat_times_test StatTimesTest.FileRead
+statfs_test FstatfsTest.InternalDevShm
+statfs_test StatfsTest.InternalDevShm

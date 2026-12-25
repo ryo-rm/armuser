@@ -44,13 +44,16 @@ struct Book {
     used: Bits,
     own: Bits,
     ever: Bits,
-    free: u64,                 // pages whose bit is clear
-    peak: u64,                 // the most pages that were in use at a time
-    first: usize,              // no word of used below this index has a clear bit
-    lent: BTreeMap<u64, u32>,  // the page number (address / 4096) of a page of a lazy area that has memory -> its page of the block
-    owner: BTreeMap<u32, u64>, // the same pairs the other way round
-    areas: Vec<(u64, u64)>,    // the lazy areas [first, second), sorted by address, disjoint, neighbours joined
-    short: bool,               // a page of a lazy area needed memory and no page was free
+    free: u64,                     // pages whose bit is clear
+    peak: u64,                     // the most pages that were in use at a time
+    first: usize,                  // no word of used below this index has a clear bit
+    lent: BTreeMap<u64, u32>,      // the page number (address / 4096) of a page of a lazy area that has memory -> its page of the block
+    owner: BTreeMap<u32, u64>,     // the same pairs the other way round
+    areas: Vec<(u64, u64)>,        // the lazy areas [first, second), sorted by address, disjoint, neighbours joined
+    short: bool,                   // a page of a lazy area needed memory and no page was free
+    shares: crate::shared::Shares, // the ranges of the lazy areas that show a shared object (guest/shared.rs)
+    #[cfg(armuser_sched_trace)]
+    space: u32, // the number of this memory in the record of the shared objects (share_log.rs), 0 before its first record
     fresh: bool,
     // Recording of first touches (linux.h, "First touch"). Off, and then the fields below stay empty and cost nothing.
     record: bool,
@@ -63,11 +66,12 @@ struct Book {
 // What GuestMem::touch did.
 #[derive(PartialEq, Eq, Debug)]
 pub enum Touch {
-    Mapped,  // a page got memory: the access can run again
-    Outside, // no page of the range is a page of a lazy area without memory
-    Short,   // a page needs memory and none is free
-    Failed,  // a page needs its frame and the page source or the allocator did not give it: the run stops (source.rs)
-    Fetch,   // a page needs its frame and the page source answered ARMU_HOST_FETCH_FIRST: the step ends asking for it (fetch.rs)
+    Mapped,      // a page got memory: the access can run again
+    Outside,     // no page of the range is a page of a lazy area without memory
+    Short,       // a page needs memory and none is free
+    Failed,      // a page needs its frame and the page source or the allocator did not give it: the run stops (source.rs)
+    Fetch,       // a page needs its frame and the page source answered ARMU_HOST_FETCH_FIRST: the step ends asking for it (fetch.rs)
+    Beyond(u64), // the page at this address shows a shared object that ends before it
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -357,6 +361,7 @@ impl Drop for GuestMem {
         if self.frames.is_some() {
             self.fr_free_all();
         }
+        self.share_drop();
         if self.pieced() {
             for (&start, &host) in &self.pieces {
                 unsafe { blocks::put(host, self.piece(start).len()) };
@@ -431,6 +436,9 @@ impl Book {
             owner: BTreeMap::new(),
             areas: Vec::new(),
             short: false,
+            shares: Default::default(),
+            #[cfg(armuser_sched_trace)]
+            space: 0,
             fresh: true,
             record: false,
             shown: Bits::default(),
@@ -756,7 +764,11 @@ impl GuestMem {
                 let bounce = if self.frames.is_some() || self.pieced() { bounce } else { u64::MAX };
                 (run * PAGE).saturating_sub(within).min(self.size - off).min(most).min(bounce)
             }
-            _ => self.book.as_ref().and_then(|b| b.area_end(addr)).map_or(0, |end| (end - addr).min(self.size).min(bounce).min(most)),
+            _ => self
+                .book
+                .as_ref()
+                .and_then(|b| b.area_end(addr))
+                .map_or(0, |end| (self.share_bound(addr, end) - addr).min(self.size).min(bounce).min(most)),
         }
     }
     // Whether [addr, addr + n) lies wholly inside guest memory. Unlike read, write and fill, an empty range must still start inside it.
@@ -971,12 +983,15 @@ impl GuestMem {
     // Reserve backing before passing a writable direct span to the host.
     pub fn with_span_mut<R>(&mut self, addr: u64, n: u64, f: impl for<'a> FnOnce(GuestSpanMut<'a>) -> (R, u64)) -> Option<R> {
         // A writable span needs write permission even when the host fills only a prefix.
+        if self.holds_unwritable(addr, n) {
+            return None;
+        }
         let framed = crate::arm_only!(self.use_frames(addr, n, 2)?, self.frames.is_some());
         if framed {
             let len = usize::try_from(n).ok()?;
             // Inside one page the host writes the frame itself, which the page gets now. A longer range is filled in a copy that is written
             // back without the pages that are still zeros and have no frame, as for a lazy range below.
-            if n != 0 && n <= PAGE - addr % PAGE {
+            if n != 0 && n <= PAGE - addr % PAGE && !self.is_shared(addr) {
                 self.fr_check(addr, n)?;
                 let frame = self.fr_need(addr / PAGE)?;
                 return Some(f(GuestSpanMut { ptr: frame.wrapping_add((addr % PAGE) as usize), len, _mem: core::marker::PhantomData }).0);
@@ -1022,6 +1037,7 @@ impl GuestMem {
         if let Some(b) = self.book.as_mut() {
             b.eng = eng;
         }
+        self.share_alias();
     }
     // The first address a lazy area can have: far above the direct region, so that no access runs from one into the other.
     pub fn lazy_lo(&self) -> u64 {
@@ -1065,6 +1081,9 @@ impl GuestMem {
             return Err(armuser_core::ffi::ARMU_ERR_ARG);
         }
         let Some(fr) = self.frames.as_ref() else { return Ok(self.read(addr, out).is_some()) };
+        if let Some(shared) = self.share_read(addr, out) {
+            return Ok(shared.is_some());
+        }
         if self.fr_check(addr, PAGE).is_none() {
             return Ok(false);
         }
@@ -1093,7 +1112,9 @@ impl GuestMem {
         let Some(b) = self.book.as_ref() else { return };
         let first = addr / PAGE;
         if addr >= self.lazy_lo() {
-            for (&v, _) in b.lent.range(first..first.saturating_add(out.len() as u64)) {
+            let shared = self.shared_residents(addr, addr.saturating_add((out.len() as u64).saturating_mul(PAGE)));
+            let lent = b.lent.range(first..first.saturating_add(out.len() as u64)).map(|(&v, _)| v);
+            for v in lent.chain(shared) {
                 if let Some(x) = usize::try_from(v - first).ok().and_then(|i| out.get_mut(i)) {
                     *x = 1;
                 }
@@ -1352,7 +1373,11 @@ impl GuestMem {
             Self::hide(b.eng, addr, n);
         }
     }
-    pub fn reset(&mut self, next: u64, n: u64) {
+    pub fn reset(&mut self, next: u64, n: u64) -> bool {
+        // The pages of shared objects leave the page map before their records go.
+        if !self.unshare(0, u64::MAX) {
+            return false;
+        }
         let pages = (self.size / PAGE) as usize;
         // With frames nothing is left to the caller: a page that keeps its frame could be reached before it is taken. The frames of the lazy
         // areas leave the page map before they are freed.
@@ -1362,11 +1387,11 @@ impl GuestMem {
             // A refused unmap leaves frames on the page map: nothing is freed and the run stops.
             if !b.areas.iter().fold(true, |ok, &(lo, hi)| Self::hide(b.eng, lo, hi - lo) && ok) {
                 self.fail_unmap();
-                return;
+                return true;
             }
         }
         let pieced = self.pieced();
-        let Some(b) = self.book.as_mut() else { return };
+        let Some(b) = self.book.as_mut() else { return true };
         let ever = std::mem::take(&mut b.ever);
         if pieced {
             b.fresh = true;
@@ -1389,7 +1414,7 @@ impl GuestMem {
                 }
             }
         }
-        let Some(b) = self.book.as_mut() else { return };
+        let Some(b) = self.book.as_mut() else { return true };
         for &(lo, hi) in &b.areas {
             Self::hide(b.eng, lo, hi - lo);
         }
@@ -1405,6 +1430,7 @@ impl GuestMem {
         b.used = Bits::default();
         b.own = Bits::default();
         (b.free, b.first, b.short) = (pages as u64, 0, false);
+        true
     }
 
     // Gives the page number v of a lazy area a zeroed page of the block. None, and short is set, if none is free.
@@ -1438,6 +1464,25 @@ impl GuestMem {
         }
         Some(page as u32)
     }
+    // Whether every page of [addr, addr + n) has memory, and one of them memory that a touch gives (a page of a lazy area, a piece of the
+    // region): a cpu that faulted on the range before that touch can run its instruction again. Never for a run with frames, which
+    // no worker runs.
+    pub(crate) fn touched(&self, addr: u64, n: u64) -> bool {
+        let (Some(b), Some(last)) = (self.book.as_ref(), addr.checked_add(n.max(1) - 1)) else { return false };
+        if self.frames.is_some() {
+            return false;
+        }
+        let mut given = false;
+        for v in addr / PAGE..=last / PAGE {
+            match self.offset(v * PAGE, 1) {
+                Some(_) if !self.pieced() => {}
+                Some(off) if self.pointer(off).is_some() => given = true,
+                None if b.lent.contains_key(&v) => given = true,
+                _ => return false,
+            }
+        }
+        given
+    }
     // The first access to pages of [addr, addr + n) that lie in a lazy area and have no memory gives them memory.
     pub fn touch(&mut self, addr: u64, n: u64) -> Touch {
         if self.frames.is_some() {
@@ -1446,6 +1491,14 @@ impl GuestMem {
         let Some(last) = addr.checked_add(n.max(1) - 1) else { return Touch::Outside };
         let mut did = Touch::Outside;
         for v in addr / PAGE..=last / PAGE {
+            match self.share_touch(v * PAGE) {
+                Some(Touch::Mapped) => {
+                    did = Touch::Mapped;
+                    continue;
+                }
+                Some(other) => return other,
+                None => {}
+            }
             let Some(b) = self.book.as_ref() else { return Touch::Outside };
             if self.pieced() && !b.record {
                 if let Some(off) = self.offset(v * PAGE, 1) {
@@ -1490,6 +1543,11 @@ impl GuestMem {
             let at = addr + done as u64;
             let within = (at % PAGE) as usize;
             let part = out.get_mut(done..(done + PAGE as usize - within).min(out.len()))?;
+            if let Some(shared) = self.share_read(at, part) {
+                shared?;
+                done += part.len();
+                continue;
+            }
             match b.lent.get(&(at / PAGE)).filter(|&&p| (p as u64) < self.size / PAGE) {
                 // The page lies in the block and the part ends inside the page.
                 Some(&p) => self.read_block(p as usize * PAGE as usize + within, part),
@@ -1506,15 +1564,15 @@ impl GuestMem {
         if data.is_empty() {
             return Some(());
         }
-        let b = self.book.as_mut()?;
+        let b = self.book.as_ref()?;
         if !b.covers(addr, addr.checked_add(data.len() as u64)?) {
             return None;
         }
         let last = addr + (data.len() as u64 - 1);
         if !sparse {
-            let missing = (addr / PAGE..=last / PAGE).filter(|v| !b.lent.contains_key(v)).count() as u64;
+            let missing = (addr / PAGE..=last / PAGE).filter(|v| !b.lent.contains_key(v) && !self.is_shared(v * PAGE)).count() as u64;
             if missing > b.free {
-                b.short = true;
+                self.book.as_mut()?.short = true;
                 return None;
             }
         }
@@ -1524,6 +1582,10 @@ impl GuestMem {
             let within = (at % PAGE) as usize;
             let part = data.get(done..(done + PAGE as usize - within).min(data.len()))?;
             done += part.len();
+            if let Some(shared) = self.share_write(at, part, sparse) {
+                shared?;
+                continue;
+            }
             let page = match self.book.as_ref()?.lent.get(&(at / PAGE)) {
                 Some(&p) => p,
                 None if sparse && part.iter().all(|&x| x == 0) => continue,
@@ -1556,8 +1618,14 @@ impl GuestMem {
 
     // A new lazy area of len bytes, first fit from the top. None if the address space has no room.
     pub fn lazy_place(&mut self, len: u64) -> Option<u64> {
+        let at = self.lazy_gap(len)?;
+        self.book.as_mut()?.insert(at, at + len);
+        Some(at)
+    }
+    // Where lazy_place would put an area of len bytes.
+    pub fn lazy_gap(&self, len: u64) -> Option<u64> {
         let floor = self.lazy_lo();
-        let b = self.book.as_mut()?;
+        let b = self.book.as_ref()?;
         if len == 0 || !len.is_multiple_of(PAGE) || b.areas.len() >= MAX_AREAS {
             return None;
         }
@@ -1565,7 +1633,6 @@ impl GuestMem {
         for i in (0..=b.areas.len()).rev() {
             let below = if i > 0 { b.areas.get(i - 1)?.1 } else { floor };
             if hi >= below && hi - below >= len {
-                b.insert(hi - len, hi);
                 return Some(hi - len);
             }
             hi = b.areas.get(i.checked_sub(1)?)?.0;
@@ -1635,7 +1702,7 @@ impl GuestMem {
     // Takes [addr, end) out of the lazy areas, with the memory of its pages. False, and nothing changed, if that would cut an area in two when
     // the process has MAX_AREAS of them.
     pub fn lazy_unmap(&mut self, addr: u64, end: u64) -> bool {
-        if self.lazy_split_refused(addr, end, 0) {
+        if self.lazy_split_refused(addr, end, 0) || !self.unshare(addr, end) {
             return false;
         }
         self.lazy_drop(addr, end);
@@ -1647,6 +1714,9 @@ impl GuestMem {
     // The pages of the lazy range [from, from + n) become the pages of [to, to + n), which have none: the memory moves and no byte is copied. The
     // areas are the caller's to change. False if the page map refused.
     pub fn lazy_move(&mut self, from: u64, to: u64, n: u64) -> bool {
+        if !self.share_move(from, to, n) {
+            return false;
+        }
         let Some(b) = self.book.as_mut() else { return false };
         let Some(end) = from.checked_add(n) else { return false };
         let moved: Vec<(u64, u32)> = b.lent.range(from / PAGE..end.div_ceil(PAGE)).map(|(&v, &p)| (v, p)).collect();
@@ -1767,6 +1837,7 @@ impl GuestMem {
                 }
             };
         }
+        self.share_fork(src);
         ok.then_some(())
     }
 }
@@ -1855,7 +1926,7 @@ impl GuestMem {
             return 0;
         }
         if lo >= self.lazy_lo() {
-            return b.lent.range(lo / PAGE..hi.div_ceil(PAGE)).count() as u64;
+            return (b.lent.range(lo / PAGE..hi.div_ceil(PAGE)).count() + self.shared_residents(lo, hi).len()) as u64;
         }
         let (a, z) = (lo.max(self.lo), hi.min(self.lo.saturating_add(self.size)));
         if a >= z {
@@ -2116,6 +2187,8 @@ impl GuestMem {
         if let Some(b) = self.book.as_mut() {
             b.eng = eng;
         }
+        self.share_engine_gone();
+        self.share_alias();
         if let Some(fr) = self.frames.as_ref() {
             let away: u64 = fr.stored.iter().map(|w| w.count_ones() as u64).sum();
             fr.h.state().source.remembered(away);
@@ -2371,6 +2444,11 @@ impl GuestMem {
         while done < out.len() {
             let (v, within, len) = piece_of(addr, done as u64, n);
             let part = out.get_mut(done..done + len)?;
+            if let Some(shared) = self.share_read(addr + done as u64, part) {
+                shared?;
+                done += part.len();
+                continue;
+            }
             let frame = self.fr_peek(v).ok()?;
             if frame.is_null() {
                 part.fill(0);
@@ -2392,10 +2470,10 @@ impl GuestMem {
         }
         self.fr_check(addr, n)?;
         if !sparse && self.offset(addr, n).is_none() {
-            let b = self.book.as_mut()?;
-            let missing = (addr / PAGE..=(addr + (n - 1)) / PAGE).filter(|v| !b.lent.contains_key(v)).count() as u64;
+            let b = self.book.as_ref()?;
+            let missing = (addr / PAGE..=(addr + (n - 1)) / PAGE).filter(|v| !b.lent.contains_key(v) && !self.is_shared(v * PAGE)).count() as u64;
             if missing > b.free {
-                b.short = true;
+                self.book.as_mut()?.short = true;
                 return None;
             }
         }
@@ -2403,7 +2481,12 @@ impl GuestMem {
         while done < data.len() {
             let (v, within, len) = piece_of(addr, done as u64, n);
             let part = data.get(done..done + len)?;
+            let at = addr + done as u64;
             done += part.len();
+            if let Some(shared) = self.share_write(at, part, sparse) {
+                shared?;
+                continue;
+            }
             let (resident, stored, page) = match (self.frames.as_ref(), self.fr_slot(v)) {
                 (Some(fr), Some((page, own))) => (!fr.at(page, own).is_null(), fr.stored(page), page),
                 _ => (false, false, 0),
@@ -2429,7 +2512,13 @@ impl GuestMem {
         while done < n {
             let (v, within, k) = piece_of(addr, done, n);
             let k = k as u64;
+            let at = addr + done;
             done += k;
+            if self.is_shared(at) {
+                let part = [byte; PAGE as usize];
+                self.share_write(at, part.get(..k as usize)?, byte == 0)??;
+                continue;
+            }
             let (resident, stored, page) = match (self.frames.as_ref(), self.fr_slot(v)) {
                 (Some(fr), Some((page, own))) => (!fr.at(page, own).is_null(), fr.stored(page), page),
                 _ => (false, false, 0),
@@ -2515,6 +2604,16 @@ impl GuestMem {
         let mut did = Touch::Outside;
         for v in addr / PAGE..=last / PAGE {
             let at = v.saturating_mul(PAGE);
+            match self.share_touch(at) {
+                Some(Touch::Mapped) => {
+                    if did != Touch::Fetch {
+                        did = Touch::Mapped;
+                    }
+                    continue;
+                }
+                Some(other) => return other,
+                None => {}
+            }
             let Some(b) = self.book.as_ref() else { return Touch::Outside };
             let known = match self.offset(at, 1) {
                 // A page of the region that nobody has taken stays without a frame: the access is the fault of a kernel.
@@ -2556,6 +2655,7 @@ impl GuestMem {
     // of what the step wants. Nothing else changes: a page that holds zeros gets no frame, an address outside guest memory is passed over,
     // and a failure of the source is recorded as for any access. The cost follows the pages that are in the source, not n.
     pub(crate) fn name(&self, addr: u64, n: u64) {
+        self.share_load(addr, n);
         let (Some(fr), Some(b)) = (self.frames.as_ref(), self.book.as_ref()) else { return };
         if n == 0 {
             return;
@@ -2764,6 +2864,9 @@ impl GuestMem {
         }
         if let Some(buf) = buf {
             st.give_buffer(buf);
+        }
+        if done.is_some() {
+            self.share_fork(src);
         }
         done
     }
@@ -3893,8 +3996,10 @@ pub fn strerror(code: i32) -> String {
 
 #[cfg(feature = "aarch32")]
 mod a32;
+mod shared;
 #[cfg(feature = "aarch32")]
 use a32::Backing;
+pub(crate) use shared::Frame;
 #[cfg(not(feature = "aarch32"))]
 type Backing = Option<Box<Frames>>;
 

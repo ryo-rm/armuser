@@ -43,11 +43,11 @@ fn module(mut out: impl Write, events: &[Event], dropped: u32) -> io::Result<()>
     out.flush()
 }
 
-pub(crate) fn write(to: &Path, events: &[Event], dropped: u32, had_workers: bool) -> io::Result<()> {
+pub(crate) fn write(to: &Path, events: &[Event], dropped: u32, written: bool) -> io::Result<()> {
     if events.is_empty() {
         return Err(io::Error::other("empty scheduler run"));
     }
-    if had_workers {
+    if written {
         module(io::BufWriter::new(std::fs::File::create_new(to)?), events, dropped)?;
     }
     Ok(())

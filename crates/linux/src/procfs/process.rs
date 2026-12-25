@@ -269,14 +269,19 @@ impl Proc {
         let mut out = Vec::new();
         for m in p.mappings() {
             let flag = |bit: u8, c: char| if m.prot & bit != 0 { c } else { '-' };
-            let ino = m.name.as_deref().map_or(0, |name| {
-                let mut s = ArmuHostStat::default();
-                if self.h.stat(name, 0, &mut s) >= 0 {
-                    s.ino
-                } else {
-                    0
-                }
-            });
+            // A shared object is what a kernel calls a deleted file of zeros.
+            let file = m.name.is_some() || m.object != 0;
+            let ino = m.name.as_deref().map_or_else(
+                || m.shown.as_ref().map_or(m.object, |s| s.0),
+                |name| {
+                    let mut s = ArmuHostStat::default();
+                    if self.h.stat(name, 0, &mut s) >= 0 {
+                        s.ino
+                    } else {
+                        0
+                    }
+                },
+            );
             let line = format!(
                 "{:08x}-{:08x} {}{}{}{} {:08x} {} {} ",
                 m.start,
@@ -285,11 +290,15 @@ impl Proc {
                 flag(PROT_WRITE, 'w'),
                 flag(PROT_EXEC, 'x'),
                 if m.shared { 's' } else { 'p' },
-                if m.name.is_some() { m.offset } else { 0 },
-                if m.name.is_some() { "00:01" } else { "00:00" },
+                if file { m.offset } else { 0 },
+                if file { "00:01" } else { "00:00" },
                 ino,
             );
-            let name = Proc::mapping_name(&m);
+            let name: &[u8] = match &m.shown {
+                Some((_, name)) => name,
+                None if m.object != 0 => b"/dev/zero (deleted)",
+                None => Proc::mapping_name(&m),
+            };
             out.extend_from_slice(line.as_bytes());
             if !name.is_empty() {
                 out.resize(out.len() + 73usize.saturating_sub(line.len()), b' ');

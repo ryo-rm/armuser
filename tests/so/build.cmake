@@ -60,6 +60,23 @@ run(${LINK} -shared -soname libload.so -o ${OUT}/libload.so ${OUT}/load.o)
 run(${LLVM_BIN}/clang ${BARE} -c ${EXAMPLE}/load_so_guest.c -o ${OUT}/load_so_guest.o)
 run(${LINK} -shared -soname libguest.so -o ${OUT}/libguest.so ${OUT}/load_so_guest.o)
 
+# -fsemantic-interposition: the calls and reads inside an object go through relocations, as another object of the set may preempt them.
+foreach(id 1 2)
+  run(${LLVM_BIN}/clang ${BARE} -fsemantic-interposition -DDUP_ID=${id} -c ${SRC}/libdup.c -o ${OUT}/dup${id}.o)
+endforeach()
+run(${LINK} -shared -soname libdup1.so -o ${OUT}/libdup1.so ${OUT}/dup1.o)
+run(${LINK} -shared -soname libdup2.so -z now -o ${OUT}/libdup2.so ${OUT}/dup2.o)
+run(${LLVM_BIN}/clang ${BARE} -c ${SRC}/libuse.c -o ${OUT}/use.o)
+run(${LINK} -shared -soname libuse.so -o ${OUT}/libuse.so ${OUT}/use.o)
+
+foreach(id 1 2)
+  run(${LLVM_BIN}/clang ${BARE} -fsemantic-interposition -DRT_ID=${id} -c ${SRC}/librt.c -o ${OUT}/rt${id}.o)
+endforeach()
+run(${LLVM_BIN}/clang ${BARE} -c ${SRC}/libuser.c -o ${OUT}/user.o)
+run(${LINK} -shared -soname librt.so -o ${OUT}/librt.so ${OUT}/rt2.o)
+run(${LINK} -shared -soname libstatic.so -o ${OUT}/libstatic.so ${OUT}/user.o ${OUT}/rt1.o)
+run(${LINK} -shared -soname libuser.so -o ${OUT}/libuser.so ${OUT}/user.o -lrt)
+
 # What the program's dynamic linker opens, under the names it asks for.
 configure_file(${SYSROOT}/lib/ld-musl-aarch64.so.1 ${OUT}/libc.so COPYONLY)
 configure_file(${LIB}/libgcc_s.so.1 ${OUT}/libgcc_s.so.1 COPYONLY)

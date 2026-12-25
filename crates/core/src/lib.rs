@@ -168,7 +168,7 @@ pub mod ffi {
         armu_aot_clear, armu_aot_header, armu_aot_install, armu_jit_after_restore, armu_jit_forget_slots, armu_jit_slots, armu_jit_stats, RawJitStats,
     };
     pub use crate::api::{
-        armu_code_cache_bytes, armu_code_invalidate, armu_cpu_call_chain, armu_cpu_clear_exclusive, armu_cpu_free, armu_cpu_new,
+        armu_code_alias, armu_code_cache_bytes, armu_code_invalidate, armu_cpu_call_chain, armu_cpu_clear_exclusive, armu_cpu_free, armu_cpu_new,
         armu_cpu_request_stop, armu_cpu_run, armu_cpu_state_ptr,
     };
     pub use crate::api::{

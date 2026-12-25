@@ -1,12 +1,13 @@
 // Processes: fork, execve, exit, wait and signals. Every process has a machine of its own; ArmuLinux holds them and gives their threads turns (lib.rs).
 use crate::host::*;
-use crate::syscall::calls::ipc::SEGMENTS_OVER;
+use crate::program::{self, ProgramFile};
 use crate::syscall::calls::{hooks, identity_state, sigevents_state};
 use crate::syscall::{err, AT_FDCWD, E2BIG, EINTR, ESRCH, ETXTBSY};
 use crate::table;
 use crate::thread::{Wait, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_THREAD, SS_DISABLE, SS_ONSTACK};
 use crate::{After, ArmuLinux, Fd, File, Proc, Vforked, Zombie, ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL, CALLS_PER_TURN, GUEST_LO, PAGE};
 use crate::{ARMU_ERR_NOMEM, ARMU_STOP_MEMORY, ARMU_STOP_UNIMPLEMENTED};
+use armuser_elf::ElfSource;
 use std::rc::Rc;
 
 pub(crate) const FIRST_PID: i64 = 100;
@@ -166,6 +167,7 @@ impl Proc {
     }
     // execve reads its path, and the strings of its two arrays through their pointers, as the handler will.
     pub(crate) fn name_execve(&self, path: u64, argv: u64, envp: u64) {
+        self.name_process_leaves();
         let _ = self.string(path);
         let (mut used, limit) = (0u64, self.stack_size() / 4);
         if self.string_array(argv, &mut used, limit).is_ok() {
@@ -474,28 +476,35 @@ impl Proc {
     // The errno a kernel answers before it gives up the program that execve replaces, when the files cannot be started: ENOEXEC for what binfmt_elf does not
     // take (another machine, an object file, a header table that is not usable), and ENOMEM for an image that leaves no room in guest memory. What this
     // does not see, the loader finds as it goes and the run stops by name.
-    pub(crate) fn exec_refusal(&self, elf: &[u8], interp: Option<&[u8]>) -> Option<i64> {
+    pub(crate) fn exec_refusal(&self, elf: &dyn ElfSource, interp: Option<&dyn ElfSource>) -> Option<i64> {
         let top = GUEST_LO + self.size;
         let stack_lo = top - self.stack_size();
-        let errno = |(code, _): (i32, &str)| err(if code == armuser_core::ffi::ARMU_ERR_UNMAPPED { ARMU_ERRNO_ENOMEM } else { ENOEXEC });
+        let errno = |(code, _): (i32, &str)| {
+            err(match code {
+                armuser_core::ffi::ARMU_ERR_UNMAPPED => ARMU_ERRNO_ENOMEM,
+                armuser_core::ffi::ARMU_ERR_HOST => ARMU_ERRNO_EIO,
+                _ => ENOEXEC,
+            })
+        };
         let mut low_end = crate::abi!(self, return self.arm_exec_refusal(elf, interp, stack_lo), stack_lo);
         if let Some(file) = interp {
-            let image = crate::interpreter_base(file, self.size, stack_lo).and_then(|base| armuser_elf::check(file, base)).map_err(errno);
+            let image = crate::interpreter_base(file, self.size, stack_lo).and_then(|base| armuser_elf::check_from(file, base)).map_err(errno);
             match image {
                 Ok(i) if i.lo >= GUEST_LO && i.hi <= stack_lo => low_end = i.lo,
                 Ok(_) => return Some(err(ARMU_ERRNO_ENOMEM)),
                 Err(e) => return Some(e),
             }
         }
-        match crate::program_base(elf, self.size).and_then(|base| armuser_elf::check(elf, base)).map_err(errno) {
+        match crate::program_base(elf, self.size).and_then(|base| armuser_elf::check_from(elf, base)).map_err(errno) {
             Ok(i) if i.lo >= GUEST_LO && i.hi <= low_end => None,
             Ok(_) => Some(err(ARMU_ERRNO_ENOMEM)),
             Err(e) => Some(e),
         }
     }
 
-    // The bytes of the executable regular file at the normalized path, read through the host. Err is the errno, negated.
-    fn read_program(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
+    // Reads all of the file once, so that one that is not at hand, or ends before its size, fails while there is a program to return to.
+    // Err is the errno, negated.
+    fn open_program(&self, path: &[u8]) -> Result<ProgramFile, i64> {
         let mut st = ArmuHostStat::default();
         let r = self.h.stat(path, 0, &mut st);
         if r < 0 {
@@ -524,10 +533,19 @@ impl Proc {
         if hfd < 0 {
             return Err(hfd as i64);
         }
-        let mut file = vec![0u8; len];
+        let mut head = vec![0u8; len.min(program::PIECE)];
+        let mut after = Vec::new();
         let mut got = 0usize;
-        while let Some(rest) = file.get_mut(got..).filter(|r| !r.is_empty()) {
-            let r = self.h.read(hfd, rest);
+        while got < len {
+            let into = match head.get_mut(got..).filter(|r| !r.is_empty()) {
+                Some(rest) => rest,
+                None => {
+                    after.resize(program::PIECE, 0);
+                    let n = (len - got).min(program::PIECE);
+                    after.get_mut(..n).unwrap_or_default()
+                }
+            };
+            let r = self.h.read(hfd, into);
             if r == crate::fetch::AGAIN {
                 // The contents are not at hand (host.h, "Fetch first"): the call needs the whole file, and nothing was done yet. The fd stays
                 // open, so that the embedder can look the request up by it.
@@ -538,30 +556,36 @@ impl Proc {
                 }
                 return Err(r as i64);
             }
-            if r <= 0 {
+            if r < 0 {
+                self.h.close(hfd);
+                return Err(r as i64);
+            }
+            if r == 0 {
                 break;
             }
             got += r as usize;
         }
-        self.h.close(hfd);
-        file.truncate(got);
-        Ok(file)
+        head.truncate(got);
+        Ok(ProgramFile::new(self.h, hfd, got as u64, head))
     }
 
     // The file of the interpreter that PT_INTERP of an ELF file names. A bad header is ENOEXEC. Two cases the layer does not implement are limits, by
     // the text of the execve row: a path that is not absolute (a kernel resolves it against the working directory) and an interpreter that is not ET_DYN
     // (it would be loaded at its link addresses, which may lie in the stack).
-    pub(crate) fn interpreter_of(&self, elf: &[u8]) -> Result<Option<Vec<u8>>, Refused> {
-        if crate::arm_only!(self.skip_interpreter(elf)?, !elf.starts_with(b"\x7fELF")) {
+    pub(crate) fn interpreter_of(&self, elf: &dyn ElfSource) -> Result<Option<ProgramFile>, Refused> {
+        if crate::arm_only!(self.skip_interpreter(elf)?, !program::head(elf, 4).starts_with(b"\x7fELF")) {
             return Ok(None);
         }
-        let Some(path) = crate::interpreter(elf).map_err(|()| Refused::Errno(err(ENOEXEC)))? else { return Ok(None) };
+        let Some(path) = program::interpreter(elf).map_err(|()| Refused::Errno(err(ENOEXEC)))? else { return Ok(None) };
         if path.first() != Some(&b'/') {
             return Err(Refused::Limit(LIMIT_RELATIVE_INTERPRETER));
         }
-        let out = self.exec_path(path).map_err(Refused::Errno)?;
-        let file = self.read_program(&out).map_err(Refused::Errno)?;
-        if file.get(16..18) != Some(&[3, 0][..]) {
+        let out = self.exec_path(&path).map_err(Refused::Errno)?;
+        let file = self.open_program(&out).map_err(Refused::Errno)?;
+        if program::headers_too_long(&file) {
+            return Err(Refused::Errno(err(ENOEXEC)));
+        }
+        if program::head(&file, 18).get(16..18) != Some(&[3, 0][..]) {
             return Err(Refused::Limit(LIMIT_STATIC_INTERPRETER));
         }
         Ok(Some(file))
@@ -592,7 +616,7 @@ impl Proc {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let mut file = match self.read_program(&path) {
+        let mut file = match self.open_program(&path) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -604,12 +628,13 @@ impl Proc {
         // AT_EXECFN and the name of the thread (comm) are the file execve was given, also when it is a script: the interpreter is not named by them.
         let given = script.clone();
         let mut depth = 0;
-        while file.starts_with(b"#!") {
+        let mut head = program::head(&file, 256);
+        while head.starts_with(b"#!") {
             if depth >= 5 {
                 return err(ARMU_ERRNO_ELOOP);
             }
             depth += 1;
-            let Some((interpreter, argument)) = shebang(&file) else { return err(ENOEXEC) };
+            let Some((interpreter, argument)) = shebang(&head) else { return err(ENOEXEC) };
             let mut rewritten = vec![interpreter.clone()];
             rewritten.extend(argument);
             rewritten.push(script);
@@ -619,10 +644,11 @@ impl Proc {
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            file = match self.read_program(&path) {
+            file = match self.open_program(&path) {
                 Ok(f) => f,
                 Err(e) => return e,
             };
+            head = program::head(&file, 256);
             script = interpreter;
         }
         // The ids come from the file that runs: the interpreter of a script, whose own set-id bits a kernel ignores. A file with the set-user-id or
@@ -637,16 +663,24 @@ impl Proc {
             }
         }
         // The interpreter is read before the old program goes, as a kernel opens it: a missing one fails the call.
-        let interp = match self.interpreter_of(&file) {
+        let source: &dyn ElfSource = &file;
+        if head.starts_with(b"\x7fELF") && program::headers_too_long(source) {
+            return err(ENOEXEC);
+        }
+        let interp = match self.interpreter_of(source) {
             Ok(i) => i,
+            // A header that could not be read says nothing about the file.
+            Err(Refused::Errno(_)) if file.unread() => return err(ARMU_ERRNO_EIO),
             Err(Refused::Errno(e)) => return e,
             Err(Refused::Limit(text)) => return self.limit("execve", text, ""),
         };
-        if !file.starts_with(b"\x7fELF") {
+        if !head.starts_with(b"\x7fELF") {
             return err(ENOEXEC);
         }
-        if let Some(refusal) = self.exec_refusal(&file, interp.as_deref()) {
-            return refusal;
+        let interp_source = interp.as_ref().map(|i| i as &dyn ElfSource);
+        if let Some(refusal) = self.exec_refusal(source, interp_source) {
+            let unread = file.unread() || interp.as_ref().is_some_and(ProgramFile::unread);
+            return if unread { err(ARMU_ERRNO_EIO) } else { refusal };
         }
         let fresh = if self.vforked == Vforked::Borrows {
             let Ok(fresh) = Proc::bare(self.h, self.size, self.uid, self.gid, self.code_chunk_insns) else { return err(ARMU_ERRNO_ENOMEM) };
@@ -665,11 +699,12 @@ impl Proc {
         };
         self.profile_flush(true);
         self.profile_sync();
+        // The locks of the old program are handed on, under the key of the space they are in.
+        self.process_leaves();
         self.space = self.h.state().new_space();
-        // The segments go while the space is still the one they were attached in: a borrowing child hands the parent's space back.
-        if !self.detach_all() {
-            return self.limit("shmdt", SEGMENTS_OVER, "");
-        }
+        // The mappings of the old program go with its space, unless it is the parent's, which a borrowing child hands back.
+        let detached = if fresh.is_none() { self.mem.objects_in(0, u64::MAX) } else { Vec::new() };
+        self.h.state().ipc.borrow_mut().forget_waiters(self.pid);
         if let Some(mut fresh) = fresh {
             self.swap_space(&mut fresh);
             self.lent = Some(fresh);
@@ -700,20 +735,30 @@ impl Proc {
         self.only_this_thread();
         self.core.reset();
         self.core.invalidate(self.lo(), GUEST_LO + self.size - self.lo());
-        if let Err((code, why)) = self.exec(&file, interp.as_deref(), &args, &env, Some(&given)) {
-            // The code says whose failure it was: a page source that failed is the host's, no frames is memory, and what is left (a program
-            // that does not fit) is a limit the layer has.
-            let reason = if code == ARMU_ERR_NOMEM {
-                self.h.state().source.failure().map_or(ARMU_STOP_MEMORY, |(reason, _)| reason)
-            } else {
-                ARMU_STOP_UNIMPLEMENTED
-            };
-            return self.stop(reason, &format!("execve of {}: {}", String::from_utf8_lossy(&path), why));
+        let loaded = self.exec(source, interp_source, &args, &env, Some(&given));
+        if let Err((code, why)) = loaded {
+            if !file.unread() && !interp.as_ref().is_some_and(ProgramFile::unread) {
+                // The code says whose failure it was: a page source that failed is the host's, no frames is memory, and what is left (a program
+                // that does not fit) is a limit the layer has.
+                let reason = if code == ARMU_ERR_NOMEM {
+                    self.h.state().source.failure().map_or(ARMU_STOP_MEMORY, |(reason, _)| reason)
+                } else {
+                    ARMU_STOP_UNIMPLEMENTED
+                };
+                return self.stop(reason, &format!("execve of {}: {}", String::from_utf8_lossy(&path), why));
+            }
+            // Linux, with no program to return to, kills the process. The call is not made again, so a fetch the host asked for must not stay
+            // pending.
+            let _ = self.h.state().source.fetch.take_file();
+            self.after = After::Exit(11); // SIGSEGV
+        } else {
+            self.execed = true;
+            self.exe = self.real_file(&path).map_or_else(|| Rc::from(&path[..]), Rc::from);
+            let mut st = ArmuHostStat::default();
+            self.program = (self.stat_path(&path, 0, &mut st) >= 0).then(|| self.h.state().busy.borrow_mut().execute(st.ino, st.mtime_ns));
         }
-        self.execed = true;
-        self.exe = self.real_file(&path).map_or_else(|| Rc::from(&path[..]), Rc::from);
-        let mut st = ArmuHostStat::default();
-        self.program = (self.stat_path(&path, 0, &mut st) >= 0).then(|| self.h.state().busy.borrow_mut().execute(st.ino, st.mtime_ns));
+        // The old program is gone, whether or not the new one was loaded.
+        self.segments_detached(&detached);
         // The parent of a vfork goes on once the call is over.
         if self.vforked != Vforked::No {
             self.vforked = Vforked::No;
@@ -722,6 +767,8 @@ impl Proc {
         0
     }
 }
+
+const ROBUST_NOT_AT_HAND: &str = "the end of a process whose robust list is not at hand (linux.h, \"Fetch\")";
 
 // Sends the parent the SIGCHLD of a child that exited, and returns whether it keeps the zombie: a parent that ignores SIGCHLD, or set
 // SA_NOCLDWAIT, does not wait for its children.
@@ -754,9 +801,30 @@ impl ArmuLinux {
             p.profile_flush(true);
         }
         if i == 0 {
+            // The other processes go with the run: only a file keeps what the walk marks.
+            let mut unmarked = false;
+            if let Some(p) = self.procs.first_mut().filter(|p| p.mem.shows_files()) {
+                unmarked = p.mem.framed() && !p.lists_at_hand();
+                if !unmarked {
+                    p.process_leaves();
+                }
+            }
+            self.end_of_files();
             self.procs.truncate(1);
             self.zombies.clear();
             self.cur = 0;
+            // What the mappings stored did not reach its file: the run has no status to report.
+            let unopened = self.state.stale.take();
+            let lost = self.state.lost_write.take();
+            if let Some(why) = unopened.filter(|_| lost) {
+                return self.stop(crate::ARMU_STOP_UNIMPLEMENTED, why);
+            }
+            if lost {
+                return self.stop(crate::ARMU_STOP_HOST, crate::shared_file::LOST_WRITE);
+            }
+            if unmarked {
+                return self.stop(crate::ARMU_STOP_UNIMPLEMENTED, ROBUST_NOT_AT_HAND);
+            }
             if wstatus & 0x7f != 0 {
                 let fault = detail.map_or(String::new(), |d| format!(" ({})", d));
                 self.set_message(&format!("the program was killed by signal {}{}", wstatus & 0x7f, fault));
@@ -775,10 +843,19 @@ impl ArmuLinux {
         }
         let mut gone = self.procs.remove(i);
         gone.h.state().flight.loosen();
-        hooks::exit(&mut gone, wstatus);
-        if !gone.detach_all() {
-            self.stop(ARMU_STOP_UNIMPLEMENTED, &table::limit("shmdt", SEGMENTS_OVER, ""));
+        if gone.walks_at_end() {
+            if gone.mem.framed() && !gone.lists_at_hand() {
+                self.stop(ARMU_STOP_UNIMPLEMENTED, ROBUST_NOT_AT_HAND);
+            }
+            gone.world =
+                crate::procfs::World { peers: std::mem::take(&mut self.procs), zombies: std::mem::take(&mut self.zombies), next_pid: self.next_pid };
+            gone.process_leaves();
+            let world = std::mem::take(&mut gone.world);
+            (self.procs, self.zombies) = (world.peers, world.zombies);
         }
+        hooks::exit(&mut gone, wstatus);
+        let detached = if gone.vforked == Vforked::Borrows { Vec::new() } else { gone.mem.objects_in(0, u64::MAX) };
+        let ended = (gone.pid, gone.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0) / 1_000_000_000);
         let (pid, ppid, pgid, sid, ran) = (gone.pid, gone.ppid, gone.pgid, gone.sid, gone.cpu_ns.saturating_add(gone.children_cpu_ns));
         let ids = identity_state::creds(&gone);
         let comm = gone.th.comm;
@@ -795,6 +872,15 @@ impl ArmuLinux {
                 self.vfork_done(pid, None);
             }
             Vforked::No => drop(gone),
+        }
+        {
+            let mut ipc = self.state.ipc.borrow_mut();
+            ipc.forget_waiters(ended.0);
+            ipc.stamp_segments(&detached, ended.0, ended.1, false);
+            ipc.sweep_segments();
+        }
+        if self.state.lost_write.take() {
+            return self.stop(crate::ARMU_STOP_HOST, crate::shared_file::LOST_WRITE);
         }
         if i < self.cur {
             self.cur -= 1;
@@ -853,6 +939,10 @@ impl ArmuLinux {
         let open = !p.th.sigmask | UNBLOCKABLE;
         // The frame of a handler needs its pages first: the signal stays pending, and the step ends asking for them.
         if p.mem.framed() && sigevents_state::next(p, open).is_some_and(|sig| matches!(p.arrives(sig), Arrival::Handler) && !p.frame_at_hand(sig)) {
+            return true;
+        }
+        // So does the walk of the robust lists, for a signal that ends the process.
+        if p.mem.framed() && sigevents_state::next(p, open).is_some_and(|sig| matches!(p.arrives(sig), Arrival::Kills) && !p.lists_at_hand()) {
             return true;
         }
         let Some((sig, sigevents_state::Instance { info: [code, pid, status], tail })) = sigevents_state::take(p, open) else { return false };
@@ -935,7 +1025,7 @@ impl ArmuLinux {
                     return (err(ARMU_ERRNO_EAGAIN), After::Return);
                 }
                 let Some(parent) = self.procs.get(self.cur) else { return (err(ARMU_ERRNO_EAGAIN), After::Return) };
-                if parent.shares_memory() || parent.holds_segment() {
+                if parent.shares_memory() {
                     return stop(self, table::limit("clone", "of a process with a shared mapping", ""));
                 }
                 let vfork = kind == CLONE_VM | CLONE_VFORK;
@@ -944,6 +1034,11 @@ impl ArmuLinux {
                     Ok(c) => c,
                     Err(e) => return (e, After::Return),
                 };
+                let attached = if lend { Vec::new() } else { parent.mem.objects_in(0, u64::MAX) };
+                if !attached.is_empty() {
+                    let now = parent.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0) / 1_000_000_000;
+                    parent.h.state().ipc.borrow_mut().stamp_segments(&attached, parent.pid, now, true);
+                }
                 child.pid = self.next_pid;
                 parent.h.state().shared_maps.borrow_mut().fork(parent.pid, child.pid);
                 child.th.tid = child.pid;
@@ -986,6 +1081,8 @@ impl ArmuLinux {
                 }
                 let pid = child.pid;
                 self.procs.push(child);
+                #[cfg(armuser_sched_trace)]
+                self.trace(crate::trace::NEW, &[pid as u32, 1]);
                 if vfork {
                     let Some(parent) = self.procs.get_mut(self.cur) else { return (pid, After::Return) };
                     (parent.th.wait, parent.th.deadline, parent.th.done) = (Wait::Vfork { child: pid }, None, None);

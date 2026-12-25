@@ -234,8 +234,9 @@ static int32_t host_fstat(void *user, int32_t fd, armu_host_stat *out) {
   }
   if (fstat(fd, &st) < 0) return lx();
   describe(&st, out);
-  /* The root is a copy that only this run changes, so a cut that opens a file again finds the same file by its path (host.h, file_identity). */
-  if (cut_every && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) out->file_identity = UINT64_MAX;
+  /* The root is a copy that only this run changes: an inode there names one file, for a shared mapping of it and for a cut that opens it again by its
+     path (host.h, file_identity). */
+  if ((S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) out->file_identity = UINT64_MAX;
   return 0;
 }
 static int32_t host_readdir(void *user, int32_t fd, void *buf, size_t n) {

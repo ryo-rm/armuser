@@ -908,6 +908,12 @@ int32_t exec_patched(std::string *message, uint64_t at, uint64_t value, size_t w
   const int32_t r = armu_linux_exec(p, file.data(), file.size(), argv, argv + 1);
   *message = armu_linux_message(p);
   armu_linux_free(p);
+  Proc read;
+  ProgramSource source;
+  source.file = file;
+  CHECK_EQ(read.exec_source(source), r);
+  CHECK_EQ(std::string(armu_linux_message(read.p)), *message);
+  CHECK_EQ(source.outside, 0);
   return r;
 }
 

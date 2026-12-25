@@ -101,7 +101,7 @@ To run AArch64 or AArch32 instructions without an operating system, map guest me
 
 The shipped Rust crates use no third-party crates.
 The npm packages have no runtime dependencies outside armuser.
-The [default wasm32 modules](packages/linux/README.md#compiled-code) are 458.4 KiB for the core and 1666.3 KiB with the Linux layer.
+The [default wasm32 modules](packages/linux/README.md#compiled-code) are 459.1 KiB for the core and 1800.0 KiB with the Linux layer.
 
 ## Limits and what is supported
 

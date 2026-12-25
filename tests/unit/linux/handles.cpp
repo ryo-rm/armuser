@@ -36,28 +36,6 @@ TEST_CASE("test_pidfd_flags_the_layer_does_not_have_are_einval_and_a_siginfo_sto
   handle_stops(info, "unimplemented pidfd_send_signal with a siginfo");
 }
 
-TEST_CASE("test_memfd_flags_for_sealing_and_huge_pages_are_einval") {
-  for (const uint64_t flags : {2, 4, 8}) {
-    Proc g;
-    Guest c;
-    c.sys(NR_memfd_create, {kPath, flags}, 19).finish();
-    g.start(c);
-    g.put_str(kPath, "m");
-    g.run();
-    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
-    CHECK_EQ(g.x(19), -22);
-  }
-}
-
-// The reason names the memory file whatever the protection: the mapping would have to follow the file, which other descriptors write.
-TEST_CASE("test_a_shared_mapping_of_a_memfd_stops_by_name") {
-  for (uint64_t prot : {1, 3}) {
-    Guest c;
-    c.sys(NR_memfd_create, {kPath, 1}, 19).sys(NR_mmap, {0, 0x1000, prot, 1, 3, 0}, 20).finish();   // MAP_SHARED
-    handle_stops(c, "unimplemented mmap a shared mapping of a memory file");
-  }
-}
-
 // The pages of a memfd are charged to the memory budget of the layer (the size of guest memory): a size set by ftruncate costs nothing until it is
 // written, and the pages go back when the last descriptor closes.
 TEST_CASE("test_the_pages_of_a_memfd_are_charged_to_the_budget_and_given_back_at_the_close") {
@@ -106,10 +84,18 @@ TEST_CASE("test_calls_on_a_memfd_that_the_layer_does_not_serve_stop_by_name") {
     {NR_pwritev, {3, kBuf, 1, 0}, "unimplemented pwritev of a memfd"},
     {NR_preadv2, {3, kBuf, 1, 0, 0, 0}, "unimplemented preadv2 of a memfd"},
     {NR_pwritev2, {3, kBuf, 1, 0, 0, 0}, "unimplemented pwritev2 of a memfd"},
+    {NR_splice, {3, 0, 5, 0, 4, 0}, "unimplemented splice of a memfd"},          // to the write end of the pipe
+    {NR_splice, {4, 0, 3, 0, 4, 0}, "unimplemented splice of a memfd"},          // from the read end
+    {NR_fchown, {3, 1, ~0ull}, "unimplemented fchown that gives a memfd another owner"},
+    {NR_fchown, {3, ~0ull, 1}, "unimplemented fchown that gives a memfd another owner"},
+    {NR_mmap, {0x5000000000, 4096, 3, 0x11, 3, 0},                               // MAP_SHARED | MAP_FIXED in the direct region
+     "unimplemented mmap of a memory file: a shared mapping at a fixed address inside the direct region"},
   };
   for (const auto &k : cases) {
     Guest c;
-    c.sys(NR_memfd_create, {kPath, 1}, 19);
+    c.sys(NR_memfd_create, {kPath, 1}, 19);                 // descriptor 3
+    c.sys(NR_pipe2, {kBuf, 0});                             // descriptors 4 and 5
+    c.sys(NR_write, {5, kBuf, 4}).sys(NR_pwrite64, {3, kBuf, 4, 0});   // bytes for a splice to move, either way
     unsigned r = 0;
     for (uint64_t a : k.args) c.mov(r++, a);
     c.mov(8, k.nr);
@@ -117,6 +103,37 @@ TEST_CASE("test_calls_on_a_memfd_that_the_layer_does_not_serve_stop_by_name") {
     c.finish();
     handle_stops(c, k.message);
   }
+}
+
+TEST_CASE("test_splice_of_a_memfd_that_moves_no_byte_is_answered") {
+  constexpr uint64_t kMemfd = 3, kPipeOut = 4, kPipeIn = 5;
+  Guest c;
+  c.sys(NR_memfd_create, {kPath, 1}, 19);
+  c.sys(NR_pipe2, {kBuf, 0});
+  c.sys(NR_splice, {kMemfd, 0, kPipeIn, 0, 4, 0}, 20);
+  c.sys(NR_write, {kPipeIn, kBuf, 4});
+  c.mov(9, kPath2);
+  c.mov(10, ~0ull);
+  c.raw({0xf900012au});                                    // str x10, [x9]
+  c.sys(NR_splice, {kPipeOut, 0, kMemfd, kPath2, 2, 0}, 21);
+  c.sys(NR_splice, {kMemfd, kPath2, kPipeIn, 0, 2, 0}, 22);
+  c.mov(10, INT64_MAX - 1);
+  c.raw({0xf900012au});
+  c.sys(NR_splice, {kPipeOut, 0, kMemfd, kPath2, 3, 0}, 23);
+  c.sys(NR_splice, {kMemfd, kPath2, kPipeIn, 0, 3, 0}, 24);
+  c.sys(NR_splice, {kPipeOut, 0, kMemfd, 0, ~0ull, 0}, 25);
+  c.finish();
+  Proc g;
+  g.start(c);
+  g.put_str(kPath, "m");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), -22);
+  CHECK_EQ(g.x(22), -22);
+  CHECK_EQ(g.x(23), -22);
+  CHECK_EQ(g.x(24), -22);
+  CHECK_EQ(g.x(25), -22);
 }
 
 // A private mapping of a memfd is a copy of the file's pages whatever its protection: one made without access is no reservation (linux.h, "Memory

@@ -438,24 +438,34 @@ impl Proc {
         }
     }
 
-    // Before the handler of system call nr runs, in a run that has a page source: names what the call may touch. False when pages are
-    // wanted: the call has not begun and is made again. True otherwise, and from here on a page that is not at hand stops the run with
-    // the name of the call, or, for a call that moves bytes in pieces, ends the call with what it moved.
+    // Before the handler of system call nr runs, in a run that has a page source or a process that shows a file: names what the call may touch,
+    // which brings its pages in. False when pages or a part of a file are wanted: the call has not begun and is made again. True otherwise, and
+    // under a page source from here on a page that is not at hand stops the run with the name of the call, or, for a call that moves bytes in
+    // pieces, ends the call with what it moved.
     pub(crate) fn name_before(&self, _nr: u64, a: &[u64; 6]) -> bool {
         let fetch = &self.h.state().source.fetch;
+        let framed = self.mem.framed();
         let row = crate::abi!(self, self.th.call.and_then(|c| c.row), row_of(_nr));
         let names = row.map_or(&[][..], |c| c.names);
-        fetch.naming(self.pid);
-        // The step is made again from its svc: with a resident limit the page of the svc is one of the pages it keeps.
-        if fetch.keeps.get() {
-            crate::abi!(self, self.name_arm_svc(), self.mem.name(self.core.pc().wrapping_sub(4), 4));
+        if framed {
+            fetch.naming(self.pid);
+            // The step is made again from its svc: with a resident limit the page of the svc is one of the pages it keeps.
+            if fetch.keeps.get() {
+                crate::abi!(self, self.name_arm_svc(), self.mem.name(self.core.pc().wrapping_sub(4), 4));
+            }
         }
         self.name_call(names, a);
+        // A page of a shared file that the host has to fetch.
+        if let Some((want, path)) = fetch.take_file() {
+            fetch.want_file(want, path, self.pid);
+        }
         if fetch.wanting() {
             fetch.over();
             return false;
         }
-        fetch.named(row.map_or("a system call", |c| c.name), lenient(names));
+        if framed {
+            fetch.named(row.map_or("a system call", |c| c.name), lenient(names));
+        }
         true
     }
     // The handler has returned. Whether the call met a piece of its buffer that was not at hand.
@@ -785,6 +795,7 @@ const NAMED: &[(&str, &[Named])] = &[
     ("rt_sigreturn", &[By(|p, _| p.name_sigreturn())]),
     // Processes and threads.
     ("exit", &[By(|p, _| p.name_thread_leaves())]),
+    ("exit_group", &[By(|p, _| p.name_process_leaves())]),
     ("clone", &[Bytes(2, 4), Bytes(4, 4)]),
     ("clone3", &[Sized(0, 1, 1), By(|p, a| p.name_clone3(a[0], a[1]))]),
     ("wait4", &[Bytes(1, 4), Bytes(3, RUSAGE)]),

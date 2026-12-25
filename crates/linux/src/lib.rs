@@ -44,10 +44,15 @@ mod place;
 mod proc;
 mod procfs;
 mod profile;
+mod program;
 mod report;
 mod resume;
 #[cfg(armuser_sched_trace)]
 mod sched_log;
+#[cfg(armuser_sched_trace)]
+mod share_log;
+mod shared;
+mod shared_file;
 mod source;
 mod syscall;
 mod table;
@@ -87,14 +92,16 @@ use armuser_core::ffi::{
     ARMU_ERR_UNMAPPED, ARMU_EV_FAULT, ARMU_EV_HOSTCALL, ARMU_EV_NO_FRAME, ARMU_EV_SYSCALL, ARMU_EV_YIELD, ARMU_OK, ARMU_YIELD_BUDGET,
 };
 use armuser_core::CpuState;
-use armuser_elf::ArmuElfImage;
+use armuser_elf::{ArmuElfImage, ElfSource};
 use guest::{Core, GuestMem, Machine};
 use host::{
     ArmuHost, ArmuHostStat, Host, HostState, Shared, ARMU_ERRNO_EAGAIN, ARMU_ERRNO_EIO, ARMU_HOST_CLOCK_MONOTONIC, ARMU_HOST_O_APPEND,
     ARMU_HOST_O_CREAT, ARMU_HOST_O_EXCL, ARMU_HOST_O_TRUNC, ARMU_HOST_SEEK_CUR, ARMU_HOST_SEEK_SET,
 };
+pub use program::ArmuProgramReadFn;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::ffi::{c_char, CStr};
 use std::rc::Rc;
 use syscall::calls::{handles_state, identity_state, queues_state, sigevents_state, sockets_state, timers_state};
@@ -750,6 +757,7 @@ pub struct ArmuLinux {
     pub(crate) zombies: Vec<Zombie>,
     pub(crate) next_pid: i64,  // the next pid or tid: processes and threads share the numbers
     pub(crate) waiting: usize, // turns in a row that ended with the thread waiting
+    pub(crate) ran_pid: i64,   // the process whose thread ran last
     pub(crate) calls: u32,     // system calls the current thread made in this turn
     pub(crate) stretch: u64, // instructions the current thread is given next: few after a system call, twice as many after each stretch it ran to the end
     pub(crate) turn_ran: u64, // instructions the current thread has run in this turn without a system call, to know when its slice is over
@@ -842,11 +850,11 @@ const AT_EXECFN: u64 = 31;
 
 // The extent of the segments and the largest alignment of an ET_DYN file, which has to be placed; None for any other type. The alignment is a power of
 // two no larger than the memory, or the file is refused.
-fn dyn_extent(file: &[u8], size: u64) -> Result<Option<(u64, u64, u64)>, (i32, &'static str)> {
-    if file.get(16..18) != Some(&[3, 0][..]) {
+fn dyn_extent(file: &dyn ElfSource, size: u64) -> Result<Option<(u64, u64, u64)>, (i32, &'static str)> {
+    if program::head(file, 18).get(16..18) != Some(&[3, 0][..]) {
         return Ok(None);
     }
-    let (lo, hi, align) = armuser_elf::extent(file)?;
+    let (lo, hi, align) = armuser_elf::extent_from(file)?;
     if !align.is_power_of_two() {
         return Err((ARMU_ERR_ARG, "the alignment of a segment is not a power of two"));
     }
@@ -858,7 +866,7 @@ fn dyn_extent(file: &[u8], size: u64) -> Result<Option<(u64, u64, u64)>, (i32, &
 
 // Where the interpreter goes: its segments end at the top of the free space below the stack, whose lowest address is stack_lo. Err is the ARMU_ERR_* code and
 // the reason.
-fn interpreter_base(file: &[u8], size: u64, stack_lo: u64) -> Result<u64, (i32, &'static str)> {
+fn interpreter_base(file: &dyn ElfSource, size: u64, stack_lo: u64) -> Result<u64, (i32, &'static str)> {
     match dyn_extent(file, size)? {
         Some((lo, hi, align)) => stack_lo
             .checked_sub(hi)
@@ -869,7 +877,7 @@ fn interpreter_base(file: &[u8], size: u64, stack_lo: u64) -> Result<u64, (i32, 
     }
 }
 // Where a position-independent program goes: one sixteenth of the memory up, aligned to its largest segment alignment; 0 for any other.
-fn program_base(elf: &[u8], size: u64) -> Result<u64, (i32, &'static str)> {
+fn program_base(elf: &dyn ElfSource, size: u64) -> Result<u64, (i32, &'static str)> {
     match dyn_extent(elf, size)? {
         Some((lo, _, align)) => (GUEST_LO + size / 16)
             .checked_add(align - 1)
@@ -982,8 +990,8 @@ impl Proc {
     // A dynamic program starts in its interpreter, which uses AT_BASE, AT_PHDR and AT_ENTRY to link the program.
     pub(crate) fn exec(
         &mut self,
-        elf: &[u8],
-        interp: Option<&[u8]>,
+        elf: &dyn ElfSource,
+        interp: Option<&dyn ElfSource>,
         argv: &[Vec<u8>],
         envp: &[Vec<u8>],
         execfn: Option<&[u8]>,
@@ -994,7 +1002,9 @@ impl Proc {
         let oops = |(code, why): (i32, &str)| (code, why.to_string());
         #[cfg(feature = "aarch32")]
         self.select_abi(elf, top)?;
-        self.mem.reset(self.stack_lo, stack_size);
+        if !self.mem.reset(self.stack_lo, stack_size) {
+            return Err((ARMU_ERR_NOMEM, "the page map of the core has no memory to take a shared page off it".to_string()));
+        }
         // A failed reset leaves the old frames in place. Report that error before loading over them.
         if let Some((_, why)) = self.h.state().source.failure().filter(|_| self.mem.framed()) {
             return Err((ARMU_ERR_NOMEM, why));
@@ -1009,9 +1019,10 @@ impl Proc {
         self.wipefork.clear();
         self.h.state().shared_maps.borrow_mut().release_process(self.pid);
         let mut loaded = [(0u64, 0u64); 2];
-        let mut load = |this: &mut Proc, file: &[u8], base: u64, slot: usize| {
+        let mut piece = vec![0; program::PIECE];
+        let mut load = |this: &mut Proc, file: &dyn ElfSource, base: u64, slot: usize| {
             if this.mem.needs_load_mapping() {
-                let image = armuser_elf::check(file, base).map_err(oops)?;
+                let image = armuser_elf::check_from(file, base).map_err(oops)?;
                 if image.lo < this.lo() || image.hi > top {
                     return Err((ARMU_ERR_UNMAPPED, "PT_LOAD segment is outside guest memory".to_string()));
                 }
@@ -1020,7 +1031,7 @@ impl Proc {
                 }
                 loaded[slot] = (image.lo, image.hi);
             }
-            armuser_elf::load(&this.core.elf_mem(), file, base).map_err(oops)
+            armuser_elf::load_from(&this.core.elf_mem(), file, base, &mut piece).map_err(oops)
         };
         let mut interp_image = None;
         if let Some(file) = abi!(self, None, interp) {
@@ -1041,11 +1052,13 @@ impl Proc {
         self.image = crate::abi!(self, self.load_arm(elf, interp, &mut interp_image)?, load(self, elf, base, 1)?);
         abi!(self, (), self.filed.push((self.image.lo, page_up(self.image.hi))));
         let named: Rc<[u8]> = Rc::from(execfn.or_else(|| argv.first().map(|a| a.as_slice())).unwrap_or(b""));
+        // The report reads the headers and the notes again: a source that fails now leaves a program without its mappings.
+        let unread = || (ARMU_ERR_HOST, "the program could not be read".to_string());
         if let (Some(file), Some(i)) = (interp, interp_image) {
-            let name = interpreter(elf).ok().flatten().map(Rc::<[u8]>::from);
-            self.map_image(file, i.base, name.as_ref());
+            let name = program::interpreter(elf).map_err(|()| unread())?.map(Rc::<[u8]>::from);
+            self.map_image(file, i.base, name.as_ref()).map_err(|_| unread())?;
         }
-        self.map_image(elf, self.image.base, Some(&named).filter(|n| !n.is_empty()));
+        self.map_image(elf, self.image.base, Some(&named).filter(|n| !n.is_empty())).map_err(|_| unread())?;
         self.mem.hide_all();
         let name = execfn.or_else(|| argv.first().map(|a| a.as_slice())).unwrap_or(b"");
         let base_name = name.rsplit(|&c| c == b'/').next().unwrap_or(b"");
@@ -1145,7 +1158,7 @@ impl Proc {
         self.psargs.truncate(80);
         let terminated = |strings: &[Vec<u8>]| -> Rc<[u8]> { strings.iter().flat_map(|s| s.iter().copied().chain([0])).collect::<Vec<u8>>().into() };
         (self.args, self.env) = (terminated(argv), terminated(envp));
-        self.exe = if execfn.is_none() { self.exe_of_name(elf.len() as u64) } else { Rc::from(&b""[..]) };
+        self.exe = if execfn.is_none() { self.exe_of_name(elf.size()) } else { Rc::from(&b""[..]) };
         // AAPCS64: sp is a multiple of 16 at the entry point. The table is not bounded by the strings pushed above (each one takes a byte, its word 8), so
         // the subtraction can run out of stack.
         let no_room = || (ARMU_ERR_UNMAPPED, "the arguments and the environment do not fit on the stack".to_string());
@@ -1185,6 +1198,7 @@ const TRAP_BRKPT: i32 = 1;
 const BUS_ADRALN: i32 = 1;
 const SEGV_MAPERR: i32 = 1;
 const SEGV_ACCERR: i32 = 2;
+const BUS_ADRERR: i32 = 2;
 
 impl ArmuLinux {
     // Gives the turn to the next thread: of the same process, or the first one of the next process.
@@ -1326,6 +1340,17 @@ impl ArmuLinux {
         self.result
     }
 
+    // Before a thread of the current process runs: a store through another process's engine drops no decoded code of this one, so what may be
+    // executed of its shared memory is decoded again when another process ran since it did.
+    pub(crate) fn drop_stale_code(&mut self) {
+        let Some(p) = self.procs.get(self.cur) else { return };
+        if std::mem::replace(&mut self.ran_pid, p.pid) != p.pid {
+            for (addr, n) in p.mem.shared_code() {
+                p.core.invalidate(addr, n);
+            }
+        }
+    }
+
     // One stretch of the current thread, and what its end asks of the layer: a system call, a fault, the end of its slice. Some when the
     // step returns.
     #[inline(always)]
@@ -1335,6 +1360,7 @@ impl ArmuLinux {
             return None;
         }
         let core = self.procs.get(self.cur).map(|p| p.core)?;
+        self.drop_stale_code();
         if let Some(p) = self.procs.get_mut(self.cur) {
             p.th.slice_rest = 0;
         }
@@ -1698,8 +1724,21 @@ impl ArmuLinux {
         }
         // An address with bit 55 clear ignores its top byte (cpu.h), and Linux reports it without the tag.
         let addr = if ev.addr >> 55 & 1 == 0 { ev.addr & 0x00ff_ffff_ffff_ffff } else { ev.addr };
+        // The first store to a page of a shared mapping of a file: the page gets dirty and the instruction runs again.
+        if kind == ARMU_FAULT_WRITE && ev.code & ARMU_FAULT_PROT != 0 {
+            if let Some(true) = self.procs.get_mut(self.cur).map(|p| p.first_store(addr, (ev.size as u64).max(1))) {
+                if self.procs.get(self.cur).is_some_and(|p| p.mem.is_short()) {
+                    self.out_of_memory(self.cur);
+                    return false;
+                }
+                self.waiting = 0;
+                return true;
+            }
+        }
         // The first access to a page of a lazy area: the page gets memory and the instruction runs again. When the process already holds all
         // the memory it may, it is killed, as a kernel kills a process that touches more than its limit.
+        // The page of a shared object that lies wholly beyond the object's size.
+        let mut beyond = None;
         if matches!(kind, ARMU_FAULT_READ | ARMU_FAULT_WRITE | ARMU_FAULT_FETCH)
             && ev.code & ARMU_FAULT_PROT == 0
             && !(kind == ARMU_FAULT_FETCH && ev.size == 0)
@@ -1721,7 +1760,16 @@ impl ArmuLinux {
                 did
             });
             match touched {
-                Some(guest::Touch::Fetch) => return false,
+                Some(guest::Touch::Fetch) => {
+                    // A page of a shared file that the host has to fetch is asked for as the file of a call is (fetch.rs).
+                    if let Some(p) = self.procs.get(self.cur) {
+                        let fetch = &p.h.state().source.fetch;
+                        if let Some((want, path)) = fetch.take_file() {
+                            fetch.want_file(want, path, p.pid);
+                        }
+                    }
+                    return false;
+                }
                 Some(guest::Touch::Mapped) => {
                     self.waiting = 0;
                     if let Some(p) = self.procs.get_mut(self.cur).filter(|p| p.mem.recording()) {
@@ -1736,6 +1784,14 @@ impl ArmuLinux {
                 Some(guest::Touch::Failed) => {
                     self.stop_for_source();
                     return false;
+                }
+                Some(guest::Touch::Beyond(page)) => {
+                    // A file that a restore could not open again has no page to give: that is no fault of the guest.
+                    if let Some(why) = self.state.stale.take() {
+                        self.stop(ARMU_STOP_UNIMPLEMENTED, why);
+                        return false;
+                    }
+                    beyond = Some(page);
                 }
                 _ => {}
             }
@@ -1757,6 +1813,16 @@ impl ArmuLinux {
         let status = if access == SEGV_ACCERR { 0x0f } else { 0x07 };
         let esr = |class: u64, bits: u64| class << 26 | 1 << 25 | bits;
         let (sig, code, at, esr, what) = match kind {
+            ARMU_FAULT_READ | ARMU_FAULT_WRITE | ARMU_FAULT_FETCH if beyond.is_some() => {
+                let (first, class, write) = match kind {
+                    ARMU_FAULT_FETCH => (arm_only!(core.fetch_site(pc, addr), pc), 0x20, 0),
+                    ARMU_FAULT_WRITE => (addr, 0x24, 0x40),
+                    _ => (addr, 0x24, 0),
+                };
+                // The first byte of the access that lies there.
+                let at = first.max(beyond.unwrap_or(0));
+                (SIGBUS, BUS_ADRERR, at, esr(class, write | 0x07), format!("{} at 0x{:x}, pc 0x{:x}", text, at, pc))
+            }
             // Reserved encodings and disabled features raise SIGILL. A known implementation gap stops by name.
             // A missing ID register follows the kernel behavior recorded in idreg.c.
             ARMU_FAULT_UNDEFINED
@@ -1794,11 +1860,19 @@ impl ArmuLinux {
             pid: 0,
             status: 0,
             tail: None,
-            fault: Some((at, if sig == SIGILL || (sig == SIGBUS && kind == ARMU_FAULT_FETCH) { 0 } else { at }, esr)),
+            fault: Some((at, if sig == SIGILL || (sig == SIGBUS && code == BUS_ADRALN && kind == ARMU_FAULT_FETCH) { 0 } else { at }, esr)),
         };
         let forced = p.th.sigmask & (1 << (sig - 1)) != 0 || !matches!(p.arrives(sig), proc::Arrival::Handler);
-        // The frame of the handler is written to pages that have to be at hand first: the instruction faults again when they are.
-        if !forced && p.mem.framed() && !p.frame_at_hand(sig) {
+        // The frame of the handler, or the robust lists of a process that the fault ends, have to be at hand first: the instruction faults again when they are.
+        if p.mem.framed() && !(if forced { p.lists_at_hand() } else { p.frame_at_hand(sig) }) {
+            // With a resident limit the step keeps what the instruction runs from and reaches too, or it and the pages just named evict each other.
+            let fetch = &p.h.state().source.fetch;
+            if fetch.keeps.get() {
+                fetch.listing(p.pid, || {
+                    p.mem.name(pc, 4);
+                    p.mem.name(addr, (ev.size as u64).max(1));
+                });
+            }
             return false;
         }
         let ends = if forced { Ok(Some(sig)) } else { p.enter_handler(sig, &info).map(|entered| if entered { None } else { Some(SIGSEGV) }) };
@@ -1827,7 +1901,7 @@ impl ArmuLinux {
     }
 
     // Runs a system call of the current process with the other processes of the run at hand, for the files of /proc (procfs).
-    fn lending(&mut self, call: impl FnOnce(&mut Proc) -> i64) -> i64 {
+    pub(crate) fn lending(&mut self, call: impl FnOnce(&mut Proc) -> i64) -> i64 {
         let mut me = self.procs.remove(self.cur);
         me.world = procfs::World { peers: std::mem::take(&mut self.procs), zombies: std::mem::take(&mut self.zombies), next_pid: self.next_pid };
         let r = call(&mut me);
@@ -1851,13 +1925,14 @@ impl ArmuLinux {
         // A run that has a page source names what the call may touch before the handler runs (fetch.rs). Where the source answers "fetch
         // first" the call has not begun: pc goes back to the svc, the thread is as it was, and the step ends asking.
         let framed = p.mem.framed();
-        if framed && !p.name_before(nr, &a) {
+        if (framed || p.mem.shows_files()) && !p.name_before(nr, &a) {
             crate::arm_only!(p.retry_call::<ARM>(), p.core.set_pc(p.core.pc().wrapping_sub(4)));
             self.again = true;
             return;
         }
-        // WaitsAtSvc of proofs/sched: only a write that waits has moved bytes, so no other call continues after them.
-        debug_assert!(p.th.wait == Wait::Retry || p.th.wrote == 0);
+        // Only a write that waits has moved bytes, so no other call continues after them: it runs again (Wait::Retry), or parks until the timeout
+        // of its socket (Wait::Poll).
+        debug_assert!(matches!(p.th.wait, Wait::Retry | Wait::Poll) || p.th.wrote == 0);
         let (waited, hosted) = (p.th.wait, p.th.host);
         p.th.resumed = matches!(p.th.wait, Wait::Retry | Wait::Poll);
         p.th.wait = Wait::None;
@@ -1865,6 +1940,11 @@ impl ArmuLinux {
         let mut r = self.lending(|p| crate::arm_only!(if ARM { p.dispatch_arm(nr, a) } else { p.dispatch::<false>(nr, a) }, p.dispatch(nr, a)));
         // A call that waits runs again at every turn, so what an exit left unreachable is found by the next one.
         syscall::calls::passing_state::sweep(&self.procs, &self.state);
+        #[cfg(armuser_sched_trace)]
+        if let Some([shared, lo, hi, woken]) = self.state.traced_key.take() {
+            let tid = self.procs.get(self.cur).map_or(0, |p| p.th.tid);
+            self.trace(trace::KEY, &[tid as u32, shared, lo, hi, woken]);
+        }
         let Some(p) = self.procs.get_mut(self.cur) else { return };
         if matches!(p.after, After::Return) && p.th.wrote != 0 {
             r = std::mem::take(&mut p.th.wrote) as i64;
@@ -1911,6 +1991,9 @@ impl ArmuLinux {
             }
             // The call was not made again: an fd held for it is not wanted any more.
             p.close_held();
+        }
+        if p.h.state().lost_write.take() {
+            return self.stop(ARMU_STOP_HOST, shared_file::LOST_WRITE);
         }
         // The call wrote to a page of a lazy area that had no memory, and none was free.
         if p.mem.take_short() {
@@ -2050,6 +2133,7 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         zombies: Vec::new(),
         next_pid: proc::FIRST_PID + 1,
         waiting: 0,
+        ran_pid: 0,
         calls: 0,
         stretch: FIRST_STRETCH,
         turn_ran: 0,
@@ -2205,8 +2289,12 @@ pub unsafe extern "C" fn armu_linux_free(p: *mut ArmuLinux) {
     let board = core::ptr::addr_of!((*(p as *const Handle)).board).read();
     #[cfg(armuser_sched_trace)]
     trace::flush(p);
-    syscall::calls::passing_state::abandon(&(*p).state);
+    let state = &(*p).state;
+    syscall::calls::passing_state::abandon(state);
+    state.ipc.borrow_mut().drop_segments();
     drop(Box::from_raw(p as *mut Handle));
+    #[cfg(armuser_sched_trace)]
+    share_log::flush();
     if !board.is_null() {
         drop(Box::from_raw(board as *mut RunBoard));
     }
@@ -2241,17 +2329,73 @@ pub unsafe extern "C" fn armu_linux_exec(p: *mut ArmuLinux, elf: *const u8, n: u
     if shared.running.replace(true) {
         return ARMU_ERR_BUSY;
     }
-    let r = exec_held(&mut *p, elf, n, argv, envp);
+    let k = &mut *p;
+    let r = refused_start(k, "armu_linux_exec", !elf.is_null()).unwrap_or_else(|| {
+        let file = core::slice::from_raw_parts(elf, n);
+        exec_held(k, &file, argv, envp)
+    });
     shared.running.set(false);
     r
 }
 
+/// `armu_linux_exec_read`: [`armu_linux_exec`] of a program that is read through a function, piece by piece.
+///
+/// # Safety
+/// The pointers are as `include/armuser/linux.h` says.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn armu_linux_exec_read(
+    p: *mut ArmuLinux,
+    size: u64,
+    read: Option<ArmuProgramReadFn>,
+    user: *mut c_void,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> i32 {
+    if p.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    let shared = shared_of(p);
+    if shared.running.replace(true) {
+        return ARMU_ERR_BUSY;
+    }
+    let k = &mut *p;
+    let r = refused_start(k, "armu_linux_exec_read", read.is_some()).unwrap_or_else(|| {
+        let Some(read) = read else { return ARMU_ERR_ARG };
+        let file = program::CallerFile::new(read, user, size);
+        let code = exec_held(k, &file, argv, envp);
+        if code != ARMU_OK && file.unread() {
+            k.set_message("armu_linux_exec_read: the program could not be read");
+            return ARMU_ERR_HOST;
+        }
+        code
+    });
+    shared.running.set(false);
+    r
+}
+
+fn refused_start(k: &mut ArmuLinux, call: &str, given: bool) -> Option<i32> {
+    let (code, why) = if k.result != 0 {
+        (ARMU_ERR_STATE, "the run has ended")
+    } else if !given {
+        (ARMU_ERR_ARG, "no file was given")
+    } else if k.procs.first().is_none_or(|f| f.has_program()) {
+        (ARMU_ERR_STATE, "the run has its program already")
+    } else {
+        return None;
+    };
+    k.set_message(&format!("{call}: {why}"));
+    Some(code)
+}
+
 // Refuse unsupported ELF types here. The loader diagnoses malformed headers.
-fn not_run(file: &[u8]) -> Option<&'static str> {
+fn not_run(file: &dyn ElfSource) -> Option<&'static str> {
+    let arm = arm_only!(a32::is_arm(file), false);
+    let file = program::head(file, 64);
     if file.len() < 64 || !file.starts_with(b"\x7fELF") {
         return None;
     }
-    if !arm_only!(a32::is_arm(file), false) && (file[4] != 2 || file[5] != 1 || file[18..20] != [183, 0]) {
+    if !arm && (file[4] != 2 || file[5] != 1 || file[18..20] != [183, 0]) {
         return Some("not a little-endian AArch64 ELF64 file");
     }
     if file[16..18] != [2, 0] && file[16..18] != [3, 0] {
@@ -2270,20 +2414,10 @@ fn refusal(code: i32) -> i32 {
 }
 
 #[allow(unsafe_code)]
-unsafe fn exec_held(k: &mut ArmuLinux, elf: *const u8, n: usize, argv: *const *const c_char, envp: *const *const c_char) -> i32 {
-    if k.result != 0 {
-        k.set_message("armu_linux_exec: the run has ended");
-        return ARMU_ERR_STATE;
-    }
-    if elf.is_null() {
-        k.set_message("armu_linux_exec: no file was given");
-        return ARMU_ERR_ARG;
-    }
-    let Some(first) = k.procs.first_mut().filter(|f| !f.has_program()) else {
-        k.set_message("armu_linux_exec: the run has its program already");
+unsafe fn exec_held(k: &mut ArmuLinux, file: &dyn ElfSource, argv: *const *const c_char, envp: *const *const c_char) -> i32 {
+    let Some(first) = k.procs.first_mut() else {
         return ARMU_ERR_STATE;
     };
-    let file = core::slice::from_raw_parts(elf, n);
     if let Some(why) = not_run(file) {
         k.set_message(why);
         return ARMU_ERR_UNIMPL;
@@ -2293,7 +2427,7 @@ unsafe fn exec_held(k: &mut ArmuLinux, elf: *const u8, n: usize, argv: *const *c
         k.set_message(&why);
         return code;
     }
-    let name = interpreter(file).ok().flatten().map(|path| String::from_utf8_lossy(path).into_owned());
+    let name = program::interpreter(file).ok().flatten().map(|path| String::from_utf8_lossy(&path).into_owned());
     let interp = match first.interpreter_of(file) {
         Ok(i) => i,
         // armu_linux_exec is no step and does not fetch (linux.h, "Fetch"): the message names the file the host did not have at hand.
@@ -2316,13 +2450,18 @@ unsafe fn exec_held(k: &mut ArmuLinux, elf: *const u8, n: usize, argv: *const *c
             return ARMU_ERR_UNIMPL;
         }
     };
-    if let Some(why) = interp.as_deref().and_then(not_run) {
+    let interp = interp.as_ref().map(|i| i as &dyn ElfSource);
+    if let Some(why) = interp.and_then(not_run) {
         k.set_message(why);
         return ARMU_ERR_UNIMPL;
     }
-    match arm_only!(initial!(k, file, interp, argv, envp), first.exec(file, interp.as_deref(), &strings(argv), &strings(envp), None)) {
+    match arm_only!(initial!(k, file, interp, argv, envp), first.exec(file, interp, &strings(argv), &strings(envp), None)) {
         Ok(()) => ARMU_OK,
         Err((code, why)) => {
+            // A host that did not give what it had given of the interpreter may have left a request, which no step has.
+            if let Some(first) = k.procs.first() {
+                let _ = first.h.state().source.fetch.take_file();
+            }
             // A refusal after the image was loaded leaves no program: the run can take another one, and a run of it stops by name.
             if let Some(first) = k.procs.first_mut() {
                 first.image = ArmuElfImage::default();
@@ -2545,18 +2684,25 @@ impl ArmuLinux {
 
 /// `armu_linux_test_board`: for the unit tests of this repository only, declared in `tests/include/linux/process.h` and in no public header;
 /// no API, and any release may change it. The workers attached to the run, the slices it handed out to workers, the most slices that ran at once
-/// and the system calls it handled while a worker ran a slice.
+/// the system calls it handled while a worker ran a slice and the faults of workers after which a thread ran its instruction again.
 ///
 /// # Safety
 /// `p` is a run of `armu_linux_new`, and the out pointers are writable.
 #[doc(hidden)]
 #[no_mangle]
 #[allow(unsafe_code)]
-pub unsafe extern "C" fn armu_linux_test_board(p: *const ArmuLinux, attached: *mut u32, slices: *mut u64, most: *mut u32, beside: *mut u64) {
-    if p.is_null() || attached.is_null() || slices.is_null() || most.is_null() || beside.is_null() {
+pub unsafe extern "C" fn armu_linux_test_board(
+    p: *const ArmuLinux,
+    attached: *mut u32,
+    slices: *mut u64,
+    most: *mut u32,
+    beside: *mut u64,
+    again: *mut u64,
+) {
+    if p.is_null() || attached.is_null() || slices.is_null() || most.is_null() || beside.is_null() || again.is_null() {
         return;
     }
-    (*attached, *slices, *most, *beside) = board_of(p).map_or((0, 0, 0, 0), |b| b.counts());
+    (*attached, *slices, *most, *beside, *again) = board_of(p).map_or((0, 0, 0, 0, 0), |b| b.counts());
 }
 
 /// `armu_linux_worker_run`: lends the calling host thread to the run as a worker until `armu_linux_workers_stop`.
@@ -2652,13 +2798,8 @@ pub(crate) use wire;
 #[cfg(feature = "aarch32")]
 macro_rules! initial {
     ($k:expr,$file:expr,$interp:expr,$argv:expr,$envp:expr) => {
-        $k.load_initial($file, $interp.as_deref(), &strings($argv), &strings($envp))
+        $k.load_initial($file, $interp, &strings($argv), &strings($envp))
     };
 }
 #[cfg(feature = "aarch32")]
 use initial;
-
-#[cfg(feature = "aarch32")]
-use a32::interpreter;
-#[cfg(not(feature = "aarch32"))]
-use armuser_elf::interpreter;

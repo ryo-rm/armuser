@@ -81,7 +81,7 @@ if(TARGET armuser_linux_unit)
     COMMAND "${ARMU_ARM_LLD}" -flavor gnu -m armelf_linux_eabi -T "${PROJECT_SOURCE_DIR}/tests/e2e/a32/hint-gap.ld" "${a32_dir}/hint-gap.o" -o "${a32_dir}/hint-gap"
     DEPENDS "tests/e2e/a32/hint-gap.S" "tests/e2e/a32/hint-gap.ld" VERBATIM)
   set(probes "${PROJECT_SOURCE_DIR}/tests/e2e/a32/syscalls")
-  foreach(name files signals polling time sockets process ipc passing)
+  foreach(name files signals polling time sockets process ipc passing messages)
     set(binary "${a32_dir}/probe-${name}")
     list(APPEND arm_programs "${binary}")
     add_custom_command(OUTPUT "${binary}"

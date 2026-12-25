@@ -133,6 +133,10 @@ TEST_CASE("arm_eabi_probes") {
   SUBCASE("signals") { run_guest(dir / "probe-signals", "ucontext 128 vfp 232 size 288 d0 123 456\nsigtimedwait sigqueueinfo ok\nswp swpb ok\n"); }
 }
 
+TEST_CASE("arm_eabi_datagram_and_sequenced_packet_sockets") {
+  run_guest(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "probe-messages", "messages of 32 bits ok\n");
+}
+
 TEST_CASE("arm_eabi_signals") {
   run_guest(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "signals", "");
 }

@@ -295,6 +295,59 @@ describe('bundles that do not fit', () => {
   });
 });
 
+const activation = 1 << 20;
+test.for([activation - 1, activation, activation + 1, 3 * activation, 0])('a single-page loop re-enters compiled code within one run, budget %i', async (budget, { ways }) => {
+  const total = 4 * activation;
+  const r = await ways.run((core) => {
+    using e = core.newEngine();
+    e.map(CODE, 4096, RWX);
+    e.map(DATA, 4096, RW);
+    e.write(CODE, w32([ADDXI(0, 0, 1), STRX(0, 1, 0), SUBSXI(2, 2, 1), BCOND(1, -12), BRK]));
+    using cpu = e.newCpu();
+    cpu.state.pc = BigInt(CODE);
+    cpu.state.setX(1, BigInt(DATA));
+    cpu.state.setX(2, BigInt(total / 4));
+    const event = cpu.run({ budget });
+    // armu_event.ran (cpu.h) is not part of the JavaScript event.
+    const raw = cpu as unknown as { core: { dv(): DataView }; event: number };
+    const ran = raw.core.dv().getBigUint64(raw.event + 24, true);
+    return { stop: { event, ran, state: cpu.state.save(), data: e.read(DATA, 8) }, stats: e.jitStats() };
+  });
+  const { stop } = r.interp.result;
+  expect(stop.event).toMatchObject(budget ? { kind: 'yield', reason: 'budget' } : { kind: 'fault', fault: 'brk' });
+  expect(stop.ran).toBe(BigInt(budget ? Math.ceil(budget / 4) * 4 : total));
+  for (const way of WAYS) expect(r[way].result.stop, way).toEqual(stop);
+  expect(r.jit0.result.stats.entries).toBeGreaterThanOrEqual(Math.floor(Number(stop.ran) / activation));
+  expect(r.jit0.result.stats.insns).toBe(Number(stop.ran));
+});
+
+// The guest's one store to its own code is where an activation of compiled code reaches its bound: at threshold 64 the first one starts at
+// iteration 64. The new word takes effect at the next check point, so the old add runs once more. Only threshold 64 is compared: with a page
+// compiled at once, compiled code runs the new word in that iteration (mem.h, armu_mem_map, permits both).
+test('AArch32 code rewritten where an activation ends does not take effect early', async ({ ways }) => {
+  const at = Math.floor(activation / 9) + 64, total = at + 100;
+  const r = await ways.run((core) => {
+    using e = core.newEngine({ architecture: 'aarch32' });
+    e.map(CODE, 4096, RWX);
+    e.map(DATA, 4096, RW);
+    // nop; cmp r2, r6; moveq r1, r4; str r3, [r1]; add r5, r5, #1; mov r1, r7; nop; subs r2, r2, #1; bne; svc 0
+    e.write(CODE, w32([0xe320f000, 0xe1520006, 0x01a01004, 0xe5813000, 0xe2855001, 0xe1a01007, 0xe320f000, 0xe2522001, 0x1afffff6, 0xef000000]));
+    using cpu = e.newCpu();
+    const s = cpu.readAarch32();
+    s.r[15] = CODE;
+    s.r[1] = s.r[7] = DATA;
+    s.r[2] = total;
+    s.r[3] = 0xe2855c01; // add r5, r5, #256
+    s.r[4] = CODE + 16;
+    s.r[6] = total - at;
+    cpu.writeAarch32(s);
+    const event = cpu.run();
+    return { event, r: [...cpu.readAarch32().r] };
+  });
+  expect(r.interp.result.r[5]).toBe(at + 1 + 256 * (total - at - 1));
+  expect(r.jit64.result).toEqual(r.interp.result);
+});
+
 // A run without ARMU_RUN_EXACT executes at most 1024 instructions more than its budget (cpu.h, armu_cpu_run), also where compiled code
 // leaves every page for another (the shared link): a loop whose every taken branch goes to the other page of two yields at least as often
 // as that bound allows, on every way.

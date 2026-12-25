@@ -539,6 +539,57 @@ static void socket_pairs(void) {
   show("a socketpair with a protocol it does not have", sys(NR_socketpair, AF_UNIX_, SOCK_STREAM_, 5, sv));
 }
 
+// No raw socket of a protocol: it needs a privilege, which the layer does not give.
+static void socket_kinds(void) {
+  static const struct { const char *name; int family, type, protocol; } kinds[] = {
+    { "family 0", 0, 1, 0 },
+    { "a family past the last one", 46, 1, 0 },
+    { "local, type 0", 1, 0, 0 },
+    { "local, type 4", 1, 4, 0 },
+    { "local, type 0, protocol 5", 1, 0, 5 },
+    { "local, type 10, protocol 5", 1, 10, 5 },
+    { "local, type 11", 1, 11, 0 },
+    { "local, raw", 1, 3, 0 },
+    { "local, stream, protocol 1", 1, 1, 1 },
+    { "internet, type 0", 2, 0, 0 },
+    { "internet, type 11", 2, 11, 0 },
+    { "internet, type 75", 2, 75, 0 },
+    { "internet, seqpacket", 2, 5, 0 },
+    { "internet, type 0, protocol -1", 2, 0, -1 },
+    { "internet, type 0, protocol 263", 2, 0, 263 },
+    { "internet, stream, protocol -1", 2, 1, -1 },
+    { "internet, datagram, protocol 263", 2, 2, 263 },
+    { "internet, raw, protocol 263", 2, 3, 263 },
+    { "internet 6, seqpacket, protocol 1000", 10, 5, 1000 },
+    { "internet 6, type 10", 10, 10, 0 },
+    { "internet, raw, no protocol", 2, 3, 0 },
+    { "internet, datagram", 2, 2, 0 },
+    { "internet, datagram, UDP", 2, 2, 17 },
+    { "internet, datagram, TCP", 2, 2, 6 },
+    { "internet, stream", 2, 1, 0 },
+    { "internet, stream, TCP", 2, 1, 6 },
+    { "internet, stream, ICMP", 2, 1, 1 },
+    { "internet 6, stream, UDP", 10, 1, 17 },
+    { "internet 6, datagram, UDP", 10, 2, 17 },
+    { "netlink, raw", 16, 3, 0 },
+    { "netlink, stream", 16, 1, 0 },
+  };
+  for (u64 i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+    int sv[2] = { -1, -1 };
+    say(kinds[i].name);
+    long s = sys(NR_socket, kinds[i].family, kinds[i].type, kinds[i].protocol);
+    show(": socket", s < 0 ? s : 0);
+    if (s >= 0) sys(NR_close, s);
+    say(kinds[i].name);
+    if (show(": socketpair", sys(NR_socketpair, kinds[i].family, kinds[i].type, kinds[i].protocol, sv)) == 0) {
+      sys(NR_close, sv[0]);
+      sys(NR_close, sv[1]);
+    }
+  }
+  show("a socketpair of the internet family into a bad address", sys(NR_socketpair, 2, 1, 0, 8));
+  show("a socketpair of family 0 into a bad address", sys(NR_socketpair, 0, 1, 0, 8));
+}
+
 // The options of a socket, which a runtime sets on the sockets of its child processes.
 enum { SOL_SOCKET_ = 1, SO_TYPE_ = 3, SO_ERROR_ = 4, SO_SNDBUF_ = 7, SO_RCVBUF_ = 8, SO_DOMAIN_ = 39, SO_PROTOCOL_ = 38 };
 static long get_option(int fd, int level, int option, int *value) {
@@ -1035,6 +1086,7 @@ int main(int argc, char **argv, char **envp) {
   selects();
   not_restarted();
   socket_pairs();
+  socket_kinds();
   socket_options();
   socket_transfers();
   anonymous_files();

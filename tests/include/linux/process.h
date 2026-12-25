@@ -33,8 +33,10 @@ extern "C" {
 #endif
 void armu_linux_test_refuse(uint32_t unmaps, uint32_t frames);
 /* For the tests of the host threads of armu_linux_worker_run: the workers attached to the run, the slices it handed out to workers since
-   armu_linux_new, the most that ran at once, and the system calls it handled while a worker ran a slice. No API either. */
-void armu_linux_test_board(const armu_linux *p, uint32_t *attached, uint64_t *slices, uint32_t *most, uint64_t *beside);
+   armu_linux_new, the most that ran at once, the system calls it handled while a worker ran a slice, and the faults of workers on a page that
+   had memory by then, after which the thread ran its instruction again. No API either. */
+void armu_linux_test_board(const armu_linux *p, uint32_t *attached, uint64_t *slices, uint32_t *most, uint64_t *beside,
+                          uint64_t *again);
 #ifdef __cplusplus
 }
 #endif

@@ -566,6 +566,15 @@ pub unsafe extern "C" fn armu_code_invalidate(e: *mut RawEngine, addr: u64, size
     ARMU_OK
 }
 
+/// For Rust callers that map one physical byte at several addresses: the guest's `ic ivau` also drops the decoded code of [lo, hi). Not part of
+/// the C API. # Safety: `e` is null or an engine that is not freed.
+pub unsafe fn armu_code_alias(e: *mut RawEngine, lo: u64, hi: u64) {
+    if let Some(e) = e.as_ref() {
+        e.alias_lo.store(lo, core::sync::atomic::Ordering::SeqCst);
+        e.alias_hi.store(hi, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// `armu_code_cache_bytes`: the host memory the decoded code of the engine holds.
 #[no_mangle]
 pub unsafe extern "C" fn armu_code_cache_bytes(e: *const RawEngine) -> u64 {

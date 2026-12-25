@@ -1,4 +1,4 @@
-# The TLA+ models: TLC on every configuration of core/ and sched/, two workers each. The Kani harnesses, the Miri runs and the exhaustive decoder test are
+# The TLA+ models: TLC on every configuration of core/, mm/ and sched/, two workers each. The Kani harnesses, the Miri runs and the exhaustive decoder test are
 # cargo commands, run as steps of the rust-proofs job of .github/workflows/ci.yml.
 #
 # The tests run in parallel (ctest -j). A test says how many processors it keeps busy (PROCESSORS), and ctest starts tests while the sum is within its jobs:
@@ -10,7 +10,7 @@ armu_fetch(tla2tools tla2tools.jar https://github.com/tlaplus/tlaplus/releases/d
 
 find_package(Java 11 REQUIRED COMPONENTS Runtime)
 
-# Labels: tlc (every model run), proofs-core (the models of the core) runs when crates/core or crates/linux/src/guest.rs changes, proofs-sched (the models of the scheduler) when
+# Labels: tlc (every model run), proofs-core (the models of the core) runs when crates/core or crates/linux/src/guest.rs changes, proofs-mm (the models of shared memory) when crates/linux/src/{shared,shared_file,mm}.rs or guest/shared.rs changes, proofs-sched (the models of the scheduler) when
 # the scheduling of crates/linux changes.
 # The test of CONFIG (a file of the directory of MODULE) passes only on the line by which TLC reports the outcome EXPECT names (the format is below, at the file glob): a parse error or a
 # missing file prints no such line, so it fails. A pass that explored no state fails too. The optional fourth argument is the tag of a NoViolation state in viol. A run that hangs is stopped by TIMEOUT (about four times
@@ -20,6 +20,8 @@ function(armu_tlc module config expect)
   get_filename_component(spec ${module} NAME)
   if(dir STREQUAL "sched")
     set(label proofs-sched)
+  elseif(dir STREQUAL "mm")
+    set(label proofs-mm)
   else()
     set(label proofs-core)
   endif()
@@ -98,7 +100,18 @@ foreach(cfg IN LISTS ARMU_TLC_CONFIGS)
   armu_tlc(${dir_name}/${model} ${config} ${expect} ${tag})
 endforeach()
 
+# The fault of a user instruction, in the Ops of a trace check. The guest of the touch case has none but on the page of "touch", and a recorded
+# fault names no address: with "fault" the model would take a death at that page for a fault of the guest.
+function(armu_sched_fault_op case)
+  if(case STREQUAL "touch")
+    set(fault_op "" PARENT_SCOPE)
+  else()
+    set(fault_op "\"fault\", " PARENT_SCOPE)
+  endif()
+endfunction()
+
 function(armu_sched_trace case test_case allow_prefix)
+  armu_sched_fault_op(${case})
   set(name proofs_sched_trace_${case})
   set(dir ${PROJECT_BINARY_DIR}/sched-trace/${case})
   file(MAKE_DIRECTORY ${dir}/tmp)
@@ -128,6 +141,47 @@ if(TARGET armuser_linux_unit_trace)
   armu_sched_trace(ppoll test_threads_stuck_in_a_call_that_runs_again_on_workers_stop_as_a_deadlock_in_a_step_without_a_budget FALSE)
   armu_sched_trace(signal test_a_signal_from_outside_reaches_a_thread_that_ran_on_a_worker FALSE)
   armu_sched_trace(budget test_steps_of_one_instruction_on_workers_are_each_charged_one_slice_or_one_call FALSE)
+  armu_sched_trace(shared test_a_shared_wake_reaches_the_waiter_that_a_private_one_does_not FALSE)
+  armu_sched_trace(touch test_threads_on_workers_touch_a_page_without_memory FALSE)
+endif()
+
+# The record of the shared objects (crates/linux/src/share_log.rs) of one test case, checked against mm/LinuxShare.tla. required names the kinds
+# of records the case has to make, and model the specification: LinuxShare for shared memory, LinuxShareFile for the mappings of files.
+function(armu_share_trace model case test_case required)
+  set(name proofs_mm_trace_${case})
+  set(dir ${PROJECT_BINARY_DIR}/mm-trace/${case})
+  file(MAKE_DIRECTORY ${dir}/tmp)
+  foreach(module ${model} ${model}Trace)
+    configure_file(mm/${module}.tla ${dir}/${module}.tla COPYONLY)
+  endforeach()
+  configure_file(mm/${model}Trace.cfg.in ${dir}/${model}Trace.cfg @ONLY)
+
+  add_test(NAME ${name}_clear COMMAND ${CMAKE_COMMAND} -E rm -f ${dir}/LinuxShareLog.tla)
+  set_tests_properties(${name}_clear PROPERTIES FIXTURES_SETUP ${name}_fresh)
+  add_test(NAME ${name}_record COMMAND armuser_linux_unit_trace --no-colors --test-case=${test_case})
+  set_tests_properties(${name}_record PROPERTIES FIXTURES_REQUIRED "built;${name}_fresh" FIXTURES_SETUP ${name}_data
+    ENVIRONMENT "ARMUSER_SHARE_TRACE=${dir}/LinuxShareLog.tla" FAIL_REGULAR_EXPRESSION "${ARMU_SINGLE_CASE}")
+  add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -XX:+UseParallelGC -Djava.io.tmpdir=${dir}/tmp -cp ${ARMU_EXT}/tla2tools.jar
+    tlc2.TLC -workers 1 -difftrace -cleanup -metadir ${dir}/meta -config ${model}Trace.cfg ${model}Trace.tla WORKING_DIRECTORY ${dir})
+  set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED "tla2tools;${name}_data" PROCESSORS ${ARMU_PROOF_PROCESSORS}
+    PASS_REGULAR_EXPRESSION "Error: Invariant TraceNotDone is violated[.]")
+  set_tests_properties(${name}_clear ${name}_record ${name} PROPERTIES LABELS "proofs;proofs-mm;mm-trace" TIMEOUT 1200)
+  set_property(TEST ${name} APPEND PROPERTY LABELS tlc)
+endfunction()
+
+if(TARGET armuser_linux_unit_trace)
+  set(moves "\"map\", \"alloc\", \"show\", \"fork\", \"hide\", \"unmap\", \"move\", \"drop\", \"free\"")
+  armu_share_trace(LinuxShare move test_a_child_moves_and_shrinks_a_shared_mapping_that_its_parent_still_reads "${moves}")
+  armu_share_trace(LinuxShare unmapped test_a_child_keeps_a_shared_mapping_that_its_parent_unmapped "\"show\", \"fork\", \"unmap\", \"drop\", \"free\"")
+  armu_share_trace(LinuxShare fork test_a_forked_child_and_its_parent_see_each_others_stores_in_a_shared_mapping "\"show\", \"fork\", \"free\"")
+  armu_share_trace(LinuxShare memfd_truncate test_a_page_that_ftruncate_takes_from_a_mapped_memory_file_is_sigbus_and_comes_back_as_zeros
+    "\"map\", \"size\", \"alloc\", \"show\", \"hide\", \"free\"")
+  armu_share_trace(LinuxShare memfd_seal test_a_seal_against_writing_is_busy_while_a_mapping_of_a_child_can_be_written "\"map\", \"fork\", \"seal\", \"drop\"")
+  set(stores "\"file_size\", \"file_load\", \"file_show\", \"file_mark\", \"file_protect\", \"file_write\", \"file_clean\"")
+  armu_share_trace(LinuxShareFile file_fork test_a_forked_child_shares_a_mapping_of_a_file "${stores}, \"fork\", \"free\"")
+  armu_share_trace(LinuxShareFile file_again test_a_store_after_msync_is_written_again "${stores}")
+  armu_share_trace(LinuxShareFile file_write test_a_write_to_a_stored_page_keeps_both "${stores}, \"file_patch\"")
+  armu_share_trace(LinuxShareFile file_truncate test_ftruncate_below_a_mapped_page_is_sigbus_there "\"file_size\", \"file_load\", \"hide\"")
 endif()
 
 include(trace_controls.cmake)
@@ -136,3 +190,21 @@ armu_trace_control(sched budget unassigned_post reject "1,5,2,3,4,6")
 armu_trace_control(sched budget dropped_post reject "1,2,3,4,6")
 armu_trace_control(sched budget send_unknown_pid reject "1,2,3,4,5,7,6")
 armu_trace_control(sched budget send_known_pid accept "1,2,3,4,5,8,6")
+armu_trace_control(sched touch touch_runs_again accept "9,2,3,10,17,11,10,12,13,14,10,2,3,10,15,16,10,17,18,19,10,20,21,10,15,16,10,12,21,10,23")
+armu_trace_control(sched touch touch_kills reject "9,2,3,10,17,11,10,12,13,14,10,2,3,10,15,16,10,17,18,19,10,20,21,10,15,16,10,12,21,22,23")
+armu_trace_control(mm share lifetime accept "1,2,3,4,5,6,7,8,9,10")
+armu_trace_control(mm share free_before_hide NoFreeWhileShown "1,2,3,4,5,10")
+armu_trace_control(mm share free_while_mapped NoFreeWhileShown "1,2,3,4,6,7,10")
+armu_trace_control(mm share child_copy OneBacking "1,2,3,4,11")
+armu_trace_control(mm share unmap_before_hide OneBacking "1,2,3,7")
+armu_trace_control(mm share show_unmapped reject "2,3")
+armu_trace_control(mm share shrink accept "1,2,3,6,12,10")
+armu_trace_control(mm share shrink_before_hide NoViewPastEnd "1,2,3,12")
+armu_trace_control(mm share seal accept "1,2,13")
+armu_trace_control(mm share seal_with_writable_view SealHolds "14,13")
+armu_trace_control(file share lifetime accept "1,2,3,4,5,6,7,8,9,10,11,12,13,14")
+armu_trace_control(file share writable_unmarked FileAgree "1,2,3,15")
+armu_trace_control(file share write_before_protect DirtyNotLost "1,2,3,4,5,9,10")
+armu_trace_control(file share clean_unwritten FileAgree "1,2,3,4,5,7,10")
+armu_trace_control(file share free_dirty DirtyNotLost "1,2,3,4,5,12,14")
+armu_trace_control(file share load_past_the_end reject "16,2")

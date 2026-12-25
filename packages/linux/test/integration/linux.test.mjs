@@ -17,6 +17,14 @@ beforeAll(() => {
   build(programs, path.join(workDir, 'build'));
 }, 120_000);
 
+// A writable shared mapping of a file needs its identity (NodeHostOptions.fileIdentity). One run keeps its files, so device and inode name them.
+const fileIdentity = (fd) => {
+  const st = fs.fstatSync(fd, { bigint: true });
+  return 1n + ((st.dev << 48n) ^ st.ino) % 0xffff_ffff_ffff_fffen;
+};
+
+// The directory of the named semaphores, which these hosts cannot make under the /dev they serve.
+const namedSemaphores = new Set(['pshared']);
 const virtualTime = new Set(['timers']);
 function withVirtualTime(host) {
   let elapsed = 0n;
@@ -35,9 +43,10 @@ for (const name of programs) {
     const expected = fs.readFileSync(expectedFile(name), 'latin1');
     const buildDir = path.join(workDir, 'build'), root = path.join(workDir, `root-${name}`);
     makeRoot(root, buildDir);
+    if (namedSemaphores.has(name)) fs.mkdirSync(path.join(root, 'dev', 'shm'), { recursive: true });
     const out = [];
     const sink = (b) => out.push(Buffer.from(b));
-    const made = hostFactory(kind, root)({ stdin: new Uint8Array(0), stdout: sink, stderr: sink });
+    const made = hostFactory(kind, root, { fileIdentity })({ stdin: new Uint8Array(0), stdout: sink, stderr: sink });
     const r = await run({ ...moduleOptions(moduleUrl), elf: fs.readFileSync(path.join(buildDir, name)), argv: [`/bin/${name}`], host: kind === 'node' && virtualTime.has(name) ? withVirtualTime(made) : made });
     const got = Buffer.concat(out).toString('latin1') + ending(r);
     assert.equal(got, expected);

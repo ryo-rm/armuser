@@ -73,13 +73,13 @@ describe('the shape of the module', () => {
   test('it imports only the host table, the page source of a compact snapshot and its place to write pages to, and the sink and the source of a core file', ({ module }) => {
     const names = WebAssembly.Module.imports(module).map((i) => `${i.module}.${i.name}:${i.kind}`).sort();
     expect(names).toEqual(['close', 'clock', 'fstat', 'mkdir', 'open', 'random', 'read', 'readdir', 'readlink', 'rename', 'seek', 'sleep', 'stat_path', 'unlink', 'utimens', 'write', 'chmod', 'fchmod', 'chown', 'fchown', 'symlink', 'link', 'ftruncate', 'statfs', 'poll', 'connect', 'connect_status', 'shutdown', 'open_datagram', 'sendto', 'recvfrom', 'ioctl', 'mappable']
-      .map((f) => `armuser_host.armu_host_${f}:function`).concat('armuser_host.armu_page_source:function', 'armuser_host.armu_swap_out:function', 'armuser_host.armu_core_sink:function', 'armuser_host.armu_core_source:function').sort());
+      .map((f) => `armuser_host.armu_host_${f}:function`).concat('armuser_host.armu_page_source:function', 'armuser_host.armu_swap_out:function', 'armuser_host.armu_core_sink:function', 'armuser_host.armu_core_source:function', 'armuser_host.armu_program_source:function').sort());
   });
 
   test('it exports the stepped entry, the connections from outside, the host calls, the compact snapshot, its memory and its allocator, and no global', ({ module }) => {
     const names = WebAssembly.Module.exports(module).map((e) => `${e.name}:${e.kind}`).sort();
     expect(names).toEqual(['memory:memory', 'calloc:function', 'armu_version:function', 'free:function', 'armu_wasm_compact_reserve:function', 'armu_wasm_kept_end:function',
-      ...['set_direct_mmap', 'block_read', 'set_page_source', 'set_resident_limit', 'set_swap_out', 'page_source_totals'].map((f) => `armu_wasm_linux_${f}:function`), ...['new', 'exec', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'memory_run', 'memory_process', 'memory_mappings', 'memory_mapping_name', 'first_touch_totals', 'first_touch_chain', 'fetch_requests', 'fetch_path',
+      ...['set_direct_mmap', 'block_read', 'set_page_source', 'set_resident_limit', 'set_swap_out', 'page_source_totals'].map((f) => `armu_wasm_linux_${f}:function`), ...['new', 'exec', 'exec_source', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'memory_run', 'memory_process', 'memory_mappings', 'memory_mapping_name', 'first_touch_totals', 'first_touch_chain', 'fetch_requests', 'fetch_path',
         'conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close',
         'hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'ioctl_read', 'ioctl_write', 'device_mappings', 'core_write', 'exec_core', 'profile_write', 'profile_clear'].map((f) => `armu_wasm_linux_${f}:function`)].sort());
   });

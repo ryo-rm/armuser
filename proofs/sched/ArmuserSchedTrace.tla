@@ -17,6 +17,8 @@
                step), which the model makes with that stop (Quiesce); a take while an iteration waits for a post comes after it, which took its
                branch before. The end of a stop request the stepping thread made takes no step of its own: it is part of that stop.
      "send"    the host sends signal sig to the process g, or to its thread t when t is not 0 (SignalSent), between two steps.
+     A futex call of an "iter" names its word (ka, 0 for none), the kind of its key (ks, trace::KEY) and how many waiters a wake took
+               (kn, -1 for a wait that parks).
      "resume"  the host calls armu_linux_step again (HostResume); "start" its first call, which the model's initial state already is.
      "stop"    armu_linux_step returns r.
    What the code does not record is left to TLC: before any event the user code a worker runs may store to a futex word (SilentStore), the top
@@ -38,7 +40,10 @@ After(x) ==
 Iter(x) ==
   /\ result = "run" /\ ~AtBudget /\ CurT(S) = x.t
   /\ \E n \in LoopTop([S EXCEPT !.refund = 0], Left) :
-       /\ n.ran.k = x.rk /\ (x.op = "" \/ n.ran.op = x.op)
+       \* Without workers the stepping thread makes a call of user code itself, which the model tells from a call its thread stands at.
+       /\ (n.ran.k = x.rk \/ (Workers = 0 /\ x.rk = "svc" /\ n.ran.k = "user")) /\ (x.op = "" \/ n.ran.op = x.op)
+       /\ (x.ka = 0 \/ x.kn # -1 \/ n.faddr[x.t] = IF x.ks = 1 THEN <<0, x.ka, TRUE>> ELSE <<n.tg[x.t], x.ka, x.ks = 2>>)
+       /\ (x.ka = 0 \/ x.kn = -1 \/ Cardinality({u \in Ids : n.done[u] = "woken" /\ done[u] # "woken"}) = x.kn)
        /\ (x.g < 0 \/ n.given[x.t] = x.g)
        /\ (x.ch < 0 \/ (Charge(n) > 0) = (x.ch = 1))
        /\ (x.qb < 0 \/ n.refund = x.qb)

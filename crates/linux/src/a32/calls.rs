@@ -520,6 +520,10 @@ impl Proc {
             } else {
                 if call.args[1] > call.args[0] {
                     self.core.invalidate(call.args[0], call.args[1] - call.args[0]);
+                    // A byte of shared memory may be executed at another address than the one named.
+                    for (at, n) in self.mem.shared_code() {
+                        self.core.invalidate(at, n);
+                    }
                 }
                 0
             }),

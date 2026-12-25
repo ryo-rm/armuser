@@ -3,6 +3,7 @@
 // may run (workers.rs). This file holds what a thread waits for, futexes, robust lists, the alternate signal stack and the clone of a thread.
 use crate::guest::Core;
 use crate::host::*;
+use crate::shared_file::FileKey;
 use crate::syscall::calls::{identity_state, sigevents_state};
 use crate::syscall::{err, ESRCH};
 use crate::table;
@@ -32,6 +33,7 @@ const FUTEX_WAIT: u32 = 0;
 const FUTEX_WAKE: u32 = 1;
 const FUTEX_REQUEUE: u32 = 3;
 const FUTEX_CMP_REQUEUE: u32 = 4;
+const FUTEX_WAKE_OP: u32 = 5;
 const FUTEX_WAIT_BITSET: u32 = 9;
 const FUTEX_WAKE_BITSET: u32 = 10;
 const FUTEX_LOCK_PI2: u32 = 13; // the last operation Linux knows
@@ -49,6 +51,14 @@ pub(crate) const SS_DISABLE: u32 = 2;
 const SS_AUTODISARM: u32 = 1 << 31;
 pub(crate) const MINSIGSTKSZ: u64 = 5120;
 
+// What Linux names a futex word by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FutexKey {
+    Address { space: u64, addr: u64, private: bool }, // private: the operation has FUTEX_PRIVATE_FLAG
+    Object { ino: u64, offset: u64 },
+    File { file: FileKey, offset: u64 },
+}
+
 // What a thread waits for. Proc::wait_for starts every wait of a system call; the scheduler ends it (ArmuLinux::run and unpark in lib.rs) or a signal
 // does (Proc::enter_handler). While a thread waits in a system call its pc is at the svc of the call that waits.
 #[derive(Clone, Copy, PartialEq)]
@@ -60,7 +70,7 @@ pub(crate) enum Wait {
     // (ArmuLinux::idle). A handler never restarts it: the call fails with EINTR whatever SA_RESTART says.
     Poll,
     // Parked until a futex wake names the address, in the order of seq.
-    Futex { addr: u64, bitset: u32, seq: u64 },
+    Futex { key: FutexKey, bitset: u32, seq: u64 },
     // Parked until the deadline. rem is where nanosleep reports the time left when a handler interrupts it, or 0.
     Sleep { rem: u64 },
     // Parked in a host call (hostcall.rs): the thread entered the hostcall region, pc is its return address and the registers are the embedder's.
@@ -251,7 +261,7 @@ impl Proc {
         Ok(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
     }
 
-    // A futex address identifies a word within one process because fork copies memory.
+    // A futex address identifies a word within one process.
     pub(crate) fn futex(&mut self, a: [u64; 6]) -> i64 {
         let (uaddr, op, val, uaddr2, val3) = (a[0], a[1] as u32, a[2] as u32, a[4], a[5] as u32);
         // The operation is the word without the flags of the row. A number past the last operation is unknown to Linux, which answers ENOSYS.
@@ -307,8 +317,11 @@ impl Proc {
                 if cur != val {
                     return err(ARMU_ERRNO_EAGAIN);
                 }
-                self.futex_seq = self.futex_seq.wrapping_add(1);
-                let r = self.wait_for(Wait::Futex { addr: uaddr, bitset, seq: self.futex_seq }, deadline);
+                let key = self.futex_key(uaddr, !shared);
+                let seq = self.next_futex_seq();
+                #[cfg(armuser_sched_trace)]
+                self.trace_key(key, uaddr, -1);
+                let r = self.wait_for(Wait::Futex { key, bitset, seq }, deadline);
                 self.th.wall = wall;
                 r
             }
@@ -321,7 +334,11 @@ impl Proc {
                     return err(ARMU_ERRNO_EFAULT);
                 }
                 // Linux wakes one waiter before it compares the count, so a count of 0 or less wakes one.
-                self.futex_wake(uaddr, bitset, (val as i32).max(1) as u64, None)
+                let key = self.futex_key(uaddr, !shared);
+                let woken = self.futex_wake(key, bitset, (val as i32).max(1) as u64, None);
+                #[cfg(armuser_sched_trace)]
+                self.trace_key(key, uaddr, woken);
+                woken
             }
             FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
                 let (wake, requeue) = (val as i32, a[3] as u32 as i32);
@@ -337,45 +354,134 @@ impl Proc {
                         return err(ARMU_ERRNO_EAGAIN);
                     }
                 }
-                self.futex_wake(uaddr, !0, wake as u64, Some((uaddr2, requeue as u64)))
+                let (key, target) = (self.futex_key(uaddr, !shared), self.futex_key(uaddr2, !shared));
+                self.futex_wake(key, !0, wake as u64, Some((target, requeue as u64)))
             }
+            FUTEX_WAKE_OP => self.futex_wake_op([uaddr, uaddr2], shared, val as i32, a[3] as u32 as i32, val3),
             // FUTEX_FD left Linux in 2.6.26.
             _ => err(ARMU_ERRNO_ENOSYS),
         }
     }
 
-    // Wake up to wake matching waiters in order, then requeue the requested number at the target.
-    pub(crate) fn futex_wake(&mut self, addr: u64, bitset: u32, wake: u64, to: Option<(u64, u64)>) -> i64 {
-        let mut waiters: Vec<(u64, usize)> = Vec::new();
-        for (i, t) in self.rest.iter().enumerate() {
-            if let Wait::Futex { addr: at, bitset: b, seq } = t.wait {
-                if at == addr && b & bitset != 0 && t.done.is_none() {
-                    waiters.push((seq, i));
-                }
-            }
+    fn futex_key(&self, addr: u64, private: bool) -> FutexKey {
+        match self.mem.shared_word(addr).filter(|_| !private) {
+            Some((object, offset)) => match &object.file {
+                Some(f) => FutexKey::File { file: f.key, offset },
+                None => FutexKey::Object { ino: object.ino, offset },
+            },
+            None => FutexKey::Address { space: self.space, addr, private },
+        }
+    }
+
+    #[cfg(armuser_sched_trace)]
+    fn trace_key(&self, key: FutexKey, addr: u64, woken: i64) {
+        let kind = match key {
+            FutexKey::Address { private: true, .. } => 0,
+            FutexKey::Object { .. } | FutexKey::File { .. } => 1,
+            FutexKey::Address { .. } => 2,
+        };
+        self.h.state().traced_key.set(Some([kind, addr as u32, (addr >> 32) as u32, woken as u32]));
+    }
+
+    // Invariant: the futex_seq of a process is at least the seq of each of its waits.
+    fn next_futex_seq(&mut self) -> u64 {
+        let others = self.world.peers.iter().map(|p| p.futex_seq).max().unwrap_or(0);
+        self.futex_seq = self.futex_seq.max(others).wrapping_add(1);
+        self.futex_seq
+    }
+
+    // Returns the number of waiters woken and moved. `to` is the target of a requeue and the most it moves.
+    pub(crate) fn futex_wake(&mut self, key: FutexKey, bitset: u32, wake: u64, to: Option<(FutexKey, u64)>) -> i64 {
+        let matching = |t: &Thread| match t.wait {
+            Wait::Futex { key: k, bitset: b, seq } if k == key && b & bitset != 0 && t.done.is_none() => Some(seq),
+            _ => None,
+        };
+        let mut waiters: Vec<(u64, Option<usize>, usize)> = Vec::new();
+        waiters.extend(self.each_thread().enumerate().filter_map(|(thread, t)| Some((matching(t)?, None, thread))));
+        for (peer, p) in self.world.peers.iter().enumerate() {
+            waiters.extend(p.each_thread().enumerate().filter_map(|(thread, t)| Some((matching(t)?, Some(peer), thread))));
         }
         waiters.sort_unstable();
         let mut count = 0u64;
-        for (_, i) in waiters {
-            let Some(t) = self.rest.get_mut(i) else { continue };
-            if count < wake {
-                t.done = Some(0);
+        for (_, peer, thread) in waiters {
+            let moved = if count < wake {
+                None
             } else {
-                let (Some((target, limit)), Wait::Futex { bitset, .. }) = (to, t.wait) else { break };
+                let Some((target, limit)) = to else { break };
                 if count - wake >= limit {
                     break;
                 }
-                self.futex_seq = self.futex_seq.wrapping_add(1);
-                t.wait = Wait::Futex { addr: target, bitset, seq: self.futex_seq };
+                Some((target, self.next_futex_seq()))
+            };
+            let p = match peer {
+                None => &mut *self,
+                Some(peer) => match self.world.peers.get_mut(peer) {
+                    Some(p) => p,
+                    None => continue,
+                },
+            };
+            if let Some((_, seq)) = moved {
+                p.futex_seq = seq;
+            }
+            let Some(t) = p.each_thread_mut().nth(thread) else { continue };
+            match (moved, t.wait) {
+                (None, _) => t.done = Some(0),
+                (Some((key, seq)), Wait::Futex { bitset, .. }) => t.wait = Wait::Futex { key, bitset, seq },
+                _ => continue,
             }
             count += 1;
         }
         count as i64
     }
 
+    fn futex_wake_op(&mut self, at: [u64; 2], shared: bool, wake: i32, wake2: i32, val3: u32) -> i64 {
+        let [first, second] = at;
+        if first % 4 != 0 || second % 4 != 0 {
+            return err(ARMU_ERRNO_EINVAL);
+        }
+        if shared && self.mem.read_u32(first).is_none() {
+            return err(ARMU_ERRNO_EFAULT);
+        }
+        let Some(old) = self.mem.read_u32(second) else { return err(ARMU_ERRNO_EFAULT) };
+        let signed12 = |v: u32| ((v << 20) as i32) >> 20;
+        let mut arg = signed12(val3 >> 12);
+        if val3 >> 31 != 0 {
+            arg = 1i32.wrapping_shl(arg as u32);
+        }
+        let new = match val3 >> 28 & 7 {
+            0 => arg as u32,
+            1 => old.wrapping_add(arg as u32),
+            2 => old | arg as u32,
+            3 => old & !(arg as u32),
+            4 => old ^ arg as u32,
+            _ => return err(ARMU_ERRNO_ENOSYS),
+        };
+        if self.put(second, &new.to_le_bytes()).is_none() {
+            return err(ARMU_ERRNO_EFAULT);
+        }
+        // As in Linux, an unknown comparison fails after the word has changed.
+        let (old, with) = (old as i32, signed12(val3));
+        let passes = match val3 >> 24 & 15 {
+            0 => old == with,
+            1 => old != with,
+            2 => old < with,
+            3 => old <= with,
+            4 => old > with,
+            5 => old >= with,
+            _ => return err(ARMU_ERRNO_ENOSYS),
+        };
+        let key = self.futex_key(first, !shared);
+        let mut woken = self.futex_wake(key, !0, wake.max(1) as u64, None);
+        if passes {
+            let key = self.futex_key(second, !shared);
+            woken += self.futex_wake(key, !0, wake2.max(1) as u64, None);
+        }
+        woken
+    }
+
     // Mark robust locks and clear the TID, waking a joiner only if the word was still mapped.
     pub(crate) fn thread_leaves(&mut self) {
-        self.robust_walk();
+        self.robust_walk(self.th.tid, self.th.robust);
         let addr = self.th.clear_tid;
         // The zero is filled in, not written: a page of a lazy area that has no memory reads as zero already, and takes none for it.
         if addr != 0
@@ -383,18 +489,64 @@ impl Proc {
             && crate::abi!(self, self.mem.user_write(addr, &[0; 4]), self.mem.fill(addr, 4, 0)).is_some()
         {
             self.core.invalidate(addr, 4);
-            self.futex_wake(addr, !0, 1, None);
+            self.wake_one(addr);
         }
+    }
+
+    // Linux makes the wakes at the end of a thread without FUTEX_PRIVATE_FLAG.
+    fn wake_one(&mut self, addr: u64) {
+        let key = self.futex_key(addr, false);
+        self.futex_wake(key, !0, 1, None);
+    }
+
+    // A lock that no other process and no file can see goes with the memory, so its list is not walked.
+    pub(crate) fn walks_at_end(&self) -> bool {
+        self.vforked == Vforked::Borrows || self.mem.any_shared(0, u64::MAX)
+    }
+
+    pub(crate) fn process_leaves(&mut self) {
+        if !self.walks_at_end() {
+            return;
+        }
+        // The waits end first, so that no wake of the walk is spent on a thread that is going.
+        for t in self.each_thread_mut() {
+            (t.wait, t.done) = (Wait::None, None);
+        }
+        let lists: Vec<(i64, u64)> = self.each_thread().map(|t| (t.tid, t.robust)).collect();
+        for (tid, head) in lists {
+            self.robust_walk(tid, head);
+        }
+    }
+
+    pub(crate) fn name_process_leaves(&self) {
+        if self.walks_at_end() {
+            for t in self.each_thread() {
+                self.name_robust_list(t.robust);
+            }
+        }
+    }
+
+    // Before the layer ends the process of its own accord, in a run that has a page source: whether what process_leaves needs is at hand. Where
+    // it is not it is on the list of the step (linux.h, "Fetch").
+    pub(crate) fn lists_at_hand(&self) -> bool {
+        let fetch = &self.h.state().source.fetch;
+        fetch.naming(self.pid);
+        self.name_process_leaves();
+        fetch.named("the end of a process", false);
+        !fetch.wanting()
     }
 
     // Name the robust list and clear-tid word before thread exit.
     pub(crate) fn name_thread_leaves(&self) {
         if self.rest.is_empty() {
-            return;
+            return self.name_process_leaves();
         }
+        self.mem.name(self.th.clear_tid, 4);
+        self.name_robust_list(self.th.robust);
+    }
+
+    fn name_robust_list(&self, head: u64) {
         let m = &self.mem;
-        m.name(self.th.clear_tid, 4);
-        let head = self.th.robust;
         m.name(head, crate::abi!(self, 3 * self.pointer_size(), 24));
         let Some([first, distance, pending]) = self.robust_head(head) else { return };
         let mut at = first;
@@ -415,14 +567,15 @@ impl Proc {
     // lock word, and the entry of a lock operation that may have been cut short. The entries form a ring that returns to the head. The list is guest
     // memory and can lie, so the rules are:
     //   1. The entries are all read before any lock word is written, and at most ROBUST_LIST_LIMIT are taken: a ring that never closes costs a bounded walk.
-    //   2. An entry that cannot be read is the last one taken; the entries before it still count.
+    //   2. An entry that cannot be read is the last one taken; the entries before it still count, and the pending entry does not.
     //   3. Bit 0 of an entry pointer is not part of the address. It marks a priority-inheritance lock.
     //   4. The pending entry is not released as a list member: it is released once, last, by its own rule.
-    fn robust_walk(&mut self) {
-        let head = self.th.robust;
+    //   5. A lock word that cannot be reached, as one truncated away from a memory file, ends the walk.
+    fn robust_walk(&mut self, tid: i64, head: u64) {
         let Some([first, distance, pending]) = self.robust_head(head) else { return };
         let mut locks = Vec::new();
         let mut at = first;
+        let mut cut_short = false;
         for _ in 0..ROBUST_LIST_LIMIT {
             let entry = at & !1;
             if entry == head {
@@ -431,14 +584,19 @@ impl Proc {
             if entry != pending & !1 {
                 locks.push((entry.wrapping_add(distance), at & 1 != 0));
             }
-            let Some(next) = crate::abi!(self, self.user_word(entry), self.mem.read_u64(entry)) else { break };
+            let Some(next) = crate::abi!(self, self.user_word(entry), self.mem.read_u64(entry)) else {
+                cut_short = true;
+                break;
+            };
             at = next;
         }
         for (word, inherits) in locks {
-            self.robust_release(word, inherits);
+            if !self.robust_release(tid, word, inherits) {
+                return;
+            }
         }
-        if pending & !1 != 0 {
-            self.robust_release_pending((pending & !1).wrapping_add(distance), pending & 1 != 0);
+        if !cut_short && pending & !1 != 0 {
+            self.robust_release_pending(tid, (pending & !1).wrapping_add(distance), pending & 1 != 0);
         }
     }
 
@@ -459,26 +617,31 @@ impl Proc {
     }
 
     // A lock in the list. When the word names the exiting thread as owner, the owner is replaced by FUTEX_OWNER_DIED and the waiters bit stays; if
-    // that bit was set, one waiter is woken to take the lock over. A priority-inheritance lock is marked but nobody is woken here.
-    fn robust_release(&mut self, word: u64, inherits: bool) {
-        let Some(value) = self.robust_word(word) else { return };
-        if (value & FUTEX_TID_MASK) as i64 != self.th.tid {
-            return;
+    // that bit was set, one waiter is woken to take the lock over. A priority-inheritance lock is marked but nobody is woken here. False when the
+    // word cannot be read or written.
+    fn robust_release(&mut self, tid: i64, word: u64, inherits: bool) -> bool {
+        let Some(value) = self.robust_word(word) else { return false };
+        if (value & FUTEX_TID_MASK) as i64 != tid {
+            return true;
         }
         let marked = (value & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-        if self.put(word, &marked.to_le_bytes()).is_some() && !inherits && value & FUTEX_WAITERS != 0 {
-            self.futex_wake(word, !0, 1, None);
+        if self.put(word, &marked.to_le_bytes()).is_none() {
+            return false;
         }
+        if !inherits && value & FUTEX_WAITERS != 0 {
+            self.wake_one(word);
+        }
+        true
     }
 
     // The lock operation that was under way. If its word already names the exiting thread it is released as any other lock. If an unlock had cleared
     // the word (it holds 0) the wake that follows the clearing may not have happened, so one waiter is woken.
-    fn robust_release_pending(&mut self, word: u64, inherits: bool) {
+    fn robust_release_pending(&mut self, tid: i64, word: u64, inherits: bool) {
         if !inherits && self.robust_word(word) == Some(0) {
-            self.futex_wake(word, !0, 1, None);
+            self.wake_one(word);
             return;
         }
-        self.robust_release(word, inherits);
+        self.robust_release(tid, word, inherits);
     }
 
     // Sets the alternate signal stack from the stack_t fields, as sigaltstack and rt_sigreturn do. Err is the negated errno.
@@ -615,7 +778,12 @@ impl ArmuLinux {
         }
         crate::syscall::calls::hooks::thread_exit(p);
         p.profile_flush(false);
-        p.thread_leaves();
+        // The wakes of the exit reach the waiters of every process.
+        self.lending(|p| {
+            p.thread_leaves();
+            0
+        });
+        let Some(p) = self.procs.get_mut(self.cur) else { return };
         let more = p.drop_thread();
         // The exit may have woken a thread: the turns in a row that ended waiting count again from none.
         self.waiting = 0;

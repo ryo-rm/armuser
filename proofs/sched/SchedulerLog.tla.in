@@ -5,7 +5,15 @@ R(k,a,b,c,d,e) == [kind |-> k, args |-> <<a,b,c,d,e,0,0,0,0>>]
 Records == <<
   R(1,1,0,1,1,0), R(3,1,0,0,0,0), R(7,1,1,0,0,0), \* step, begin, dispatch
   R(4,0,0,0,0,1), R(5,1,2,0,0,0), R(2,4,0,0,0,0), \* end, post yield, step end
-  R(14,9,0,10,0,0), R(14,1,0,10,0,0)              \* send to a pid not in the run, send to a pid in it
+  R(14,9,0,10,0,0), R(14,1,0,10,0,0),             \* send to a pid not in the run, send to a pid in it
+  \* Two threads on two workers fault on the page of "touch" before either fault is handled. 9..23:
+  R(1,0,0,2,1,0), R(4,0,0,0,0,0),                 \* step without a budget, end of a running iteration
+  R(5,1,1,0,0,0), R(3,1,2,0,0,0),                 \* post of a call by 1, its turn
+  R(6,1,220,0,69376,0), R(12,2,0,0,0,0),          \* clone of a thread, thread 2
+  R(3,2,0,0,0,0), R(7,2,1,0,0,0),                 \* begin 2, dispatch 2
+  R(3,1,1,0,0,0), R(5,2,4,0,0,0), R(5,1,4,0,0,0), \* 1 running, a fault of each
+  R(3,2,2,0,0,0), R(6,4,0,0,0,0),                 \* the turn of 2, its fault
+  R(4,0,2,0,0,0), R(2,1,0,0,0,0)                  \* end with the program ended, step end
 >>
 Order == <<@order@>>
 =============================================================================

@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include "armuser/mem.h"
@@ -98,17 +99,17 @@ struct Machine {
   }
 
   // Place an object where the loader proposes, map the range and load it. Returns the result of armu_so_add.
-  int32_t try_add(const Bytes &b, const char *name, uint32_t *object = nullptr) {
+  int32_t try_add(const Bytes &b, const char *name, uint32_t *object = nullptr, uint32_t scope = ARMU_SO_GLOBAL) {
     uint64_t size = 0, align = 0, addr = 0;
     const int32_t measured = armu_so_measure(so, b.data(), b.size(), &size, &align);
     if (measured != ARMU_OK) return measured;
     REQUIRE_EQ(armu_so_propose(so, size, align, kLoadLo, kLoadHi, &addr), ARMU_OK);
     REQUIRE_EQ(armu_mem_map(e, addr, size, kRwx, nullptr), ARMU_OK);
-    return armu_so_add(so, e, b.data(), b.size(), name, addr, object);
+    return armu_so_add_scope(so, e, b.data(), b.size(), name, addr, scope, object);
   }
-  uint32_t add(const std::string &name) {
+  uint32_t add(const std::string &name, uint32_t scope = ARMU_SO_GLOBAL) {
     uint32_t object = ~0u;
-    const int32_t r = try_add(file(name), name.c_str(), &object);
+    const int32_t r = try_add(file(name), name.c_str(), &object, scope);
     if (r != ARMU_OK) { printf("SETUP FAILED armu_so_add %s: %s\n", name.c_str(), armu_so_message(so)); abort(); }
     return object;
   }
@@ -147,6 +148,13 @@ struct Machine {
     if (armu_so_sym(so, ARMU_SO_ANY, name, &s) != ARMU_OK) { printf("SETUP FAILED no symbol %s\n", name); abort(); }
     return s.addr;
   }
+
+  uint64_t sym_of(uint32_t object, const char *name) {
+    armu_so_symbol s = {};
+    if (armu_so_sym(so, object, name, &s) != ARMU_OK) { printf("SETUP FAILED no symbol %s\n", name); abort(); }
+    return s.addr;
+  }
+  uint64_t call_of(uint32_t object, const char *name) { return call(sym_of(object, name)); }
 
   // Call a guest function and return x0. A host function may call again: the registers of the outer call are saved and restored around the inner one,
   // which runs on the same stack below it.
@@ -216,11 +224,21 @@ struct Machine {
     return list;
   }
   // The numbers the initialisers and finalisers of the test libraries noted (tests/so/so.h).
-  std::vector<int> log() {
+  std::vector<int> log(uint32_t object = ARMU_SO_ANY) {
     std::vector<int> ids;
-    const uint64_t n = word32(sym("so_log_n"));
-    for (uint64_t i = 0; i < n && i < 64; i++) ids.push_back((int) word32(sym("so_log") + 4 * i));
+    const uint64_t n = word32(sym_of(object, "so_log_n"));
+    for (uint64_t i = 0; i < n && i < 64; i++) ids.push_back((int) word32(sym_of(object, "so_log") + 4 * i));
     return ids;
+  }
+  // The index of the object each address of a list is in.
+  std::vector<uint32_t> owners(const std::vector<uint64_t> &list) {
+    std::vector<uint32_t> objects;
+    for (uint64_t addr : list) {
+      armu_so_symbol s = {};
+      REQUIRE_EQ(armu_so_addr(so, addr, &s, nullptr), ARMU_OK);
+      objects.push_back(s.object);
+    }
+    return objects;
   }
   // The object a guest address is in, as "name+offset", or the number itself.
   std::string where(uint64_t addr) {
@@ -936,6 +954,361 @@ TEST_CASE("test_lookup_follows_the_order_the_objects_were_added_after_a_removal_
   armu_so_symbol s;
   REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "b_twice", &s), ARMU_OK);
   CHECK_EQ(s.object, second);
+}
+
+TEST_CASE("test_libraries_of_two_scopes_each_bind_to_their_own_definitions") {
+  Machine m;
+  const uint32_t one = m.add("libdup1.so", 1), two = m.add("libdup2.so", 2);
+  m.relocate();
+  CHECK_EQ(m.call_of(one, "dup_call"), 1);
+  CHECK_EQ(m.call_of(two, "dup_call"), 2);
+  CHECK_EQ(m.word(m.sym_of(one, "dup_pointer")), m.sym_of(one, "dup_value"));
+  CHECK_EQ(m.word(m.sym_of(two, "dup_pointer")), m.sym_of(two, "dup_value"));
+
+  Machine global;
+  const uint32_t first = global.add("libdup1.so"), second = global.add("libdup2.so");
+  global.relocate();
+  CHECK_EQ(global.call_of(first, "dup_call"), 1);
+  CHECK_EQ(global.call_of(second, "dup_call"), 1);
+  CHECK_EQ(global.word(global.sym_of(second, "dup_pointer")), global.sym_of(first, "dup_value"));
+}
+
+TEST_CASE("test_a_global_definition_is_seen_from_every_scope_and_before_a_scope_s_own") {
+  Machine m;
+  const uint32_t added_first = m.add("libdup2.so", 2);
+  const uint32_t global = m.add("libdup1.so");
+  const uint32_t one = m.add("libuse.so", 1), two = m.add("libuse.so", 2);
+  m.relocate();
+  CHECK_EQ(m.call_of(added_first, "dup_call"), 1);
+  CHECK_EQ(m.call_of(one, "use_get"), 1);
+  CHECK_EQ(m.call_of(two, "use_get"), 1);
+  CHECK_EQ(m.word(m.sym_of(one, "use_pointer")), m.sym_of(global, "dup_value"));
+  CHECK_EQ(m.call_of(one, "use_has_weak"), 1);
+}
+
+TEST_CASE("test_the_definitions_of_a_scope_are_not_seen_from_another_scope_or_the_global_one") {
+  Machine m;
+  m.add("libdup1.so", 1);
+  const uint32_t same = m.add("libuse.so", 1), other = m.add("libuse.so", 2), global = m.add("libuse.so");
+  m.relocate();
+  CHECK_EQ(m.call_of(same, "use_get"), 1);
+  CHECK_EQ(m.call_of(same, "use_has_weak"), 1);
+  for (uint32_t object : {other, global}) {
+    CHECK_EQ(m.call_of(object, "use_get"), ~0ull);
+    CHECK_EQ(std::string(m.stopped.c_str()), "dup_get");
+    CHECK_EQ(std::string(armu_so_unresolved(m.so, m.word(m.sym_of(object, "use_pointer")))), "dup_value");
+    CHECK_EQ(m.call_of(object, "use_has_weak"), 0);
+  }
+}
+
+// A linker asked for DT_SYMBOLIC or a protected symbol binds the references itself and leaves the loader nothing to look up, so libdup2.so gets the
+// mark after it is linked: DF_SYMBOLIC among its DT_FLAGS, or STV_PROTECTED on dup_value.
+Bytes marked_symbolic(Bytes b) {
+  const Elf elf(b);
+  size_t at = elf.dynamic;
+  while (elf.get<uint64_t>(at) != 30 && elf.get<uint64_t>(at) != 0) at += 16;
+  if (elf.get<uint64_t>(at) != 30) { printf("SETUP FAILED no DT_FLAGS\n"); abort(); }
+  b[at + 8] |= 2;
+  return b;
+}
+Bytes marked_protected(Bytes b, const std::string &name) {
+  const Elf elf(b);
+  const size_t symbols = elf.offset(elf.tag(6)), strings = elf.offset(elf.tag(5));
+  size_t at = symbols + 24;
+  while (at + 24 <= b.size() && name != (const char *) b.data() + strings + elf.get<uint32_t>(at)) at += 24;
+  if (at + 24 > b.size()) { printf("SETUP FAILED no symbol %s\n", name.c_str()); abort(); }
+  b[at + 5] = 3;
+  return b;
+}
+
+TEST_CASE("test_an_object_linked_with_dt_symbolic_binds_to_itself_before_the_global_scope") {
+  Machine m;
+  m.add("libdup1.so");
+  uint32_t symbolic = ~0u;
+  REQUIRE_EQ(m.try_add(marked_symbolic(file("libdup2.so")), "symbolic", &symbolic, 1), ARMU_OK);
+  m.relocate();
+  CHECK_EQ(m.call_of(symbolic, "dup_call"), 2);
+  CHECK_EQ(m.word(m.sym_of(symbolic, "dup_pointer")), m.sym_of(symbolic, "dup_value"));
+}
+
+TEST_CASE("test_a_protected_symbol_is_its_object_s_own_in_a_scope") {
+  Machine m;
+  const uint32_t global = m.add("libdup1.so");
+  uint32_t object = ~0u;
+  REQUIRE_EQ(m.try_add(marked_protected(file("libdup2.so"), "dup_value"), "protected", &object, 1), ARMU_OK);
+  m.relocate();
+  CHECK_EQ(m.word(m.sym_of(object, "dup_pointer")), m.sym_of(object, "dup_value"));
+  CHECK_EQ(m.call_of(object, "dup_call"), 1);   // dup_get is not protected: the global one, which reads its own value
+  CHECK_EQ(m.call(m.sym_of(object, "dup_get")), 2);
+  CHECK_EQ(m.call_of(global, "dup_call"), 1);
+}
+
+TEST_CASE("test_dlsym_of_every_object_searches_the_global_scope_only") {
+  Machine m;
+  const uint32_t scoped = m.add("libdup2.so", 1);
+  armu_so_symbol s;
+  CHECK_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "dup_value", &s), ARMU_SO_NONE);
+  REQUIRE_EQ(armu_so_sym(m.so, scoped, "dup_value", &s), ARMU_OK);
+  CHECK_EQ(s.object, scoped);
+  const uint32_t global = m.add("libdup1.so");
+  REQUIRE_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "dup_value", &s), ARMU_OK);
+  CHECK_EQ(s.object, global);
+}
+
+struct Pair { uint32_t a, b; };
+Pair add_pair(Machine &m, uint32_t scope) {
+  const uint32_t a = m.add("liba.so", scope);
+  return {a, m.add("libb.so", scope)};
+}
+void supply_main_add(Machine &m) { m.host["main_add"] = [](Machine &, const uint64_t *x) { return x[0] + x[1]; }; }
+
+TEST_CASE("test_thread_local_variables_of_one_name_in_two_scopes_are_apart") {
+  Machine m;
+  supply_main_add(m);
+  const Pair one = add_pair(m, 1), two = add_pair(m, 2);
+  m.relocate();
+  m.thread();
+  for (const Pair &p : {one, two}) {
+    CHECK_EQ(m.call_of(p.a, "a_tls_general_b"), m.call_of(p.b, "b_tls_address"));
+    CHECK_EQ(m.call_of(p.b, "b_tls_address"), kTls + m.sym_of(p.b, "b_tls"));
+    CHECK_EQ(m.call_of(p.a, "a_tls_general"), kTls + m.sym_of(p.a, "a_tls"));
+    CHECK_EQ(m.word32(m.call_of(p.b, "b_tls_address")), 9);
+    CHECK_EQ(m.word32(m.call_of(p.a, "a_tls_general")), 5);
+  }
+  CHECK_NE(m.call_of(one.b, "b_tls_address"), m.call_of(two.b, "b_tls_address"));
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+}
+
+TEST_CASE("test_a_scope_with_thread_local_storage_is_added_while_threads_run") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  supply_main_add(m);
+  const Pair one = add_pair(m, 1);
+  m.relocate();
+  m.block(kTls);
+  armu_cpu_state_ptr(m.cpu)->tpidr_el0 = kTls;
+  const Pair two = add_pair(m, 2);
+  m.relocate();
+  for (uint32_t object : {two.a, two.b}) REQUIRE_EQ(armu_so_tls_init_object(m.so, m.e, object, kTls + m.info(object).tls_offset), ARMU_OK);
+  CHECK_EQ(m.call_of(two.a, "a_tls_general_b"), kTls + m.sym_of(two.b, "b_tls"));
+  CHECK_EQ(m.word32(m.call_of(two.a, "a_tls_general_b")), 9);
+  CHECK_EQ(m.call_of(one.a, "a_tls_general_b"), kTls + m.sym_of(one.b, "b_tls"));
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+}
+
+TEST_CASE("test_each_scope_initialises_its_own_dependency_first") {
+  Machine m;
+  supply_main_add(m);
+  const Pair one = add_pair(m, 1), two = add_pair(m, 2);
+  m.relocate();
+  m.thread();
+  for (uint64_t f : m.inits()) m.call(f);
+  CHECK_EQ(join(m.log(one.b)), "20 10 12");
+  CHECK_EQ(join(m.log(two.b)), "20 10 12");
+  for (uint64_t f : m.finis()) m.call(f);
+  CHECK_EQ(join(m.log(one.b)), "20 10 12 19 29");
+  CHECK_EQ(join(m.log(two.b)), "20 10 12 19 29");
+}
+
+TEST_CASE("test_finalisers_reverse_the_initialisers_after_a_global_object_takes_a_dependency_s_name") {
+  Machine m;
+  supply_main_add(m);
+  const Pair one = add_pair(m, 1);
+  m.relocate();
+  const std::vector<uint64_t> inits = m.inits();
+  m.add("libb.so");
+  m.relocate();
+  m.thread();
+  for (uint64_t f : inits) m.call(f);
+  CHECK_EQ(join(m.log(one.b)), "20 10 12");
+  for (uint64_t f : m.finis()) m.call(f);
+  CHECK_EQ(join(m.log(one.b)), "20 10 12 19 29");
+}
+
+TEST_CASE("test_a_needed_name_is_the_first_added_object_of_it_whatever_its_index") {
+  Machine m;
+  const uint32_t gone = m.add("libdup1.so"), first = m.add("libb.so"), a = m.add("liba.so");
+  REQUIRE_EQ(armu_so_remove(m.so, gone, nullptr, nullptr), ARMU_OK);
+  const uint32_t second = m.add("libb.so");
+  CHECK_EQ(second, gone);
+  m.relocate();
+  CHECK_EQ(m.owners(m.inits()), std::vector<uint32_t>{first, a, a, second});
+}
+
+TEST_CASE("test_removing_one_scope_leaves_another_as_it_was") {
+  Machine m;
+  supply_main_add(m);
+  const Pair one = add_pair(m, 1), two = add_pair(m, 2);
+  m.relocate();
+  m.thread();
+  for (uint32_t object : {one.a, one.b}) REQUIRE_EQ(armu_so_remove(m.so, object, nullptr, nullptr), ARMU_OK);
+  CHECK_EQ(m.call_of(two.a, "a_calls_main"), 42);
+  CHECK_EQ(m.call_of(two.a, "a_tls_general_b"), kTls + m.sym_of(two.b, "b_tls"));
+  armu_so_symbol s;
+  CHECK_EQ(armu_so_sym(m.so, ARMU_SO_ANY, "b_twice", &s), ARMU_SO_NONE);
+  const uint32_t next = m.add("libdup2.so", 1);
+  m.relocate();
+  CHECK_EQ(m.call_of(next, "dup_call"), 2);
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+}
+
+TEST_CASE("test_an_indirect_function_of_each_scope_is_resolved_by_its_own_resolver") {
+  Machine m;
+  const Bytes b = file("libifunc.so");
+  uint32_t one = ~0u, two = ~0u;
+  REQUIRE_EQ(m.try_add(b, "one", &one, 1), ARMU_OK);
+  REQUIRE_EQ(m.try_add(b, "two", &two, 2), ARMU_OK);
+  m.relocate();
+  REQUIRE_EQ(armu_so_ifunc_count(m.so), 6);
+  const uint32_t owner[] = {one, one, one, two, two, two};
+  const uint64_t choice[] = {0, 0, 0, 1, 1, 1};
+  for (size_t i = 0; i < 6; i++) {
+    uint64_t resolver = 0;
+    REQUIRE_EQ(armu_so_ifunc(m.so, i, &resolver), ARMU_OK);
+    CHECK_EQ(m.owners({resolver}), std::vector<uint32_t>{owner[i]});
+    REQUIRE_EQ(armu_so_ifunc_apply(m.so, m.e, i, m.call(resolver, {choice[i]})), ARMU_OK);
+  }
+  CHECK_EQ(m.call(m.word(m.sym_of(one, "pick_pointer")), {1}), 2);
+  CHECK_EQ(m.call(m.word(m.sym_of(one, "quiet_pointer")), {1}), 3);
+  CHECK_EQ(m.call(m.word(m.sym_of(two, "pick_pointer")), {1}), 1001);
+  CHECK_EQ(m.call(m.word(m.sym_of(two, "quiet_pointer")), {1}), 2001);
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
+}
+
+TEST_CASE("test_a_dependency_of_two_scopes_is_one_object_that_each_sees") {
+  Machine m;
+  const uint32_t carrier = m.add("libstatic.so", 1), beside = m.add("libuser.so", 1);
+  const uint32_t apart = m.add("libuser.so", 2), runtime = m.add("librt.so", 2);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 1, runtime), ARMU_OK);
+  m.relocate();
+  CHECK_EQ(m.call_of(carrier, "user_which"), 1);
+  CHECK_EQ(m.call_of(apart, "user_which"), 2);
+  CHECK_EQ(m.call_of(carrier, "user_state"), m.call_of(carrier, "rt_state"));
+  CHECK_EQ(m.call_of(apart, "user_state"), m.call_of(runtime, "rt_state"));
+  CHECK_EQ(m.call_of(beside, "user_which"), 1);
+  CHECK_EQ(m.call_of(beside, "user_shared_state"), m.call_of(runtime, "rt_state"));
+  CHECK_EQ(m.call_of(apart, "user_shared_state"), m.call_of(runtime, "rt_state"));
+  CHECK_EQ(m.call_of(carrier, "user_shared_state"), m.call_of(runtime, "rt_state"));
+}
+
+TEST_CASE("test_a_seen_object_is_searched_after_the_objects_the_scope_searched_before_it") {
+  Machine m;
+  const uint32_t shared = m.add("libdup2.so", 9);
+  const uint32_t later = m.add("libuse.so", 1);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 1, shared), ARMU_OK);
+  m.add("libdup1.so", 1);
+  m.add("libdup1.so", 3);
+  const uint32_t earlier = m.add("libuse.so", 3);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 3, shared), ARMU_OK);
+  m.relocate();
+  CHECK_EQ(m.call_of(later, "use_get"), 2);
+  CHECK_EQ(m.call_of(earlier, "use_get"), 1);
+}
+
+TEST_CASE("test_a_refused_armu_so_scope_see_names_its_reason") {
+  Machine m;
+  const uint32_t global = m.add("libdup1.so"), own = m.add("libuse.so", 1), other = m.add("libdup2.so", 2);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 1, other), ARMU_OK);
+  const char *searched = "the scope already searches the object";
+  const std::tuple<uint32_t, uint32_t, const char *> refused[] = {
+      {ARMU_SO_GLOBAL, other, "the global scope sees only its own objects"},
+      {1, global, searched},
+      {1, own, searched},
+      {1, other, searched},
+      {2, other, searched},
+      {3, other, "the scope holds no object"},
+      {1, 3, "no such object"},
+      {1, ARMU_SO_ANY, "no such object"}};
+  for (const auto &[scope, object, reason] : refused) {
+    CAPTURE(scope);
+    CAPTURE(object);
+    CHECK_EQ(armu_so_scope_see(m.so, scope, object), ARMU_ERR_ARG);
+    CHECK_EQ(std::string(armu_so_message(m.so)), reason);
+  }
+  CHECK_EQ(armu_so_scope_see(nullptr, 1, other), ARMU_ERR_ARG);
+}
+
+TEST_CASE("test_a_removed_object_leaves_every_list_and_its_index_is_not_seen") {
+  Machine m;
+  const uint32_t shared = m.add("libdup1.so", 9), before = m.add("libuse.so", 1);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 1, shared), ARMU_OK);
+  m.relocate();
+  REQUIRE_EQ(armu_so_remove(m.so, shared, nullptr, nullptr), ARMU_OK);
+  CHECK_EQ(m.call_of(before, "use_get"), 1);
+  const uint32_t next = m.add("libdup2.so", 9), after = m.add("libuse.so", 1);
+  REQUIRE_EQ(next, shared);
+  m.relocate();
+  CHECK_EQ(m.call_of(after, "use_get"), ~0ull);
+  CHECK_EQ(std::string(m.stopped.c_str()), "dup_get");
+  CHECK_EQ(armu_so_scope_see(m.so, 1, next), ARMU_OK);
+}
+
+TEST_CASE("test_a_scope_still_sees_a_dependency_after_the_root_that_loaded_it_is_removed") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  const Pair one = add_pair(m, 1);
+  const uint32_t before = m.add("liba.so", 2);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 2, one.b), ARMU_OK);
+  m.relocate();
+  const uint64_t twice = m.sym_of(one.b, "b_twice");
+  REQUIRE_EQ(m.word(m.sym_of(before, "a_table") + 8), twice);
+  REQUIRE_EQ(armu_so_remove(m.so, one.a, nullptr, nullptr), ARMU_OK);
+  REQUIRE_EQ(m.add("libdup1.so", 3), one.a);
+  const uint32_t after = m.add("liba.so", 2), probe = m.add("libuse.so", 2);
+  m.relocate();
+  CHECK_EQ(m.sym_of(one.b, "b_twice"), twice);
+  CHECK_EQ(m.word(m.sym_of(before, "a_table") + 8), twice);
+  CHECK_EQ(m.call(m.sym_of(before, "a_call"), {1, 5}), 10);
+  CHECK_EQ(m.word(m.sym_of(after, "a_table") + 8), twice);
+  m.call(m.sym_of(one.b, "so_note"), {17});
+  CHECK_EQ(m.log(one.b), std::vector<int>{17});
+  CHECK_EQ(m.call_of(probe, "use_has_weak"), 0);
+}
+
+TEST_CASE("test_a_scope_keeps_what_it_sees_until_its_last_object_is_removed") {
+  Machine m;
+  const uint32_t shared = m.add("libdup1.so", 9), first = m.add("libuse.so", 1), second = m.add("libuse.so", 1);
+  const uint32_t other = m.add("libuse.so", 2);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 1, shared), ARMU_OK);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 2, shared), ARMU_OK);
+  REQUIRE_EQ(armu_so_remove(m.so, first, nullptr, nullptr), ARMU_OK);
+  const uint32_t third = m.add("libuse.so", 1);
+  m.relocate();
+  CHECK_EQ(m.call_of(third, "use_get"), 1);
+  for (uint32_t object : {second, third}) REQUIRE_EQ(armu_so_remove(m.so, object, nullptr, nullptr), ARMU_OK);
+  const uint32_t anew = m.add("libuse.so", 1);
+  m.relocate();
+  CHECK_EQ(m.call_of(other, "use_get"), 1);
+  CHECK_EQ(m.call_of(anew, "use_get"), ~0ull);
+  CHECK_EQ(std::string(m.stopped.c_str()), "dup_get");
+  CHECK_EQ(armu_so_scope_see(m.so, 1, shared), ARMU_OK);
+}
+
+TEST_CASE("test_a_seen_dependency_is_initialised_before_the_object_that_needs_it") {
+  Machine m;
+  supply_main_add(m);
+  const uint32_t a = m.add("liba.so", 1), b = m.add("libb.so", 2);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 1, b), ARMU_OK);
+  m.relocate();
+  CHECK_EQ(m.owners(m.inits()), std::vector<uint32_t>{b, a, a});
+}
+
+TEST_CASE("test_an_initialised_dependency_that_a_scope_sees_is_not_initialised_again") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  supply_main_add(m);
+  const uint32_t b = m.add("libb.so", 2);
+  m.relocate();
+  m.block(kTls);
+  armu_cpu_state_ptr(m.cpu)->tpidr_el0 = kTls;
+  for (uint64_t f : m.inits()) m.call(f);
+  const uint32_t a = m.add("liba.so", 1);
+  REQUIRE_EQ(armu_so_scope_see(m.so, 1, b), ARMU_OK);
+  m.relocate();
+  REQUIRE_EQ(armu_so_tls_init_object(m.so, m.e, a, kTls + m.info(a).tls_offset), ARMU_OK);
+  const std::vector<uint64_t> inits = m.inits();
+  CHECK_EQ(m.owners(inits), std::vector<uint32_t>{a, a});
+  for (uint64_t f : inits) m.call(f);
+  for (uint64_t f : m.finis()) m.call(f);
+  CHECK_EQ(join(m.log(b)), "20 10 12 19 29");
+  CHECK_EQ(std::string(m.stopped.c_str()), "");
 }
 
 TEST_CASE("test_a_failed_query_names_its_reason") {

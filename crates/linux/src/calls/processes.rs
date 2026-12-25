@@ -127,10 +127,11 @@ pub(crate) const ROWS: &[Call] = &[
                     ("FUTEX_FD", 2),
                     ("FUTEX_REQUEUE", 3),
                     ("FUTEX_CMP_REQUEUE", 4),
+                    ("FUTEX_WAKE_OP", 5),
                     ("FUTEX_WAIT_BITSET", 9),
                     ("FUTEX_WAKE_BITSET", 10),
                 ],
-                &[("FUTEX_WAKE_OP", 5)],
+                &[],
             ),
             // The flags that come in the same word as the operation.
             bits("flags", 10, &[("FUTEX_PRIVATE_FLAG", 128), ("FUTEX_CLOCK_REALTIME", 256)], &[]),

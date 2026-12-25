@@ -336,6 +336,29 @@ TEST_CASE("test_execve_has_its_strings_and_its_file_before_the_old_program_goes"
   ends_as_at_hand(p);
 }
 
+TEST_CASE("test_execve_of_a_program_that_is_partly_at_hand_asks_for_it_before_the_old_program_goes") {
+  Program p;
+  p.code.spin().sys(NR_execve, {kPath, 0, 0}, 25).finish();
+  Guest second;
+  second.sys(NR_exit_group, {7});
+  std::vector<uint8_t> file = elf_of(second.code);
+  file.resize(5 << 16);
+  const uint64_t size = file.size();
+  memcpy(file.data() + 96, &size, 8);
+  p.host = [=](Proc &g) {
+    g.host.add("/big", false, std::string(file.begin(), file.end()));
+    g.host.files["/big"].exec = true;
+  };
+  p.data = [](Proc &g) {
+    g.put_str(kPath, "/big");
+    g.host.late.insert("/big");
+    g.host.late_from = 1 << 16;
+  };
+  ends_as_at_hand(p);
+  const Embedder all = Embedder::All;
+  CHECK_LE(1, outcome(p, &all).rounds);
+}
+
 // mmap of a file that is not at hand: the whole range is asked for, and the call leaves nothing behind until it has it.
 TEST_CASE("test_mmap_of_a_file_that_is_not_at_hand_maps_nothing_until_it_is") {
   Program p;
@@ -953,4 +976,34 @@ TEST_CASE("test_a_signal_sent_while_contents_are_awaited_is_acted_on_after_the_s
   CHECK_EQ(g.host.out.size(), 2 * kPage + 500);
   CHECK_EQ(g.result, ARMU_LINUX_SIGNAL);
   CHECK_EQ(g.out.signal, 9);
+}
+
+namespace {
+constexpr uint32_t kOwnerDied = 0x40000000u;
+}  // namespace
+
+// The end of a process by a fault walks its robust list: a head and two entries on three pages of the source, under limits that hold fewer
+// pages than the walk and the faulting instruction need.
+TEST_CASE("test_a_fault_that_ends_a_process_whose_robust_list_is_not_at_hand_ends_it") {
+  const uint64_t head = kD, first = kD + kPage, second = kD + 2 * kPage;
+  Program p;
+  p.code.sys(NR_mmap, {0, 2 * kPage, 3, 0x21, ~0ull, 0}, 20).spin();
+  p.code.fork();
+  p.code.sys(NR_set_robust_list, {head, 24});
+  p.code.mov(10, 101);                          // the tid of the child
+  p.code.raw({0xb900028au, 0x9140068bu, 0xb900016au});   // str w10, [x20]; add x11, x20, #0x1000; str w10, [x11]
+  poke(p.code, 8, 1);
+  p.code.parent().sys(NR_wait4, {~0ull, 0, 0, 0});
+  p.code.raw({ldrw(21, 20, 0), 0x9140068bu, ldrw(22, 11, 0)});
+  p.code.finish();
+  p.data = [=](Proc &g) {
+    pattern(g, kD, 3 * kPage, 15);
+    robust_head(g, head, first, g.x(20) - first, 0);
+    put_u64(g, first, second);
+    put_u64(g, second, head);
+  };
+  const Outcome want = outcome(p, nullptr);
+  CHECK_EQ(want.x[2], kOwnerDied);   // x21
+  CHECK_EQ(want.x[3], kOwnerDied);   // x22
+  ends_as_at_hand(p);
 }

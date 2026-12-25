@@ -1011,7 +1011,7 @@ fn from_standard(
         if name.is_some() {
             q.filed.push((s.start, end));
         }
-        q.vm.map(s.start, end, Seg { end, prot: s.prot as u8, shared: false, offset, name, dev: None });
+        q.vm.map(s.start, end, Seg { end, prot: s.prot as u8, shared: false, offset, name, dev: None, object: None, read_only: false });
     }
     q.maps.sort_unstable();
     q.stack_lo = stack.map_or(hi, |s| s.start);

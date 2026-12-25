@@ -439,17 +439,16 @@ fn half_at(raw: &[u8], at: usize) -> u16 {
 
 impl Proc {
     // socket(AF_NETLINK, type, protocol): a raw or a datagram socket, of the routing protocol. A protocol the kernel has no number for is refused as it does.
-    pub(crate) fn netlink_new(&mut self, kind: u64, protocol: u64) -> Result<Rc<Sock>, i64> {
+    pub(crate) fn netlink_refusal(kind: u64, protocol: u64) -> Option<i64> {
         if kind != SOCK_RAW && kind != SOCK_DGRAM {
-            return Err(err(ESOCKTNOSUPPORT));
+            return Some(err(ESOCKTNOSUPPORT));
         }
         let protocol = protocol as i32;
-        if !(0..MAX_LINKS).contains(&protocol) {
-            return Err(err(ARMU_ERRNO_EPROTONOSUPPORT));
-        }
-        if protocol != NETLINK_ROUTE {
-            return Err(err(ARMU_ERRNO_EPROTONOSUPPORT));
-        }
+        (!(0..MAX_LINKS).contains(&protocol) || protocol != NETLINK_ROUTE).then_some(err(ARMU_ERRNO_EPROTONOSUPPORT))
+    }
+
+    // A socket that netlink_refusal does not refuse.
+    pub(crate) fn netlink_new(&mut self, kind: u64) -> Result<Rc<Sock>, i64> {
         if !self.charge(SOCKET_COST) {
             return Err(err(ENOBUFS));
         }

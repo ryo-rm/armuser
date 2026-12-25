@@ -1204,9 +1204,13 @@ pub struct RawEngine {
     pub(crate) nlive: AtomicU32, // Table::ncode, readable without mu: raised before a page is decoded, lowered after the cpus were told that pages went
     nretired: AtomicU32,         // the length of Shared::retired, readable without mu by a run that ends
     code_cache_bytes: AtomicUsize, // what the decoded pages take from the allocator, the retired ones too; written under mu
-    geo: Geo,                    // the form of the decoded pages, fixed at creation
-    features: u64,               // the feature set of the engine (features.rs), fixed at creation
-    features_off: u64,           // the features the core reports and this engine leaves out: what its decoder refuses. 0 for the default set
+    // The addresses whose decoded code the guest's ic ivau drops whatever address it names, [lo, hi), empty when hi <= lo: where one physical
+    // byte may be executed at several addresses, which only the layer that mapped them knows (armu_code_alias).
+    pub(crate) alias_lo: AtomicU64,
+    pub(crate) alias_hi: AtomicU64,
+    geo: Geo,          // the form of the decoded pages, fixed at creation
+    features: u64,     // the feature set of the engine (features.rs), fixed at creation
+    features_off: u64, // the features the core reports and this engine leaves out: what its decoder refuses. 0 for the default set
     #[cfg(feature = "aot")]
     pub(crate) jit: crate::jit::EngineJit, // the settings and counters of compiled code (jit.h)
     #[cfg(all(feature = "aot", armuser_shared_memory))]
@@ -2322,6 +2326,8 @@ unsafe fn engine_write(e: *mut RawEngine, l: NewLayout, features: u64, geo: Geo,
             nlive: AtomicU32::new(0),
             nretired: AtomicU32::new(0),
             code_cache_bytes: AtomicUsize::new(0),
+            alias_lo: AtomicU64::new(0),
+            alias_hi: AtomicU64::new(0),
             geo,
             features,
             // Under the Kani verifier the model engine leaves nothing out: no harness depends on the set, and the walk of the feature table has no bound it could unwind.

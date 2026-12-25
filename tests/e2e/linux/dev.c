@@ -164,6 +164,78 @@ static void maps(void) {
   sys(NR_close, fd);
 }
 
+// A shared mapping of /dev/zero is shared memory: a child and its parent see each other's stores, and the object has as many bytes as the mapping,
+// whatever offset it was made at.
+static void shared_zero(void) {
+  enum { PROT_RW = 3, MAP_SHARED = 1 };
+  static int status;
+  long fd = open("/dev/zero", O_RDWR, 0);
+  volatile u8 *m = (volatile u8 *)sys(NR_mmap, 0, 8192, PROT_RW, MAP_SHARED, fd, 0);
+  long pid = sys(NR_clone, SIGCHLD, 0, 0, 0, 0);
+  if (pid == 0) {
+    m[1] = 'z';
+    sys(NR_exit_group, 0);
+  }
+  sys(NR_wait4, pid, &status, 0, 0);
+  show("the store of a child in a shared map of zero", m[1]);
+  volatile u8 *at = (volatile u8 *)sys(NR_mmap, 0, 8192, PROT_RW, MAP_SHARED, fd, 4096);
+  for (long page = 0; page < 2; page++) {
+    pid = sys(NR_clone, SIGCHLD, 0, 0, 0, 0);
+    if (pid == 0) {
+      at[page * 4096] = 1;
+      sys(NR_exit_group, 0);
+    }
+    sys(NR_wait4, pid, &status, 0, 0);
+    show("status of a store in a page of a shared map of zero at an offset", status);
+  }
+  sys(NR_close, fd);
+}
+
+// The permissions, the offset and the name that /proc/self/maps has for the mapping that starts at p. The device and the inode are the kernel's own.
+static void maps_line(const char *what, volatile void *p) {
+  static char text[65536];
+  long fd = open("/proc/self/maps", 0, 0), n = 0, got;
+  while ((got = sys(NR_read, fd, text + n, (long)sizeof text - 1 - n)) > 0) n += got;
+  sys(NR_close, fd);
+  for (char *line = text, *next; line < text + n; line = next + 1) {
+    for (next = line; next < text + n && *next != '\n'; next++) {}
+    u64 start = 0;
+    char *c = line;
+    for (; *c != '-'; c++) start = start * 16 + (*c <= '9' ? *c - '0' : *c - 'a' + 10);
+    if (start != (u64)p) continue;
+    char *field[6];
+    int fields = 0;
+    for (; c < next && fields < 6; c++)
+      if (c[-1] == ' ' && *c != ' ') field[fields++] = c;
+    say(what);
+    say(": ");
+    bytes(field[0], 14);   // the permissions and the offset
+    if (fields > 4) bytes(field[4], (u64)(next - field[4]));   // the name
+    end();
+  }
+}
+
+// A descriptor that is not open for writing shares nothing: zero memory that can never be written.
+static void zero_opened_to_read(void) {
+  long fd = open("/dev/zero", 0, 0);
+  volatile char *m = (volatile char *)sys(NR_mmap, 0, 2 * 4096, 1, 1, fd, 4096);
+  show("the second page of a map of zero opened to read", m[4096]);
+  show("MADV_FREE of it", sys(NR_madvise, m, 4096, 8));
+  show("MADV_REMOVE of it", sys(NR_madvise, m, 4096, 9));
+  show("mprotect to write", sys(NR_mprotect, m, 4096, 3));
+  maps_line("maps", m);
+  sys(NR_munmap, m, 2 * 4096);
+  sys(NR_close, fd);
+}
+
+static void shared_zero_name(void) {
+  long fd = open("/dev/zero", O_RDWR, 0);
+  volatile char *m = (volatile char *)sys(NR_mmap, 0, 4096, 3, 1, fd, 4096);
+  maps_line("maps of a shared map of zero", m);
+  sys(NR_munmap, m, 4096);
+  sys(NR_close, fd);
+}
+
 // The names /dev lists, as the presence of each: a kernel lists them in an order of its own.
 static void directory(void) {
   static char buf[4096];
@@ -207,6 +279,9 @@ int main(int argc, char **argv, char **envp) {
   random_bytes();
   big_io();
   maps();
+  shared_zero();
+  zero_opened_to_read();
+  shared_zero_name();
   stat_device("/dev/tty");
   show("open /dev/tty", open("/dev/tty", O_RDWR, 0));
   show("open /dev/tty read-only", open("/dev/tty", 0, 0));

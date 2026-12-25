@@ -1,0 +1,24 @@
+---------------------------- MODULE LinuxShareLog ----------------------------
+EXTENDS Integers, Sequences
+R(k, p, q, v, n, o, i) == [kind |-> k, p |-> p, q |-> q, v |-> v, n |-> n, o |-> o, i |-> i, f |-> 0]
+All == <<
+  R("file_size", 0, 0, 0, 0, 2, 2),       \* 1
+  R("file_load", 0, 0, 0, 0, 2, 0),       \* 2
+  R("file_show", 1, 0, 1, 1, 2, 0),       \* 3
+  R("file_mark", 0, 0, 0, 0, 2, 0),       \* 4: the first store
+  R("file_show", 1, 1, 1, 1, 0, 0),       \* 5
+  R("file_show", 3, 1, 1, 1, 2, 0),       \* 6: another process takes the dirty page writable
+  R("file_protect", 1, 0, 1, 1, 0, 0),    \* 7
+  R("file_protect", 3, 0, 1, 1, 0, 0),    \* 8
+  R("file_write", 0, 0, 0, 0, 2, 0),      \* 9
+  R("file_clean", 0, 0, 0, 0, 2, 0),      \* 10
+  R("file_patch", 0, 0, 0, 0, 2, 0),      \* 11
+  R("hide_all", 1, 0, 0, 0, 0, 0),        \* 12
+  R("drop", 3, 0, 0, 0, 0, 0),            \* 13
+  R("free", 0, 0, 0, 0, 2, 0),            \* 14
+  R("file_show", 1, 1, 1, 1, 2, 0),       \* 15: writable without a mark
+  R("file_size", 0, 0, 0, 0, 2, 0)        \* 16
+>>
+Order == <<@order@>>
+Records == [k \in 1..Len(Order) |-> All[Order[k]]]
+=============================================================================

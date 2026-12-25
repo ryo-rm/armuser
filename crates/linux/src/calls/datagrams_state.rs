@@ -1,6 +1,5 @@
-// The datagram sockets of the internet families, which reach the world outside the run through the host (host.h, "Datagrams"), and the ones of the local
-// family, which name no peer: see Proc::datagram_peer_error. The rows are those
-// of sockets.rs, whose handlers come here for a socket that has a Datagram. The kernel's answers are in tests/e2e/linux/datagram.c.
+// The datagram sockets of the internet families, which reach the world outside the run through the host (host.h, "Datagrams"); those of the local
+// family are in packets_state.rs. The rows are those of sockets.rs, whose handlers come here for a socket that has a Datagram. The kernel's answers are in tests/e2e/linux/datagram.c.
 //
 // A datagram socket is a Sock (sockets_state.rs) that never connects in the sense of a stream: its name, the destination a connect keeps and
 // its options are in the state every socket has, and what is its own is here. A datagram the guest sends goes to the host at once, and one
@@ -17,11 +16,10 @@ use super::netlink_state::Netlink;
 #[path = "datagrams_run_state.rs"]
 mod run;
 use super::sockets_state::{
-    is_v4, overlap, Addr, Cred, Sock, AF_INET, AF_INET6, AF_UNIX, ANY4, ANY6, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, ENOBUFS, ENOTCONN, LOOPBACK4,
-    LOOPBACK6, SOCKET_COST,
+    is_v4, overlap, Addr, Cred, Sock, AF_INET, AF_INET6, ANY4, ANY6, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, ENOBUFS, LOOPBACK4, LOOPBACK6,
+    SOCKET_COST,
 };
 use crate::syscall::*;
-use crate::thread::Wait;
 use crate::{File, Proc};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -29,7 +27,6 @@ use std::rc::{Rc, Weak};
 pub(crate) const IPPROTO_UDP: u64 = 17;
 const EACCES: i32 = 13;
 const EDESTADDRREQ: i32 = 89;
-const EPROTOTYPE: i32 = 91;
 const ENETUNREACH: i32 = 101;
 const MSG_TRUNC: u32 = 0x20;
 const MSG_PEEK: u64 = 2;
@@ -44,7 +41,6 @@ const PORT_LAST: u16 = 60999;
 const DROPS: usize = 64;
 pub(crate) const TO_OUTSIDE: &str = "of a datagram to an address outside the run";
 pub(crate) const NOTHING_SENT: &str = "that waits on a datagram socket that has no name and has sent nothing outside the run";
-pub(crate) const BIND_LOCAL: &str = "of a datagram socket of the local family";
 pub(crate) const TO_HOST_SOCKET: &str = "to a socket of the host";
 pub(crate) const IP_RECVERR: u64 = 11;
 pub(crate) const IPV6_RECVERR: u64 = 25;
@@ -221,13 +217,7 @@ pub(super) fn host_errno(r: i32) -> i64 {
 }
 
 impl Proc {
-    // socket: a datagram socket of an internet family. Its protocol is UDP, by its number or by 0.
-    pub(crate) fn datagram_new(&mut self, family: u16, protocol: u64) -> Result<Rc<Sock>, i64> {
-        // The local family has one protocol, which is 0 or its own number (PF_UNIX).
-        let own = if family == AF_UNIX { 1 } else { IPPROTO_UDP };
-        if protocol != 0 && protocol != own {
-            return Err(err(ARMU_ERRNO_EPROTONOSUPPORT));
-        }
+    pub(crate) fn datagram_new(&mut self, family: u16) -> Result<Rc<Sock>, i64> {
         if !self.charge(SOCKET_COST) {
             return Err(err(ENOBUFS));
         }
@@ -272,10 +262,6 @@ impl Proc {
     pub(crate) fn datagram_bind(&mut self, s: &Rc<Sock>, addr: u64, len: u64) -> i64 {
         if s.netlink().is_some() {
             return self.netlink_bind(s, addr, len);
-        }
-        // A datagram socket of the local family names no peer: nobody in the run holds one with a name.
-        if s.local() {
-            return self.limit("bind", BIND_LOCAL, "");
         }
         let len = len as u32 as u64;
         if len > 128 {
@@ -336,9 +322,6 @@ impl Proc {
             });
             return 0;
         }
-        if s.local() {
-            return self.datagram_peer_error("connect", &raw);
-        }
         let to = match self.datagram_address(s, addr, len) {
             Ok(to) => to,
             Err(e) => return e,
@@ -353,52 +336,12 @@ impl Proc {
         0
     }
 
-    // The answer for a datagram socket of the local family that names the peer raw (a sockaddr_un) in a connect or a send. Nobody in the run holds a datagram
-    // socket with a name (bind stops), so no name has one, and the kernel's answers follow from what the name is: a path to nothing is the error of the walk,
-    // the path of a stream socket of the run is of the wrong type, any other path (a file that is no socket, a directory, a socket nobody holds) and every
-    // abstract name refuse (the abstract names are looked up by type). The kernel's answers are recorded in tests/e2e/linux/sockets.c.
-    fn datagram_peer_error(&mut self, call: &str, raw: &[u8]) -> i64 {
-        if !(3..=110).contains(&raw.len()) || raw.get(..2) != Some(&AF_UNIX.to_le_bytes()[..]) {
-            return err(ARMU_ERRNO_EINVAL);
-        }
-        let name = raw.get(2..).unwrap_or_default();
-        if name.first().is_none_or(|&c| c == 0) {
-            return err(ECONNREFUSED);
-        }
-        let given: Vec<u8> = name.iter().copied().take_while(|&c| c != 0).collect();
-        let path = match self.resolve_name(AT_FDCWD as i64, &given) {
-            Ok(path) => path,
-            Err(e) => return e,
-        };
-        let mut found = ArmuHostStat::default();
-        let r = self.h.stat(&path, 0, &mut found);
-        if r < 0 {
-            return host_errno(r);
-        }
-        // A socket file that is the host's own may have a listener the layer cannot reach.
-        if found.mode & 0o170000 == 0o140000 {
-            return self.limit(call, TO_HOST_SOCKET, "");
-        }
-        let ours = found.mode & 0o170000 == 0o100000 && self.h.state().sockets.try_borrow().is_ok_and(|g| g.at_inode(found.ino).is_some());
-        err(if ours { EPROTOTYPE } else { ECONNREFUSED })
-    }
-
     // write, sendto, sendmsg, sendmmsg: the guest ranges parts are one datagram, to the address at name when the call has one and to the
     // destination of a connect otherwise. A host without room is a wait unless nonblock; the datagram is read again when the call runs again.
     // call names the call for a stop (a write is told as a sendto).
     pub(crate) fn datagram_send(&mut self, s: &Rc<Sock>, parts: &[(u64, u64)], name: Option<(u64, u64)>, nonblock: bool, call: &str) -> i64 {
         if s.netlink().is_some() {
             return self.netlink_send(s, parts, name);
-        }
-        if s.local() {
-            let Some((addr, len)) = name else { return err(ENOTCONN) };
-            if len > 128 {
-                return err(ARMU_ERRNO_EINVAL);
-            }
-            return match self.mem.read_vec(addr, len) {
-                Some(raw) => self.datagram_peer_error(call, &raw),
-                None => err(ARMU_ERRNO_EFAULT),
-            };
         }
         let to = match name {
             Some((addr, len)) => match self.datagram_address(s, addr, len) {
@@ -476,7 +419,7 @@ impl Proc {
             return err(ARMU_ERRNO_EAGAIN);
         }
         self.h.state().host_wait.set(true);
-        self.wait_for(Wait::Retry, None)
+        self.socket_wait(s, true)
     }
 
     // The datagram that arrived first, of which the caller takes at most want bytes: the one the socket holds, or the next the host has for it.
@@ -582,7 +525,7 @@ impl Proc {
             Next::Answer(answer) => return answer,
             Next::Never if !nonblock => return self.limit("recvfrom", NOTHING_SENT, ""),
             Next::Never | Next::None if nonblock => return err(ARMU_ERRNO_EAGAIN),
-            Next::Never | Next::None => return self.socket_wait(s, "recvfrom"),
+            Next::Never | Next::None => return self.socket_wait(s, false),
         };
         let got = bytes.len().min(want as usize);
         let mut at = 0usize;
@@ -676,6 +619,6 @@ impl Proc {
 impl Sock {
     // Whether a getpeername has a peer to tell: a connection, or the destination of a datagram socket.
     pub(crate) fn has_peer(&self) -> bool {
-        self.connected() || self.aimed() || self.netlink().is_some()
+        self.connected() || self.aimed() || self.netlink().is_some() || self.with(|st| st.linked)
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@armuser/linux",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Run unmodified arm64 and 32-bit Arm Linux programs in Node and in workers: an Arm user-mode emulator with a Linux user-mode layer as WebAssembly, with files, time and randomness from a host you supply",
   "keywords": [
     "aarch64",

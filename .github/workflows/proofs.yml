@@ -23,6 +23,12 @@ on:
       - 'crates/linux/src/thread.rs'
       - 'crates/linux/src/hostcall.rs'
       - 'crates/linux/src/workers.rs'
+      - 'crates/linux/src/shared.rs'
+      - 'crates/linux/src/guest.rs'
+      - 'crates/linux/src/guest/shared.rs'
+      - 'crates/linux/src/mm.rs'
+      - 'crates/linux/src/share_log.rs'
+      - 'crates/linux/src/shared_file.rs'
   pull_request:
     paths:
       - 'proofs/**'
@@ -42,6 +48,12 @@ on:
       - 'crates/linux/src/thread.rs'
       - 'crates/linux/src/hostcall.rs'
       - 'crates/linux/src/workers.rs'
+      - 'crates/linux/src/shared.rs'
+      - 'crates/linux/src/guest.rs'
+      - 'crates/linux/src/guest/shared.rs'
+      - 'crates/linux/src/mm.rs'
+      - 'crates/linux/src/share_log.rs'
+      - 'crates/linux/src/shared_file.rs'
   workflow_dispatch:
 
 permissions:

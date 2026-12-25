@@ -136,11 +136,13 @@ pub struct JitCtx {
     pub fp_mid: u64,      // 136
     pub fp_zero: u64,     // 144
     pub base: u64,        // 152: the guest address of the running compiled page
-    pub prof: usize,      // 160: unused, 0; kept so that the offsets after it, which compiled code holds, stay
-    pub flo: u64,         // 168: the frame view (vmem.rs, FrameView): the region, its table and the clean bit
-    pub fsize: u64,       // 176
-    pub ftable: usize,    // 184
-    pub fclean: usize,    // 188
+    // What the caller's limit leaves beyond limit, that of one activation, saturated: the store poll of AArch32 code adds it, and is out of
+    // reach of a saturated one. The offset is that of a field that was always 0, so installed code of the same keys stays valid.
+    pub slack: usize,  // 160
+    pub flo: u64,      // 168: the frame view (vmem.rs, FrameView): the region, its table and the clean bit
+    pub fsize: u64,    // 176
+    pub ftable: usize, // 184
+    pub fclean: usize, // 188
     pub extents: usize,
     pub nextents: u32,
     pub read_extent: usize,
@@ -165,9 +167,17 @@ pub(crate) struct ContextCache {
     ctx: Option<JitCtx>,
     layout_gen: u64,
     view_gen: u64,
+    #[cfg(feature = "aarch32")]
+    pub(crate) run_limit: u64,
 }
 impl ContextCache {
-    pub(crate) const EMPTY: Self = Self { ctx: None, layout_gen: 0, view_gen: 0 };
+    pub(crate) const EMPTY: Self = Self {
+        ctx: None,
+        layout_gen: 0,
+        view_gen: 0,
+        #[cfg(feature = "aarch32")]
+        run_limit: 0,
+    };
 }
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(
@@ -187,7 +197,7 @@ const _: () = assert!(
         && core::mem::offset_of!(JitCtx, fp_mid) == 136
         && core::mem::offset_of!(JitCtx, fp_zero) == 144
         && core::mem::offset_of!(JitCtx, base) == 152
-        && core::mem::offset_of!(JitCtx, prof) == 160
+        && core::mem::offset_of!(JitCtx, slack) == 160
         && core::mem::offset_of!(JitCtx, flo) == 168
         && core::mem::offset_of!(JitCtx, fsize) == 176
         && core::mem::offset_of!(JitCtx, ftable) == 184
@@ -801,6 +811,7 @@ pub(crate) fn enter(
         ctx.arm_rights = m.engine().arm_rights_addr();
         ctx.arm_window = *used;
         ctx.arm_helpers = 0;
+        ctx.slack = usize::try_from(cache.run_limit.saturating_sub(limit)).unwrap_or(usize::MAX);
     }
     (ctx.near_rd, ctx.near_wr, ctx.nlive, ctx.code) = m.near_addrs();
     ctx.read_extent = 0;
