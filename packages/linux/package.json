@@ -90,7 +90,7 @@
     "dist",
     "THIRD-PARTY-NOTICES"
   ],
-  "devDependencies": { "@cloudflare/vitest-plugin": "1.10.3" },
+  "devDependencies": { "@cloudflare/vitest-plugin": "1.11.3" },
   "scripts": {
     "build": "node ../../tools/build_js.ts",
     "test": "tsc -p test --noEmit && vitest run --project unit",

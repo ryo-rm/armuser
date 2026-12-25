@@ -18,7 +18,7 @@
   },
   "types": "./dist/core.d.ts",
   "files": ["dist", "THIRD-PARTY-NOTICES"],
-  "devDependencies": { "@cloudflare/vitest-plugin": "1.10.3" },
+  "devDependencies": { "@cloudflare/vitest-plugin": "1.11.3" },
   "scripts": { "build": "node ../../tools/build_js.ts", "test": "tsc -p test --noEmit && vitest run --project unit", "lint": "publint --strict && attw --pack . --profile esm-only --exclude-entrypoints ./armuser_core.wasm ./armuser_core_jit.wasm ./armuser_core_aot.wasm" },
   "publishConfig": { "access": "public" }
 }
