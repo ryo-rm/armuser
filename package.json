@@ -10,20 +10,20 @@
     "test:packages": "turbo run lint test --filter=./packages/*"
   },
   "devDependencies": {
-    "@arethetypeswrong/cli": "0.18.5",
+    "@arethetypeswrong/cli": "0.18.6",
     "@armuser/core": "workspace:^",
     "@armuser/linux": "workspace:^",
     "@armuser/node-api": "workspace:^",
     "@node-rs/argon2-linux-arm64-musl": "2.2.2",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@vitest/browser-playwright": "5.1.2",
-    "fallow": "3.53.0",
-    "oxlint": "1.96.0",
-    "playwright": "1.66.0",
-    "pprof-format": "2.4.1",
+    "fallow": "3.59.1",
+    "oxlint": "1.98.0",
+    "playwright": "1.66.1",
+    "pprof-format": "3.0.0",
     "publint": "0.3.25",
-    "turbo": "2.11.13",
-    "typescript": "7.0.2",
+    "turbo": "2.11.17",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   }
 }
