@@ -293,6 +293,7 @@ CTest runs the browser suite in Chromium, Firefox and WebKit on wasm32 and wasm6
 - Instructions: ARMv8.0-A with AdvSIMD, and the features listed in `crates/core/src/features.rs`. A feature appears in the ID registers and the hwcaps only when every instruction form of it is implemented and was compared with hardware (CI runs a smoke corpus only; the full hardware gate is run by hand before a release); an instruction of any other feature is `SIGILL`. In a checkout of the repository, `grep -h 'pub const REPORTS' crates/core/src/classes/*.rs` lists the features reported.
 - System calls: in a checkout of the repository, `cargo run -q -p armuser-linux --example syscalls` prints, for every AArch64 Linux system call, whether the layer answers it, routes it to the host, or fails it with an errno, and ends with the count.
 - Programs that run in the tests (`examples/node-program/test/`, and `tests/e2e/linux/cxx.cpp`): static busybox; dynamically linked busybox, xz and a C++ program with exceptions on musl; coreutils, grep, sed, gawk, dash, xz, tar and gzip on glibc; Lua, Perl, Python, Ruby, PHP, Node, SQLite and git. All are packages pinned by URL and SHA-256 (`cmake/tests.cmake`, `tests/e2e/inputs.cmake`); processes, threads, signals, `dlopen` and TLS are among what they exercise.
+- Linux behaviour: 10,752 cases of [gVisor](https://gvisor.dev)'s system-call tests pass, run unmodified from a pinned upstream revision. See [how correctness is established](https://github.com/ryo-rm/armuser/blob/main/CONTRIBUTING.md#how-correctness-is-established).
 
 ## Devices
 
