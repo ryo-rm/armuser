@@ -95,7 +95,7 @@ impl Proc {
     // it.
     fn device_read(&self, addr: u64, out: &mut [u8]) -> i32 {
         self.name_range(addr, out.len() as u64);
-        match self.copy_out(addr, out) {
+        match self.copy_out(addr, out, false) {
             r if r == i64::from(ARMU_ERR_UNIMPL) => ARMU_HOST_FETCH_FIRST,
             r if r == out.len() as i64 => 0,
             _ => err(crate::host::ARMU_ERRNO_EFAULT) as i32,

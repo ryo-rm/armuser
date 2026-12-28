@@ -20,9 +20,8 @@ const KERNEL_SHA256 = '806e768e74ea0331be28edbb4403c304af5a6ca9210cd1b8f838efa35
 const KERNEL = 'linux-image-6.18.15-cloud-arm64_6.18.15-1_arm64.deb', KERNEL_IMAGE = './boot/vmlinuz-6.18.15+deb14-cloud-arm64';
 // The programs whose peer the layer does not play itself (datagrams between the processes of a run): the kernel records them with their own child
 // as the peer, and packages/linux/test/resolve.test.ts runs them on the layer with a peer outside the run. packages/linux/test/integration/linux.test.mjs does not run them.
-// smaps reads /proc/self/smaps, which the layer does not have: packages/linux/test/diagnostics_report.test.ts runs it there and describes its mappings from the memory report.
 // sigoutside sends its subject signals from a process outside the pid namespace of the subject (it reads /proc of the machine for that): packages/linux/test/send_signal.test.ts runs the subject alone on the layer, with the embedder as the sender.
-const outsidePrograms = ['datagram', 'sigoutside', 'smaps'];
+const outsidePrograms = ['datagram', 'sigoutside'];
 // Built from the source of another program: build.cmake says how.
 const variants = ['auxv_dyn'];
 // Every C and C++ file of this directory is a program, but the outside ones and cxxplug, the library that cxx loads with dlopen.
@@ -105,8 +104,8 @@ ${DEVICES.map(([n, major, minor]) => `    $b mknod -m 666 /r/dev/${n} c ${major}
     $b ln -s /proc/self/fd/1 /r/dev/stdout
     $b ln -s /proc/self/fd/2 /r/dev/stderr
   fi
-  # dev, memfd, shared, sharedfile, shm, smaps, procfs, proctree and sigoutside read /proc, and procfs and proctree files of /sys, which the root of the program has to hold.
-  if [ $p = dev ] || [ $p = shared ] || [ $p = sharedfile ] || [ $p = memfd ] || [ $p = shm ] || [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ]; then
+  # caps, dev, exclusive, gaps, lock, memfd, shared, sharedfile, shm, smaps, procfs, proctree and sigoutside read /proc, and procfs and proctree files of /sys, which the root of the program has to hold.
+  if [ $p = caps ] || [ $p = dev ] || [ $p = shared ] || [ $p = sharedfile ] || [ $p = memfd ] || [ $p = shm ] || [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ] || [ $p = gaps ] || [ $p = exclusive ] || [ $p = lock ]; then
     $b mkdir -m 555 /r/proc
     $b mount -t proc proc /r/proc
   fi
@@ -116,7 +115,7 @@ ${DEVICES.map(([n, major, minor]) => `    $b mknod -m 666 /r/dev/${n} c ${major}
   fi
   $b env -i $b chroot /r /bin/$p > /out 2>&1
   echo "exit $?" >> /out
-  if [ $p = dev ] || [ $p = shared ] || [ $p = sharedfile ] || [ $p = memfd ] || [ $p = shm ] || [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ]; then $b umount /r/proc; fi
+  if [ $p = caps ] || [ $p = dev ] || [ $p = shared ] || [ $p = sharedfile ] || [ $p = memfd ] || [ $p = shm ] || [ $p = smaps ] || [ $p = procfs ] || [ $p = proctree ] || [ $p = sigoutside ] || [ $p = gaps ] || [ $p = exclusive ] || [ $p = lock ]; then $b umount /r/proc; fi
   if [ $p = procfs ] || [ $p = proctree ]; then $b umount /r/sys; fi
   $b rm -rf /r
   echo "BEGIN $p"

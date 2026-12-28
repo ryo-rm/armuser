@@ -244,7 +244,7 @@ pub(crate) fn mq_open(p: &mut Proc, a: [u64; 6]) -> i64 {
         return 0;
     }
     // The permissions of a queue are not modelled: root has them all.
-    if p.uid != 0 {
+    if !identity_state::capable(p, identity_state::CAP_DAC_OVERRIDE) {
         return p.limit("mq_open", "as a user other than root", "");
     }
     let name = match p.string(a[0]) {
@@ -325,7 +325,7 @@ pub(crate) fn mq_open(p: &mut Proc, a: [u64; 6]) -> i64 {
 }
 
 pub(crate) fn mq_unlink(p: &mut Proc, a: [u64; 6]) -> i64 {
-    if p.uid != 0 {
+    if !identity_state::capable(p, identity_state::CAP_DAC_OVERRIDE) {
         return p.limit("mq_unlink", "as a user other than root", "");
     }
     let name = match p.string(a[0]) {
@@ -582,7 +582,7 @@ pub(crate) fn removexattr(p: &mut Proc, path_addr: u64, fd: Option<u64>, name_ad
         if let Some(s) = stat {
             let me = crate::syscall::calls::identity_state::creds(p)[0].fs;
             // A sticky directory is for its owner (or the privileged) to change, as the entries of one are.
-            if s.mode & 0o170000 == 0o040000 && s.mode & 0o1000 != 0 && s.uid != me && !crate::syscall::calls::identity_state::privileged(p) {
+            if s.mode & 0o170000 == 0o040000 && s.mode & 0o1000 != 0 && s.uid != me && !identity_state::capable(p, identity_state::CAP_FOWNER) {
                 return err(ARMU_ERRNO_EPERM);
             }
             if !p.permits_fs(&s, 2) {
@@ -592,7 +592,7 @@ pub(crate) fn removexattr(p: &mut Proc, path_addr: u64, fd: Option<u64>, name_ad
         err(ARMU_ERRNO_ENODATA)
     } else if namespace(b"trusted.") || namespace(b"security.") {
         // Neither is there for a process without the privilege to touch: the kernel asks for CAP_SYS_ADMIN, which the effective root has.
-        if !crate::syscall::calls::identity_state::privileged(p) {
+        if !identity_state::capable(p, identity_state::CAP_SYS_ADMIN) {
             return err(ARMU_ERRNO_EPERM);
         }
         err(ARMU_ERRNO_ENODATA)

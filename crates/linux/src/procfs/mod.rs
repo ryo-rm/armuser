@@ -9,7 +9,7 @@ pub(crate) use file::{Opened, ProcFile};
 
 use crate::host::*;
 use crate::place::State;
-use crate::syscall::calls::identity_state::{creds, privileged};
+use crate::syscall::calls::identity_state::{self, creds};
 use crate::syscall::{err, S_IFCHR};
 use crate::thread::Thread;
 use crate::{File, Proc, Special, Zombie};
@@ -53,12 +53,18 @@ pub(crate) enum What {
     SysVm,
     Hostname,
     Osrelease,
+    KernelVersion,
     Ostype,
     PidMax,
     Uuid,
     BootId,
     Overcommit,
     MaxMapCount,
+    Tainted,
+    SysFsKernel,
+    PipeMaxSize,
+    UidMap,
+    GidMap,
     Process, // a directory: /proc/PID, or /proc/PID/task/TID when the node has a tid
     TaskDir,
     Auxv,
@@ -78,6 +84,7 @@ pub(crate) enum What {
     Mounts,
     RootLink,
     PidStat,
+    Smaps,
     Statm,
     Status,
     SysFs,
@@ -116,8 +123,8 @@ impl Node {
     pub fn kind(self) -> u32 {
         use What::*;
         match self.what {
-            Root | SysDir | SysKernel | SysRandom | SysVm | Process | TaskDir | FdDir | FdInfoDir | SysFs | SysDevices | SysSystem | SysCpu
-            | CpuN => DIR,
+            Root | SysDir | SysKernel | SysRandom | SysVm | SysFsKernel | Process | TaskDir | FdDir | FdInfoDir | SysFs | SysDevices | SysSystem
+            | SysCpu | CpuN => DIR,
             SelfLink | ThreadSelf | MountsLink | Cwd | Exe | Fd | RootLink | DevStdin | DevStdout | DevStderr | DevFd | DevShm => LNK,
             _ => REG,
         }
@@ -151,23 +158,29 @@ const PROCESS: &[(&[u8], What)] = &[
     (b"exe", What::Exe),
     (b"fd", What::FdDir),
     (b"fdinfo", What::FdInfoDir),
+    (b"gid_map", What::GidMap),
     (b"limits", What::Limits),
     (b"maps", What::Maps),
     (b"mountinfo", What::Mountinfo),
     (b"mounts", What::Mounts),
     (b"root", What::RootLink),
+    (b"smaps", What::Smaps),
     (b"stat", What::PidStat),
     (b"statm", What::Statm),
     (b"status", What::Status),
+    (b"uid_map", What::UidMap),
     (b"task", What::TaskDir), // of a process only: the last row
 ];
-const SYS: &[(&[u8], What)] = &[(b"kernel", What::SysKernel), (b"vm", What::SysVm)];
+const SYS: &[(&[u8], What)] = &[(b"fs", What::SysFsKernel), (b"kernel", What::SysKernel), (b"vm", What::SysVm)];
+const FS: &[(&[u8], What)] = &[(b"pipe-max-size", What::PipeMaxSize)];
 const KERNEL: &[(&[u8], What)] = &[
     (b"hostname", What::Hostname),
     (b"osrelease", What::Osrelease),
     (b"ostype", What::Ostype),
     (b"pid_max", What::PidMax),
     (b"random", What::SysRandom),
+    (b"tainted", What::Tainted),
+    (b"version", What::KernelVersion),
 ];
 const RANDOM: &[(&[u8], What)] = &[(b"boot_id", What::BootId), (b"uuid", What::Uuid)];
 const VM: &[(&[u8], What)] = &[(b"max_map_count", What::MaxMapCount), (b"overcommit_memory", What::Overcommit)];
@@ -242,6 +255,7 @@ impl Proc {
             SysKernel => table(KERNEL),
             SysRandom => table(RANDOM),
             SysVm => table(VM),
+            SysFsKernel => table(FS),
             Process => table(PROCESS.get(..PROCESS.len() - usize::from(dir.tid != 0)).unwrap_or_default()),
             TaskDir => {
                 let mut tids: Vec<i64> = self.live(dir.pid).map_or_else(Vec::new, |p| p.each_thread().map(|t| t.tid).collect());
@@ -490,7 +504,7 @@ impl Proc {
     // Whether the caller may look into the memory and the files of q, as a kernel asks of a process that traces it.
     fn may_inspect(&self, q: &Proc) -> bool {
         let (c, t) = (creds(self), creds(q));
-        privileged(self)
+        identity_state::capable(self, identity_state::CAP_SYS_PTRACE)
             || self.pid == q.pid
             || !q.identity.undumpable && (0..2).all(|k| [t[k].real, t[k].eff, t[k].saved].iter().all(|&id| id == c[k].fs))
     }
@@ -633,7 +647,7 @@ impl Proc {
         let perm = match node.what {
             FdDir => 0o500,
             Environ | Auxv => 0o400,
-            Comm | Hostname | PidMax | Overcommit | MaxMapCount => 0o644,
+            Comm | Hostname | PidMax | Overcommit | MaxMapCount | Tainted | PipeMaxSize | UidMap | GidMap => 0o644,
             Fd => {
                 let access = self.live(node.pid).and_then(|p| p.file(u64::from(node.n))).map_or(0, |f| f.status.get() & 3);
                 [0o500, 0o300, 0o700, 0o700].get(access as usize).copied().unwrap_or(0o700)

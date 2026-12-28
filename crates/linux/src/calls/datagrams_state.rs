@@ -70,6 +70,9 @@ pub(crate) struct Datagram {
 }
 
 impl Datagram {
+    pub(crate) fn reached_outside(&self) -> bool {
+        self.endpoint.get().is_some()
+    }
     pub(crate) fn of_netlink(n: Netlink) -> Datagram {
         Datagram { netlink: Some(n), ..Default::default() }
     }
@@ -282,7 +285,7 @@ impl Proc {
             return err(ARMU_ERRNO_EINVAL);
         }
         // The ports below 1024 are root's.
-        if (1..1024).contains(&port) && self.uid != 0 {
+        if (1..1024).contains(&port) && !identity_state::capable(self, identity_state::CAP_NET_BIND_SERVICE) {
             return err(EACCES);
         }
         let Ok(mut global) = self.h.state().datagrams.try_borrow_mut() else { return err(ARMU_ERRNO_EIO) };

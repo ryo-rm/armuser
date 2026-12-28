@@ -35,6 +35,7 @@ pub(crate) const ROWS: &[Call] = &[
                 ("CLONE_FS", 0x200),
                 ("CLONE_FILES", 0x400),
                 ("CLONE_SIGHAND", 0x800),
+                ("CLONE_PIDFD", 0x1000),
                 ("CLONE_VFORK", 0x4000),
                 ("CLONE_THREAD", 0x10000),
                 ("CLONE_SYSVSEM", 0x40000),
@@ -45,7 +46,6 @@ pub(crate) const ROWS: &[Call] = &[
                 ("CLONE_CHILD_SETTID", 0x100_0000),
             ],
             &[
-                ("CLONE_PIDFD", 0x1000),
                 ("CLONE_PTRACE", 0x2000),
                 ("CLONE_PARENT", 0x8000),
                 ("CLONE_NEWNS", 0x20000),
@@ -68,7 +68,7 @@ pub(crate) const ROWS: &[Call] = &[
         kernel!("clone"),
     ),
     call("clone3", "", &[], &["with set_tid"], kernel!("clone3")),
-    // No process stops, so WUNTRACED, WSTOPPED and WCONTINUED report nothing; every child is made with SIGCHLD, so __WCLONE finds none.
+    // No process stops, so WUNTRACED, WSTOPPED and WCONTINUED report nothing. __WCLONE finds the children made with no exit signal.
     call(
         "wait4",
         "",
@@ -218,7 +218,7 @@ pub(crate) const ROWS: &[Call] = &[
         "personality",
         "",
         // PER_LINUX32 is EINVAL as in a kernel without AArch32 (the low byte of the value decides). The bits taken change nothing here: addresses are
-        // not randomized and protection is not enforced.
+        // not randomized, and READ_IMPLIES_EXEC adds PROT_EXEC to no mapping.
         &[bits(
             "persona",
             16,
@@ -232,13 +232,13 @@ pub(crate) const ROWS: &[Call] = &[
     call("ioprio_get", "", &[], &[], kernel!("ioprio_get")),
     // The robust list of the calling thread. The list of another thread is in its own thread.
     call("get_robust_list", "", &[], &[], |p, a| get_robust_list(p, a[0] as i32, a[1], a[2])),
-    // The dirfd is looked at only when the path is relative; AT_EMPTY_PATH and AT_SYMLINK_NOFOLLOW stop.
     call(
         "execveat",
         "stat open read close",
-        &[bits("flags", 16, &[], &[("AT_EMPTY_PATH", 0x1000), ("AT_SYMLINK_NOFOLLOW", 0x100)])],
+        &[bits("flags", 16, &[("AT_EMPTY_PATH", 0x1000)], &[("AT_SYMLINK_NOFOLLOW", 0x100)])],
         &[
             "of a path relative to a directory descriptor",
+            "of a descriptor whose file has no path",
             crate::proc::LIMIT_RELATIVE_INTERPRETER,
             crate::proc::LIMIT_STATIC_INTERPRETER,
             crate::proc::LIMIT_SETID,
@@ -507,6 +507,9 @@ fn execveat(p: &mut Proc, a: [u64; 6]) -> i64 {
     if !p.takes("execveat", "flags", flags as u64) {
         return 0;
     }
+    if flags & 0x1000 != 0 && p.mem.read_u8(a[1]) == Some(0) {
+        return execute_descriptor(p, dirfd, a[2], a[3]);
+    }
     // The directory counts only for a relative path; an unreadable path is EFAULT in execve.
     if dirfd != AT_FDCWD && p.mem.read_u8(a[1]).is_some_and(|c| c != b'/') {
         return match p.resolve(dirfd as i64, a[1]) {
@@ -515,4 +518,28 @@ fn execveat(p: &mut Proc, a: [u64; 6]) -> i64 {
         };
     }
     p.execve(a[1], a[2], a[3])
+}
+
+// As a kernel does, AT_EXECFN is /dev/fd/N and the thread takes the name of the file.
+fn execute_descriptor(p: &mut Proc, dirfd: i32, argv: u64, envp: u64) -> i64 {
+    let path = if dirfd == AT_FDCWD {
+        p.cwd.path()
+    } else {
+        let Some(f) = u64::try_from(dirfd).ok().and_then(|fd| p.file(fd)).cloned() else { return err(ARMU_ERRNO_EBADF) };
+        let path = f.path();
+        let mut st = ArmuHostStat::default();
+        if !f.reopen || path.is_empty() || p.h.stat(&path, 0, &mut st) < 0 || st.ino != f.ino {
+            return p.limit("execveat", "of a descriptor whose file has no path", "");
+        }
+        path
+    };
+    let name = path.rsplit(|&c| c == b'/').next().unwrap_or_default().to_vec();
+    let done = p.execute(path, format!("/dev/fd/{dirfd}").into_bytes(), argv, envp);
+    if done >= 0 && p.execed {
+        p.th.comm = [0; 16];
+        for (d, s) in p.th.comm.iter_mut().take(15).zip(name) {
+            *d = s;
+        }
+    }
+    done
 }

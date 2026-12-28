@@ -1,19 +1,19 @@
 // What a process's memory is made of, for the embedder (linux.h, "Memory report"): the mappings the guest asked for with their protection, offset and file,
-// and what the layer holds for each. The bookkeeping of mm.rs says where memory is; this says what the guest asked it to be, which nothing else keeps
-// (prot is not enforced), so every call that changes the address space also changes the Vm here.
+// and what the layer holds for each. The bookkeeping of mm.rs says where memory is; this says what the guest asked it to be, which nothing else keeps,
+// so every call that changes the address space also changes the Vm here.
 use crate::guest::GuestMem;
-use crate::shared::ObjectAt;
+use crate::shared::{Object, ObjectAt};
 use crate::{ArmuLinux, Proc, GUEST_LO, PAGE};
 use armuser_elf::{ElfSource, Unread};
 use std::collections::BTreeMap;
 use std::ffi::c_char;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 pub(crate) const PROT_READ: u8 = 1;
 pub(crate) const PROT_WRITE: u8 = 2;
 pub(crate) const PROT_EXEC: u8 = 4;
 const SHARED: u32 = 1;
-const UNKNOWN: u64 = u64::MAX;
+pub(crate) const UNKNOWN: u64 = u64::MAX;
 
 // One mapping as the guest made it: [start, end) is the key of the map, so a mapping the guest cut is two.
 #[derive(Clone)]
@@ -26,13 +26,17 @@ pub(crate) struct Seg {
     pub dev: Option<DevMap>,      // the device of the host that the mapping maps (device.rs)
     pub object: Option<ObjectAt>, // the shared object the mapping shows, and where it begins in it (shared.rs)
     pub read_only: bool,          // PROT_WRITE can never be added
+    pub grows: bool,              // MAP_GROWSDOWN
+    // A private copy of a memory file with pages past its end: the file while it lives, and the offset in it where the mapping begins.
+    pub past_end: Option<(Weak<Object>, u64)>,
 }
 
 impl Seg {
     // The mapping from by bytes further on: what is left of one that is cut there.
     fn advanced(&self, by: u64) -> Seg {
         let offset = if self.name.is_some() { self.offset.saturating_add(by) } else { self.offset };
-        Seg { offset, object: self.object.as_ref().map(|o| o.advanced(by)), ..self.clone() }
+        let past_end = self.past_end.as_ref().map(|(o, at)| (o.clone(), at.saturating_add(by)));
+        Seg { offset, object: self.object.as_ref().map(|o| o.advanced(by)), past_end, ..self.clone() }
     }
 }
 
@@ -81,6 +85,17 @@ impl Vm {
     // Whether a mapping holds the page at addr.
     pub fn holds(&self, addr: u64) -> bool {
         self.segs.range(..=addr).next_back().is_some_and(|(_, s)| s.end > addr)
+    }
+    pub fn above(&self, addr: u64) -> Option<(u64, &Seg)> {
+        self.segs.range(addr.saturating_add(1)..).next().map(|(&k, s)| (k, s))
+    }
+    pub fn below(&self, addr: u64) -> Option<&Seg> {
+        self.segs.range(..addr).next_back().map(|(_, s)| s)
+    }
+    // The first mapping that holds a page of [lo, hi), by its start.
+    pub fn first_in(&self, lo: u64, hi: u64) -> Option<(u64, &Seg)> {
+        let holding = self.segs.range(..=lo).next_back().filter(|(_, s)| s.end > lo);
+        holding.or_else(|| self.segs.range(lo..hi).next()).map(|(&k, s)| (k, s))
     }
     // The mappings that hold a page of [lo, hi), whole.
     fn overlapping(&self, lo: u64, hi: u64) -> Vec<(u64, Seg)> {
@@ -148,6 +163,17 @@ impl Vm {
         }
         self.segs.insert(start, seg);
     }
+    // The mapping of [lo, hi) is a private copy of the memory file object from offset on, with pages past its end.
+    pub fn set_past_end(&mut self, lo: u64, hi: u64, object: &Rc<Object>, offset: u64) {
+        for (a, b, s) in self.slice(lo, hi) {
+            self.map(a, b, Seg { past_end: Some((Rc::downgrade(object), offset + (a - lo))), ..s });
+        }
+    }
+    // The ranges of the private copies of object that had pages past its end, each with the offset in object where it begins.
+    pub fn copies_of(&self, object: &Rc<Object>) -> Vec<(u64, u64, u64)> {
+        let of = |s: &Seg| s.past_end.as_ref().filter(|(o, _)| std::ptr::eq(o.as_ptr(), Rc::as_ptr(object))).map(|p| p.1);
+        self.segs.iter().filter_map(|(&start, s)| of(s).map(|offset| (start, s.end, offset))).collect()
+    }
     pub fn protect(&mut self, lo: u64, hi: u64, prot: u8) {
         for (a, b, s) in self.slice(lo, hi) {
             self.map(a, b, Seg { prot, ..s });
@@ -175,6 +201,12 @@ fn joins(a_start: u64, a: &Seg, b_start: u64, b: &Seg) -> bool {
         && a.name == b.name
         && a.dev == b.dev
         && a.read_only == b.read_only
+        && a.grows == b.grows
+        && match (&a.past_end, &b.past_end) {
+            (None, None) => true,
+            (Some((x, at)), Some((y, next))) => x.ptr_eq(y) && at.saturating_add(b_start - a_start) == *next,
+            _ => false,
+        }
         && (a.name.is_none() || a.offset.saturating_add(b_start - a_start) == b.offset)
         && match (&a.object, &b.object) {
             (None, None) => true,
@@ -319,13 +351,40 @@ impl Proc {
                 self.vm.map(
                     lo,
                     file_end.min(end),
-                    Seg { end: 0, prot, shared: false, offset, name: name.cloned(), dev: None, object: None, read_only: false },
+                    Seg {
+                        end: 0,
+                        prot,
+                        shared: false,
+                        offset,
+                        name: name.cloned(),
+                        dev: None,
+                        object: None,
+                        read_only: false,
+                        grows: false,
+                        past_end: None,
+                    },
                 );
             }
+            self.mem.guard(lo, end.max(lo), prot);
             // A segment the file holds nothing of is anonymous from its first page; one it holds some of has the zeros after the last page of the file.
             let zeros = if s.filesz == 0 { lo } else { file_end };
             if end > zeros {
-                self.vm.map(zeros, end, Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None, object: None, read_only: false });
+                self.vm.map(
+                    zeros,
+                    end,
+                    Seg {
+                        end: 0,
+                        prot,
+                        shared: false,
+                        offset: 0,
+                        name: None,
+                        dev: None,
+                        object: None,
+                        read_only: false,
+                        grows: false,
+                        past_end: None,
+                    },
+                );
             }
         }
         Ok(())
@@ -595,7 +654,7 @@ mod tests {
     use super::*;
 
     fn seg(prot: u8) -> Seg {
-        Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None, object: None, read_only: false }
+        Seg { end: 0, prot, shared: false, offset: 0, name: None, dev: None, object: None, read_only: false, grows: false, past_end: None }
     }
 
     #[test]

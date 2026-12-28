@@ -143,12 +143,15 @@ impl Proc {
             What::Version => format!("Linux version {} (armuser) #1\n", String::from_utf8_lossy(table::BASELINE_RELEASE)),
             What::Filesystems => "nodev\tproc\nnodev\tsysfs\n\tarmuser\n".to_string(),
             What::Hostname => "armuser\n".to_string(),
+            What::KernelVersion => format!("{}\n", String::from_utf8_lossy(crate::syscall::UNAME_VERSION)),
             What::Osrelease => format!("{}\n", String::from_utf8_lossy(table::BASELINE_RELEASE)),
             What::Ostype => "Linux\n".to_string(),
             What::PidMax => format!("{PID_MAX}\n"),
             // A mapping with MAP_NORESERVE passes the budget, as under the heuristic of a kernel.
             What::Overcommit => "0\n".to_string(),
             What::MaxMapCount => format!("{}\n", crate::guest::MAX_AREAS),
+            What::Tainted => "0\n".to_string(),
+            What::PipeMaxSize => format!("{}\n", crate::events::PIPE_CAP),
             What::Uuid | What::BootId => {
                 let mut bytes = [0u8; 16];
                 let kept = &self.h.state().boot_id;

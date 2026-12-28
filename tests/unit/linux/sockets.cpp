@@ -96,19 +96,54 @@ TEST_CASE("the_options_the_layer_does_not_take_are_enoprotoopt") {
   CHECK_EQ(socket_answer(group), -92);
 }
 
-// The size of the send queue (TIOCOUTQ, 0x5411) is not kept. SO_REUSEPORT is kept and read back; the port it would share is still in use for a second bind.
-TEST_CASE("the_send_queue_request_is_enotty_and_a_shared_port_is_kept") {
-  Guest datagram, stream, port;
-  datagram.sys(kSocket, {kInet, kDatagram, 0}).sys(NR_ioctl, {3, 0x5411, kIn}, 19).finish();
-  CHECK_EQ(socket_answer(datagram), -25);
-  stream.sys(kSocket, {kInet, kStream, 0}).sys(NR_ioctl, {3, 0x5411, kIn}, 19).finish();
-  CHECK_EQ(socket_answer(stream), -25);
-  port.sys(kSocket, {kInet, kDatagram, 0}).sys(kSetsockopt, {3, 1, 15, kBuf, 4}, 19).finish();
-  CHECK_EQ(socket_answer(port), 0);
+TEST_CASE("a_receive_that_faults_keeps_the_write_it_could_not_finish") {
+  Proc g;
+  Guest c;
+  const uint64_t iov = kBuf + 0x400, msg = kBuf + 0x440;
+  c.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300})
+      .sys(NR_write, {3, kBuf, 4}, 19)
+      .sys(NR_write, {3, kBuf, 2}, 20)
+      .sys(NR_read, {4, kIn, 1}, 21)         // 3 bytes of the first write are left
+      .sys(kRecvmsg, {4, msg, 0}, 22)        // 2 bytes fit: EFAULT
+      .sys(kRecvmsg, {4, msg + 0x40, 0}, 23) // 4 bytes fit: the 3 of the first write
+      .sys(NR_read, {4, kIn, 8}, 24)
+      .finish();
+  g.start(c);
+  const uint64_t ranges[4] = {kIn, 2, 0, 8}, wide[4] = {kIn, 4, 0, 8};
+  g.put(iov, ranges, sizeof ranges);
+  g.put(iov + 0x20, wide, sizeof wide);
+  const uint64_t first[7] = {0, 0, iov, 2, 0, 0, 0}, second[7] = {0, 0, iov + 0x20, 2, 0, 0, 0};
+  g.put(msg, first, sizeof first);
+  g.put(msg + 0x40, second, sizeof second);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(22), -14);
+  CHECK_EQ(g.x(23), 3);
+  CHECK_EQ(g.x(24), 2);
+}
+
+// The layer keeps where each send ended for a receive that faults, as runs of sends of one length. Sends of lengths that alternate make a run
+// each; past 512 runs the later sends count as part of the last one, so that the record stays small beside the bytes.
+TEST_CASE("the_ends_of_sends_a_queue_keeps_are_bounded") {
+  Proc g;
+  Guest c;
+  const uint64_t iov = kBuf + 0x400, msg = kBuf + 0x440, in = kBuf + 0x1000;
+  c.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300});
+  for (int i = 0; i < 300; i++) c.sys(NR_write, {3, kBuf, 1}).sys(NR_write, {3, kBuf, 2});
+  c.sys(kRecvmsg, {4, msg, 0}, 19).sys(kRecvfrom, {4, in, 1000, 0x40, 0, 0}, 20).finish();
+  g.start(c);
+  const uint64_t ranges[4] = {in, 870, 0, 64};
+  g.put(iov, ranges, sizeof ranges);
+  const uint64_t header[7] = {0, 0, iov, 2, 0, 0, 0};
+  g.put(msg, header, sizeof header);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 768);
+  CHECK_EQ(g.x(20), 132);
 }
 
 TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {
-  Guest ancillary, timed, truncated, whole;
+  Guest ancillary, timed, whole;
   // A control message of the IP level on an internet socket, which a kernel may act on.
   ancillary.sys(kSocket, {kInet, kDatagram, 0}).sys(kSendmsg, {3, kMessage, 0}).finish();
   {
@@ -120,10 +155,8 @@ TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {
     CHECK_EQ(g.result, ARMU_LINUX_STOP);
     CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented sendmsg with ancillary data");
   }
-  timed.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvmmsg, {3, kMessage, 1, 0, kBuf}).finish();
-  socket_stops_with(timed, "unimplemented recvmmsg with a timeout");
-  truncated.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvfrom, {3, kBuf, 4, 0x20, 0, 0}).finish();
-  socket_stops_with(truncated, "unimplemented recvfrom with MSG_TRUNC on a stream");
+  timed.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvmmsg, {3, kMessage, 1, 0, kBuf + 0x800}).finish();
+  socket_stops_with(timed, "unimplemented recvmmsg with a timeout that waits");
   whole.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvfrom, {3, kBuf, 4, 0x100, 0, 0}).finish();
   socket_stops_with(whole, "unimplemented recvfrom with MSG_WAITALL that waits for all the bytes");
 }
@@ -321,6 +354,86 @@ TEST_CASE("a_connect_outside_the_run_goes_to_the_host_and_the_bytes_go_both_ways
   CHECK_EQ(g.w.only().shut, UINT32_MAX);   // a close without a linger of 0 seconds asks for no reset
 }
 
+TEST_CASE("a_peek_of_an_outside_connection_leaves_the_bytes_for_the_next_receive") {
+  Net g;
+  Guest c;
+  c.sys(kSocket, {kInet, kStream, 0}, 19).sys(kConnect, {3, kOutside, 16}, 20)
+      .sys(kRecvfrom, {3, kIn, 2, 0x42, 0, 0}, 21)            // MSG_PEEK | MSG_DONTWAIT, nothing there
+      .sys(kRecvfrom, {3, kIn, 2, 2, 0, 0}, 22)               // MSG_PEEK waits for the host
+      .sys(kRecvfrom, {3, kIn + 0x10, 16, 2, 0, 0}, 23)       // MSG_PEEK sees all there is, the end after it
+      .sys(73, {kPollfd, 1, 0, 0}, 24)                        // ppoll
+      .sys(NR_read, {3, kIn + 0x20, 1}, 25)
+      .sys(kRecvfrom, {3, kIn + 0x30, 16, 0, 0, 0}, 26)
+      .sys(kRecvfrom, {3, kIn + 0x40, 16, 2, 0, 0}, 27)
+      .sys(NR_read, {3, kIn + 0x50, 16}, 28)
+      .finish();
+  g.start(c);
+  put_addresses(g);
+  const int32_t pollfd[2] = {3, 1};
+  g.put(kPollfd, pollfd, sizeof pollfd);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.x(21), -11);   // EAGAIN
+  g.w.only().in = "pong";
+  g.w.only().in_end = true;
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(22), 2);
+  CHECK_EQ(g.x(23), 4);
+  CHECK_EQ(memcmp(g.get(kIn + 0x10, 4).data(), "pong", 4), 0);
+  CHECK_EQ(g.x(24), 1);
+  CHECK_EQ(g.x(25), 1);
+  CHECK_EQ(g.x(26), 3);
+  CHECK_EQ(memcmp(g.get(kIn + 0x30, 3).data(), "ong", 3), 0);
+  CHECK_EQ(g.x(27), 0);
+  CHECK_EQ(g.x(28), 0);
+}
+
+TEST_CASE("a_close_with_peeked_bytes_nobody_read_asks_the_host_for_a_reset") {
+  Net g;
+  Guest c;
+  c.sys(kSocket, {kInet, kStream, 0}, 19).sys(kConnect, {3, kOutside, 16}, 20).sys(kRecvfrom, {3, kIn, 2, 2, 0, 0}, 21).sys(NR_close, {3}, 22).finish();
+  g.start(c);
+  put_addresses(g);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  g.w.only().in = "pong";
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(21), 2);
+  CHECK_EQ(g.w.only().shut, ARMU_HOST_SHUT_RESET);
+  CHECK_EQ(g.w.only().closed, true);
+}
+
+TEST_CASE("a_truncating_receive_of_an_outside_connection_drops_the_bytes_it_counts") {
+  Net g;
+  Guest c;
+  c.sys(kSocket, {kInet, kStream, 0}, 19).sys(kConnect, {3, kOutside, 16}, 20).sys(kRecvfrom, {3, 0, 3, 0x20, 0, 0}, 21).sys(NR_read, {3, kIn, 16}, 22).finish();
+  g.start(c);
+  put_addresses(g);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  g.w.only().in = "pong";
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(21), 3);
+  CHECK_EQ(g.x(22), 1);
+  CHECK_EQ(memcmp(g.get(kIn, 1).data(), "g", 1), 0);
+}
+
+// TIOCOUTQ (0x5411) of a connection outside: the table has no way to ask the host. SO_REUSEPORT shares no port.
+TEST_CASE("the_send_queue_of_a_connection_outside_is_enotty_and_a_shared_port_is_kept") {
+  Net g;
+  Guest c;
+  c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16}).sys(NR_ioctl, {3, 0x5411, kIn}, 19).sys(NR_ioctl, {1, 0x5411, kIn}, 20).finish();
+  g.start(c);
+  put_addresses(g);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -25);
+  CHECK_EQ(g.x(20), -25);   // the standard output is no socket
+  Guest port;
+  port.sys(kSocket, {kInet, kDatagram, 0}).sys(kSetsockopt, {3, 1, 15, kBuf, 4}, 19).finish();
+  CHECK_EQ(socket_answer(port), 0);
+}
+
 TEST_CASE("the_destination_of_an_ipv4_connect_is_the_mapped_address_and_the_port") {
   Net g;
   Guest c;
@@ -507,6 +620,26 @@ TEST_CASE("a_read_waits_for_the_host_or_says_EAGAIN_and_sees_the_end") {
   CHECK_EQ(g.x(22), 0);
   CHECK_EQ(g.x(23), 0);
   CHECK_EQ(g.revents(), 1 | 4);           // readable for the end, writable still
+}
+
+// Bytes the guest cannot take stay with the host.
+TEST_CASE("a_read_of_an_outside_connection_stops_at_a_page_that_may_only_be_read") {
+  Net g;
+  Guest c;
+  const uint64_t edge = kBuf + 0x1000;
+  c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16}).sys(NR_mprotect, {edge, 0x1000, 1}, 19)
+      .sys(NR_read, {3, edge - 2, 4}, 20).sys(NR_read, {3, edge, 4}, 21).sys(NR_read, {3, kIn, 4}, 22).finish();
+  g.start(c);
+  put_addresses(g);
+  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+  g.w.only().in = "pong";
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 2);
+  CHECK_EQ(g.x(21), -ARMU_ERRNO_EFAULT);
+  CHECK_EQ(g.x(22), 2);
+  CHECK_EQ(memcmp(g.get(kIn, 2).data(), "ng", 2), 0);
 }
 
 TEST_CASE("a_stream_send_resumes_after_a_partial_host_write") {

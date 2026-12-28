@@ -145,6 +145,8 @@ impl Proc {
                 dev: None,
                 object: None,
                 read_only: false,
+                grows: false,
+                past_end: None,
             },
         );
         self.map_arm(&main, false)?;
@@ -356,12 +358,13 @@ impl ArmuLinux {
         interp: Option<&dyn ElfSource>,
         argv: &[Vec<u8>],
         envp: &[Vec<u8>],
+        execfn: Option<&[u8]>,
     ) -> Result<(), (i32, String)> {
         let arm = is_arm(file);
         if arm && self.board().is_some_and(|b| !b.select_arm(true)) {
             return Err((ARMU_ERR_UNIMPL, "AArch32 workers are unsupported".into()));
         }
-        let result = self.load_on_engine(file, interp, argv, envp);
+        let result = self.load_on_engine(file, interp, argv, envp, execfn);
         if arm && result.is_err() {
             if let Some(board) = self.board() {
                 board.select_arm(false);
@@ -375,6 +378,7 @@ impl ArmuLinux {
         interp: Option<&dyn ElfSource>,
         argv: &[Vec<u8>],
         envp: &[Vec<u8>],
+        execfn: Option<&[u8]>,
     ) -> Result<(), (i32, String)> {
         let first = self.procs.first_mut().ok_or((ARMU_ERR_STATE, "no process".into()))?;
         let host = first.h;
@@ -388,7 +392,7 @@ impl ArmuLinux {
             (None, None)
         };
         let old = made;
-        let result = first.exec(file, interp, argv, envp, None);
+        let result = first.exec(file, interp, argv, envp, execfn);
         if let (Some(saved), true) = (saved, result.is_err() && old.is_some()) {
             session.adopt_end(Some(saved));
         }

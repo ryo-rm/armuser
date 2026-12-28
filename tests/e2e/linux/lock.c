@@ -65,6 +65,66 @@ static void deadlock(void) {
   sys(NR_close, go[1]);
 }
 
+enum { F_OFD_GETLK = 36, F_OFD_SETLK = 37, F_OFD_SETLKW = 38 };
+static long ofd_lock(int fd, int cmd, int type, long start, long len) {
+  struct flock l = lock_of(type, SEEK_SET_, start, len);
+  l.pid = 0;
+  return sys(NR_fcntl, fd, cmd, &l);
+}
+static void open_file_locks(void) {
+  int fd = (int)sys(NR_openat, AT_FDCWD, "/work/ofd", O_RDWR | O_CREAT, 0644);
+  show("a lock of the open file", ofd_lock(fd, F_OFD_SETLK, F_WRLCK, 0, 10));
+  struct flock l = lock_of(F_UNLCK, SEEK_SET_, 5, 0);
+  l.pid = 0;
+  show("F_OFD_GETLK of an unlock", sys(NR_fcntl, fd, F_OFD_GETLK, &l));
+  label("it tells of the open file's own lock");
+  say(l.type == F_WRLCK ? "write lock" : l.type == F_UNLCK ? "free" : "read lock");
+  say(" at "), num(l.start), say(" for "), num(l.len), say(" pid "), num(l.pid);
+  end();
+  sys(NR_close, fd);
+}
+// The open file x holds byte 3 and waits (in a child) for a byte that the parent holds. A kernel finds no deadlock through an open file: the parent's
+// wait for `byte` ends once another child, which shares x, has unlocked byte 3.
+static void parent_waits_for_the_open_file(const char *what, int x, int fd, long byte) {
+  long parent = sys(NR_getpid), pid = fork();
+  if (pid == 0) {
+    wait_blocked(parent);
+    ofd_lock(x, F_OFD_SETLK, F_UNLCK, 3, 1);
+    quit(0);
+  }
+  show(what, lock(fd, F_SETLKW, F_WRLCK, SEEK_SET_, byte, 1));
+  sys(NR_wait4, pid, 0, 0, 0);
+}
+static void open_file_waits(void) {
+  int fd = (int)sys(NR_openat, AT_FDCWD, "/work/ofd", O_RDWR, 0), x = (int)sys(NR_openat, AT_FDCWD, "/work/ofd", O_RDWR, 0), ready[2];
+  lock(fd, F_SETLK, F_WRLCK, SEEK_SET_, 1, 1);
+  ofd_lock(x, F_OFD_SETLK, F_WRLCK, 3, 1);
+  long waiter = fork();
+  if (waiter == 0) {
+    ofd_lock(x, F_OFD_SETLKW, F_WRLCK, 1, 1);
+    quit(0);
+  }
+  wait_blocked(waiter);
+  sys(NR_pipe2, ready, 0);
+  long holder = fork();
+  if (holder == 0) {
+    lock(fd, F_SETLK, F_WRLCK, SEEK_SET_, 2, 1);
+    sys(NR_write, ready[1], "x", 1);
+    lock(fd, F_SETLKW, F_WRLCK, SEEK_SET_, 3, 1);
+    quit(0);
+  }
+  char c;
+  sys(NR_read, ready[0], &c, 1);
+  wait_blocked(holder);
+  parent_waits_for_the_open_file("F_SETLKW while a process waits for an open file that waits", x, fd, 2);
+  sys(NR_wait4, holder, 0, 0, 0);
+  sys(NR_kill, waiter, SIGKILL);
+  sys(NR_wait4, waiter, 0, 0, 0);
+  ofd_lock(x, F_OFD_SETLK, F_WRLCK, 3, 1);
+  parent_waits_for_the_open_file("F_SETLKW after the waiter of an open file was killed", x, fd, 3);
+  sys(NR_close, x), sys(NR_close, fd), sys(NR_close, ready[0]), sys(NR_close, ready[1]);
+}
+
 int main(int argc, char **argv, char **envp) {
   int fd = (int)sys(NR_openat, AT_FDCWD, "/work/lock", O_RDWR | O_CREAT, 0644);
   char zeros[200] = { 0 };
@@ -194,5 +254,7 @@ int main(int argc, char **argv, char **envp) {
   show("F_GETLK on a descriptor that only names the file", lock(named, F_GETLK, F_WRLCK, SEEK_SET_, 0, 0));
   show("F_SETLK of an unlock on a descriptor that only names the file", lock(named, F_SETLK, F_UNLCK, SEEK_SET_, 0, 0));
   deadlock();
+  open_file_locks();
+  open_file_waits();
   return 0;
 }

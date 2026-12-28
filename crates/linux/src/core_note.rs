@@ -7,6 +7,7 @@
 // members at the end of the header and new tags, and changes none.
 use crate::place::{Place, State};
 use crate::report::Seg;
+use crate::syscall::calls::identity_state::{self, Caps, Cred};
 use crate::{ArmuLinux, File, Proc};
 use armuser_elf::ArmuElfImage;
 use std::rc::Rc;
@@ -18,6 +19,8 @@ pub(crate) const NOTE_TYPE: u32 = 0x4152_4d55;
 const VERSION: u32 = 1;
 const HEADER: usize = 104;
 // The most entries of a list the decoder keeps: what a process of the layer has, so that a note makes no more of them than a run does.
+// A mapping is at most one range, and the heap and the stack are cut where a mapping's protection is.
+const MAX_GUARDS: usize = 2 * crate::guest::MAX_AREAS;
 const MAX_FILES: usize = crate::syscall::MAX_FDS;
 const MAX_INFOS: usize = 64 * (crate::resume::MAX_THREADS as usize + 1);
 
@@ -47,6 +50,8 @@ const T_FILE: u32 = 11;
 const T_FD: u32 = 12;
 const T_SCHED: u32 = 13;
 const T_CLOCK: u32 = 14;
+const T_GUARDS: u32 = 15;
+const T_CAPS: u32 = 16;
 
 // The kinds of an open file.
 pub(crate) const K_UNCARRIED: u32 = 0; // an eventfd, an epoll set, a socket or another file of a group's kind
@@ -107,6 +112,7 @@ pub(crate) struct RunNote {
     pub gid: u32,
     pub umask: u32,
     pub flags: u32,
+    pub caps: Option<Caps>,
     pub brk_lo: u64,
     pub brk: u64,
     pub stack_lo: u64,
@@ -118,6 +124,7 @@ pub(crate) struct RunNote {
     pub cwd: Vec<u8>,
     pub maps: Vec<(u64, u64)>,
     pub vm: Vec<(u64, Seg)>,
+    pub guards: Vec<(u64, u64, u64)>, // start, end and bits (guest/guards.rs)
     pub ranges: [Vec<(u64, u64)>; 5], // filed, shared, shared_ro, dontfork, wipefork
     pub taken: Vec<(u64, u64)>,
     pub lazy: Vec<(u64, u64)>,
@@ -200,7 +207,7 @@ fn file_record(f: &File, pipes: &mut Vec<*const crate::Pipe>) -> Vec<u8> {
     };
     o.u32(kind);
     o.u32(f.status.get());
-    o.u32(f.hflags);
+    o.u32(f.hflags.get());
     o.u32(f.hfd.get() as u32);
     o.u64(f.pos.get() as u64);
     o.u64(f.ino);
@@ -259,6 +266,17 @@ pub(crate) fn encode(k: &ArmuLinux, q: &Proc) -> Vec<u8> {
     let timer = |t: Option<(u64, u64)>| t.unwrap_or((0, 0));
     let (it, c0, c1) = (q.itimer.map(|(a, b)| (a as u64, b as u64)), q.cpu_itimer[0], q.cpu_itimer[1]);
     let set = it.is_some() as u64 | (c0.is_some() as u64) << 1 | (c1.is_some() as u64) << 2;
+    let sets = identity_state::caps(q);
+    let user = |id| Cred { real: id, eff: id, saved: id, fs: id };
+    // Sets that a start would give the user anyway are not written.
+    if sets != Caps::of(user(q.uid)) {
+        let mut r = Out(Vec::new());
+        for set in [sets.effective, sets.permitted, sets.inheritable, sets.bounding, sets.ambient] {
+            r.u64(set);
+        }
+        r.u32(sets.securebits);
+        o.record(T_CAPS, &r.0);
+    }
     o.record(T_CLOCK, &pairs([(mono as u64, q.cpu_ns), timer(it), timer(c0), timer(c1), (set, 0)]));
     let img = image_bytes(&q.image);
     for (i, t) in q.each_thread().enumerate() {
@@ -306,12 +324,19 @@ pub(crate) fn encode(k: &ArmuLinux, q: &Proc) -> Vec<u8> {
         vm.u64(start);
         vm.u64(s.end);
         vm.u64(s.offset);
-        vm.u32(s.prot as u32 | (s.shared as u32) << 8 | (name.is_some() as u32) << 9);
+        vm.u32(s.prot as u32 | (s.shared as u32) << 8 | (name.is_some() as u32) << 9 | (s.grows as u32) << 10);
         vm.u32(name.map_or(0, |n| n.len()) as u32);
         vm.bytes(name.unwrap_or(b""));
         vm.pad();
     }
     o.record(T_VM, &vm.0);
+    let mut guards = Out(Vec::new());
+    for &(a, b, bits) in q.mem.guarded_ranges() {
+        guards.u64(a);
+        guards.u64(b);
+        guards.u64(bits as u64);
+    }
+    o.record(T_GUARDS, &guards.0);
     for (which, r) in [&q.filed, &q.shared, &q.shared_ro, &q.dontfork, &q.wipefork].into_iter().enumerate() {
         let mut b = (which as u64).to_le_bytes().to_vec();
         b.extend(pairs(r.iter()));
@@ -487,9 +512,22 @@ pub(crate) fn decode(b: &[u8]) -> Option<RunNote> {
                         dev: None,
                         object: None,
                         read_only: false,
+                        grows: bits & 0x400 != 0,
+                        past_end: None,
                     };
                     n.vm.try_reserve(1).ok()?;
                     n.vm.push((start, seg));
+                }
+            }
+            T_GUARDS => {
+                let mut t = In { b: p, at: 0 };
+                while !t.done() {
+                    let range = (t.u64()?, t.u64()?, t.u64()?);
+                    if n.guards.len() >= MAX_GUARDS {
+                        return None;
+                    }
+                    n.guards.try_reserve(1).ok()?;
+                    n.guards.push(range);
                 }
             }
             T_RANGES => {
@@ -519,6 +557,12 @@ pub(crate) fn decode(b: &[u8]) -> Option<RunNote> {
                     n.fds.try_reserve(1).ok()?;
                     n.fds.push(FdNote { fd, cloexec: cloexec != 0, file });
                 }
+            }
+            T_CAPS => {
+                let mut t = In { b: p, at: 0 };
+                let w: [u64; 5] = [t.u64()?, t.u64()?, t.u64()?, t.u64()?, t.u64()?];
+                let [effective, permitted, inheritable, bounding, ambient] = w;
+                n.caps = Some(Caps { effective, permitted, inheritable, bounding, ambient, securebits: t.u32()? });
             }
             T_CLOCK => {
                 let v = read_pairs(p)?;

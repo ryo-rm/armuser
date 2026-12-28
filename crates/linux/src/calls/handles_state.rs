@@ -223,7 +223,7 @@ impl MemFd {
         if pos >= object.size() {
             return 0;
         }
-        let n = p.mem.reach(addr, n.min(IO_MAX).min(object.size() - pos));
+        let n = p.mem.reach_to_write(addr, n.min(IO_MAX).min(object.size() - pos));
         if n == 0 {
             return err(ARMU_ERRNO_EFAULT);
         }
@@ -277,6 +277,7 @@ impl MemFd {
         if n == 0 {
             return err(ARMU_ERRNO_EFAULT);
         }
+        let size = object.size();
         let mut done = 0u64;
         while done < n {
             let take = (n - done).min(PIECE as u64);
@@ -294,6 +295,7 @@ impl MemFd {
                 break;
             }
         }
+        p.uncover(object, size);
         p.shared_bytes_changed(object);
         self.data.mtime.set(p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0));
         done as i64
@@ -400,9 +402,17 @@ impl Kind for MemFd {
         let mut page = vec![0u8; PAGE_BYTES];
         for index in object.residents(offset / page_bytes, (offset + span) / page_bytes) {
             object.copy_out(index * page_bytes, &mut page);
-            if p.put(at + (index * page_bytes - offset), &page).is_none() {
+            if p.put_for_embedder(at + (index * page_bytes - offset), &page).is_none() {
                 return err(ARMU_ERRNO_EFAULT);
             }
+        }
+        // As a private mapping of any file there (mm.rs): an access to a page wholly past the end is SIGBUS.
+        let held = page_up(object.size()).saturating_sub(offset);
+        if held < span {
+            if at >= p.mem.lazy_lo() {
+                p.mem.guard_beyond(at + held, at + span);
+            }
+            p.vm.set_past_end(at, at + span, object, offset);
         }
         p.filed.push((at, at + span));
         at as i64
@@ -479,6 +489,11 @@ fn pidfd_open(k: &mut ArmuLinux, a: [u64; 6]) -> i64 {
         return err(if k.procs.iter().any(|p| p.each_thread().any(|t| t.tid == pid)) { ARMU_ERRNO_ENOENT } else { ESRCH });
     }
     let Some(me) = k.procs.get_mut(k.cur) else { return err(ESRCH) };
+    open_pidfd(me, pid, exited, flags)
+}
+
+// Installs in me the descriptor that names process pid, and returns it or the errno.
+pub(crate) fn open_pidfd(me: &mut Proc, pid: i64, exited: bool, flags: u64) -> i64 {
     let state = Rc::new(PidState { pid, exited: Cell::new(exited) });
     {
         let mut g = me.h.state().handles.borrow_mut();
@@ -571,11 +586,11 @@ fn pidfd_getfd(k: &mut ArmuLinux, a: [u64; 6]) -> i64 {
     let Some(target) = k.procs.iter().find(|p| p.pid == pid) else { return err(ESRCH) };
     // As the kernel asks of a process that reads the descriptors of another (ptrace_may_access with the real ids of the caller): the privilege, or the
     // real user of the caller is the real, effective and saved user of the target, and the same for the group.
-    use crate::syscall::calls::identity_state::{creds, privileged, Cred};
+    use crate::syscall::calls::identity_state::{capable, creds, Cred, CAP_SYS_PTRACE};
     let allowed = k.procs.get(k.cur).is_some_and(|caller| {
         let (c, t) = (creds(caller), creds(target));
         let same = |c: Cred, t: Cred| t.real == c.real && t.eff == c.real && t.saved == c.real;
-        privileged(caller) || caller.pid == pid || (same(c[0], t[0]) && same(c[1], t[1]))
+        capable(caller, CAP_SYS_PTRACE) || caller.pid == pid || (same(c[0], t[0]) && same(c[1], t[1]))
     });
     if !allowed {
         return err(ARMU_ERRNO_EPERM);

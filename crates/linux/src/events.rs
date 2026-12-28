@@ -10,6 +10,7 @@ pub(crate) const POLLIN: u16 = 1;
 pub(crate) const POLLOUT: u16 = 4;
 const POLLERR: u16 = 8;
 const POLLHUP: u16 = 16;
+const POLLRDHUP: u16 = 0x2000;
 pub(crate) const PIPE_CAP: usize = 65536;
 // A write of at most this many bytes goes into a pipe whole or not at all (syscall.rs, pipe_write). The write end is writable while that much fits,
 // as on a kernel, whose pipe is not writable once it has no free page.
@@ -140,10 +141,43 @@ impl Pipe {
     }
 }
 
+// The sides a watch asks about: reading, writing. One that asks about neither is told of both.
+fn sides(events: u32) -> (bool, bool) {
+    let (reads, writes) = (events & READ_EVENTS != 0, events & WRITE_EVENTS != 0);
+    (reads || !writes, writes || !reads)
+}
+
+// Whether blocked waiters of other sets have claimed every wake-up the watch asks about.
+fn taken_by_another_set(w: &Watch, f: &File, who: Asker) -> bool {
+    if w.events & EPOLLEXCLUSIVE == 0 || w.claimed {
+        return false;
+    }
+    let Some(taken) = f.taken.get() else { return false };
+    let (now, (reads, writes)) = (wakes(f, who), sides(w.events));
+    (!reads || now.0 <= taken.0) && (!writes || now.1 <= taken.1)
+}
+
+// A blocked waiter that reports claims one wake-up of each side it asks about, of those that came after it blocked, and leaves the others to the
+// waiters that run after it.
+fn claim(w: &mut Watch, f: &File, now: (u64, u64)) {
+    let taken = f.taken.get().unwrap_or(w.blocked);
+    let mut taken = (taken.0.max(w.blocked.0), taken.1.max(w.blocked.1));
+    let (reads, writes) = sides(w.events);
+    taken.0 += u64::from(reads && now.0 > taken.0);
+    taken.1 += u64::from(writes && now.1 > taken.1);
+    f.taken.set(Some(taken));
+    w.claimed = true;
+}
+
 // What a watch has to say now: the events its file is ready for (the level), and those of them it reports. A level-triggered watch reports its
 // level. An edge-triggered one reports it when it was just added or modified, when the level has an event it did not have when the set was last
 // waited on, or when a wake-up it asked about came since its last report.
 fn due(w: &Watch, f: &File, who: Asker, looked: &mut Looked) -> (u16, u16) {
+    // An end of the file, by a close or a shutdown of the other end, is for every waiter: a kernel wakes all of them.
+    const ENDED: u16 = ALWAYS as u16 | POLLRDHUP;
+    if taken_by_another_set(w, f, who) && readiness_in(f, ENDED, who, looked) & ENDED == 0 {
+        return (0, 0);
+    }
     let wanted = (w.events | ALWAYS) as u16;
     let level = readiness_in(f, wanted, who, looked) & wanted;
     if level == 0 || w.events & EPOLLET == 0 || w.fresh || level & !w.last != 0 {
@@ -389,6 +423,8 @@ impl Proc {
                     queued: None,
                     last: 0,
                     seen: (0, 0),
+                    claimed: events & EPOLLEXCLUSIVE != 0 && readiness_in(&target, (events | ALWAYS) as u16, self.asker(), &mut Looked::new()) != 0,
+                    blocked: (0, 0),
                     host: self.h,
                 };
                 // A set in a set must not lead back to the set (a poll would never end), nor nest deeper than a kernel accepts.
@@ -447,7 +483,7 @@ impl Proc {
         }
         // A kernel checks only that the buffer is user addresses, and writes events until one faults: the events that fit in guest memory are
         // reported, the others stay ready, as with a smaller max. A first event that does not fit is EFAULT.
-        let fit = self.mem.reach(events, max as u64 * EPOLL_EVENT) / EPOLL_EVENT;
+        let fit = self.mem.reach_to_write(events, max as u64 * EPOLL_EVENT) / EPOLL_EVENT;
         if fit == 0 || events.checked_add(max as u64 * EPOLL_EVENT).is_none_or(|end| end > crate::syscall::USER_END) {
             return err(ARMU_ERRNO_EFAULT);
         }
@@ -471,6 +507,7 @@ impl Proc {
                 let Some(f) = w.file.upgrade() else { continue };
                 let (level, ready) = due(w, &f, who, &mut looked);
                 w.last = level;
+                w.claimed &= level != 0;
                 if ready == 0 && w.queued.is_none() {
                     continue;
                 }
@@ -486,6 +523,15 @@ impl Proc {
             for &(_, i, ready, counts) in list.iter().take(max as usize) {
                 let Some(w) = watches.get_mut(i) else { continue };
                 (w.fresh, w.seen) = (false, counts);
+                // Elsewhere events::wakes counts system calls, not wake-ups: every set is told.
+                if w.events & EPOLLEXCLUSIVE != 0 && self.th.resumed {
+                    let counted = |f: &&std::rc::Rc<File>| {
+                        f.pipe.is_some() || matches!(f.special, Some(Special::Event(_))) || f.socket().is_some_and(|s| !s.carried(self.h.state()))
+                    };
+                    if let Some(f) = w.file.upgrade().as_ref().filter(counted) {
+                        claim(w, f, counts);
+                    }
+                }
                 if w.events & EPOLLONESHOT != 0 {
                     (w.armed, w.queued) = (false, None);
                 } else if w.events & EPOLLET != 0 {
@@ -503,6 +549,11 @@ impl Proc {
         if out.is_empty() {
             let ms = timeout as i32;
             let until = crate::abi!(self, span.map(|ns| self.deadline(ns)), (ms >= 0).then(|| self.deadline(i64::from(ms) * 1_000_000)));
+            for w in set.watches.borrow_mut().iter_mut().filter(|w| w.events & EPOLLEXCLUSIVE != 0) {
+                if let Some(f) = w.file.upgrade() {
+                    w.blocked = wakes(&f, who);
+                }
+            }
             self.park(until);
             return 0;
         }

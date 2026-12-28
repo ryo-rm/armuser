@@ -1,4 +1,5 @@
 use crate::host::Host;
+use crate::report::{PROT_READ, PROT_WRITE};
 use armuser_core::ffi::{RawEngine, ARMU_OK};
 use core::sync::atomic::{AtomicPtr, Ordering};
 use std::cell::RefCell;
@@ -52,6 +53,7 @@ struct Book {
     areas: Vec<(u64, u64)>,        // the lazy areas [first, second), sorted by address, disjoint, neighbours joined
     short: bool,                   // a page of a lazy area needed memory and no page was free
     shares: crate::shared::Shares, // the ranges of the lazy areas that show a shared object (guest/shared.rs)
+    guards: guards::Guards,
     #[cfg(armuser_sched_trace)]
     space: u32, // the number of this memory in the record of the shared objects (share_log.rs), 0 before its first record
     fresh: bool,
@@ -422,6 +424,7 @@ impl Bits {
 impl Book {
     fn new(pages: usize) -> Book {
         Book {
+            guards: Default::default(),
             #[cfg(feature = "aarch32")]
             rights: Vec::new(),
             pages,
@@ -639,7 +642,7 @@ impl GuestMem {
             let mapped = if piece.end == self.library_end() {
                 unsafe { armuser_core::ffi::armu_mem_map_direct(b.eng, addr, size, p.cast(), 7) == ARMU_OK }
             } else {
-                Self::map_host(b.eng, addr, size, p)
+                Self::map_host(b.eng, addr, size, 7, p)
             };
             if !mapped {
                 unsafe { blocks::put(p, piece.len()) };
@@ -662,8 +665,8 @@ impl GuestMem {
     }
 
     #[allow(unsafe_code)]
-    fn map_host(eng: *mut RawEngine, addr: u64, size: u64, host: *mut u8) -> bool {
-        !eng.is_null() && unsafe { armuser_core::ffi::armu_mem_map(eng, addr, size, 7, host.cast()) == ARMU_OK }
+    fn map_host(eng: *mut RawEngine, addr: u64, size: u64, prot: u32, host: *mut u8) -> bool {
+        !eng.is_null() && unsafe { armuser_core::ffi::armu_mem_map(eng, addr, size, prot, host.cast()) == ARMU_OK }
     }
 
     fn materialize_range(&mut self, mut off: usize, mut len: usize) -> Option<()> {
@@ -746,18 +749,23 @@ impl GuestMem {
     // no more than that at a time. A lazy range whose pages have no memory goes through a copy on the heap, which a plain module never gives
     // back, so the copy is bounded here and not by what the guest asks for.
     pub fn room(&self, addr: u64, most: u64) -> u64 {
-        self.extent(addr, most, BOUNCE)
+        self.extent(addr, most, BOUNCE, PROT_READ)
     }
     // The same without the cut at BOUNCE: how much memory a call may move in all, by asking room again after each piece it moves. A call that holds
     // the bytes of a piece in a copy (a memory file, a pipe, a socket) asks room; a call that goes on to the next piece asks reach for the count it
     // answers with, so that the count does not depend on where the buffer lies.
     pub fn reach(&self, addr: u64, most: u64) -> u64 {
-        self.extent(addr, most, u64::MAX)
+        self.extent(addr, most, u64::MAX, PROT_READ)
     }
-    fn extent(&self, addr: u64, most: u64, bounce: u64) -> u64 {
+    // The same for a buffer that the call writes: the bytes end at the first page that may not be written.
+    pub(crate) fn reach_to_write(&self, addr: u64, most: u64) -> u64 {
+        self.extent(addr, most, u64::MAX, PROT_WRITE)
+    }
+    fn extent(&self, addr: u64, most: u64, bounce: u64, need: u8) -> u64 {
         match addr.checked_sub(self.lo) {
             Some(off) if off < self.size => {
                 let Some(b) = self.book.as_ref() else { return (self.size - off).min(most) };
+                let most = self.bound(addr, addr.saturating_add(most), need) - addr;
                 let within = off % PAGE;
                 let pages = most.saturating_add(within).div_ceil(PAGE);
                 let run = b.own_run((off / PAGE) as usize, usize::try_from(pages).unwrap_or(usize::MAX)) as u64;
@@ -768,7 +776,7 @@ impl GuestMem {
                 .book
                 .as_ref()
                 .and_then(|b| b.area_end(addr))
-                .map_or(0, |end| (self.share_bound(addr, end) - addr).min(self.size).min(bounce).min(most)),
+                .map_or(0, |end| (self.bound(addr, self.share_bound(addr, end), need) - addr).min(self.size).min(bounce).min(most)),
         }
     }
     // Whether [addr, addr + n) lies wholly inside guest memory. Unlike read, write and fill, an empty range must still start inside it.
@@ -785,9 +793,16 @@ impl GuestMem {
 
     // Copy guest bytes instead of borrowing them across concurrent guest writes.
 
-    // Copies out.len() bytes at addr into out. An empty read succeeds at any address.
-    #[allow(unsafe_code)]
+    // Copies out.len() bytes at addr into out, for the guest. An empty read succeeds at any address.
     pub fn read(&self, addr: u64, out: &mut [u8]) -> Option<()> {
+        if !self.permits(addr, out.len() as u64, PROT_READ) {
+            return None;
+        }
+        self.read_raw(addr, out)
+    }
+    // The same for the layer itself, which the protection does not keep out.
+    #[allow(unsafe_code)]
+    pub(crate) fn read_raw(&self, addr: u64, out: &mut [u8]) -> Option<()> {
         if out.is_empty() {
             return Some(());
         }
@@ -892,6 +907,9 @@ impl GuestMem {
     // A worker can write this word concurrently. Require a taken, aligned direct address.
     #[allow(unsafe_code)]
     pub fn load_u32(&self, addr: u64) -> Option<u32> {
+        if !self.permits(addr, 4, PROT_READ) {
+            return None;
+        }
         // The frame source cannot supply a stable atomic word.
         let framed = crate::arm_only!(self.use_frames(addr, 4, 1)?, self.frames.is_some());
         if framed || !addr.is_multiple_of(4) {
@@ -952,6 +970,9 @@ impl GuestMem {
     // A host span cannot escape f. Noncontiguous pages are copied.
     pub fn with_span<R>(&self, addr: u64, n: u64, f: impl for<'a> FnOnce(GuestSpan<'a>) -> R) -> Option<R> {
         // Check the complete span before exposing a pointer to the host.
+        if !self.permits(addr, n, PROT_READ) {
+            return None;
+        }
         let framed = crate::arm_only!(self.use_frames(addr, n, 1)?, self.frames.is_some());
         if framed {
             let (ptr, copy) = self.fr_span(addr, n)?;
@@ -983,7 +1004,7 @@ impl GuestMem {
     // Reserve backing before passing a writable direct span to the host.
     pub fn with_span_mut<R>(&mut self, addr: u64, n: u64, f: impl for<'a> FnOnce(GuestSpanMut<'a>) -> (R, u64)) -> Option<R> {
         // A writable span needs write permission even when the host fills only a prefix.
-        if self.holds_unwritable(addr, n) {
+        if !self.permits(addr, n, PROT_WRITE) {
             return None;
         }
         let framed = crate::arm_only!(self.use_frames(addr, n, 2)?, self.frames.is_some());
@@ -1080,7 +1101,7 @@ impl GuestMem {
         if out.len() != PAGE as usize || !addr.is_multiple_of(PAGE) {
             return Err(armuser_core::ffi::ARMU_ERR_ARG);
         }
-        let Some(fr) = self.frames.as_ref() else { return Ok(self.read(addr, out).is_some()) };
+        let Some(fr) = self.frames.as_ref() else { return Ok(self.read_raw(addr, out).is_some()) };
         if let Some(shared) = self.share_read(addr, out) {
             return Ok(shared.is_some());
         }
@@ -1182,9 +1203,10 @@ impl GuestMem {
         let mut addr = v.saturating_mul(PAGE);
         let mut left = pages * PAGE as usize;
         while left != 0 {
-            let k = self.part_len(off, left);
+            let (prot, until) = self.shown_run(addr);
+            let k = self.part_len(off, left).min(usize::try_from(until - addr).unwrap_or(usize::MAX));
             let Some(host) = self.materialize(off) else { return false };
-            if !Self::map_host(eng, addr, k as u64, host) {
+            if !Self::map_host(eng, addr, k as u64, prot, host) {
                 return false;
             }
             addr += k as u64;
@@ -1419,6 +1441,7 @@ impl GuestMem {
             Self::hide(b.eng, lo, hi - lo);
         }
         b.areas.clear();
+        b.guards.clear();
         b.lent.clear();
         b.owner.clear();
         if b.record {
@@ -1483,6 +1506,13 @@ impl GuestMem {
         }
         given
     }
+    fn guarded_touch(&self, addr: u64) -> Option<Touch> {
+        if addr < self.lazy_lo() || self.permits(addr, 1, PROT_READ) {
+            return None;
+        }
+        let beyond = self.beyond_page(addr, 1).filter(|_| self.shown_prot(addr) != 0);
+        Some(beyond.map_or(Touch::Outside, Touch::Beyond))
+    }
     // The first access to pages of [addr, addr + n) that lie in a lazy area and have no memory gives them memory.
     pub fn touch(&mut self, addr: u64, n: u64) -> Touch {
         if self.frames.is_some() {
@@ -1491,6 +1521,11 @@ impl GuestMem {
         let Some(last) = addr.checked_add(n.max(1) - 1) else { return Touch::Outside };
         let mut did = Touch::Outside;
         for v in addr / PAGE..=last / PAGE {
+            match self.guarded_touch(v * PAGE) {
+                Some(Touch::Outside) => continue,
+                Some(beyond) => return beyond,
+                None => {}
+            }
             match self.share_touch(v * PAGE) {
                 Some(Touch::Mapped) => {
                     did = Touch::Mapped;
@@ -1617,13 +1652,18 @@ impl GuestMem {
     }
 
     // A new lazy area of len bytes, first fit from the top. None if the address space has no room.
+    #[cfg(all(test, feature = "aarch32"))]
     pub fn lazy_place(&mut self, len: u64) -> Option<u64> {
         let at = self.lazy_gap(len)?;
         self.book.as_mut()?.insert(at, at + len);
         Some(at)
     }
-    // Where lazy_place would put an area of len bytes.
+    // Where a new lazy area of len bytes can begin, first fit from the top. None if the address space has no room.
     pub fn lazy_gap(&self, len: u64) -> Option<u64> {
+        self.lazy_gap_below(len, u64::MAX)
+    }
+    // The highest such place that ends at or below limit.
+    pub fn lazy_gap_below(&self, len: u64, limit: u64) -> Option<u64> {
         let floor = self.lazy_lo();
         let b = self.book.as_ref()?;
         if len == 0 || !len.is_multiple_of(PAGE) || b.areas.len() >= MAX_AREAS {
@@ -1632,8 +1672,9 @@ impl GuestMem {
         let mut hi = crate::arm_only!(b.lazy_hi(), LAZY_HI);
         for i in (0..=b.areas.len()).rev() {
             let below = if i > 0 { b.areas.get(i - 1)?.1 } else { floor };
-            if hi >= below && hi - below >= len {
-                return Some(hi - len);
+            let top = hi.min(limit);
+            if top >= below && top - below >= len {
+                return Some(top - len);
             }
             hi = b.areas.get(i.checked_sub(1)?)?.0;
         }
@@ -1706,6 +1747,7 @@ impl GuestMem {
             return false;
         }
         self.lazy_drop(addr, end);
+        self.unguard(addr, end);
         if let Some(b) = self.book.as_mut().filter(|b| !b.vacant(addr, end)) {
             b.areas = crate::mm::cut(&b.areas, addr, end);
         }
@@ -1714,6 +1756,7 @@ impl GuestMem {
     // The pages of the lazy range [from, from + n) become the pages of [to, to + n), which have none: the memory moves and no byte is copied. The
     // areas are the caller's to change. False if the page map refused.
     pub fn lazy_move(&mut self, from: u64, to: u64, n: u64) -> bool {
+        self.guard_copy(from, from.saturating_add(n), to);
         if !self.share_move(from, to, n) {
             return false;
         }
@@ -1738,7 +1781,7 @@ impl GuestMem {
                 // A page without a frame is on no page map, at the old address or at the new one.
                 Some(fr) => {
                     let frame = fr.at(page as usize, false);
-                    frame.is_null() || Self::show_frame(eng, w, frame)
+                    frame.is_null() || Self::show_frame(eng, w, self.shown_prot(w * PAGE), frame)
                 }
                 None => self.show(eng, w, page as usize, 1),
             };
@@ -1754,7 +1797,7 @@ impl GuestMem {
         let mut page = [0u8; PAGE as usize];
         let mut at = 0;
         while at < n {
-            self.read(from.checked_add(at)?, &mut page)?;
+            self.read_raw(from.checked_add(at)?, &mut page)?;
             if !zeros || page.iter().any(|&x| x != 0) {
                 self.write(to.checked_add(at)?, &page)?;
             }
@@ -1767,6 +1810,10 @@ impl GuestMem {
     // taken or lent, with its contents, and the lazy areas. A page of zeros is not written: the new block is zero. None if the sizes differ or
     // the page map refused.
     pub fn fork_from(&mut self, src: &GuestMem) -> Option<()> {
+        // Before any page is shown: showing one reads its protection here.
+        if let (Some(b), Some(from)) = (self.book.as_mut(), src.book.as_ref()) {
+            b.guards = from.guards.clone();
+        }
         if self.frames.is_some() || src.frames.is_some() {
             return self.fr_fork_from(src);
         }
@@ -2276,9 +2323,10 @@ impl GuestMem {
     }
     // Shows a frame at the page number v of the page map.
     #[allow(unsafe_code)]
-    fn show_frame(eng: *mut RawEngine, v: u64, frame: *mut u8) -> bool {
+    fn show_frame(eng: *mut RawEngine, v: u64, prot: u32, frame: *mut u8) -> bool {
         // The frame is 4096 bytes of the pool, which outlive the engine.
-        !eng.is_null() && unsafe { armuser_core::ffi::armu_mem_map(eng, v.saturating_mul(PAGE), PAGE, 7, frame as *mut core::ffi::c_void) == ARMU_OK }
+        !eng.is_null()
+            && unsafe { armuser_core::ffi::armu_mem_map(eng, v.saturating_mul(PAGE), PAGE, prot, frame as *mut core::ffi::c_void) == ARMU_OK }
     }
     // Makes a frame that has its bytes the frame of a page that has none. None, with the run marked to stop, if the page map refused.
     #[allow(unsafe_code)]
@@ -2294,7 +2342,7 @@ impl GuestMem {
         } else {
             let eng = self.book.as_ref().map_or(core::ptr::null_mut(), |b| b.eng);
             match fr.far.try_borrow_mut() {
-                Ok(mut far) if !far.contains_key(&(page as u32)) && Self::show_frame(eng, v, frame) => {
+                Ok(mut far) if !far.contains_key(&(page as u32)) && Self::show_frame(eng, v, self.shown_prot(v.saturating_mul(PAGE)), frame) => {
                     far.insert(page as u32, frame as usize);
                     true
                 }
@@ -2604,6 +2652,11 @@ impl GuestMem {
         let mut did = Touch::Outside;
         for v in addr / PAGE..=last / PAGE {
             let at = v.saturating_mul(PAGE);
+            match self.guarded_touch(at) {
+                Some(Touch::Outside) => continue,
+                Some(beyond) => return beyond,
+                None => {}
+            }
             match self.share_touch(at) {
                 Some(Touch::Mapped) => {
                     if did != Touch::Fetch {
@@ -2810,7 +2863,7 @@ impl GuestMem {
         let theirs = sf.far.try_borrow().ok()?;
         for (&page, &frame) in theirs.iter() {
             let mine = copy(frame as *mut u8)?;
-            let shown = from.owner.get(&page).is_some_and(|&v| Self::show_frame(eng, v, mine));
+            let shown = from.owner.get(&page).is_some_and(|&v| Self::show_frame(eng, v, src.shown_prot(v * PAGE), mine));
             if !shown {
                 unsafe { pool::put(mine) };
                 return None;
@@ -2851,7 +2904,7 @@ impl GuestMem {
                 let placed = if from.own_bit(page) {
                     fr.table.get(page).map(|p| p.store(mine, Ordering::Release)).is_some()
                 } else {
-                    from.owner.get(&(page as u32)).is_some_and(|&v| Self::show_frame(eng, v, mine))
+                    from.owner.get(&(page as u32)).is_some_and(|&v| Self::show_frame(eng, v, src.shown_prot(v * PAGE), mine))
                         && fr.far.get_mut().insert(page as u32, mine as usize).is_none()
                 };
                 if !placed {
@@ -3996,6 +4049,7 @@ pub fn strerror(code: i32) -> String {
 
 #[cfg(feature = "aarch32")]
 mod a32;
+mod guards;
 mod shared;
 #[cfg(feature = "aarch32")]
 use a32::Backing;

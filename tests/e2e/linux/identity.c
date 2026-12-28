@@ -81,6 +81,7 @@ static void creation(void) {
   show("back to the file-system user", sys(NR_setfsuid, 0));
   show("back to the file-system group", sys(NR_setfsgid, 0));
   opened("root, O_NOATIME of a file of its own", "/file.txt", O_NOATIME);
+  sys(NR_close, sys(NR_openat, AT_FDCWD, "/work/own/secret", O_CREAT | O_WRONLY, 0600));
   long child = fork();
   if (child == 0) {
     sys(NR_setgid, 100);
@@ -114,6 +115,16 @@ static void creation(void) {
     opened("O_NOATIME of its own directory", "/work/own/d", O_NOATIME | O_DIRECTORY);
     opened("O_NOATIME that creates a file", "/work/own/c", O_NOATIME | O_CREAT | O_WRONLY);
     opened("O_NOATIME with O_PATH", "/file.txt", O_NOATIME | O_PATH);
+    // The permission to open and O_EXCL are answered before O_NOATIME.
+    opened("O_NOATIME of a file it may not read", "/work/own/secret", O_NOATIME);
+    opened("O_NOATIME of a file it may not write", "/file.txt", O_NOATIME | O_WRONLY);
+    opened("O_NOATIME that only creates, of a file that exists", "/file.txt", O_NOATIME | O_CREAT | O_EXCL);
+    // What the type of the file refuses is answered before O_NOATIME.
+    opened("O_NOATIME of a link it does not follow", "/link", O_NOATIME | O_NOFOLLOW);
+    opened("O_NOATIME of another user's directory to write", "/dir", O_NOATIME | O_WRONLY);
+    opened("O_NOATIME of another user's directory to truncate", "/dir", O_NOATIME | O_TRUNC);
+    opened("O_NOATIME of another user's directory with O_CREAT", "/dir", O_NOATIME | O_CREAT);
+    opened("O_NOATIME of another user's file as a directory", "/file.txt", O_NOATIME | O_DIRECTORY);
     quit(0);
   }
   sys(NR_wait4, child, 0, 0, 0);
@@ -241,7 +252,19 @@ static void as_root(void) {
   show("setgroups of a negative size, as root", sys(NR_setgroups, -1, 0));
   show("setgroups of duplicates", ({ u32 g[3] = { 5, 3, 5 }; sys(NR_setgroups, 3, g); }));
   groups("groups after duplicates");
+  // The id that stands for no change names no group, and the list stays as it was.
+  show("setgroups with the id of no group", ({ u32 g[3] = { 7, NONE, 9 }; sys(NR_setgroups, 3, g); }));
+  groups("groups after the id of no group");
   show("setgroups of the most, from a bad address", sys(NR_setgroups, 65536, 0));
+  // Each id is checked as it is read: the last word of a page, with no memory behind it.
+  char *page = (char *)sys(NR_mmap, 0, 8192, 3, 0x22, -1, 0);
+  sys(NR_munmap, page + 4096, 4096);
+  u32 *last = (u32 *)(page + 4096) - 1;
+  *last = NONE;
+  show("setgroups with the id of no group before a bad address", sys(NR_setgroups, 2, last));
+  *last = 5;
+  show("setgroups that runs into a bad address", sys(NR_setgroups, 2, last));
+  groups("groups after the bad address part way");
   sys(NR_setgroups, 0, 0);
 
   // The limits of a new process, which the kernel gives by itself.

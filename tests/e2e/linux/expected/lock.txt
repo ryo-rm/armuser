@@ -66,4 +66,9 @@ F_GETLK on a descriptor that only names the file = EBADF
 F_SETLK of an unlock on a descriptor that only names the file = EBADF
 the parent locks the first byte = 0
 one of the two waits fails with EDEADLK and the other gets its lock = yes
+a lock of the open file = 0
+F_OFD_GETLK of an unlock = 0
+it tells of the open file's own lock = write lock at 0 for 10 pid -1
+F_SETLKW while a process waits for an open file that waits = 0
+F_SETLKW after the waiter of an open file was killed = 0
 exit 0

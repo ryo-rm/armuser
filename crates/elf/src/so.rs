@@ -749,6 +749,19 @@ fn place(end: u64, vaddr: u64, align: u64, memsz: u64, limit: u64) -> Option<u64
     Some(offset)
 }
 
+// As place, at the lowest such offset at or above start whose block overlaps none of blocks, each an offset and a size, in the order of their
+// offsets: a block that was passed over cannot reach the candidate again.
+fn place_free(start: u64, vaddr: u64, align: u64, memsz: u64, limit: u64, blocks: impl Iterator<Item = (u64, u64)>) -> Option<u64> {
+    let mut offset = place(start, vaddr, align, memsz, limit)?;
+    for (from, size) in blocks {
+        let (end, to) = (offset.checked_add(memsz)?, from.saturating_add(size));
+        if offset.max(from) < end.min(to) {
+            offset = place(to, vaddr, align, memsz, limit)?;
+        }
+    }
+    Some(offset)
+}
+
 const TLS_UNMAPPED: Fail = range("the thread-local block or an initial image is outside mapped guest memory");
 
 // Copy the initial image of an object to guest address to, which the caller has checked does not wrap.
@@ -875,6 +888,7 @@ pub struct Set<'a> {
     // The resolvers left to run, three words each: the guest address the result goes to, the resolver, and 1 once applied.
     pub(crate) ifuncs: Grow<u64>,
     pub(crate) sees: Grow<u64>,
+    // With tls_block = 0, the end of the layout: no block is placed below an earlier one. Else where the first block may start.
     tls_end: u64,
     tls_align: u64,
     tls_modules: u32,
@@ -998,7 +1012,19 @@ impl<'a> Set<'a> {
             } else {
                 (u64::MAX, bad("the thread-local blocks are too large"))
             };
-            t.offset = place(self.tls_end, t.vaddr, t.align, t.memsz, limit).ok_or(full)?;
+            t.offset = if fixed {
+                let block = |slot: u64| self.objs.get(slot as usize).and_then(|o| o.as_ref()?.tls);
+                let mut slots = Grow::<u64>::new();
+                for (slot, _) in self.objs.iter().enumerate().filter(|(_, o)| o.as_ref().is_some_and(|o| o.tls.is_some())) {
+                    slots.push(&[slot as u64])?;
+                }
+                slots.items_mut().sort_unstable_by_key(|&slot| block(slot).map(|b| b.offset));
+                let blocks = slots.items().iter().filter_map(|&slot| block(slot)).map(|b| (b.offset, b.memsz));
+                place_free(self.tls_end, t.vaddr, t.align, t.memsz, limit, blocks)
+            } else {
+                place(self.tls_end, t.vaddr, t.align, t.memsz, limit)
+            }
+            .ok_or(full)?;
             t.module = self.tls_modules.checked_add(1).ok_or(bad("too many objects with thread-local storage"))?;
         }
         static ZEROS: [u8; PAGE as usize] = [0; PAGE as usize];
@@ -1017,7 +1043,9 @@ impl<'a> Set<'a> {
             mem.write(o.bias.wrapping_add(p.vaddr), bytes.ok_or(malformed("a PT_LOAD segment is outside the file"))?).map_err(|_| OUTSIDE)?;
         }
         if let Some(t) = o.tls {
-            self.tls_end = t.offset.checked_add(t.memsz).ok_or(bad("the thread-local blocks are too large"))?;
+            if self.cfg.tls_block == 0 {
+                self.tls_end = t.offset.checked_add(t.memsz).ok_or(bad("the thread-local blocks are too large"))?;
+            }
             self.tls_align = self.tls_align.max(t.align);
             self.tls_modules = t.module;
         }
@@ -1066,13 +1094,15 @@ impl<'a> Set<'a> {
         self.tls_fill(mem, block).map_err(|f| self.fail(f))
     }
     fn tls_fill(&self, mem: &EngineMem, block: u64) -> Result<(), Fail> {
-        if !block.is_multiple_of(self.tls_align) || block.checked_add(self.tls_end).is_none() {
+        let ends = self.objs.iter().flatten().filter_map(|o| o.tls).map(|t| t.offset.saturating_add(t.memsz));
+        let end = if self.cfg.tls_block == 0 { self.tls_end } else { ends.fold(self.tls_end, u64::max) };
+        if !block.is_multiple_of(self.tls_align) || block.checked_add(end).is_none() {
             return Err(bad("the thread-local block is not aligned or wraps the address space"));
         }
-        zero(mem, block, self.tls_end)?;
+        zero(mem, block, end)?;
         for o in self.objs.iter().flatten() {
             let Some(t) = o.tls else { continue };
-            // add_object placed the block inside [TLS_CONTROL, tls_end), and filesz is at most memsz.
+            // add_object placed the block inside [TLS_CONTROL, end), and filesz is at most memsz.
             copy_image(mem, o, t, block.wrapping_add(t.offset))?;
         }
         Ok(())
@@ -1310,7 +1340,7 @@ impl<'a> Set<'a> {
 
 #[cfg(kani)]
 mod proofs {
-    use super::place;
+    use super::{place, place_free};
 
     // Any power of two an object's PT_TLS segment or the block may have.
     fn alignment() -> u64 {
@@ -1341,6 +1371,37 @@ mod proofs {
                 kani::assume(other >= end && congruent(other));
                 assert!(!other.checked_add(memsz).is_some_and(|e| e <= limit));
                 kani::cover!(other.checked_add(memsz).is_some());
+            }
+        }
+    }
+
+    // The placement among any three blocks in the order of their offsets: what it gives is inside the limit, congruent, apart from each and the lowest such offset; what it
+    // refuses has no such place.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_thread_local_block_is_placed_apart_from_the_others_or_refused() {
+        let (start, vaddr, memsz, limit): (u64, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any());
+        let align = alignment();
+        let blocks: [(u64, u64); 3] = kani::any();
+        kani::assume(blocks[0].0 <= blocks[1].0 && blocks[1].0 <= blocks[2].0);
+        let free = |o: u64| {
+            o >= start
+                && o & (align - 1) == vaddr & (align - 1)
+                && o.checked_add(memsz)
+                    .is_some_and(|e| e <= limit && blocks.iter().all(|&(from, size)| o.max(from) >= e.min(from.saturating_add(size))))
+        };
+        let other: u64 = kani::any();
+        match place_free(start, vaddr, align, memsz, limit, blocks.iter().copied()) {
+            Some(offset) => {
+                assert!(free(offset));
+                assert!(other >= offset || !free(other));
+                let [(low, low_size), (high, high_size), _] = blocks;
+                let below = low_size > 0 && low.checked_add(low_size).is_some_and(|e| e <= offset);
+                kani::cover!(below && high_size > 0 && memsz > 0 && offset + memsz <= high);
+            }
+            None => {
+                assert!(!free(other));
+                kani::cover!(other >= start && other.checked_add(memsz).is_some_and(|e| e <= limit));
             }
         }
     }

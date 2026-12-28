@@ -33,7 +33,7 @@ describe.each(HOST_KINDS)('the memory report of the smaps guest on the %s host',
     const root = path.join(tempDir, 'root');
     fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, 'file.txt'), 'one\ntwo\nthree\nfour\n');
-    const r = await observe(module, hostsFor(kind, root), await program('smaps'), ['/bin/smaps']);
+    const r = await observe(module, hostsFor(kind, root), await program('smaps'), ['/bin/smaps', 'regions']);
     const maps = r.report.processes[0]!.mappings;
     const by = (name: string) => maps.filter((m) => m.name === name);
     return { r, maps, by };
@@ -51,7 +51,7 @@ describe.each(HOST_KINDS)('the memory report of the smaps guest on the %s host',
 
   base('directMmap takes the writable anonymous mapping whole and keeps MAP_NORESERVE lazy', async ({ module, hostsFor, program, tempDir }) => {
     fs.writeFileSync(path.join(tempDir, 'file.txt'), 'one\n');
-    const r = await observe(module, hostsFor(kind, tempDir), await program('smaps'), ['/bin/smaps'], { directMmap: true });
+    const r = await observe(module, hostsFor(kind, tempDir), await program('smaps'), ['/bin/smaps', 'regions'], { directMmap: true });
     expect(r.outcome.kind).toBe('exit');
     const maps = r.report.processes[0]!.mappings;
     const low = Number(r.stdout.split('\n').find((l) => l.startsWith('region area '))!.split(' ')[2]);

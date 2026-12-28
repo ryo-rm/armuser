@@ -1,0 +1,1201 @@
+file = 0
+memfd = 0
+round = 0
+map lazy 0 prot 3 sum 0x169c747463ad0bc5
+map shared 0 prot 5 sum 0xcf60ab7fb4913095
+map memfd 0 prot 0 sum 0xcf60ab7fb4913095
+map file 0 prot 3 sum 0x41060e137b9f8287
+map reserved 0 prot 0 sum 0x41060e137b9f8287
+map small 0 prot 3 sum 0x49c7d973e38a4167
+map grows 0 prot 3 sum 0xe907e6eba43eb205
+call memfd 2
+  child  signal 11 code 2 at 8192
+ sum 0xe907e6eba43eb205
+unmap file 2 -> 0 sum 0xd1534979c8725b67
+write by a call small 5 -> 8 sum 0x3e24241efdd2f7dc
+load shared 1
+  child 0
+ sum 0x3e24241efdd2f7dc
+protect grows 0 1 prot 0 -> 0 sum 0x3cbd808d500812b4
+write by a call file 4 -> EFAULT sum 0x3cbd808d500812b4
+write by a call memfd 3 -> EFAULT sum 0x3cbd808d500812b4
+store small 6
+  child stored
+ sum 0x3cdce68d503a89dd
+protect small 1 3 prot 3 -> 0 sum 0x3cdce68d503a89dd
+store grows below 4
+  child  signal 11 code 2 at -16320
+ sum 0x3cdce68d503a89dd
+read by a call reserved 0 -> EFAULT sum 0x3cdce68d503a89dd
+write by a call lazy 4 -> 8 sum 0x692aa07bcd7b0ef9
+read by a call small 4 -> 8 sum 0x692aa07bcd7b0ef9
+protect reserved 6 2 prot 3 -> 0 sum 0x8d4f0635c29ebf91
+protect memfd 1 3 prot 2 -> 0 sum 0x1731cbd4d997c87
+getrlimit file 2 -> EFAULT sum 0x1731cbd4d997c87
+protect small 6 1 prot 1 -> 0 sum 0x1731cbd4d997c87
+protect memfd 3 1 prot 3 -> 0 sum 0x1731cbd4d997c87
+call shared 0
+  child  signal 4 code 1
+ sum 0x1731cbd4d997c87
+store file 4
+  child  signal 7 code 2 at 16448
+ sum 0x1731cbd4d997c87
+protect file 0 1 prot 5 -> 0 sum 0x1731cbd4d997c87
+store shared 2
+  child  signal 11 code 2 at 8256
+ sum 0x1731cbd4d997c87
+protect small 5 1 prot 2 -> 0 sum 0x1731cbd4d997c87
+protect grows 0 1 prot 1 -> 0 sum 0xfe65caadb7d0965
+load file 2
+  child  signal 11 code 1 at 8256
+ sum 0xfe65caadb7d0965
+getrlimit memfd 1 -> 0 sum 0xfe65caadb7d0965
+call small 5 left out sum 0xfe65caadb7d0965
+store grows 0
+  child  signal 11 code 2 at 64
+ sum 0xfe65caadb7d0965
+write by a call memfd 1 -> 8 sum 0xc4dcdd880a917c08
+protect file 2 3 prot 5 -> ENOMEM sum 0xc4dcdd880a917c08
+getrlimit reserved 0 -> EFAULT sum 0xc4dcdd880a917c08
+protect memfd 0 4 prot 2 -> 0 sum 0x1eb3663a96e307b6
+store file 0
+  child  signal 11 code 2 at 64
+ sum 0x1eb3663a96e307b6
+protect memfd 3 1 prot 1 -> 0 sum 0x1eb3663a96e307b6
+write by a call file 4 -> EFAULT sum 0x1eb3663a96e307b6
+write by a call grows 0 -> EFAULT sum 0x1eb3663a96e307b6
+map file 0 prot 1 sum 0x259539db9565fe8a
+unmap lazy 1 -> 0 sum 0x549f03969e4fad40
+getrlimit shared 2 -> EFAULT sum 0x549f03969e4fad40
+load lazy 4
+  child 84
+ sum 0x549f03969e4fad40
+read by a call small 1 -> 8 sum 0x549f03969e4fad40
+unmap file 4 -> 0 sum 0x549f03969e4fad40
+map memfd 0 prot 1 sum 0x549f03969e4fad40
+write by a call lazy 0 -> 8 sum 0xf86162ee16e58082
+protect grows 0 1 prot 3 -> 0 sum 0xf86162ee16e58082
+map memfd 0 prot 0 sum 0xafd7461be7298b55
+store lazy 1
+  child  signal 11 code 1 at 1019968
+ sum 0xafd7461be7298b55
+write by a call file 0 -> EFAULT sum 0xafd7461be7298b55
+getrlimit lazy 0 -> 0 sum 0xafd7461be7298b55
+map reserved 0 prot 0 sum 0x141bb8b7cf5fadd
+unmap memfd 3 -> 0 sum 0x141bb8b7cf5fadd
+unmap small 4 -> 0 sum 0xcf7c3eaf79bd8673
+read by a call memfd 1 -> EFAULT sum 0xcf7c3eaf79bd8673
+call reserved 2
+  child  signal 11 code 2 at 8192
+ sum 0xcf7c3eaf79bd8673
+write by a call small 6 -> EFAULT sum 0xcf7c3eaf79bd8673
+protect file 4 1 prot 0 -> ENOMEM sum 0xcf7c3eaf79bd8673
+protect small 4 3 prot 2 -> ENOMEM sum 0xcf7c3eaf79bd8673
+map small 0 prot 7 sum 0x61c377e557c95289
+remap lazy to 262 -> EFAULT sum 0x61c377e557c95289
+protect memfd 1 1 prot 0 -> 0 sum 0x61c377e557c95289
+protect shared 0 1 prot 7 -> 0 sum 0x61c377e557c95289
+getrlimit grows below 4 -> 0 sum 0x61c377e557c95289
+read by a call lazy 3 -> 8 sum 0x61c377e557c95289
+load grows below 10
+  child 0
+ sum 0x61c377e557c95289
+call file 1
+  child  signal 11 code 2 at 4096
+ sum 0x61c377e557c95289
+load memfd 0
+  child  signal 11 code 2 at 64
+ sum 0x61c377e557c95289
+store small 6
+  child stored
+ sum 0x1edebde5414bf52f
+load shared 3
+  child 0
+ sum 0x1edebde5414bf52f
+write by a call memfd 1 -> EFAULT sum 0x1edebde5414bf52f
+store memfd 0
+  child  signal 11 code 2 at 64
+ sum 0x1edebde5414bf52f
+protect grows 0 1 prot 5 -> 0 sum 0x1edebde5414bf52f
+store small 5
+  child stored
+ sum 0xc4f214a6ccf61ed3
+map shared 0 prot 3 sum 0xc4f214a6ccf61ed3
+load lazy 3
+  child 0
+ sum 0xc4f214a6ccf61ed3
+write by a call grows 0 -> EFAULT sum 0xc4f214a6ccf61ed3
+write by a call reserved 4 -> EFAULT sum 0xc4f214a6ccf61ed3
+map small 0 prot 0 sum 0xdfa5bedbfd2d0969
+map file 0 prot 3 sum 0xdfa5bedbfd2d0969
+store shared 3
+  child stored
+ sum 0xb41f1a5aa6ca9fc9
+store lazy 3
+  child stored
+ sum 0xa2925432f5cb101e
+write by a call lazy 4 -> 8 sum 0x8c9e7f2baeab702a
+store memfd 0
+  child  signal 11 code 2 at 64
+ sum 0x8c9e7f2baeab702a
+load reserved 1
+  child  signal 11 code 2 at 4160
+ sum 0x8c9e7f2baeab702a
+protect reserved 1 4 prot 3 -> 0 sum 0x8da2fd13278959ca
+protect reserved 2 3 prot 0 -> 0 sum 0x69984139a1aea05e
+protect small 7 1 prot 3 -> 0 sum 0x715d32ee0404b0ba
+protect memfd 2 1 prot 5 -> 0 sum 0x36c871f77e26a0e
+call grows 0
+  child  signal 4 code 1
+ sum 0x36c871f77e26a0e
+store memfd 1
+  child  signal 11 code 2 at 4160
+ sum 0x36c871f77e26a0e
+protect reserved 6 1 prot 3 -> 0 sum 0x2ed6a84ced600bca
+protect file 1 2 prot 1 -> 0 sum 0x2ed6a84ced600bca
+call shared 0
+  child  signal 11 code 2 at 0
+ sum 0x2ed6a84ced600bca
+read by a call shared 2 -> 8 sum 0x2ed6a84ced600bca
+protect reserved 3 5 prot 1 -> 0 sum 0x75ca455e3141546a
+protect small 7 1 prot 3 -> 0 sum 0x75ca455e3141546a
+protect small 7 1 prot 3 -> 0 sum 0x75ca455e3141546a
+write by a call shared 2 -> 8 sum 0xee5b8e5c90b8d107
+write by a call grows 0 -> EFAULT sum 0xee5b8e5c90b8d107
+protect lazy 2 5 prot 3 -> 0 sum 0xee5b8e5c90b8d107
+write by a call memfd 2 -> EFAULT sum 0xee5b8e5c90b8d107
+protect memfd 0 3 prot 7 -> 0 sum 0xccfdf284beecc914
+getrlimit small 7 -> 0 sum 0xccfdf284beecc914
+store grows 0
+  child  signal 11 code 2 at 64
+ sum 0xccfdf284beecc914
+call small 3 left out sum 0xccfdf284beecc914
+map grows 0 prot 3 sum 0xccfdf284beecc914
+protect grows 0 1 prot 0 -> 0 sum 0xe144b3b17205709c
+load lazy 2
+  child 0
+ sum 0xe144b3b17205709c
+getrlimit reserved 3 -> EFAULT sum 0xe144b3b17205709c
+protect grows 0 1 prot 3 -> 0 sum 0xccfdf284beecc914
+remap lazy to 255 -> 0 sum 0x3ce887593c4fbfc0
+map grows 0 prot 3 sum 0x3ce887593c4fbfc0
+protect lazy 3 2 prot 5 -> 0 sum 0x3ce887593c4fbfc0
+load grows below 3
+  child 0
+ sum 0x3ce887593c4fbfc0
+protect file 1 2 prot 3 -> 0 sum 0x3ce887593c4fbfc0
+store small 2 left out sum 0x3ce887593c4fbfc0
+load reserved 3
+  child 0
+ sum 0x3ce887593c4fbfc0
+store small 2 left out sum 0x3ce887593c4fbfc0
+store shared 1
+  child stored
+ sum 0x3d30db9185740bb8
+protect file 3 2 prot 1 -> 0 sum 0x3d30db9185740bb8
+protect memfd 2 2 prot 0 -> ENOMEM sum 0xb39c9dbfaae32b68
+round = 1
+map lazy 0 prot 5 sum 0x169c747463ad0bc5
+map shared 0 prot 3 sum 0xcf60ab7fb4913095
+map memfd 0 prot 2 sum 0xea127c419e754302
+map file 0 prot 3 sum 0xb34de25eb7a29556
+map reserved 0 prot 0 sum 0xb34de25eb7a29556
+map small 0 prot 0 sum 0xb34de25eb7a29556
+map grows 0 prot 3 sum 0x4ffcfcf2095ef122
+unmap memfd 1 -> 0 sum 0x69558481a3fb5f77
+store small 3 left out sum 0x69558481a3fb5f77
+load lazy 2
+  child 0
+ sum 0x69558481a3fb5f77
+load small 5 left out sum 0x69558481a3fb5f77
+load shared 3
+  child 0
+ sum 0x69558481a3fb5f77
+unmap lazy 7 -> 0 sum 0xad3f4580b008342d
+write by a call grows below 251 -> 8 sum 0xad3f4580b008342d
+call lazy 5
+  child  signal 4 code 1
+ sum 0xad3f4580b008342d
+read by a call shared 0 -> 8 sum 0xad3f4580b008342d
+protect shared 3 1 prot 3 -> 0 sum 0xad3f4580b008342d
+getrlimit shared 1 -> 0 sum 0xad3f4580b008342d
+write by a call small 6 -> EFAULT sum 0xad3f4580b008342d
+load shared 3
+  child 0
+ sum 0xad3f4580b008342d
+protect file 2 1 prot 0 -> 0 sum 0xfe68da2140b9a09f
+store reserved 3
+  child  signal 11 code 2 at 12352
+ sum 0xfe68da2140b9a09f
+load memfd 3
+  child 0
+ sum 0xfe68da2140b9a09f
+call lazy 3
+  child  signal 4 code 1
+ sum 0xfe68da2140b9a09f
+store small 4 left out sum 0xfe68da2140b9a09f
+protect lazy 6 1 prot 7 -> 0 sum 0xfe68da2140b9a09f
+load shared 0
+  child 0
+ sum 0xfe68da2140b9a09f
+protect reserved 2 1 prot 5 -> 0 sum 0xc8cf4580c7c49c2d
+store lazy 1
+  child  signal 11 code 2 at 1019968
+ sum 0xc8cf4580c7c49c2d
+load grows below 254
+  child 0
+ sum 0xc8cf4580c7c49c2d
+load shared 3
+  child 0
+ sum 0xc8cf4580c7c49c2d
+unmap lazy 1 -> 0 sum 0xe489aede889eb99f
+load grows below 9
+  child 0
+ sum 0xe489aede889eb99f
+call memfd 1
+  child  signal 11 code 1 at 4096
+ sum 0xe489aede889eb99f
+map reserved 0 prot 0 sum 0xd75518e3162e5465
+protect reserved 7 1 prot 0 -> 0 sum 0xd75518e3162e5465
+map lazy 0 prot 5 sum 0x4fc929fc2d8baf2d
+store small 6 left out sum 0x4fc929fc2d8baf2d
+map reserved 0 prot 0 sum 0x4fc929fc2d8baf2d
+protect file 2 3 prot 0 -> 0 sum 0x4fc929fc2d8baf2d
+protect small 6 1 prot 0 -> 0 sum 0x4fc929fc2d8baf2d
+call small 5 left out sum 0x4fc929fc2d8baf2d
+load grows 0
+  child 0
+ sum 0x4fc929fc2d8baf2d
+load lazy 6
+  child 0
+ sum 0x4fc929fc2d8baf2d
+read by a call memfd 3 -> 8 sum 0x4fc929fc2d8baf2d
+call file 1
+  child  signal 11 code 2 at 4096
+ sum 0x4fc929fc2d8baf2d
+load reserved 4
+  child  signal 11 code 2 at 16448
+ sum 0x4fc929fc2d8baf2d
+getrlimit file 2 -> EFAULT sum 0x4fc929fc2d8baf2d
+map small 0 prot 3 sum 0xfc2ba74472e890cd
+protect grows 0 1 prot 3 -> 0 sum 0xfc2ba74472e890cd
+getrlimit file 2 -> EFAULT sum 0xfc2ba74472e890cd
+load memfd 2
+  child 0
+ sum 0xfc2ba74472e890cd
+protect grows 0 1 prot 7 -> 0 sum 0xfc2ba74472e890cd
+getrlimit grows below 2 -> 0 sum 0xfc2ba74472e890cd
+call memfd 3
+  child  signal 11 code 2 at 12288
+ sum 0xfc2ba74472e890cd
+protect lazy 6 1 prot 1 -> 0 sum 0xfc2ba74472e890cd
+getrlimit memfd 3 -> 0 sum 0xfc2ba74472e890cd
+getrlimit shared 2 -> 0 sum 0xfc2ba74472e890cd
+store shared 1
+  child stored
+ sum 0xd80419b981dbddf5
+call memfd 3
+  child  signal 11 code 2 at 12288
+ sum 0xd80419b981dbddf5
+unmap reserved 5 -> 0 sum 0xd80419b981dbddf5
+protect shared 3 1 prot 5 -> 0 sum 0xd80419b981dbddf5
+getrlimit shared 2 -> 0 sum 0xd80419b981dbddf5
+protect grows 0 1 prot 7 -> 0 sum 0xd80419b981dbddf5
+protect lazy 2 2 prot 7 -> 0 sum 0xd80419b981dbddf5
+protect shared 3 1 prot 5 -> 0 sum 0xd80419b981dbddf5
+getrlimit file 1 -> 0 sum 0xd80419b981dbddf5
+protect file 0 1 prot 3 -> 0 sum 0xd80419b981dbddf5
+map reserved 0 prot 0 sum 0xd80419b981dbddf5
+write by a call shared 3 -> EFAULT sum 0xd80419b981dbddf5
+protect grows 0 1 prot 1 -> 0 sum 0xd80419b981dbddf5
+protect memfd 0 4 prot 3 -> ENOMEM sum 0xd80419b981dbddf5
+map small 0 prot 7 sum 0xd80419b981dbddf5
+write by a call memfd 3 -> 8 sum 0x955cd75a3b104015
+write by a call shared 2 -> 8 sum 0x92fda833ffe12f5a
+protect grows 0 1 prot 5 -> 0 sum 0x92fda833ffe12f5a
+map shared 0 prot 1 sum 0xf8015f865c67aced
+getrlimit reserved 5 -> EFAULT sum 0xf8015f865c67aced
+read by a call reserved 2 -> EFAULT sum 0xf8015f865c67aced
+protect reserved 3 4 prot 1 -> 0 sum 0xf6ddaec8a2cbda3d
+protect lazy 5 1 prot 3 -> 0 sum 0xf6ddaec8a2cbda3d
+protect shared 2 1 prot 1 -> 0 sum 0xf6ddaec8a2cbda3d
+protect memfd 1 2 prot 3 -> ENOMEM sum 0xf6ddaec8a2cbda3d
+store small 4
+  child stored
+ sum 0x73e775577913fe7e
+read by a call file 1 -> 8 sum 0x73e775577913fe7e
+protect shared 1 1 prot 5 -> 0 sum 0x73e775577913fe7e
+store small 4
+  child stored
+ sum 0xc8e93d163b77120d
+protect grows 0 1 prot 5 -> 0 sum 0xc8e93d163b77120d
+call grows 0
+  child  signal 4 code 1
+ sum 0xc8e93d163b77120d
+read by a call reserved 3 -> 8 sum 0xc8e93d163b77120d
+map reserved 0 prot 0 sum 0x7eb1f16a82d7851d
+load file 2
+  child  signal 11 code 2 at 8256
+ sum 0x7eb1f16a82d7851d
+unmap small 6 -> 0 sum 0x661f58480def23ef
+protect small 5 2 prot 7 -> ENOMEM sum 0x661f58480def23ef
+write by a call small 2 -> 8 sum 0xe794354263ea4c96
+protect shared 2 1 prot 3 -> 0 sum 0xe794354263ea4c96
+getrlimit grows 0 -> EFAULT sum 0xe794354263ea4c96
+write by a call memfd 2 -> 8 sum 0x90f4ef583957f572
+protect lazy 4 3 prot 0 -> 0 sum 0x1916e641b37e1330
+read by a call grows below 250 -> 8 sum 0x1916e641b37e1330
+protect small 4 2 prot 3 -> 0 sum 0x1916e641b37e1330
+load reserved 4
+  child  signal 11 code 2 at 16448
+ sum 0x1916e641b37e1330
+store reserved 0
+  child  signal 11 code 2 at 64
+ sum 0x1916e641b37e1330
+call reserved 3
+  child  signal 11 code 2 at 12288
+ sum 0x1916e641b37e1330
+store lazy 5
+  child  signal 11 code 2 at 1036352
+ sum 0x1916e641b37e1330
+getrlimit lazy 2 -> 0 sum 0x1916e641b37e1330
+store grows 0
+  child  signal 11 code 2 at 64
+ sum 0x1916e641b37e1330
+getrlimit memfd 3 -> 0 sum 0x1916e641b37e1330
+load file 1
+  child 0
+ sum 0x1916e641b37e1330
+map reserved 0 prot 0 sum 0x1916e641b37e1330
+map memfd 0 prot 7 sum 0x98a0162426d55eb1
+load memfd 1
+  child 41
+ sum 0x98a0162426d55eb1
+protect memfd 1 1 prot 3 -> 0 sum 0x98a0162426d55eb1
+read by a call reserved 3 -> EFAULT sum 0x98a0162426d55eb1
+load grows below 258
+  child  signal 11 code 1 at -1056704
+ sum 0x98a0162426d55eb1
+map lazy 0 prot 2 sum 0xcecb5cb6178d285f
+call lazy 4
+  child  signal 11 code 2 at 1032192
+ sum 0xcecb5cb6178d285f
+store reserved 3
+  child  signal 11 code 2 at 12352
+ sum 0xcecb5cb6178d285f
+map shared 0 prot 3 sum 0xcecb5cb6178d285f
+protect lazy 3 2 prot 3 -> 0 sum 0xcecb5cb6178d285f
+read by a call memfd 2 -> 8 sum 0xcecb5cb6178d285f
+store file 3
+  child  signal 11 code 2 at 12352
+ sum 0xcecb5cb6178d285f
+protect memfd 0 1 prot 3 -> 0 sum 0xcecb5cb6178d285f
+load shared 1
+  child 0
+ sum 0xcecb5cb6178d285f
+protect memfd 2 2 prot 1 -> 0 sum 0xcecb5cb6178d285f
+call grows below 8
+  child 0
+ sum 0xcecb5cb6178d285f
+protect small 3 1 prot 1 -> 0 sum 0xcecb5cb6178d285f
+round = 2
+map lazy 0 prot 0 sum 0xcbf29ce484222325
+map shared 0 prot 3 sum 0x18d9b905127e53f5
+map memfd 0 prot 2 sum 0xaef804c1d05b7d46
+map file 0 prot 3 sum 0x1cb68c3e3b897ac2
+map reserved 0 prot 0 sum 0x1cb68c3e3b897ac2
+map small 0 prot 5 sum 0xf40a696d2ca5bb02
+map grows 0 prot 3 sum 0x533c2682dd4b3466
+protect reserved 1 2 prot 3 -> 0 sum 0xcd2cb725c1187556
+protect memfd 1 1 prot 0 -> 0 sum 0x5916ee606329408b
+map shared 0 prot 0 sum 0xf31d820d9f749d1b
+map file 0 prot 3 sum 0xf31d820d9f749d1b
+read by a call reserved 4 -> EFAULT sum 0xf31d820d9f749d1b
+read by a call grows 0 -> 8 sum 0xf31d820d9f749d1b
+read by a call lazy 1 -> EFAULT sum 0xf31d820d9f749d1b
+unmap lazy 4 -> 0 sum 0xf31d820d9f749d1b
+protect small 3 4 prot 3 -> 0 sum 0xf31d820d9f749d1b
+load memfd 3
+  child 32
+ sum 0xf31d820d9f749d1b
+store small 1 left out sum 0xf31d820d9f749d1b
+load lazy 1
+  child  signal 11 code 2 at 1019968
+ sum 0xf31d820d9f749d1b
+protect shared 1 2 prot 3 -> 0 sum 0xedca8f3ef03587b3
+protect shared 1 3 prot 0 -> 0 sum 0xf31d820d9f749d1b
+load lazy 1
+  child  signal 11 code 2 at 1019968
+ sum 0xf31d820d9f749d1b
+call reserved 4
+  child  signal 11 code 2 at 16384
+ sum 0xf31d820d9f749d1b
+getrlimit memfd 0 -> 0 sum 0xf31d820d9f749d1b
+store small 5
+  child stored
+ sum 0xc3fe46c0f930ff11
+read by a call grows below 11 -> 8 sum 0xc3fe46c0f930ff11
+protect shared 2 2 prot 5 -> 0 sum 0x3d46f1d4ff152979
+write by a call grows 0 -> 8 sum 0x3d4704d4ff1549c2
+store lazy 3
+  child  signal 11 code 2 at 1028160
+ sum 0x3d4704d4ff1549c2
+store reserved 5
+  child  signal 11 code 2 at 20544
+ sum 0x3d4704d4ff1549c2
+protect reserved 3 2 prot 0 -> 0 sum 0x3d4704d4ff1549c2
+load file 3
+  child  signal 7 code 2 at 12352
+ sum 0x3d4704d4ff1549c2
+protect memfd 0 3 prot 1 -> 0 sum 0x91e6b656dcc2ceb
+protect grows 0 1 prot 5 -> 0 sum 0x91e6b656dcc2ceb
+write by a call file 0 -> 8 sum 0x1a9b3ff41cd463d4
+protect grows 0 1 prot 2 -> 0 sum 0x1a9b3ff41cd463d4
+getrlimit small 7 -> EFAULT sum 0x1a9b3ff41cd463d4
+load small 4
+  child 0
+ sum 0x1a9b3ff41cd463d4
+protect memfd 3 1 prot 3 -> 0 sum 0x1a9b3ff41cd463d4
+getrlimit grows below 257 -> EFAULT sum 0x1a9b3ff41cd463d4
+load small 0
+  child 0
+ sum 0x1a9b3ff41cd463d4
+protect lazy 2 5 prot 3 -> ENOMEM sum 0xaeb7d8b888c65ddc
+protect grows 0 1 prot 7 -> 0 sum 0xaeb7d8b888c65ddc
+protect reserved 3 1 prot 2 -> 0 sum 0xc973ee6abe30e97a
+protect small 0 5 prot 5 -> 0 sum 0xc973ee6abe30e97a
+store grows 0
+  child stored
+ sum 0xc9740a6abe31190e
+getrlimit grows 0 -> 0 sum 0xc9740a6abe31190e
+store small 6
+  child stored
+ sum 0x8dee26b6b8d58a6
+write by a call reserved 6 -> EFAULT sum 0x8dee26b6b8d58a6
+write by a call small 3 -> EFAULT sum 0x8dee26b6b8d58a6
+read by a call reserved 4 -> EFAULT sum 0x8dee26b6b8d58a6
+map memfd 0 prot 1 sum 0x8dee26b6b8d58a6
+protect file 4 1 prot 0 -> 0 sum 0x8dee26b6b8d58a6
+read by a call file 2 -> 8 sum 0x8dee26b6b8d58a6
+unmap reserved 2 -> 0 sum 0xe90b02e8ce998698
+call file 1
+  child  signal 11 code 2 at 4096
+ sum 0xe90b02e8ce998698
+getrlimit reserved 5 -> EFAULT sum 0xe90b02e8ce998698
+getrlimit file 3 -> EFAULT sum 0xe90b02e8ce998698
+protect grows 0 1 prot 1 -> 0 sum 0xe90b02e8ce998698
+getrlimit grows 0 -> EFAULT sum 0xe90b02e8ce998698
+load memfd 1
+  child 41
+ sum 0xe90b02e8ce998698
+protect memfd 0 4 prot 5 -> 0 sum 0xe90b02e8ce998698
+getrlimit lazy 6 -> EFAULT sum 0xe90b02e8ce998698
+protect memfd 1 3 prot 1 -> 0 sum 0xe90b02e8ce998698
+protect reserved 7 1 prot 3 -> 0 sum 0x462825c8435e77a6
+store file 1
+  child stored
+ sum 0x93c938f8cc8f96c8
+map reserved 0 prot 0 sum 0xb6e689741e38f4e6
+protect grows 0 1 prot 1 -> 0 sum 0xb6e689741e38f4e6
+getrlimit file 2 -> 0 sum 0xb6e689741e38f4e6
+map memfd 0 prot 0 sum 0x869e274cfc26b3f1
+protect grows 0 1 prot 5 -> 0 sum 0x869e274cfc26b3f1
+protect shared 0 3 prot 3 -> 0 sum 0x7ad31cf699041899
+write by a call small 6 -> 8 sum 0x7eacfef602c8565b
+unmap lazy 1 -> 0 sum 0x7eacfef602c8565b
+protect file 2 3 prot 7 -> 0 sum 0x7eacfef602c8565b
+unmap memfd 0 -> 0 sum 0x7eacfef602c8565b
+store small 4 left out sum 0x7eacfef602c8565b
+protect grows 0 1 prot 0 -> 0 sum 0x1a35184a20f64488
+map shared 0 prot 2 sum 0x1a35184a20f64488
+protect lazy 2 1 prot 3 -> 0 sum 0x1a35184a20f64488
+load lazy 7
+  child  signal 11 code 2 at 1044544
+ sum 0x1a35184a20f64488
+protect file 1 4 prot 7 -> 0 sum 0x1a35184a20f64488
+load memfd 2
+  child  signal 11 code 2 at 8256
+ sum 0x1a35184a20f64488
+getrlimit file 4 -> EFAULT sum 0x1a35184a20f64488
+unmap reserved 7 -> 0 sum 0x1a35184a20f64488
+read by a call small 6 -> 8 sum 0x1a35184a20f64488
+protect small 4 2 prot 3 -> 0 sum 0x1a35184a20f64488
+unmap lazy 4 -> 0 sum 0x1a35184a20f64488
+map file 0 prot 2 sum 0xb111d65f0b95ac8f
+load lazy 6
+  child  signal 11 code 2 at 1040448
+ sum 0xb111d65f0b95ac8f
+load memfd 0
+  child  signal 11 code 1 at 64
+ sum 0xb111d65f0b95ac8f
+call reserved 4
+  child  signal 11 code 2 at 16384
+ sum 0xb111d65f0b95ac8f
+protect memfd 2 2 prot 3 -> 0 sum 0x3c0a3568ce97008b
+store memfd 3
+  child stored
+ sum 0x5f5041a9148fb2bd
+protect grows 0 1 prot 2 -> 0 sum 0x84e21e4defdad3e4
+call reserved 3
+  child  signal 11 code 2 at 12288
+ sum 0x84e21e4defdad3e4
+read by a call reserved 2 -> EFAULT sum 0x84e21e4defdad3e4
+call memfd 0
+  child  signal 11 code 1 at 0
+ sum 0x84e21e4defdad3e4
+map reserved 0 prot 0 sum 0x84e21e4defdad3e4
+protect file 0 1 prot 3 -> 0 sum 0x84e21e4defdad3e4
+getrlimit reserved 1 -> EFAULT sum 0x84e21e4defdad3e4
+unmap shared 0 -> 0 sum 0x7ee99574b68a8d42
+unmap file 1 -> 0 sum 0x63868c516a151eb4
+protect grows 0 1 prot 7 -> 0 sum 0x63868c516a151eb4
+protect shared 3 1 prot 7 -> 0 sum 0x63868c516a151eb4
+protect shared 3 1 prot 0 -> 0 sum 0x4abf9620c540b232
+store reserved 6
+  child  signal 11 code 2 at 24640
+ sum 0x4abf9620c540b232
+store shared 3
+  child  signal 11 code 2 at 12352
+ sum 0x4abf9620c540b232
+call file 2
+  child  signal 11 code 2 at 8192
+ sum 0x4abf9620c540b232
+store shared 0
+  child  signal 11 code 1 at 64
+ sum 0x4abf9620c540b232
+read by a call memfd 0 -> EFAULT sum 0x4abf9620c540b232
+call lazy 7
+  child  signal 11 code 2 at 1044480
+ sum 0x4abf9620c540b232
+store grows 0
+  child stored
+ sum 0x4abfb620c540e892
+store memfd 2
+  child stored
+ sum 0xa781d3170ed3304f
+protect reserved 6 2 prot 3 -> 0 sum 0x5a926614853e9b0f
+read by a call grows below 11 -> 8 sum 0x5a926614853e9b0f
+call grows 0
+  child returned
+ sum 0x5a926614853e9b0f
+remap lazy to 253 -> 0 sum 0x5a926614853e9b0f
+protect memfd 2 1 prot 3 -> 0 sum 0x5a926614853e9b0f
+load grows below 7
+  child 0
+ sum 0x5a926614853e9b0f
+protect file 0 1 prot 5 -> 0 sum 0x5a926614853e9b0f
+getrlimit lazy 1 -> EFAULT sum 0x5a926614853e9b0f
+protect file 4 1 prot 3 -> 0 sum 0x5a926614853e9b0f
+protect file 3 2 prot 3 -> 0 sum 0x5a926614853e9b0f
+load file 0
+  child 0
+ sum 0x5a926614853e9b0f
+read by a call memfd 1 -> EFAULT sum 0x5a926614853e9b0f
+protect lazy 3 2 prot 3 -> ENOMEM sum 0x5a926614853e9b0f
+round = 3
+map lazy 0 prot 3 sum 0x169c747463ad0bc5
+map shared 0 prot 3 sum 0xcf60ab7fb4913095
+map memfd 0 prot 7 sum 0xea11d8419e546993
+map file 0 prot 5 sum 0xe985fe51049d631
+map reserved 0 prot 0 sum 0xe985fe51049d631
+map small 0 prot 0 sum 0xe985fe51049d631
+map grows 0 prot 3 sum 0x16d1233aad922543
+map reserved 0 prot 0 sum 0x16d1233aad922543
+protect grows 0 1 prot 3 -> 0 sum 0x16d1233aad922543
+load grows below 252
+  child 0
+ sum 0x16d1233aad922543
+store memfd 2
+  child stored
+ sum 0x619796c2779aadef
+read by a call reserved 0 -> EFAULT sum 0x619796c2779aadef
+load file 3
+  child  signal 7 code 2 at 12352
+ sum 0x619796c2779aadef
+load file 2
+  child 0
+ sum 0x619796c2779aadef
+getrlimit file 4 -> EFAULT sum 0x619796c2779aadef
+getrlimit grows below 261 -> EFAULT sum 0x619796c2779aadef
+write by a call file 4 -> EFAULT sum 0x619796c2779aadef
+call memfd 1
+  child  signal 4 code 1
+ sum 0x619796c2779aadef
+load grows below 252
+  child 0
+ sum 0x619796c2779aadef
+protect grows 0 1 prot 3 -> 0 sum 0x619796c2779aadef
+protect shared 0 3 prot 2 -> 0 sum 0x619796c2779aadef
+load small 2 left out sum 0x619796c2779aadef
+protect file 4 1 prot 3 -> 0 sum 0x619796c2779aadef
+protect shared 1 1 prot 2 -> 0 sum 0x619796c2779aadef
+protect shared 1 1 prot 0 -> 0 sum 0xd268a4c5e85f7479
+remap lazy to 261 -> 0 sum 0xd268a4c5e85f7479
+load grows below 12
+  child 0
+ sum 0xd268a4c5e85f7479
+read by a call file 1 -> 8 sum 0xd268a4c5e85f7479
+unmap small 3 -> 0 sum 0xd268a4c5e85f7479
+getrlimit reserved 6 -> EFAULT sum 0xd268a4c5e85f7479
+protect shared 2 1 prot 3 -> 0 sum 0xd268a4c5e85f7479
+call file 0
+  child  signal 4 code 1
+ sum 0xd268a4c5e85f7479
+protect small 6 1 prot 5 -> 0 sum 0x3f90754a2529e39b
+call memfd 1
+  child  signal 4 code 1
+ sum 0x3f90754a2529e39b
+store reserved 3
+  child  signal 11 code 2 at 12352
+ sum 0x3f90754a2529e39b
+protect reserved 5 1 prot 7 -> 0 sum 0x31b1e7da83401961
+protect shared 0 4 prot 3 -> 0 sum 0xc7bea8e133fd47
+map grows 0 prot 3 sum 0xc7bea8e133fd47
+load small 5 left out sum 0xc7bea8e133fd47
+write by a call reserved 3 -> EFAULT sum 0xc7bea8e133fd47
+read by a call small 6 -> 8 sum 0xc7bea8e133fd47
+store lazy 3
+  child stored
+ sum 0x95fdc6fb9932b89a
+load shared 0
+  child 0
+ sum 0x95fdc6fb9932b89a
+protect shared 0 2 prot 3 -> 0 sum 0x95fdc6fb9932b89a
+call reserved 4
+  child  signal 11 code 2 at 16384
+ sum 0x95fdc6fb9932b89a
+load small 5 left out sum 0x95fdc6fb9932b89a
+load reserved 7
+  child  signal 11 code 2 at 28736
+ sum 0x95fdc6fb9932b89a
+map grows 0 prot 3 sum 0x95fdc6fb9932b89a
+read by a call small 1 -> EFAULT sum 0x95fdc6fb9932b89a
+store shared 2
+  child stored
+ sum 0xa97207e7bc175c10
+protect grows 0 1 prot 5 -> 0 sum 0xa97207e7bc175c10
+read by a call shared 1 -> 8 sum 0xa97207e7bc175c10
+store small 1 left out sum 0xa97207e7bc175c10
+load grows below 10
+  child 0
+ sum 0xa97207e7bc175c10
+unmap shared 1 -> 0 sum 0x106ec5f8c708130
+protect grows 0 1 prot 5 -> 0 sum 0x106ec5f8c708130
+map shared 0 prot 3 sum 0x95fdc6fb9932b89a
+call shared 2
+  child  signal 11 code 2 at 8192
+ sum 0x95fdc6fb9932b89a
+map reserved 0 prot 0 sum 0xd402ca51ab063afe
+load lazy 4
+  child 0
+ sum 0xd402ca51ab063afe
+protect lazy 6 1 prot 0 -> 0 sum 0x38d74bf1ae8b729e
+protect memfd 3 1 prot 2 -> 0 sum 0x38d74bf1ae8b729e
+getrlimit memfd 0 -> 0 sum 0x38d74bf1ae8b729e
+store small 4 left out sum 0x38d74bf1ae8b729e
+map grows 0 prot 3 sum 0x38d74bf1ae8b729e
+protect reserved 5 1 prot 0 -> 0 sum 0x38d74bf1ae8b729e
+map grows 0 prot 3 sum 0x38d74bf1ae8b729e
+read by a call grows below 9 -> 8 sum 0x38d74bf1ae8b729e
+getrlimit memfd 0 -> 0 sum 0x38d74bf1ae8b729e
+unmap memfd 2 -> 0 sum 0x2db0fa1b49f4675
+call memfd 1
+  child  signal 4 code 1
+ sum 0x2db0fa1b49f4675
+protect grows 0 1 prot 3 -> 0 sum 0x2db0fa1b49f4675
+load reserved 3
+  child  signal 11 code 2 at 12352
+ sum 0x2db0fa1b49f4675
+read by a call memfd 0 -> 8 sum 0x2db0fa1b49f4675
+remap lazy to 261 -> 0 sum 0x2db0fa1b49f4675
+load memfd 2
+  child  signal 11 code 1 at 8256
+ sum 0x2db0fa1b49f4675
+getrlimit memfd 0 -> 0 sum 0x2db0fa1b49f4675
+map small 0 prot 1 sum 0x461e069e75cf0617
+read by a call memfd 1 -> 8 sum 0x461e069e75cf0617
+getrlimit grows 0 -> 0 sum 0x461e069e75cf0617
+getrlimit reserved 4 -> EFAULT sum 0x461e069e75cf0617
+read by a call shared 1 -> 8 sum 0x461e069e75cf0617
+protect small 4 2 prot 2 -> 0 sum 0x461e069e75cf0617
+load grows 0
+  child 0
+ sum 0x461e069e75cf0617
+protect reserved 2 1 prot 7 -> 0 sum 0xe2cc8a3f19dafd15
+protect reserved 5 2 prot 3 -> 0 sum 0x862f13e25c40985d
+protect file 0 2 prot 7 -> 0 sum 0x862f13e25c40985d
+protect small 4 2 prot 5 -> 0 sum 0x862f13e25c40985d
+getrlimit shared 1 -> 0 sum 0x862f13e25c40985d
+getrlimit small 3 -> EFAULT sum 0x862f13e25c40985d
+store grows below 259
+  child  signal 11 code 1 at -1060800
+ sum 0x862f13e25c40985d
+read by a call shared 3 -> 8 sum 0x862f13e25c40985d
+read by a call reserved 1 -> EFAULT sum 0x862f13e25c40985d
+load grows below 16
+  child 0
+ sum 0x862f13e25c40985d
+protect grows 0 1 prot 3 -> 0 sum 0x862f13e25c40985d
+unmap lazy 4 -> 0 sum 0xb63d8eb9ef1d12fd
+protect small 5 3 prot 1 -> 0 sum 0xb63d8eb9ef1d12fd
+read by a call file 1 -> 8 sum 0xb63d8eb9ef1d12fd
+read by a call lazy 1 -> 8 sum 0xb63d8eb9ef1d12fd
+protect lazy 0 3 prot 1 -> 0 sum 0xb63d8eb9ef1d12fd
+protect file 3 1 prot 3 -> 0 sum 0xb63d8eb9ef1d12fd
+store grows 0
+  child stored
+ sum 0xb63dddb9ef1d993a
+call small 1 left out sum 0xb63dddb9ef1d993a
+load shared 1
+  child 0
+ sum 0xb63dddb9ef1d993a
+map lazy 0 prot 1 sum 0xe40a97846ecd8df7
+read by a call grows below 8 -> 8 sum 0xe40a97846ecd8df7
+protect small 1 2 prot 0 -> 0 sum 0x901d11be583c2957
+protect small 4 1 prot 3 -> 0 sum 0x901d11be583c2957
+protect small 6 2 prot 3 -> 0 sum 0x901d11be583c2957
+read by a call file 4 -> EFAULT sum 0x901d11be583c2957
+store grows 0
+  child stored
+ sum 0x901d3dbe583c741b
+protect memfd 3 1 prot 0 -> 0 sum 0x2e613dae0fd870b5
+getrlimit shared 2 -> 0 sum 0x2e613dae0fd870b5
+protect grows 0 1 prot 7 -> 0 sum 0x2e613dae0fd870b5
+protect lazy 0 7 prot 1 -> 0 sum 0x2e613dae0fd870b5
+getrlimit shared 1 -> 0 sum 0x2e613dae0fd870b5
+protect memfd 2 2 prot 3 -> ENOMEM sum 0x2e613dae0fd870b5
+store memfd 2
+  child  signal 11 code 1 at 8256
+ sum 0x2e613dae0fd870b5
+getrlimit grows below 14 -> 0 sum 0x2e613dae0fd870b5
+protect lazy 1 6 prot 0 -> 0 sum 0xbe13cc2a1323233d
+protect small 0 3 prot 1 -> 0 sum 0x60c97bd61c692ed
+getrlimit lazy 7 -> EFAULT sum 0x60c97bd61c692ed
+protect shared 1 1 prot 0 -> 0 sum 0x2b7efcccf2373f1b
+protect reserved 6 1 prot 5 -> 0 sum 0x2b7efcccf2373f1b
+read by a call lazy 5 -> EFAULT sum 0x2b7efcccf2373f1b
+load small 7
+  child 0
+ sum 0x2b7efcccf2373f1b
+load small 3
+  child 0
+ sum 0x2b7efcccf2373f1b
+round = 4
+map lazy 0 prot 0 sum 0xcbf29ce484222325
+map shared 0 prot 5 sum 0x18d9b905127e53f5
+map memfd 0 prot 3 sum 0xada0a8c1cf37ab1f
+map file 0 prot 3 sum 0x556ac41d82ad34b5
+map reserved 0 prot 0 sum 0x556ac41d82ad34b5
+map small 0 prot 1 sum 0x67e28fe7839e3955
+map grows 0 prot 3 sum 0x2403db64a589db6f
+getrlimit memfd 3 -> 0 sum 0x2403db64a589db6f
+read by a call small 5 -> 8 sum 0x2403db64a589db6f
+getrlimit shared 0 -> EFAULT sum 0x2403db64a589db6f
+write by a call small 6 -> EFAULT sum 0x2403db64a589db6f
+read by a call file 2 -> 8 sum 0x2403db64a589db6f
+write by a call small 3 -> EFAULT sum 0x2403db64a589db6f
+call small 7 left out sum 0x2403db64a589db6f
+store reserved 4
+  child  signal 11 code 2 at 16448
+ sum 0x2403db64a589db6f
+load grows below 15
+  child 0
+ sum 0x2403db64a589db6f
+protect reserved 6 1 prot 7 -> 0 sum 0x4fffbdfc650dd39d
+store memfd 0
+  child stored
+ sum 0xbc38dc5a1409d761
+read by a call memfd 0 -> 8 sum 0xbc38dc5a1409d761
+protect small 4 1 prot 7 -> 0 sum 0xbc38dc5a1409d761
+store lazy 5
+  child  signal 11 code 2 at 1036352
+ sum 0xbc38dc5a1409d761
+protect memfd 1 1 prot 1 -> 0 sum 0xbc38dc5a1409d761
+map small 0 prot 5 sum 0xbc38dc5a1409d761
+protect shared 1 1 prot 3 -> 0 sum 0xbc38dc5a1409d761
+write by a call file 1 -> 8 sum 0x1c0cf3addf125954
+read by a call grows below 11 -> 8 sum 0x1c0cf3addf125954
+write by a call small 3 -> EFAULT sum 0x1c0cf3addf125954
+protect lazy 4 4 prot 1 -> 0 sum 0xac870f77bee495c4
+store grows below 15
+  child 1
+ sum 0xac870f77bee495c4
+load grows 0
+  child 0
+ sum 0xac870f77bee495c4
+write by a call file 1 -> 8 sum 0x98c93c3f61950b72
+write by a call shared 2 -> EFAULT sum 0x98c93c3f61950b72
+map grows 0 prot 3 sum 0x98c93c3f61950b72
+protect reserved 1 1 prot 3 -> 0 sum 0x69d66e38465d21b6
+map reserved 0 prot 0 sum 0x8d0f56930409e1c6
+getrlimit lazy 6 -> EFAULT sum 0x8d0f56930409e1c6
+map small 0 prot 7 sum 0x8d0f56930409e1c6
+unmap file 4 -> 0 sum 0x8d0f56930409e1c6
+protect memfd 0 1 prot 1 -> 0 sum 0x8d0f56930409e1c6
+write by a call file 1 -> 8 sum 0xd5b5ac487ee0a54c
+store grows 0
+  child stored
+ sum 0xd5b5cb487ee0d9f9
+call small 5
+  child  signal 4 code 1
+ sum 0xd5b5cb487ee0d9f9
+store grows 0
+  child stored
+ sum 0xd5b5bb487ee0bec9
+load small 0
+  child 0
+ sum 0xd5b5bb487ee0bec9
+read by a call lazy 5 -> 8 sum 0xd5b5bb487ee0bec9
+load reserved 6
+  child  signal 11 code 2 at 24640
+ sum 0xd5b5bb487ee0bec9
+write by a call memfd 3 -> 8 sum 0x7e783c7e9998d059
+load shared 3
+  child 0
+ sum 0x7e783c7e9998d059
+store grows below 251
+  child 1
+ sum 0x7e783c7e9998d059
+map lazy 0 prot 0 sum 0xf703153fa6538409
+call grows below 261
+  child  signal 11 code 1 at -1068992
+ sum 0xf703153fa6538409
+call small 5
+  child  signal 4 code 1
+ sum 0xf703153fa6538409
+load shared 3
+  child 0
+ sum 0xf703153fa6538409
+protect shared 2 2 prot 3 -> 0 sum 0xf703153fa6538409
+store memfd 0
+  child  signal 11 code 2 at 64
+ sum 0xf703153fa6538409
+map small 0 prot 3 sum 0xf703153fa6538409
+map file 0 prot 1 sum 0xb2b0aa74e22bf4da
+call grows 0
+  child  signal 11 code 2 at 0
+ sum 0xb2b0aa74e22bf4da
+store memfd 3
+  child stored
+ sum 0x626ba431734ffc1a
+unmap file 1 -> 0 sum 0x5c92aafb6c3575ec
+getrlimit grows 0 -> 0 sum 0x5c92aafb6c3575ec
+store lazy 4
+  child  signal 11 code 2 at 1032256
+ sum 0x5c92aafb6c3575ec
+unmap shared 3 -> 0 sum 0xdbb7fa0e77659cbe
+load file 3
+  child  signal 7 code 2 at 12352
+ sum 0xdbb7fa0e77659cbe
+write by a call small 4 -> 8 sum 0x528945a938caa00c
+protect grows 0 1 prot 1 -> 0 sum 0x528945a938caa00c
+load grows below 8
+  child 0
+ sum 0x528945a938caa00c
+getrlimit grows 0 -> EFAULT sum 0x528945a938caa00c
+load file 0
+  child 0
+ sum 0x528945a938caa00c
+write by a call lazy 5 -> EFAULT sum 0x528945a938caa00c
+getrlimit file 2 -> EFAULT sum 0x528945a938caa00c
+protect memfd 0 1 prot 3 -> 0 sum 0x528945a938caa00c
+read by a call memfd 1 -> 8 sum 0x528945a938caa00c
+map lazy 0 prot 3 sum 0x271e658d7127546c
+call shared 2
+  child  signal 11 code 2 at 8192
+ sum 0x271e658d7127546c
+map reserved 0 prot 0 sum 0x271e658d7127546c
+getrlimit memfd 1 -> EFAULT sum 0x271e658d7127546c
+store small 5
+  child stored
+ sum 0x196e6b729539c61b
+call reserved 2
+  child  signal 11 code 2 at 8192
+ sum 0x196e6b729539c61b
+protect memfd 0 1 prot 1 -> 0 sum 0x196e6b729539c61b
+getrlimit small 0 -> 0 sum 0x196e6b729539c61b
+read by a call reserved 4 -> EFAULT sum 0x196e6b729539c61b
+unmap memfd 0 -> 0 sum 0x1f9c4501fd5a0685
+read by a call grows below 13 -> 8 sum 0x1f9c4501fd5a0685
+store memfd 2
+  child stored
+ sum 0x86a750e7b3e83133
+protect lazy 4 4 prot 2 -> 0 sum 0x86a750e7b3e83133
+protect file 0 5 prot 3 -> ENOMEM sum 0x86a750e7b3e83133
+store reserved 2
+  child  signal 11 code 2 at 8256
+ sum 0x86a750e7b3e83133
+map shared 0 prot 2 sum 0x2b1ade45122279e9
+protect shared 2 2 prot 0 -> 0 sum 0xcbadd87b4d5074f1
+unmap lazy 3 -> 0 sum 0x8db53005452281cb
+read by a call grows 0 -> 8 sum 0x8db53005452281cb
+read by a call small 3 -> 8 sum 0x8db53005452281cb
+protect lazy 1 1 prot 2 -> 0 sum 0x8db53005452281cb
+store small 6
+  child stored
+ sum 0xdda80a0570a296dd
+write by a call file 3 -> EFAULT sum 0xdda80a0570a296dd
+protect small 3 1 prot 3 -> 0 sum 0xdda80a0570a296dd
+store memfd 0
+  child  signal 11 code 1 at 64
+ sum 0xdda80a0570a296dd
+protect grows 0 1 prot 7 -> 0 sum 0xdda80a0570a296dd
+store reserved 1
+  child  signal 11 code 2 at 4160
+ sum 0xdda80a0570a296dd
+protect grows 0 1 prot 1 -> 0 sum 0xdda80a0570a296dd
+protect file 0 5 prot 7 -> ENOMEM sum 0xdda80a0570a296dd
+getrlimit small 3 -> 0 sum 0xdda80a0570a296dd
+map shared 0 prot 0 sum 0xf199ae1da5815415
+store small 2
+  child stored
+ sum 0x2c19d1e847b81403
+read by a call grows below 12 -> 8 sum 0x2c19d1e847b81403
+store grows 0
+  child  signal 11 code 2 at 64
+ sum 0x2c19d1e847b81403
+protect shared 2 1 prot 3 -> 0 sum 0x1044afc9e56af831
+load lazy 1
+  child 0
+ sum 0x1044afc9e56af831
+getrlimit small 0 -> 0 sum 0x1044afc9e56af831
+protect memfd 0 1 prot 0 -> ENOMEM sum 0x1044afc9e56af831
+store shared 3
+  child  signal 11 code 2 at 12352
+ sum 0x1044afc9e56af831
+load memfd 2
+  child 105
+ sum 0x1044afc9e56af831
+store reserved 6
+  child  signal 11 code 2 at 24640
+ sum 0x1044afc9e56af831
+getrlimit reserved 3 -> EFAULT sum 0x1044afc9e56af831
+map memfd 0 prot 2 sum 0xa3f69cb17f2de8b7
+read by a call small 3 -> 8 sum 0xa3f69cb17f2de8b7
+load small 3
+  child 0
+ sum 0xa3f69cb17f2de8b7
+getrlimit small 7 -> 0 sum 0xa3f69cb17f2de8b7
+read by a call file 2 -> 8 sum 0xa3f69cb17f2de8b7
+protect lazy 5 2 prot 1 -> 0 sum 0xa3f69cb17f2de8b7
+protect memfd 2 2 prot 3 -> 0 sum 0xa3f69cb17f2de8b7
+getrlimit small 0 -> 0 sum 0xa3f69cb17f2de8b7
+write by a call shared 3 -> EFAULT sum 0xa3f69cb17f2de8b7
+call grows 0
+  child  signal 11 code 2 at 0
+ sum 0xa3f69cb17f2de8b7
+getrlimit small 6 -> 0 sum 0xa3f69cb17f2de8b7
+store file 2
+  child  signal 11 code 2 at 8256
+ sum 0xa3f69cb17f2de8b7
+round = 5
+map lazy 0 prot 0 sum 0xcbf29ce484222325
+map shared 0 prot 2 sum 0x18d9b905127e53f5
+map memfd 0 prot 3 sum 0x22d03ecd907ab561
+map file 0 prot 2 sum 0xda93cd10e8610acb
+map reserved 0 prot 0 sum 0xda93cd10e8610acb
+map small 0 prot 7 sum 0x91e1f5af2d56962b
+map grows 0 prot 3 sum 0x399aa3aa0a3c5b11
+call grows 0
+  child  signal 11 code 2 at 0
+ sum 0x399aa3aa0a3c5b11
+store file 0
+  child stored
+ sum 0x72fd1305f184eb49
+call file 2
+  child  signal 11 code 2 at 8192
+ sum 0x72fd1305f184eb49
+store grows below 8
+  child 1
+ sum 0x72fd1305f184eb49
+store lazy 5
+  child  signal 11 code 2 at 1036352
+ sum 0x72fd1305f184eb49
+write by a call file 3 -> EFAULT sum 0x72fd1305f184eb49
+remap lazy to 250 -> 0 sum 0x72fd1305f184eb49
+load file 3
+  child  signal 7 code 2 at 12352
+ sum 0x72fd1305f184eb49
+map reserved 0 prot 0 sum 0x72fd1305f184eb49
+protect lazy 1 1 prot 3 -> 0 sum 0x1d48b605d751419f
+protect small 1 1 prot 3 -> 0 sum 0x1d48b605d751419f
+protect memfd 3 1 prot 7 -> 0 sum 0x1d48b605d751419f
+write by a call lazy 0 -> EFAULT sum 0x1d48b605d751419f
+load small 1
+  child 0
+ sum 0x1d48b605d751419f
+call file 4
+  child  signal 11 code 2 at 16384
+ sum 0x1d48b605d751419f
+protect grows 0 1 prot 5 -> 0 sum 0x1d48b605d751419f
+read by a call reserved 4 -> EFAULT sum 0x1d48b605d751419f
+load shared 2
+  child 0
+ sum 0x1d48b605d751419f
+write by a call lazy 0 -> EFAULT sum 0x1d48b605d751419f
+read by a call file 4 -> EFAULT sum 0x1d48b605d751419f
+map memfd 0 prot 1 sum 0x1d48b605d751419f
+unmap file 1 -> 0 sum 0x7b4fc008705abf65
+getrlimit shared 2 -> 0 sum 0x7b4fc008705abf65
+store reserved 7
+  child  signal 11 code 2 at 28736
+ sum 0x7b4fc008705abf65
+unmap lazy 0 -> 0 sum 0x7b4fc008705abf65
+call lazy 0
+  child  signal 11 code 1 at 1015808
+ sum 0x7b4fc008705abf65
+getrlimit memfd 2 -> EFAULT sum 0x7b4fc008705abf65
+protect shared 2 2 prot 3 -> 0 sum 0x7b4fc008705abf65
+protect reserved 3 1 prot 1 -> 0 sum 0xd5e221d0afeb639f
+protect reserved 5 2 prot 2 -> 0 sum 0xf737a37aedce1c77
+store small 3
+  child stored
+ sum 0x3742865bbbe088eb
+map grows 0 prot 3 sum 0x3742865bbbe088eb
+call shared 0
+  child  signal 11 code 2 at 0
+ sum 0x3742865bbbe088eb
+write by a call lazy 0 -> EFAULT sum 0x3742865bbbe088eb
+protect reserved 6 2 prot 2 -> 0 sum 0xff4274f045e6e769
+write by a call reserved 5 -> 8 sum 0x2ef945c69ea40cda
+store small 7
+  child stored
+ sum 0x2f7037c69f091b75
+load shared 2
+  child 0
+ sum 0x2f7037c69f091b75
+load grows 0
+  child 0
+ sum 0x2f7037c69f091b75
+read by a call reserved 6 -> 8 sum 0x2f7037c69f091b75
+protect memfd 3 1 prot 3 -> 0 sum 0x2f7037c69f091b75
+protect small 7 1 prot 1 -> 0 sum 0x2f7037c69f091b75
+protect memfd 1 3 prot 7 -> 0 sum 0x2f7037c69f091b75
+map grows 0 prot 3 sum 0x2f7037c69f091b75
+getrlimit lazy 1 -> 0 sum 0x2f7037c69f091b75
+protect grows 0 1 prot 7 -> 0 sum 0x2f7037c69f091b75
+getrlimit lazy 0 -> EFAULT sum 0x2f7037c69f091b75
+protect small 2 1 prot 2 -> 0 sum 0x2f7037c69f091b75
+read by a call grows below 255 -> 8 sum 0x2f7037c69f091b75
+unmap small 0 -> 0 sum 0x42ef1330599f2471
+write by a call file 2 -> 8 sum 0x22fa86e0fc3fdbac
+protect grows 0 1 prot 3 -> 0 sum 0x22fa86e0fc3fdbac
+load memfd 3
+  child 118
+ sum 0x22fa86e0fc3fdbac
+map shared 0 prot 0 sum 0xe1ed644544d73d1c
+protect small 3 1 prot 3 -> 0 sum 0xe1ed644544d73d1c
+write by a call file 1 -> EFAULT sum 0xe1ed644544d73d1c
+protect grows 0 1 prot 3 -> 0 sum 0xe1ed644544d73d1c
+write by a call reserved 1 -> EFAULT sum 0xe1ed644544d73d1c
+write by a call file 2 -> 8 sum 0x91a1949cc6e889bd
+read by a call grows below 9 -> 8 sum 0x91a1949cc6e889bd
+protect shared 0 1 prot 3 -> 0 sum 0x5edaec6669341d5f
+store small 4
+  child stored
+ sum 0xecea95e6bd0db15
+write by a call file 3 -> EFAULT sum 0xecea95e6bd0db15
+protect memfd 0 1 prot 2 -> 0 sum 0xecea95e6bd0db15
+write by a call file 4 -> EFAULT sum 0xecea95e6bd0db15
+protect file 4 1 prot 7 -> 0 sum 0xecea95e6bd0db15
+map reserved 0 prot 0 sum 0xc31c44967db72290
+store lazy 1
+  child stored
+ sum 0x3112a7d07fe7ac58
+map reserved 0 prot 0 sum 0x3112a7d07fe7ac58
+getrlimit shared 0 -> 0 sum 0x3112a7d07fe7ac58
+protect small 6 2 prot 3 -> 0 sum 0x3112a7d07fe7ac58
+load grows 0
+  child 0
+ sum 0x3112a7d07fe7ac58
+load grows below 1
+  child 0
+ sum 0x3112a7d07fe7ac58
+store shared 1
+  child  signal 11 code 2 at 4160
+ sum 0x3112a7d07fe7ac58
+write by a call shared 3 -> EFAULT sum 0x3112a7d07fe7ac58
+protect reserved 7 1 prot 1 -> 0 sum 0xcceca2b094faa052
+load grows 0
+  child 0
+ sum 0xcceca2b094faa052
+protect grows 0 1 prot 3 -> 0 sum 0xcceca2b094faa052
+load shared 0
+  child 0
+ sum 0xcceca2b094faa052
+unmap reserved 2 -> 0 sum 0xcceca2b094faa052
+protect small 6 1 prot 7 -> 0 sum 0xcceca2b094faa052
+map small 0 prot 3 sum 0xfd9d48239456539d
+write by a call shared 0 -> 8 sum 0x261f2eb10d5b0972
+write by a call lazy 1 -> 8 sum 0xa8880533bae6e71c
+read by a call memfd 0 -> 8 sum 0xa8880533bae6e71c
+unmap memfd 0 -> 0 sum 0x1524ef758a952760
+store grows 0
+  child stored
+ sum 0x152511758a956126
+store memfd 1
+  child stored
+ sum 0xf8daa5723df11631
+protect file 2 1 prot 3 -> 0 sum 0xf8daa5723df11631
+store grows below 11
+  child 1
+ sum 0xf8daa5723df11631
+protect shared 1 2 prot 3 -> 0 sum 0x66f380ae2310c8d1
+protect grows 0 1 prot 5 -> 0 sum 0x66f380ae2310c8d1
+protect lazy 0 2 prot 7 -> ENOMEM sum 0x66f380ae2310c8d1
+protect small 3 5 prot 2 -> 0 sum 0x66f380ae2310c8d1
+write by a call lazy 0 -> EFAULT sum 0x66f380ae2310c8d1
+protect memfd 3 1 prot 7 -> 0 sum 0x66f380ae2310c8d1
+map memfd 0 prot 3 sum 0x35f59a41b4429705
+store grows below 254
+  child 1
+ sum 0x35f59a41b4429705
+store grows below 250
+  child 1
+ sum 0x35f59a41b4429705
+read by a call reserved 0 -> EFAULT sum 0x35f59a41b4429705
+protect shared 2 2 prot 1 -> 0 sum 0xdbeb9080c7d760ad
+protect shared 0 2 prot 7 -> 0 sum 0xdbeb9080c7d760ad
+protect reserved 1 3 prot 3 -> ENOMEM sum 0x22db302001e4d97f
+store file 0
+  child stored
+ sum 0x16643888368c20e
+call small 5 left out sum 0x16643888368c20e
+getrlimit reserved 0 -> EFAULT sum 0x16643888368c20e
+protect grows 0 1 prot 2 -> 0 sum 0x16643888368c20e
+read by a call shared 1 -> 8 sum 0x16643888368c20e
+getrlimit lazy 1 -> 0 sum 0x16643888368c20e
+call memfd 2
+  child  signal 11 code 2 at 8192
+ sum 0x16643888368c20e
+store lazy 1
+  child stored
+ sum 0xc1779674d1c349ee
+protect shared 3 1 prot 3 -> 0 sum 0xc1779674d1c349ee
+store memfd 2
+  child stored
+ sum 0xdaf5cad54deed675
+protect grows 0 1 prot 3 -> 0 sum 0xdaf5cad54deed675
+read by a call memfd 3 -> 8 sum 0xdaf5cad54deed675
+read by a call small 3 -> 8 sum 0xdaf5cad54deed675
+protect small 7 1 prot 7 -> 0 sum 0xdaf5cad54deed675
+getrlimit grows below 16 -> 0 sum 0xdaf5cad54deed675
+protect grows 0 1 prot 3 -> 0 sum 0xdaf5cad54deed675
+call file 2
+  child  signal 11 code 2 at 8192
+ sum 0xdaf5cad54deed675
+map = 102
+protect = 205
+unmap = 32
+load = 84
+store = 93
+call = 50
+read by a call = 64
+write by a call = 58
+getrlimit = 68
+remap = 6
+SIGILL = 11
+SIGBUS = 5
+SIGSEGV = 86
+left out = 19
+exit 0

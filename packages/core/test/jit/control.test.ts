@@ -321,9 +321,8 @@ test.for([activation - 1, activation, activation + 1, 3 * activation, 0])('a sin
   expect(r.jit0.result.stats.insns).toBe(Number(stop.ran));
 });
 
-// The guest's one store to its own code is where an activation of compiled code reaches its bound: at threshold 64 the first one starts at
-// iteration 64. The new word takes effect at the next check point, so the old add runs once more. Only threshold 64 is compared: with a page
-// compiled at once, compiled code runs the new word in that iteration (mem.h, armu_mem_map, permits both).
+// The store to the guest's own code is where an activation of compiled code reaches its bound. With a page compiled at once, compiled code
+// runs the new word in that iteration (mem.h, armu_mem_map, permits both), so only threshold 64 is compared.
 test('AArch32 code rewritten where an activation ends does not take effect early', async ({ ways }) => {
   const at = Math.floor(activation / 9) + 64, total = at + 100;
   const r = await ways.run((core) => {

@@ -12,6 +12,8 @@ npm run assets -- ROOT
 npm run dev
 ```
 
+A static asset holds at most 25 MiB, so `armuser --write-assets` refuses a root with a larger file.
+
 `npm run dev` serves the Worker on port 8787. In another shell, `curl --data-binary @FILE http://localhost:8787/` answers with the output of `sort FILE | uniq -c`: each distinct line of FILE with its count.
 
 ## Limits and failures

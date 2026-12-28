@@ -451,8 +451,7 @@ impl Arm<'_, '_> {
     }
     fn arm_poll(&mut self, store: bool) {
         if store {
-            // A store can retire its own pinned page. Keep CODE pending until the next checkpoint, as on interpreter fallthrough. The end
-            // of an activation is not one: only the caller's budget stops here.
+            // A store can retire its own pinned page. Keep CODE pending until the next checkpoint, as on interpreter fallthrough.
             self.must_stop_at(true);
             self.i32c(i64::from(!crate::state::ATTN_CODE as i32));
             self.op(0x71);

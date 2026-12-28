@@ -3,9 +3,12 @@
 //     prints "start", reads /file.txt one line at a time through a descriptor it keeps open, and for each line prints "got LINE", forks a
 //     child that counts to 20000 and writes the count to a pipe, prints the count the parent read, sleeps for 10 ms and prints "end".
 //   store: prints "start", sleeps for 10 ms, stores a byte in each of 768 pages of a 3 MiB mapping, reads them back and prints the sum, then "end".
+//   reread: prints "start", sleeps for 10 ms, stores 1 in a page, then twelve times stores to each of 768 pages of a new mapping, unmaps it and adds 1
+//     to the first page's byte, and prints the byte.
 //   turns: a child and its parent each write a letter after each of 8 rounds of a counting loop, of different lengths (rounds longer than the time slice of a
 //     process, so that the letters of the two interleave).
 //   write: opens /file.txt, announces it and waits long enough for a snapshot before writing two bytes.
+//   gather: stores a letter in each of 8 pages that are not neighbours, prints "start", sleeps for 10 ms and writes the letters with one writev.
 //   file-moved: reads a line of /file.txt, renames the file, announces it and reads the next line through the same descriptor.
 //   dir-moved: lists one entry of /d, renames /d, announces it, lists the rest through the same descriptor and opens /d/a relative to it.
 //   dir-removed: opens /d/empty, removes it, announces it, and then lists it, closes it and, given a second argument, asks fstat of it first.
@@ -72,6 +75,36 @@ static int store(void) {
   return 0;
 }
 
+static int reread(void) {
+  volatile char *old = (volatile char *)sys(NR_mmap, 0, PAGE, PROT_RW, MAP_PRIVATE_ANONYMOUS, -1, 0);
+  out("start\n");
+  sleep_ms(10);
+  old[0] = 1;
+  for (int round = 0; round < 12; round++) {
+    volatile char *fresh = (volatile char *)sys(NR_mmap, 0, PAGES * PAGE, PROT_RW, MAP_PRIVATE_ANONYMOUS, -1, 0);
+    for (u64 i = 0; i < PAGES; i++) fresh[i * PAGE] = 9;
+    sys(NR_munmap, fresh, PAGES * PAGE);
+    old[0] = (char)(old[0] + 1);
+  }
+  say("value ");
+  num((u8)old[0]);
+  end();
+  return 0;
+}
+
+static int gather(void) {
+  static struct { const void *base; u64 len; } parts[8];
+  for (u64 i = 0; i < 8; i++) {
+    ballast[2 * i * PAGE] = (char)('a' + i);
+    parts[i].base = &ballast[2 * i * PAGE];
+    parts[i].len = 1;
+  }
+  out("start\n");
+  sleep_ms(10);
+  sys(NR_writev, 1, parts, 8);
+  return 0;
+}
+
 static int turns(void) {
   long child = fork();
   for (int round = 0; round < 8; round++) {
@@ -135,6 +168,8 @@ static int dir_removed(int ask) {
 int main(int argc, char **argv, char **envp) {
   (void)envp;
   if (argc > 1 && same(argv[1], "store")) return store();
+  if (argc > 1 && same(argv[1], "gather")) return gather();
+  if (argc > 1 && same(argv[1], "reread")) return reread();
   if (argc > 1 && same(argv[1], "turns")) return turns();
   if (argc > 1 && same(argv[1], "write")) {
     long fd = sys(NR_openat, AT_FDCWD, "/file.txt", 1, 0);

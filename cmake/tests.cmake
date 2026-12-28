@@ -762,13 +762,13 @@ endif()
 # The system-call programs of tests/e2e/linux on the Linux layer, run from C (tests/e2e/run_linux.c): one entry for each program, which must print what AArch64 Linux
 # printed (tests/e2e/linux/expected) and exit with the same status. The programs are built by tests/e2e/linux/build.cmake with the compiler and the packages of the loader's
 # tests, the same script that tests/e2e/linux/oracle.mjs runs for the JavaScript test and for the recording. A program not listed here is left to the JavaScript run:
-# datagram (its peer is another process outside the run: packages/linux/test/resolve.test.ts), sigoutside (its sender is outside the run: packages/linux/test/send_signal.test.ts), smaps (it reads /proc/self/smaps, which the layer does not have: packages/linux/test/diagnostics_report.test.ts) and dev (the six
+# datagram (its peer is another process outside the run: packages/linux/test/resolve.test.ts), sigoutside (its sender is outside the run: packages/linux/test/send_signal.test.ts), and dev (the six
 # devices of /dev are the overlay of packages/linux/src/devices.ts in both JavaScript hosts, which tests/e2e/run_linux.c would have to repeat).
 if(ARMU_SO_DIR AND NOT EMSCRIPTEN)
   set(ARMU_LINUX_PROGRAM_DIR ${PROJECT_SOURCE_DIR}/tests/e2e/linux)
   file(GLOB ARMU_LINUX_PROGRAMS CONFIGURE_DEPENDS RELATIVE ${ARMU_LINUX_PROGRAM_DIR} ${ARMU_LINUX_PROGRAM_DIR}/*.c ${ARMU_LINUX_PROGRAM_DIR}/*.cpp)
   list(TRANSFORM ARMU_LINUX_PROGRAMS REPLACE "\\.(c|cpp)$" "")
-  list(REMOVE_ITEM ARMU_LINUX_PROGRAMS cxxplug datagram sigoutside smaps dev)
+  list(REMOVE_ITEM ARMU_LINUX_PROGRAMS cxxplug datagram sigoutside dev)
   list(APPEND ARMU_LINUX_PROGRAMS auxv_dyn)
   list(SORT ARMU_LINUX_PROGRAMS)
   # The programs whose answers depend on how late a timer is: they run under virtual time (tests/e2e/run_linux.c).
@@ -895,6 +895,7 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_linux_report COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib report:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # The ranges of a process that show shared objects (crates/linux/src/shared.rs).
   add_test(NAME rust_linux_shared COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib shared::tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  add_test(NAME rust_linux_shared_file COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib shared_file::tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_elf_profile COMMAND ${ARMU_RUST_TEST} test -p armuser-elf --lib profile:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_elf_loader COMMAND ${ARMU_RUST_TEST} test -p armuser-elf --lib loader_tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # The areas of the plain module's allocator on memory of this process (crates/wasm/tests/areas.rs), of its large path (crates/wasm/tests/large.rs) and its lock
@@ -904,9 +905,9 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set(ARMU_EMPTY_CARGO "(^|\n)test result: ok[.] 0 passed")
-  set_tests_properties(rust_core_epoch rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_linux_shared rust_elf_profile rust_elf_loader
+  set_tests_properties(rust_core_epoch rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_linux_shared rust_linux_shared_file rust_elf_profile rust_elf_loader
     PROPERTIES FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_CARGO}")
-  set_tests_properties(rust_core_epoch rust_safe_api rust_linux_notify rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_linux_shared rust_elf_profile rust_elf_loader rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
+  set_tests_properties(rust_core_epoch rust_safe_api rust_linux_notify rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_linux_shared rust_linux_shared_file rust_elf_profile rust_elf_loader rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
 
 if(ARMUSER_BUILD_PROOFS AND NOT EMSCRIPTEN)

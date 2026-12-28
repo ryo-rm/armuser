@@ -21,9 +21,9 @@ pub(crate) const ROWS: &[Call] = &[
         None => err(ARMU_ERRNO_EBADF),
     }),
     call("dup3", "", &[], &[], |p, a| p.dup3(a[0], a[1], a[2])),
-    // F_SETOWN and F_SETSIG are kept for the guest to read back: no SIGIO is sent, so turning on O_ASYNC stops the run. A pipe holds 65536 bytes whatever is asked, so F_SETPIPE_SZ
-    // answers that and is EPERM past it. Every other command, the locks of an open file and the seals among them, is EINVAL.
-    call("fcntl", "statfs", &[], &["F_SETFL that changes O_APPEND of a host file", ASYNC_SET], |p, a| p.fcntl(a[0], a[1], a[2])),
+    // F_SETOWN and F_SETSIG are kept for the guest to read back: no SIGIO is sent, so turning on O_ASYNC stops the run. A pipe holds 65536 bytes
+    // whatever is asked, so F_SETPIPE_SZ answers that and is EPERM past it.
+    call("fcntl", "statfs", &[], &[APPEND_KIND, APPEND_MAPPED, APPEND_NAMELESS, ASYNC_SET], |p, a| p.fcntl(a[0], a[1], a[2])),
     // No fd is a terminal in this layer, unless the host serves it (host_devices): the terminal requests fail with ENOTTY, as every request the layer does
     // not have does. A request that changes a network interface is EPERM. FIOASYNC that turns on O_ASYNC of a pipe, a socket, a device or a stream stops the run.
     call("ioctl", "", &[], &[ASYNC_REQUEST], |p, a| {
@@ -47,7 +47,7 @@ pub(crate) const ROWS: &[Call] = &[
                 }
                 0
             }
-            request @ (FIONBIO | FIONREAD) if !random || request == FIONBIO => p.ioctl_int(a[0], request, a[2]),
+            request @ (FIONBIO | FIONREAD | TIOCOUTQ) if !random || request == FIONBIO => p.ioctl_int(a[0], request, a[2]),
             FIOASYNC => p.ioctl_async(&f, a[2]),
             request @ (SIOCGIFNAME | SIOCGIFCONF | SIOCGIFFLAGS | SIOCGIFADDR | SIOCGIFDSTADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK | SIOCGIFMETRIC
             | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFINDEX | SIOCGIFTXQLEN | SIOCGIFMAP)

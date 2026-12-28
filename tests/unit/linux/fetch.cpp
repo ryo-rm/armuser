@@ -270,6 +270,43 @@ TEST_CASE("test_a_signal_waits_for_the_pages_of_its_frame_and_its_handler_runs_o
   }
 }
 
+// Return from a handler without SA_RESTORER whose frame, on a stack that cannot be executed, spans two pages of the source: the call that the layer
+// makes for the trampoline is made again when a page of the frame is not at hand.
+TEST_CASE("test_the_return_from_a_handler_without_a_restorer_waits_for_the_pages_of_its_frame") {
+  const uint64_t alt = kLazyHi - 16 * kPage, act = kBuf + 0x100, stack = kBuf + 0x200;
+  Guest c;
+  c.sys(NR_mmap, {alt, 16 * kPage, 3, 0x32, ~0ull, 0}, 19).sys(NR_sigaltstack, {stack, 0}, 22).sys(NR_rt_sigaction, {10, act, 0, 8}, 20);
+  c.raw({0x4f00e420u});   // movi v0.16b, #0x21: the part of the frame in its second page holds something
+  c.sys(NR_kill, {100, 10}, 21);
+  c.mov(23, 77);
+  c.finish();
+  const uint64_t handler = c.here();
+  c.spin();               // the run changes to a source here, with the frame written
+  c.raw({0xd65f03c0u});   // ret, to the trampoline in the frame
+  for (const Embedder how : {Embedder::All, Embedder::Last, Embedder::Forgets, Embedder::Twice}) {
+    for (const uint64_t limit : {(uint64_t) 0, kPage}) {
+      Proc g;
+      g.start(c, kMemSize);
+      const uint64_t sa[4] = {handler, kSaOnstack, 0, 0}, ss[3] = {alt, 0, 16 * kPage};
+      g.put(act, sa, 32);
+      g.put(stack, ss, 24);
+      to_pause(g, c);
+      Late s;
+      s.store.fill(g.p);
+      REQUIRE_EQ(armu_linux_set_page_source(g.p, Late::give, &s), ARMU_OK);
+      if (limit) REQUIRE_EQ(armu_linux_set_resident_limit(g.p, limit), ARMU_OK);
+      resume(g);
+      Outcome o;
+      fetch_to_end(g, s, how, o);
+      CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+      CHECK_EQ(g.x(23), 77);
+      CHECK_EQ(o.rounds > 1, true);
+      CHECK_EQ(o.bad_requests, 0);
+      CHECK_EQ(o.again_differs, 0);
+    }
+  }
+}
+
 // A futex word, and the writes of a thread's exit: the clear-tid word, which the creating thread waits on, and the walk of the robust list, all
 // in pages of the source.
 TEST_CASE("test_a_futex_word_and_the_writes_of_a_thread_exit_are_at_hand_before_they_are_used") {
