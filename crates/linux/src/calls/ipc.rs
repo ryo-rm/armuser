@@ -51,6 +51,7 @@ struct Perm {
 // The process that makes a call: what the permission checks and the stamps need, copied so that the table can be held while they are used.
 #[derive(Clone, Copy)]
 struct Who {
+    effective: u64,
     uid: u32,
     gid: u32,
     pid: i64,
@@ -61,7 +62,7 @@ struct Who {
 impl Perm {
     // The check of ipcperms: the owner's bits, else the group's, else the others', and root has them all. want is 4 to read and 2 to write.
     fn allows(&self, who: &Who, want: u32) -> bool {
-        if who.uid == 0 {
+        if who.effective >> identity_state::CAP_IPC_OWNER & 1 != 0 {
             return true;
         }
         let bits = if who.uid == self.uid || who.uid == self.cuid {
@@ -75,7 +76,7 @@ impl Perm {
     }
     // Who may change or remove the object.
     fn owned_by(&self, who: &Who) -> bool {
-        who.uid == 0 || who.uid == self.uid || who.uid == self.cuid
+        who.effective >> identity_state::CAP_SYS_ADMIN & 1 != 0 || who.uid == self.uid || who.uid == self.cuid
     }
     fn put(&self, b: &mut [u8]) {
         b[0..4].copy_from_slice(&self.key.to_le_bytes());
@@ -275,6 +276,7 @@ enum Out {
 impl Proc {
     fn who(&self) -> Who {
         Who {
+            effective: identity_state::caps(self).effective,
             uid: self.uid,
             gid: self.gid,
             pid: self.pid,
@@ -464,7 +466,7 @@ impl Proc {
                         incoming[95],
                     ]);
                     // Raising the size of a queue past the system's is a privilege (CAP_SYS_RESOURCE, which root has).
-                    if !q.perm.owned_by(&who) || (qbytes > MSGMNB && who.uid != 0) {
+                    if !q.perm.owned_by(&who) || (qbytes > MSGMNB && who.effective >> identity_state::CAP_SYS_RESOURCE & 1 == 0) {
                         return Err(err(ARMU_ERRNO_EPERM));
                     }
                     q.perm.set_from(&incoming);

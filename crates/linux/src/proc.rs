@@ -1,10 +1,10 @@
 // Processes: fork, execve, exit, wait and signals. Every process has a machine of its own; ArmuLinux holds them and gives their threads turns (lib.rs).
 use crate::host::*;
 use crate::program::{self, ProgramFile};
-use crate::syscall::calls::{hooks, identity_state, sigevents_state};
+use crate::syscall::calls::{handles_state, hooks, identity_state, sigevents_state};
 use crate::syscall::{err, AT_FDCWD, E2BIG, EINTR, ESRCH, ETXTBSY};
 use crate::table;
-use crate::thread::{Wait, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_THREAD, SS_DISABLE, SS_ONSTACK};
+use crate::thread::{Wait, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_THREAD, SS_DISABLE, SS_ONSTACK};
 use crate::{After, ArmuLinux, Fd, File, Proc, Vforked, Zombie, ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL, CALLS_PER_TURN, GUEST_LO, PAGE};
 use crate::{ARMU_ERR_NOMEM, ARMU_STOP_MEMORY, ARMU_STOP_UNIMPLEMENTED};
 use armuser_elf::ElfSource;
@@ -16,6 +16,9 @@ pub(crate) const PID_LIMIT: i64 = 1 << 22;
 pub(crate) const NO_PARENT: i64 = 1; // the parent of the initial process and of an orphan
 const MAX_PROCS: usize = 64;
 // errno numbers only this file uses (the Linux values).
+// What execve runs: the path of the file, the file and the arguments of the program.
+pub(crate) type Found = (Vec<u8>, ProgramFile, Vec<Vec<u8>>);
+
 pub(crate) const ENOEXEC: i32 = 8;
 pub(crate) const LIMIT_RELATIVE_INTERPRETER: &str = "of an interpreter path that is not absolute";
 pub(crate) const LIMIT_STATIC_INTERPRETER: &str = "of an interpreter that is not ET_DYN";
@@ -32,6 +35,8 @@ const SIGCHLD: u64 = 17;
 // clone flags (include/uapi/linux/sched.h values).
 const CSIGNAL: u64 = 0xff;
 const CLONE_PARENT: u64 = 0x8000;
+const CLONE_PIDFD: u64 = 0x1000;
+const CLONE_DETACHED: u64 = 0x40_0000;
 const CLONE_VM: u64 = 0x100;
 const CLONE_VFORK: u64 = 0x4000;
 const CLONE_SIGHAND: u64 = 0x800;
@@ -78,6 +83,7 @@ const UNBLOCKABLE: u64 = (1 << (SIGKILL - 1)) | (1 << 18); // SIGKILL and SIGSTO
 const FRAME_SIZE: u64 = 4688;
 const UC: usize = 128;
 const SIGTRAMP: usize = 112; // in the tail of the siginfo
+const TRAMPOLINE: [u32; 2] = [0xd280_1168, 0xd400_0001]; // mov x8, #139; svc #0
 const UC_STACK: usize = UC + 16;
 const UC_MASK: usize = UC + 40;
 const UC_FAULT: usize = UC + 176;
@@ -223,8 +229,8 @@ impl Proc {
             let restorer = if flags & SA_RESTORER != 0 {
                 restorer
             } else {
-                put(&mut f, SIGTRAMP, &0xd280_1168u32.to_le_bytes());
-                put(&mut f, SIGTRAMP + 4, &0xd400_0001u32.to_le_bytes());
+                put(&mut f, SIGTRAMP, &TRAMPOLINE[0].to_le_bytes());
+                put(&mut f, SIGTRAMP + 4, &TRAMPOLINE[1].to_le_bytes());
                 frame.wrapping_add(SIGTRAMP as u64)
             };
             match info.fault {
@@ -295,6 +301,15 @@ impl Proc {
             }
         }
         Ok(true)
+    }
+
+    // Whether pc is at a trampoline that enter_handler put in a frame: the one a handler returned to through x30, wherever it moved sp and the frame, or
+    // the one in the frame at sp. rt_sigreturn checks the frame at sp.
+    pub(crate) fn at_trampoline(&self, pc: u64) -> bool {
+        let mut code = [0u8; 8];
+        (self.core.x(30) == pc || self.core.x(31).checked_add(SIGTRAMP as u64) == Some(pc))
+            && self.mem.read(pc, &mut code).is_some()
+            && u64::from_le_bytes(code) == u64::from(TRAMPOLINE[0]) | u64::from(TRAMPOLINE[1]) << 32
     }
 
     // Restore one checked copy of the guest signal frame.
@@ -424,6 +439,7 @@ impl Proc {
                 }
                 p.filed.cut(lo, hi);
                 p.vm.cut(lo, hi);
+                p.mem.unguard(lo, hi);
             }
             for (lo, hi) in self.wipefork.iter() {
                 if lo >= p.mem.lazy_lo() {
@@ -593,10 +609,63 @@ impl Proc {
 
     // The absolute normalized path of the program a name of the program's own (the interpreter of a script or of an ELF file) gives, against the working
     // directory, looked up as a path of the guest is, with the search permission of what it goes through checked.
-    fn exec_path(&self, name: &[u8]) -> Result<Vec<u8>, i64> {
+    pub(crate) fn exec_path(&self, name: &[u8]) -> Result<Vec<u8>, i64> {
         let path = self.resolve_name(AT_FDCWD as i64, name)?;
         self.follows(&path, true)?;
         Ok(path)
+    }
+
+    // The file that execve of the file at path runs: that file, or the interpreter its #! line names, with the arguments that one gets. given is the name
+    // execve was given. Err is the file that cannot be run, as it was named, and the negative errno.
+    pub(crate) fn program_of(&mut self, path: Vec<u8>, given: &[u8], args: Vec<Vec<u8>>) -> Result<Found, (Vec<u8>, i64)> {
+        // A script names its interpreter on its first line, and the interpreter runs with that line's argument, the name of the script as it was given,
+        // and the arguments after the first. The interpreter may itself be a script, up to a depth of 5 as in a kernel.
+        let mut args = args;
+        let mut path = path;
+        let mut named = given.to_vec();
+        let mut file = self.open_program(&path).map_err(|e| (named.clone(), e))?;
+        // The name of the script, which its interpreter is given; after the first round the interpreter is the script.
+        let mut script = given.to_vec();
+        let mut depth = 0;
+        let mut head = program::head(&file, 256);
+        while head.starts_with(b"#!") {
+            if depth >= 5 {
+                return Err((named, err(ARMU_ERRNO_ELOOP)));
+            }
+            depth += 1;
+            let Some((interpreter, argument)) = shebang(&head) else { return Err((named, err(ENOEXEC))) };
+            let mut rewritten = vec![interpreter.clone()];
+            rewritten.extend(argument);
+            rewritten.push(script);
+            rewritten.extend(args.into_iter().skip(1));
+            args = rewritten;
+            named.clone_from(&interpreter);
+            path = self.exec_path(&interpreter).map_err(|e| (named.clone(), e))?;
+            file = self.open_program(&path).map_err(|e| (named.clone(), e))?;
+            head = program::head(&file, 256);
+            script = interpreter;
+        }
+        if !head.starts_with(b"\x7fELF") {
+            return Err((named, err(ENOEXEC)));
+        }
+        Ok((path, file, args))
+    }
+
+    // Whether the file at path has a set-user-id or set-group-id bit that would give ids the process does not have. A process that may not gain
+    // privileges (no_new_privs) runs such a file with its own ids, as a kernel does.
+    pub(crate) fn gives_ids(&self, path: &[u8]) -> bool {
+        let mut st = ArmuHostStat::default();
+        let ids = identity_state::creds(self);
+        !self.no_new_privs
+            && self.h.stat(path, 0, &mut st) >= 0
+            && ((st.mode & 0o4000 != 0 && st.uid != ids[0].eff) || (st.mode & 0o2010 == 0o2010 && st.gid != ids[1].eff))
+    }
+
+    // The file a program was loaded from: /proc/PID/exe names it, and it is busy while it runs.
+    pub(crate) fn started_from(&mut self, path: &[u8]) {
+        self.exe = self.real_file(path).map_or_else(|| Rc::from(path), Rc::from);
+        let mut st = ArmuHostStat::default();
+        self.program = (self.stat_path(path, 0, &mut st) >= 0).then(|| self.h.state().busy.borrow_mut().execute(st.ino, st.mtime_ns));
     }
 
     // execve: replaces the program of this process with the ELF file at the path, read through the host. The pid, the working directory, the
@@ -606,6 +675,11 @@ impl Proc {
             Ok(p) => p,
             Err(e) => return e,
         };
+        let given = self.string(path_addr).unwrap_or_default();
+        self.execute(path, given, argv, envp)
+    }
+
+    pub(crate) fn execute(&mut self, path: Vec<u8>, given: Vec<u8>, argv: u64, envp: u64) -> i64 {
         // Linux allows a quarter of the stack limit for the strings. Each string also takes a word of the tables.
         let (mut used, limit) = (0u64, self.stack_size() / 4);
         let args = match self.string_array(argv, &mut used, limit) {
@@ -616,51 +690,15 @@ impl Proc {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let mut file = match self.open_program(&path) {
-            Ok(f) => f,
-            Err(e) => return e,
+        let (path, file, args) = match self.program_of(path, &given, args) {
+            Ok(found) => found,
+            Err((_, e)) => return e,
         };
-        // A script names its interpreter on its first line, and the interpreter runs with that line's argument, the name of the script as it was given,
-        // and the arguments after the first. The interpreter may itself be a script, up to a depth of 5 as in a kernel.
-        let mut args = args;
-        let mut path = path;
-        let mut script = self.string(path_addr).unwrap_or_default();
-        // AT_EXECFN and the name of the thread (comm) are the file execve was given, also when it is a script: the interpreter is not named by them.
-        let given = script.clone();
-        let mut depth = 0;
-        let mut head = program::head(&file, 256);
-        while head.starts_with(b"#!") {
-            if depth >= 5 {
-                return err(ARMU_ERRNO_ELOOP);
-            }
-            depth += 1;
-            let Some((interpreter, argument)) = shebang(&head) else { return err(ENOEXEC) };
-            let mut rewritten = vec![interpreter.clone()];
-            rewritten.extend(argument);
-            rewritten.push(script);
-            rewritten.extend(args.into_iter().skip(1));
-            args = rewritten;
-            path = match self.exec_path(&interpreter) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            file = match self.open_program(&path) {
-                Ok(f) => f,
-                Err(e) => return e,
-            };
-            head = program::head(&file, 256);
-            script = interpreter;
-        }
-        // The ids come from the file that runs: the interpreter of a script, whose own set-id bits a kernel ignores. A file with the set-user-id or
-        // set-group-id bit would give ids that are not given: the program would run with the wrong ids and fail as if the bit were not set. A process that may not gain privileges (no_new_privs) runs such a file with its own ids, as a kernel does.
-        if !self.no_new_privs {
-            let mut st = ArmuHostStat::default();
-            let ids = identity_state::creds(self);
-            if self.h.stat(&path, 0, &mut st) >= 0
-                && ((st.mode & 0o4000 != 0 && st.uid != ids[0].eff) || (st.mode & 0o2010 == 0o2010 && st.gid != ids[1].eff))
-            {
-                return self.limit("execve", LIMIT_SETID, "");
-            }
+        let head = program::head(&file, 256);
+        // The ids come from the file that runs: the interpreter of a script, whose own set-id bits a kernel ignores. A file whose bits would give ids is
+        // not run: the program would run with the wrong ids and fail as if the bit were not set.
+        if self.gives_ids(&path) {
+            return self.limit("execve", LIMIT_SETID, "");
         }
         // The interpreter is read before the old program goes, as a kernel opens it: a missing one fails the call.
         let source: &dyn ElfSource = &file;
@@ -732,6 +770,8 @@ impl Proc {
         self.wipefork.clear();
         // The hooks see the thread that calls under the tid it has, which the next call takes away (the pid): the signals queued for it go with it.
         hooks::exec(self);
+        self.execed_by = Some(self.th.tid);
+        self.clone_child = false; // the program that starts ends with SIGCHLD
         self.only_this_thread();
         self.core.reset();
         self.core.invalidate(self.lo(), GUEST_LO + self.size - self.lo());
@@ -753,9 +793,7 @@ impl Proc {
             self.after = After::Exit(11); // SIGSEGV
         } else {
             self.execed = true;
-            self.exe = self.real_file(&path).map_or_else(|| Rc::from(&path[..]), Rc::from);
-            let mut st = ArmuHostStat::default();
-            self.program = (self.stat_path(&path, 0, &mut st) >= 0).then(|| self.h.state().busy.borrow_mut().execute(st.ino, st.mtime_ns));
+            self.started_from(&path);
         }
         // The old program is gone, whether or not the new one was loaded.
         self.segments_detached(&detached);
@@ -781,12 +819,42 @@ fn tell(parent: &mut Proc, z: &Zombie) -> bool {
     tail[0..4].copy_from_slice(&(z.pid as u32).to_le_bytes());
     tail[4..8].copy_from_slice(&z.ids[0].real.to_le_bytes());
     tail[8..12].copy_from_slice(&status.to_le_bytes());
+    if z.clone_child {
+        return true;
+    }
     parent.post_tail(SIGCHLD, code, tail);
     let [handler, flags, ..] = parent.sigaction(SIGCHLD);
     handler != 1 && flags & SA_NOCLDWAIT == 0
 }
 
 impl ArmuLinux {
+    // The thread `by` of the process at index i ran execve, which ends every other thread and gives the caller the pid as its tid.
+    pub(crate) fn parent_execed(&mut self, i: usize, by: i64) {
+        let Some(pid) = self.procs.get(i).map(|p| p.pid) else { return };
+        self.parent_thread_left(i, |maker| maker != by && maker != NO_PARENT, pid);
+        for child in self.procs.iter_mut().filter(|c| c.ppid == pid && c.maker == by) {
+            child.maker = pid;
+        }
+    }
+
+    // Threads of the process at index i go, those `left` picks by tid: the children they made take heir for their maker, and each gets the signals
+    // that its threads asked for with PR_SET_PDEATHSIG, when the parent may signal it.
+    pub(crate) fn parent_thread_left(&mut self, i: usize, left: impl Fn(i64) -> bool, heir: i64) {
+        let Some(parent) = self.procs.get(i) else { return };
+        let (pid, uid) = (parent.pid, identity_state::creds(parent)[0].real);
+        for k in 0..self.procs.len() {
+            let Some(child) = self.procs.get(k).filter(|c| c.ppid == pid && left(c.maker)) else { continue };
+            let asked = child.each_thread().fold(0u64, |all, t| all | 1u64.checked_shl(u32::from(t.pdeathsig).wrapping_sub(1)).unwrap_or(0));
+            let allowed = self.procs.get(i).is_some_and(|parent| identity_state::may_signal(parent, child));
+            if let Some(child) = self.procs.get_mut(k) {
+                child.maker = heir;
+                for sig in (1..=64u64).filter(|sig| allowed && asked >> (sig - 1) & 1 != 0) {
+                    child.post_user(sig, 0, pid as u32, uid); // SI_USER
+                }
+            }
+        }
+    }
+
     // Ends the process at index i with a wait status: its files close and its machine goes. Its parent can wait for the status. Its children lose
     // their parent, and nobody waits for them. The exit of the initial process ends the run and drops every other process.
     pub(crate) fn exit(&mut self, i: usize, wstatus: i32) {
@@ -841,6 +909,7 @@ impl ArmuLinux {
         if i >= self.procs.len() {
             return;
         }
+        self.parent_thread_left(i, |_| true, NO_PARENT);
         let mut gone = self.procs.remove(i);
         gone.h.state().flight.loosen();
         if gone.walks_at_end() {
@@ -859,6 +928,7 @@ impl ArmuLinux {
         let (pid, ppid, pgid, sid, ran) = (gone.pid, gone.ppid, gone.pgid, gone.sid, gone.cpu_ns.saturating_add(gone.children_cpu_ns));
         let ids = identity_state::creds(&gone);
         let comm = gone.th.comm;
+        let clone_child = gone.clone_child;
         let (started_ns, children_cpu_ns) = (gone.started_ns, gone.children_cpu_ns);
         let peak = gone.mem.peak_bytes().max(gone.children_peak);
         let freed = gone.h.state().locks.borrow_mut().release_process(pid);
@@ -897,8 +967,10 @@ impl ArmuLinux {
             }
             reaper = p.ppid;
         };
+        // A new parent is told of the end of every child.
         for p in self.procs.iter_mut().filter(|p| p.ppid == pid) {
             p.ppid = heir;
+            p.clone_child = false;
         }
         self.zombies.retain(|z| z.ppid != pid || heir != NO_PARENT);
         // A zombie that passes to a subreaper is a child of it that exited.
@@ -907,12 +979,12 @@ impl ArmuLinux {
                 if z.ppid != pid {
                     return true;
                 }
-                z.ppid = heir;
+                (z.ppid, z.clone_child) = (heir, false);
                 tell(p, z)
             });
         }
         let Some(parent) = self.procs.iter_mut().find(|p| p.pid == ppid) else { return };
-        let zombie = Zombie { pid, ppid, pgid, sid, wstatus, ids, started_ns, cpu_ns: ran, children_cpu_ns, peak, comm };
+        let zombie = Zombie { pid, clone_child, ppid, pgid, sid, wstatus, ids, started_ns, cpu_ns: ran, children_cpu_ns, peak, comm };
         if tell(parent, &zombie) {
             self.zombies.push(zombie);
         }
@@ -993,7 +1065,14 @@ impl ArmuLinux {
             "clone" | "clone_wide" => {
                 let mut a = a;
                 if name == "clone" {
-                    a[0] &= 0xffff_ffff;
+                    // The legacy call passes the pidfd where the tid of CLONE_PARENT_SETTID goes.
+                    (a[0], a[5]) = (a[0] & 0xffff_ffff, a[2]);
+                }
+                let pidfd = a[0] & CLONE_PIDFD != 0;
+                // A pidfd of a thread is one of a newer kernel than the one reported, as for pidfd_open.
+                let clash = a[0] & (CLONE_DETACHED | CLONE_THREAD) != 0 || (a[0] & CLONE_PARENT_SETTID != 0 && a[5] == a[2]);
+                if pidfd && clash {
+                    return (err(ARMU_ERRNO_EINVAL), After::Return);
                 }
                 // The low byte is the signal the parent gets at the exit. fork is SIGCHLD alone, vfork adds CLONE_VM and CLONE_VFORK: the child of
                 // a vfork runs on the address space of its parent, which waits until the child execs or exits. A parent with other threads cannot
@@ -1013,11 +1092,11 @@ impl ArmuLinux {
                 }
                 // The child of a fork may ask for its tid at an address of its own memory, and for the word to be cleared when it exits.
                 let tid_flags = a[0] & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID);
-                let kind = a[0] & !(CSIGNAL | tid_flags | CLONE_CLEAR_SIGHAND);
+                let kind = a[0] & !(CSIGNAL | CLONE_PIDFD | tid_flags | CLONE_CLEAR_SIGHAND);
                 if let Some(why) = table::arg("clone", "flags").and_then(|f| f.refuse("clone", a[0] & !(CSIGNAL | CLONE_CLEAR_SIGHAND))) {
                     return stop(self, why);
                 }
-                if a[0] & CSIGNAL != SIGCHLD || (kind != 0 && kind != CLONE_VM | CLONE_VFORK) {
+                if !matches!(a[0] & CSIGNAL, 0 | SIGCHLD) || (kind != 0 && kind != CLONE_VM | CLONE_VFORK) {
                     return stop(self, table::limit("clone", "only fork, vfork and threads", &format!("flags 0x{:x}", a[0])));
                 }
                 // Children nobody waited for count too, so a loop of forks cannot grow the list without end.
@@ -1028,6 +1107,17 @@ impl ArmuLinux {
                 if parent.shares_memory() {
                     return stop(self, table::limit("clone", "of a process with a shared mapping", ""));
                 }
+                // What the pidfd needs is checked before there is a child: a free descriptor and a word that can be written.
+                if pidfd {
+                    let Some(parent) = self.procs.get_mut(self.cur) else { return (err(ARMU_ERRNO_EAGAIN), After::Return) };
+                    if !parent.has_free_fd() {
+                        return (err(ARMU_ERRNO_EMFILE), After::Return);
+                    }
+                    if parent.mem.read_vec(a[5], 4).and_then(|old| parent.put(a[5], old.as_slice())).is_none() {
+                        return (err(ARMU_ERRNO_EFAULT), After::Return);
+                    }
+                }
+                let Some(parent) = self.procs.get(self.cur) else { return (err(ARMU_ERRNO_EAGAIN), After::Return) };
                 let vfork = kind == CLONE_VM | CLONE_VFORK;
                 let lend = vfork && parent.threads() == 1;
                 let mut child = match parent.snapshot(!lend) {
@@ -1043,6 +1133,8 @@ impl ArmuLinux {
                 parent.h.state().shared_maps.borrow_mut().fork(parent.pid, child.pid);
                 child.th.tid = child.pid;
                 child.ppid = me;
+                child.maker = parent.th.tid;
+                child.clone_child = a[0] & CSIGNAL == 0;
                 // The groups copy what a child inherits of their state, or refuse the fork by name.
                 if let Err(why) = hooks::fork(parent, &mut child) {
                     return stop(self, why);
@@ -1055,6 +1147,12 @@ impl ArmuLinux {
                     }
                 }
                 self.next_pid = self.next_pid.saturating_add(1);
+                // After the copy, so that the child has neither the descriptor nor its number; before the memory is lent, which a vfork child reads.
+                if pidfd {
+                    let Some(parent) = self.procs.get_mut(self.cur) else { return (err(ARMU_ERRNO_EAGAIN), After::Return) };
+                    let fd = handles_state::open_pidfd(parent, child.pid, false, 0);
+                    let _ = parent.put(a[5], &(fd as u32).to_le_bytes());
+                }
                 // The child that borrows takes the memory and the cpu of its parent, which goes on with an empty space and its own registers.
                 if lend {
                     let Some(parent) = self.procs.get_mut(self.cur) else { return (err(ARMU_ERRNO_EAGAIN), After::Return) };
@@ -1108,7 +1206,7 @@ impl ArmuLinux {
                 for (d, c) in w.iter_mut().zip(raw.as_slice().as_chunks::<8>().0) {
                     *d = u64::from_le_bytes(*c);
                 }
-                let [flags, _pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, _cgroup] = w;
+                let [flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, _cgroup] = w;
                 if flags & CSIGNAL != 0 || exit_signal > CSIGNAL || (stack == 0) != (stack_size == 0) {
                     return (err(ARMU_ERRNO_EINVAL), After::Return);
                 }
@@ -1120,7 +1218,7 @@ impl ArmuLinux {
                 if set_tid_size != 0 || set_tid != 0 {
                     return stop(self, table::limit("clone3", "with set_tid", ""));
                 }
-                self.kernel("clone_wide", [flags | exit_signal, stack.wrapping_add(stack_size), parent_tid, tls, child_tid, 0])
+                self.kernel("clone_wide", [flags | exit_signal, stack.wrapping_add(stack_size), parent_tid, tls, child_tid, pidfd])
             }
             // Process groups and sessions. A process group is named by the pid of its leader; wait4 for a group stays a limit of its row.
             "getpgid" | "getsid" => {
@@ -1182,6 +1280,10 @@ impl ArmuLinux {
                 }
                 if let Some(why) = table::arg("wait4", "options").and_then(|o| o.refuse("wait4", a[2])) {
                     return stop(self, why);
+                }
+                // The one number whose group has no number of its own.
+                if a[0] as i32 == i32::MIN {
+                    return (err(ESRCH), After::Return);
                 }
                 // 0 is any child in the caller's process group, which setpgid and setsid may have left, and a number below -1 the group of that number.
                 let group = match pid {
@@ -1265,7 +1367,7 @@ impl ArmuLinux {
             "ioprio_get" | "ioprio_set" => self.scheduled(name, a, if a[0] as i32 == 1 { a[1] as i32 as i64 } else { 0 }),
             // The ids of the processes and of their threads are the ones a capability query can name.
             "capget" => {
-                let live: Vec<(i64, (u64, u64))> = self
+                let live: Vec<(i64, [u64; 3])> = self
                     .procs
                     .iter()
                     .flat_map(|p| std::iter::once(p.pid).chain(p.each_thread().map(|t| t.tid)).map(|id| (id, identity_state::capabilities(p))))
@@ -1376,11 +1478,13 @@ impl ArmuLinux {
     // the child is forgotten, and false from it is EFAULT. Returns the pid of the child, 0 with nohang when no child has exited yet, or ECHILD.
     fn wait(&mut self, me: i64, asked: Waited, report: impl FnOnce(&mut Proc, &Zombie) -> bool) -> (i64, After) {
         let Waited { pid, group, options } = asked;
-        // No child of the run is a clone child, one that ends with another signal than SIGCHLD.
-        let wanted = |p: i64, parent: i64, pgid: i64| {
-            options & (WCLONE | WALL) != WCLONE && parent == me && (pid == -1 || p == pid) && group.is_none_or(|g| g == pgid)
+        let wanted = |p: i64, parent: i64, pgid: i64, clone_child: bool| {
+            (options & WALL != 0 || clone_child == (options & WCLONE != 0))
+                && parent == me
+                && (pid == -1 || p == pid)
+                && group.is_none_or(|g| g == pgid)
         };
-        if let Some(at) = self.zombies.iter().position(|z| options & WEXITED != 0 && wanted(z.pid, z.ppid, z.pgid)) {
+        if let Some(at) = self.zombies.iter().position(|z| options & WEXITED != 0 && wanted(z.pid, z.ppid, z.pgid, z.clone_child)) {
             let (Some(p), Some(z)) = (self.procs.get_mut(self.cur), self.zombies.get(at)) else { return (err(ECHILD), After::Return) };
             if !report(p, z) {
                 return (err(ARMU_ERRNO_EFAULT), After::Return);
@@ -1395,7 +1499,7 @@ impl ArmuLinux {
             }
             return (z.pid, After::Return);
         }
-        if !self.procs.iter().any(|p| wanted(p.pid, p.ppid, p.pgid)) {
+        if !self.procs.iter().any(|p| wanted(p.pid, p.ppid, p.pgid, p.clone_child)) {
             return (err(ECHILD), After::Return);
         }
         if options & WNOHANG != 0 {

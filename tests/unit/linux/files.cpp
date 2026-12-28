@@ -114,6 +114,7 @@ TEST_CASE("test_o_noatime_of_another_users_file_is_refused_before_it_truncates")
   Proc g;
   g.host.add("/", true);
   g.host.add("/theirs", false, "keep");
+  g.host.files.at("/theirs").perm = 0666;
   constexpr uint64_t kONoatime = 01000000, kOTrunc = 01000;
   Guest c;
   c.sys(NR_setuid, {1000})
@@ -1167,6 +1168,24 @@ TEST_CASE("test_o_async_on_a_pipe_a_socket_or_a_stream_stops_by_name") {
     g.start(c);
     const uint32_t on = 1;
     g.put(kBuf, &on, 4);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    CHECK_EQ(std::string(armu_linux_message(g.p)), k.message);
+  }
+}
+
+TEST_CASE("test_o_append_of_a_file_the_layer_cannot_open_again_stops_by_name") {
+  const struct { uint64_t nr, a0, a1, a2, a3, a4; const char *message; } cases[] = {
+      {NR_unlinkat, kAtFdcwd, kPath, 0, 0, 0, "unimplemented fcntl F_SETFL that changes O_APPEND of a file without a name that leads to it"},
+      {NR_mmap, 0, 0x1000, 3, 1, 3, "unimplemented fcntl F_SETFL that changes O_APPEND of a file mapped through the descriptor"},
+  };
+  for (const auto &k : cases) {
+    Proc g;
+    g.host.add("/f", false, "abc");
+    Guest c;
+    c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}).sys(k.nr, {k.a0, k.a1, k.a2, k.a3, k.a4, 0}).sys(NR_fcntl, {3, 4, 02000}).finish();
+    g.start(c);
+    g.put_str(kPath, "/f");
     g.run();
     CHECK_EQ(g.result, ARMU_LINUX_STOP);
     CHECK_EQ(std::string(armu_linux_message(g.p)), k.message);

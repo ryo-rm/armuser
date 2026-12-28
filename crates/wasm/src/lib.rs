@@ -253,7 +253,7 @@ unsafe fn set_message(prefix: &str, reason: *const c_char) {
     buf[n] = 0;
 }
 
-// armu_linux_config.host_devices comes before the last parameter. A module built with the cfg armuser_shared_memory takes armu_linux_config.processors last; the plain module has none, and the guest is told of
+// The parameters up to groups_len are members of armu_linux_config, processors last. A module built with the cfg armuser_shared_memory takes armu_linux_config.processors last; the plain module has none, and the guest is told of
 // one processor. A caller that passes it to either module is right: WebAssembly drops an argument a function does not declare.
 // A restore needs nothing: the setting is in the memory of the run.
 #[no_mangle]
@@ -266,6 +266,11 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
     profile_period: u64,
     profile_limit: u64,
     host_devices: u32,
+    uid: u32,
+    gid: u32,
+    cwd: *const c_char,
+    groups: *const u32,
+    groups_len: u32,
     #[cfg(armuser_shared_memory)] processors: u32,
 ) -> *mut ArmuLinux {
     let cfg = ArmuLinuxConfig {
@@ -278,6 +283,11 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
         profile_period,
         profile_limit,
         host_devices,
+        uid,
+        gid,
+        cwd,
+        groups,
+        groups_len,
         #[cfg(armuser_shared_memory)]
         processors,
         ..ArmuLinuxConfig::default()
@@ -325,6 +335,18 @@ unsafe extern "C" fn program_source(_: *mut c_void, offset: u64, dst: *mut c_voi
 pub unsafe extern "C" fn armu_wasm_linux_exec_source(p: *mut ArmuLinux, size: u64, strings: *const c_char, argc: u32, envc: u32) -> i32 {
     let (argv, envp) = argument_tables(strings, argc, envc);
     let code = armu_linux_exec_read(p, size, Some(program_source), std::ptr::null_mut(), argv.as_ptr(), envp.as_ptr());
+    loaded(p, code)
+}
+
+// As armu_wasm_linux_exec, of the file at the NUL-terminated path (armu_linux_exec_path): -1 asks for contents, which armu_wasm_linux_fetch_requests
+// lists.
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_exec_path(p: *mut ArmuLinux, path: *const c_char, strings: *const c_char, argc: u32, envc: u32) -> i32 {
+    let (argv, envp) = argument_tables(strings, argc, envc);
+    let code = armuser_linux::armu_linux_exec_path(p, path, argv.as_ptr(), envp.as_ptr());
+    if code == armuser_linux::ARMU_LINUX_FETCH as i32 {
+        return -1;
+    }
     loaded(p, code)
 }
 

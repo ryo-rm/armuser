@@ -136,8 +136,7 @@ pub struct JitCtx {
     pub fp_mid: u64,      // 136
     pub fp_zero: u64,     // 144
     pub base: u64,        // 152: the guest address of the running compiled page
-    // What the caller's limit leaves beyond limit, that of one activation, saturated: the store poll of AArch32 code adds it, and is out of
-    // reach of a saturated one. The offset is that of a field that was always 0, so installed code of the same keys stays valid.
+    // The caller's instruction limit less `limit`, that of one activation; saturated.
     pub slack: usize,  // 160
     pub flo: u64,      // 168: the frame view (vmem.rs, FrameView): the region, its table and the clean bit
     pub fsize: u64,    // 176

@@ -1,0 +1,178 @@
+at the start: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+CapInh: 0000000000000000
+CapPrm: 000001ffffffffff
+CapEff: 000001ffffffffff
+CapBnd: 000001ffffffffff
+CapAmb: 0000000000000000
+read CHOWN of the bounding set = 1
+drop it = 0
+read it = 0
+drop 41 = EINVAL
+after the drop: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+lower the effective set = 0
+lowered: eff 0x1fffffffffe prm 0x1ffffffffff inh 0x0
+raise it again = 0
+give up a permitted capability = 0
+take it back = EPERM
+effective beyond permitted = EPERM
+kept: eff 0x1ffffffffdf prm 0x1ffffffffdf inh 0x0
+bits past the last capability = 0
+cut: eff 0x1ffffffffdf prm 0x1ffffffffdf inh 0x0
+make one inheritable = 0
+inheritable: eff 0x1ffffffffdf prm 0x1ffffffffdf inh 0x400
+CapInh: 0000000000000400
+CapPrm: 000001ffffffffdf
+CapEff: 000001ffffffffdf
+CapBnd: 000001ffffffffff
+CapAmb: 0000000000000000
+of another process = EPERM
+without CAP_SETPCAP, inheritable beyond permitted = EPERM
+without CAP_SETPCAP, a bounding drop = EPERM
+raise, not inheritable = EPERM
+raise = 0
+is set = 1
+lower = 0
+is set = 0
+raise again = 0
+raise a second = 0
+no longer inheritable = 0
+CapInh: 0000000000000400
+CapPrm: 000001ffffffffff
+CapEff: 000001ffffffffff
+CapBnd: 000001ffffffffff
+CapAmb: 0000000000000400
+to another user = 0
+another user: eff 0x0 prm 0x0 inh 0x400
+the ambient set went with the change = 0
+kept permitted: eff 0x0 prm 0x1ffffffffff inh 0x400
+raise = 0
+a user after execve: eff 0x400 prm 0x400 inh 0x400
+keepcaps after execve = 0
+CapInh: 0000000000000400
+CapPrm: 0000000000000400
+CapEff: 0000000000000400
+CapBnd: 000001ffffffffff
+CapAmb: 0000000000000400
+set keepcaps = 0
+to another user = 0
+another user: eff 0x0 prm 0x1ffffffffff inh 0x0
+setgroups = EPERM
+raise the effective set = 0
+setgroups = 0
+a user after execve: eff 0x0 prm 0x0 inh 0x0
+keepcaps after execve = 0
+CapInh: 0000000000000000
+CapPrm: 0000000000000000
+CapEff: 0000000000000000
+CapBnd: 000001ffffffffff
+CapAmb: 0000000000000000
+to another user = 0
+another user: eff 0x0 prm 0x0 inh 0x0
+raise the effective set = EPERM
+setuid back = EPERM
+effective user 999 = 0
+effective 999: eff 0x0 prm 0x1ffffffffff inh 0x0
+effective user 0 = 0
+effective 0: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+fsuid 999: eff 0x1fef7fffde0 prm 0x1ffffffffff inh 0x0
+fsuid 0: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+setresuid that changes no id = 0
+setresgid that changes no id = 0
+file-system user = 1000
+file-system group = 1000
+kept: eff 0x0 prm 0x1ffffffffff inh 0x0
+setuid to the same user = 0
+file-system user = 0
+after setuid: eff 0x0 prm 0x1ffffffffff inh 0x0
+open another user's file of mode 0600 = EACCES
+securebits = 0
+set keep-caps by them = 0
+keepcaps = 1
+lock it off = 0
+keepcaps once locked = EPERM
+unlock = EPERM
+no setuid fixup = 0
+another user keeps: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+securebits = 36
+before execve: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+root after execve: eff 0x1ffffffffde prm 0x1ffffffffde inh 0x0
+keepcaps after execve = 0
+CapInh: 0000000000000000
+CapPrm: 000001ffffffffde
+CapEff: 000001ffffffffde
+CapBnd: 000001ffffffffde
+CapAmb: 0000000000000000
+open another user's file of mode 0600 = EACCES
+signal another user's process = EPERM
+setuid = EPERM
+setgid = EPERM
+setgroups = EPERM
+lower the hard limit of descriptors = 0
+raise it again = EPERM
+bind port 80 = EACCES
+with them again, open = 1
+and signal = 0
+execve as root
+uid 0,0,0 gid 0,0,0 secure 0
+the sets: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+ambient NET_BIND = 0
+open a file of root of mode 0600 = 1
+execve with real user 1000 and effective user 0
+uid 1000,0,0 gid 0,0,0 secure 1
+the sets: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+ambient NET_BIND = 0
+open a file of root of mode 0600 = 1
+execve with real group 0 and effective group 5
+uid 0,0,0 gid 0,5,5 secure 1
+the sets: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+ambient NET_BIND = 0
+open a file of root of mode 0600 = 1
+execve under no_new_privs that would give a capability back
+no_new_privs = 0
+uid 1000,1000,1000 gid 0,0,0 secure 1
+the sets: eff 0x20 prm 0x20 inh 0x0
+ambient NET_BIND = 0
+open a file of root of mode 0600 = 0
+the same with the group apart
+no_new_privs = 0
+uid 1000,1000,1000 gid 1000,1000,1000 secure 1
+the sets: eff 0x20 prm 0x20 inh 0x0
+ambient NET_BIND = 0
+open a file of root of mode 0600 = 0
+execve under no_new_privs with an effective group that is not the file-system group
+no_new_privs = 0
+uid 0,0,0 gid 1000,1000,1000 secure 1
+the sets: eff 0x1ffffffffff prm 0x1ffffffffff inh 0x0
+ambient NET_BIND = 0
+open a file of root of mode 0600 = 1
+execve with an ambient capability
+file-system group = 999
+uid 1000,1000,1000 gid 999,999,999 secure 0
+the sets: eff 0x400 prm 0x400 inh 0x400
+ambient NET_BIND = 1
+open a file of root of mode 0600 = 0
+execve with an ambient capability and an effective group that is not the file-system group
+file-system group = 1000
+uid 1000,1000,1000 gid 999,999,999 secure 1
+the sets: eff 0x0 prm 0x0 inh 0x400
+ambient NET_BIND = 0
+open a file of root of mode 0600 = 0
+real user 1000, effective user 0
+access in a closed directory = EACCES
+access through a link into it = EACCES
+access of its name after .. = EACCES
+with AT_EACCESS = 0
+open it afterwards = 1
+real user 0, effective user 1000
+access in a closed directory = 0
+access through a link into it = 0
+access of its name after .. = 0
+with AT_EACCESS = EACCES
+open it afterwards = 0
+real user 0 with an empty effective set
+access in a closed directory = 0
+access through a link into it = 0
+access of its name after .. = 0
+with AT_EACCESS = 0
+open it afterwards = 1
+exit 0

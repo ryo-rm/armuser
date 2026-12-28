@@ -140,9 +140,10 @@ TEST_CASE("test_setrlimit_of_open_files_past_the_table_is_eperm") {
   CHECK_EQ(g.x(20), -1);
 }
 
-// A capability cannot leave the bounding set: the next program of the run would still have it.
-TEST_CASE("test_a_drop_from_the_capability_bounding_set_is_eperm") {
+// A drop from the bounding set takes CAP_SETPCAP, which user 1000 does not have.
+TEST_CASE("test_a_drop_from_the_capability_bounding_set_without_the_privilege_is_eperm") {
   Proc g;
+  g.uid = 1000;
   Guest c;
   c.sys(NR_prctl, {24, 0, 0, 0, 0}, 19).sys(NR_prctl, {23, 0, 0, 0, 0}, 20).sys(NR_prctl, {24, 41, 0, 0, 0}, 21).finish();
   g.start(c);
@@ -150,7 +151,7 @@ TEST_CASE("test_a_drop_from_the_capability_bounding_set_is_eperm") {
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), -1);
   CHECK_EQ(g.x(20), 1);
-  CHECK_EQ(g.x(21), -kEinval);
+  CHECK_EQ(g.x(21), -1);
 }
 
 // A process without the privilege may signal another only if its real or effective user is the target's real or saved user: kill, tgkill, rt_sigqueueinfo and

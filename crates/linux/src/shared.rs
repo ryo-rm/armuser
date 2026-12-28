@@ -239,7 +239,6 @@ pub(crate) struct Share {
     pub end: u64,
     pub at: ObjectAt,
     pub exec: bool,
-    pub write: bool,
 }
 
 // The ranges that show objects, in address order: a list like the lazy areas, which the proofs of guest.rs can also walk when it is empty.
@@ -269,7 +268,7 @@ impl Shares {
             .take_while(|(k, _)| *k < hi)
             .map(|(k, s)| {
                 let a = (*k).max(lo);
-                (a, Share { end: s.end.min(hi), at: s.at.advanced(a - k), exec: s.exec, write: s.write })
+                (a, Share { end: s.end.min(hi), at: s.at.advanced(a - k), exec: s.exec })
             })
             .collect()
     }
@@ -281,14 +280,14 @@ impl Shares {
         }
         let mut i = self.past(start);
         if let Some((k, below)) = i.checked_sub(1).and_then(|b| self.0.get(b)) {
-            if below.end == start && below.exec == share.exec && below.write == share.write && below.at.continues(start - k, &share.at) {
+            if below.end == start && below.exec == share.exec && below.at.continues(start - k, &share.at) {
                 (start, share.at) = (*k, below.at.clone());
                 i -= 1;
                 self.0.remove(i);
             }
         }
         if let Some((k, above)) = self.0.get(i) {
-            if *k == share.end && above.exec == share.exec && above.write == share.write && share.at.continues(share.end - start, &above.at) {
+            if *k == share.end && above.exec == share.exec && share.at.continues(share.end - start, &above.at) {
                 share.end = above.end;
                 self.0.remove(i);
             }
@@ -312,15 +311,14 @@ impl Shares {
             }
         }
     }
-    // Gives the parts inside [lo, hi) the permissions to write and to execute.
-    pub(crate) fn set_permissions(&mut self, lo: u64, hi: u64, write: bool, exec: bool) {
+    pub(crate) fn set_exec(&mut self, lo: u64, hi: u64, exec: bool) {
         let parts = self.within(lo, hi);
-        if parts.iter().all(|(_, s)| s.exec == exec && s.write == write) {
+        if parts.iter().all(|(_, s)| s.exec == exec) {
             return;
         }
         self.cut(lo, hi);
         for (start, s) in parts {
-            self.insert(start, Share { write, exec, ..s });
+            self.insert(start, Share { exec, ..s });
         }
     }
     // The range that ends at end goes on to grown.
@@ -346,13 +344,13 @@ mod tests {
     fn a_change_of_execute_permission_and_back_leaves_one_range() {
         let h = crate::host::Shared::new(Default::default());
         let mut shares = Shares::default();
-        shares.insert(0, Share { end: 8 * PAGE, at: ObjectAt { object: object(&h), offset: 0 }, exec: false, write: true });
-        shares.set_permissions(PAGE, 2 * PAGE, true, false);
-        shares.set_permissions(3 * PAGE, 4 * PAGE, true, false);
+        shares.insert(0, Share { end: 8 * PAGE, at: ObjectAt { object: object(&h), offset: 0 }, exec: false });
+        shares.set_exec(PAGE, 2 * PAGE, false);
+        shares.set_exec(3 * PAGE, 4 * PAGE, false);
         assert_eq!(shares.iter().count(), 1);
-        shares.set_permissions(PAGE, 2 * PAGE, true, true);
+        shares.set_exec(PAGE, 2 * PAGE, true);
         assert_eq!(shares.iter().count(), 3);
-        shares.set_permissions(PAGE, 2 * PAGE, true, false);
+        shares.set_exec(PAGE, 2 * PAGE, false);
         assert_eq!(shares.iter().count(), 1);
     }
 }

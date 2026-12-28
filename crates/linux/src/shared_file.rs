@@ -7,6 +7,7 @@ use crate::shared::{Miss, Object};
 use crate::{File, Proc, PAGE};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::rc::Rc;
 
 // What names a file of the host: its inode number and identity.
@@ -45,9 +46,15 @@ pub(crate) fn window(lo: u64, hi: u64, index: u64) -> Option<(usize, usize)> {
     (first < end).then(|| ((first - at) as usize, (end - first) as usize))
 }
 
+// The pages of a file that a growth from old to new bytes brought inside it, of those a mapping of len bytes from offset on has.
+pub(crate) fn newly_inside(offset: u64, len: u64, old: u64, new: u64) -> Range<u64> {
+    let first = old.div_ceil(PAGE).max(offset / PAGE);
+    first..new.div_ceil(PAGE).min(offset.saturating_add(len) / PAGE).max(first)
+}
+
 // Whether the host would append what is written through f at an offset.
 fn appends(f: &File) -> bool {
-    f.hflags & ARMU_HOST_O_APPEND != 0
+    f.hflags.get() & ARMU_HOST_O_APPEND != 0
 }
 
 // Whether the pages of a file can be written back through f.
@@ -264,6 +271,11 @@ pub(crate) fn object_of(h: Host, key: &FileKey) -> Option<Rc<Object>> {
     h.state().files.borrow().get(key).and_then(std::rc::Weak::upgrade)
 }
 
+pub(crate) fn mapped_through(h: Host, f: &Rc<File>) -> bool {
+    let object = key(f).and_then(|key| object_of(h, &key));
+    object.is_some_and(|o| o.file.as_ref().is_some_and(|b| Rc::ptr_eq(&b.file.borrow(), f)))
+}
+
 // Takes the pages of `pages` of an object out of the reach of stores on every page map of `mems`, then writes them to the file.
 pub(crate) fn flush<'a>(object: &Rc<Object>, pages: &[u64], mems: impl Iterator<Item = &'a mut GuestMem>) -> Result<(), i64> {
     if pages.is_empty() {
@@ -286,7 +298,53 @@ impl Proc {
                 hidden &= mem.share_hide_beyond(object, size.div_ceil(PAGE));
             }
         }
+        let old = object.size();
         object.resize(size, hidden);
+        self.uncover(object, old);
+    }
+    // A memory file grew from old bytes: the private copies of it that had pages past its end, of every process, get those that are inside it now, with
+    // what the file holds there. Only those pages are visited: the cost of a system call does not follow the size of the mappings.
+    pub(crate) fn uncover(&mut self, object: &Rc<Object>, old: u64) {
+        let new = object.size();
+        if new.div_ceil(PAGE) <= old.div_ceil(PAGE) {
+            return;
+        }
+        self.uncover_own(object, old, new);
+        for p in self.world.peers.iter_mut().chain(self.lent.iter_mut()) {
+            p.uncover_own(object, old, new);
+        }
+    }
+    fn uncover_own(&mut self, object: &Rc<Object>, old: u64, new: u64) {
+        let mut page = vec![0u8; PAGE as usize];
+        for (start, stop, offset) in self.vm.copies_of(object) {
+            let pages = newly_inside(offset, stop - start, old, new);
+            if pages.is_empty() {
+                continue;
+            }
+            let at = |index: u64| start + (index * PAGE - offset);
+            let (lo, hi) = (at(pages.start), at(pages.end));
+            // The direct region marks no page as past the end, and holds the memory of the whole mapping.
+            let lazy = start >= self.mem.lazy_lo();
+            if lazy && self.mem.beyond_page(lo, hi - lo).is_none() {
+                continue;
+            }
+            // Only a page that was past the end is filled: the others may hold what the process stored.
+            let filled: Vec<u64> =
+                object.residents(pages.start, pages.end).into_iter().filter(|&index| !lazy || self.mem.beyond_page(at(index), 1).is_some()).collect();
+            if lazy {
+                self.mem.unguard_beyond(lo, hi);
+            }
+            for index in filled {
+                // No call asked for this memory, so a quarter of the block stays free. A page without it stays past the end: SIGBUS, as a kernel
+                // answers a page of a file it has no memory for.
+                if lazy && self.mem.free_bytes() <= self.size / 4 {
+                    self.mem.guard_beyond(at(index), at(index) + PAGE);
+                    continue;
+                }
+                object.copy_out(index * PAGE, &mut page);
+                let _ = self.put_for_embedder(at(index), &page);
+            }
+        }
     }
     // The memories of every process of the run: this one's and, during a system call, the others'.
     pub(crate) fn memories(&mut self) -> impl Iterator<Item = &mut GuestMem> {
@@ -359,7 +417,7 @@ impl Proc {
             return Ok(f.clone());
         }
         let named = f.name.as_ref().filter(|p| p.state() == crate::place::State::Named).map(|p| p.path());
-        let hflags = f.hflags & !ARMU_HOST_O_APPEND;
+        let hflags = f.hflags.get() & !ARMU_HOST_O_APPEND;
         let hfd = named.as_ref().map_or(-1, |path| self.h.open(path, hflags, 0));
         if let (true, Some(path)) = (hfd >= 0, named) {
             let mut own = File::opened(self.h, hfd, f.status.get(), path, hflags);
@@ -386,6 +444,22 @@ impl crate::ArmuLinux {
                 self.state.lost_write.set(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newly_inside;
+    use crate::PAGE;
+
+    #[test]
+    fn a_growth_brings_in_only_the_pages_from_the_old_end_to_the_new_one() {
+        let old = 48 * 256 * PAGE;
+        assert_eq!(newly_inside(0, 49 * 256 * PAGE, old, old + 1), 48 * 256..48 * 256 + 1);
+        assert!(newly_inside(0, 49 * 256 * PAGE, old - PAGE + 1, old).is_empty());
+        // The mapping begins at the second page of the file and has two.
+        assert_eq!(newly_inside(PAGE, 2 * PAGE, 0, 9 * PAGE), 1..3);
+        assert!(newly_inside(PAGE, 2 * PAGE, 3 * PAGE, 9 * PAGE).is_empty());
     }
 }
 

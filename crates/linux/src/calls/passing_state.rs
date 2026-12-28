@@ -238,13 +238,51 @@ pub(crate) fn release(state: &HostState, files: Vec<InFlight>) {
     flight.releasing.set(false);
 }
 
+// The most runs of send lengths a segment keeps for a receive that faults. A guest chooses the lengths, and a run of one send takes more than its
+// bytes: past this the later sends count as part of the last one. A kernel's send buffer holds fewer sends than this.
+const MAX_SEND_RUNS: usize = 512;
+
 // Bytes of one writer: those of one send, or of several that carry the same credentials and no descriptor.
 struct Segment {
     len: usize,
+    first_send_left: usize,
+    // The sends after the first, as runs of (length, count).
+    later: VecDeque<(usize, usize)>,
     cred: Option<Cred>,
     files: Vec<InFlight>,
     // Some: the segment is exactly one message. None: bytes of a stream.
     packet: Option<Packet>,
+}
+
+impl Segment {
+    // The last send goes on by n bytes.
+    fn lengthen_last(&mut self, n: usize) {
+        self.len += n;
+        match self.later.back_mut() {
+            None => self.first_send_left += n,
+            Some((len, 1)) => *len += n,
+            Some((len, count)) => {
+                *count -= 1;
+                let longer = *len + n;
+                self.later.push_back((longer, 1));
+            }
+        }
+    }
+
+    // Removes the first n bytes, which are fewer than the segment holds.
+    fn consume(&mut self, mut n: usize) {
+        self.len -= n;
+        while n >= self.first_send_left {
+            n -= self.first_send_left;
+            let Some((len, count)) = self.later.front_mut() else { break };
+            self.first_send_left = *len;
+            *count -= 1;
+            if *count == 0 {
+                self.later.pop_front();
+            }
+        }
+        self.first_send_left -= n;
+    }
 }
 
 // What the queue of one direction of a connection, or of a datagram socket, holds: bytes of a stream, or whole messages.
@@ -276,7 +314,7 @@ impl Queue {
     }
     pub(crate) fn push_packet(&mut self, data: &[u8], cred: Option<Cred>, files: Vec<InFlight>, packet: Packet) {
         self.bytes.extend(data);
-        self.segments.push_back(Segment { len: data.len(), cred, files, packet: Some(packet) });
+        self.segments.push_back(Segment { len: data.len(), first_send_left: data.len(), later: VecDeque::new(), cred, files, packet: Some(packet) });
     }
     pub(crate) fn peek_packet(&self) -> Option<(Vec<u8>, Cred, Addr, Vec<Rc<File>>)> {
         let s = self.segments.front()?;
@@ -289,16 +327,30 @@ impl Queue {
         self.bytes.drain(..s.len.min(self.bytes.len()));
         s.files
     }
-    // No bytes carry nothing: the files are given back.
+    // No bytes carry nothing: the files are given back. more: the bytes go on the send that the last push began.
     #[must_use]
-    pub(crate) fn push(&mut self, data: &[u8], cred: Option<Cred>, files: Vec<InFlight>) -> Vec<InFlight> {
+    pub(crate) fn push(&mut self, data: &[u8], cred: Option<Cred>, files: Vec<InFlight>, more: bool) -> Vec<InFlight> {
         if data.is_empty() {
             return files;
         }
         self.bytes.extend(data);
         match self.segments.back_mut() {
-            Some(last) if last.files.is_empty() && files.is_empty() && last.cred == cred => last.len += data.len(),
-            _ => self.segments.push_back(Segment { len: data.len(), cred, files, packet: None }),
+            Some(last) if more => last.lengthen_last(data.len()),
+            Some(last) if last.files.is_empty() && files.is_empty() && last.cred == cred => {
+                let room = last.later.len() < MAX_SEND_RUNS;
+                match last.later.back_mut() {
+                    Some((len, count)) if *len == data.len() => *count += 1,
+                    _ if room => last.later.push_back((data.len(), 1)),
+                    _ => {
+                        return {
+                            last.lengthen_last(data.len());
+                            Vec::new()
+                        }
+                    }
+                }
+                last.len += data.len();
+            }
+            _ => self.segments.push_back(Segment { len: data.len(), first_send_left: data.len(), later: VecDeque::new(), cred, files, packet: None }),
         }
         Vec::new()
     }
@@ -326,6 +378,24 @@ impl Queue {
     pub(crate) fn copy(&self, skip: usize, n: usize) -> Vec<u8> {
         self.bytes.iter().skip(skip).take(n).copied().collect()
     }
+    // The last end of a send at or before the first n bytes: a kernel's receive that faults on a unix stream keeps the sends it could copy whole.
+    pub(crate) fn boundary(&self, n: usize) -> usize {
+        let mut at = 0;
+        for s in &self.segments {
+            if s.first_send_left > n - at {
+                break;
+            }
+            at += s.first_send_left;
+            for &(len, count) in &s.later {
+                let fit = ((n - at) / len).min(count);
+                at += fit * len;
+                if fit < count {
+                    return at;
+                }
+            }
+        }
+        at
+    }
     // Removes the first n bytes, and gives the descriptors of the messages they began.
     #[must_use]
     pub(crate) fn take(&mut self, n: usize) -> Vec<InFlight> {
@@ -336,7 +406,7 @@ impl Queue {
             let Some(first) = self.segments.front_mut() else { break };
             files.append(&mut first.files);
             if first.len > n {
-                first.len -= n;
+                first.consume(n);
                 break;
             }
             n -= first.len;
@@ -498,11 +568,13 @@ impl Proc {
     }
     // The credentials a process puts in a message: its own, or with the privilege those of any process of the run and any user.
     fn claimed(&self, [pid, uid, gid]: [u32; 3]) -> Result<Cred, i64> {
-        if !identity_state::privileged(self) {
-            let [user, group] = identity_state::creds(self).map(|c| [c.real, c.eff, c.saved]);
-            if pid != self.pid as u32 || !user.contains(&uid) || !group.contains(&gid) {
-                return Err(err(EPERM));
-            }
+        let [user, group] = identity_state::creds(self).map(|c| [c.real, c.eff, c.saved]);
+        let may = |cap| identity_state::capable(self, cap);
+        if (pid != self.pid as u32 && !may(identity_state::CAP_SYS_ADMIN))
+            || (!user.contains(&uid) && !may(identity_state::CAP_SETUID))
+            || (!group.contains(&gid) && !may(identity_state::CAP_SETGID))
+        {
+            return Err(err(EPERM));
         }
         if !self.names_a_process(i64::from(pid as i32)) {
             return Err(err(ESRCH));
@@ -556,7 +628,8 @@ impl Proc {
         let state = self.h.state();
         let user = identity_state::creds(self)[0].real;
         let flying = state.flight.count.borrow().get(&user).copied().unwrap_or(0);
-        if !identity_state::privileged(self) && flying > identity_state::nofile(self) as u64 {
+        let may = |cap| identity_state::capable(self, cap);
+        if !may(identity_state::CAP_SYS_RESOURCE) && !may(identity_state::CAP_SYS_ADMIN) && flying > identity_state::nofile(self) as u64 {
             return Err(err(ETOOMANYREFS));
         }
         let mut sent = Vec::with_capacity(files.len());

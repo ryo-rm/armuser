@@ -108,7 +108,7 @@ impl Proc {
             if r < 0 {
                 return Err(super::datagrams_state::host_errno(r));
             }
-            if !self.fs_privileged() && !self.permits_fs(&found, 2) {
+            if !self.permits_fs(&found, 2) {
                 return Err(err(EACCES));
             }
             // A socket file that is the host's own may have a listener the layer cannot reach.

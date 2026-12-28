@@ -52,17 +52,20 @@
    own object. R_AARCH64_COPY, which only an executable has, text relocations and every other type fail the call by name.
 
    Thread-local storage, variant 1 of the AArch64 ABI. The thread pointer points at a 16-byte control block the loader leaves zero, and the block of
-   each object with a PT_TLS segment follows, in the order the objects were added, each at the lowest offset its alignment allows. A platform that
-   keeps words of its own above the thread pointer names how far they reach in armu_so_config.tls_reserved; no object's block starts below that. An object gets its
-   offset when it is added, so every thread-local relocation is resolved statically: TLS_TPREL64 holds the offset from the thread pointer, and a
+   each object with a PT_TLS segment follows; with tls_block = 0 in the order the objects were added, each at the lowest offset its alignment allows.
+   A platform that keeps words of its own above the thread pointer names how far they reach in armu_so_config.tls_reserved; no object's block
+   starts below that. An object gets its offset when it is added, so every thread-local relocation is resolved statically: TLS_TPREL64 holds the offset from the thread pointer, and a
    TLSDESC descriptor holds the address of the resolver of the configuration and that offset, which the resolver returns (armu_so_tlsdesc_stub writes
    one). Every relocation is resolved that way, TLS_TPREL64 included, whenever the object is added: there is no block that is allocated on access.
    So a block has to have room for an object before the thread that owns it is made:
      - tls_block = 0: armu_so_tls_layout reports what the objects added so far need and closes the layout: an object with a PT_TLS segment added
        after it is refused by name, since the blocks of the threads that run could not hold it.
      - tls_block nonzero: the embedder gives every thread a block of that size, aligned to tls_block_align. An object with a PT_TLS segment may be
-       added at any time while its block fits behind those already placed; one that does not fit, or whose alignment is above tls_block_align, fails
-       armu_so_add by name (ARMU_ERR_STATE) and leaves the set as it was. The room of an object that was removed is not used again.
+       added at any time. It gets the lowest offset its alignment allows where its block overlaps that of no object of the set; one that does not
+       fit, or whose alignment is above tls_block_align, fails armu_so_add by name (ARMU_ERR_STATE) and leaves the set as it was. The room of a
+       removed object is used again and holds what that object left until armu_so_tls_init_object, for every thread, gives the variables of the added
+       object their initial values, those that start at zero included: call it after the relocation and the indirect functions, whose resolvers find
+       the room as it was left, and before any other code of the added object runs.
    For the general-dynamic code of a compiler without descriptors, TLS_DTPMOD64 holds the module number of the object
    (1 for the first object with a PT_TLS segment, in the order added) and TLS_DTPREL64 the offset in its block; the embedder's __tls_get_addr adds
    the thread pointer and tls_offset of armu_so_object.
@@ -115,7 +118,7 @@ typedef struct {
   uint64_t tls_reserved;       /* the bytes at the thread pointer that are the platform's: the first object's thread-local block starts at or above
                                   it. 0 = 16, the control block of the ABI; below 16 or above 65536, armu_so_new returns ARMU_ERR_ARG */
   uint64_t tls_block;          /* the size of the thread-local block of every thread, the same for the life of the set. Nonzero: an object with a
-                                  PT_TLS segment may be added at any time while its block fits, and armu_so_tls_layout reports this size and closes
+                                  PT_TLS segment may be added at any time while its block fits beside those of the objects in the set, and armu_so_tls_layout reports this size and closes
                                   nothing. 0: armu_so_tls_layout reports the size of the objects added and closes the layout. A nonzero size below
                                   the reserved bytes: ARMU_ERR_ARG */
   uint64_t tls_block_align;    /* read with a nonzero tls_block: the alignment the embedder gives every block, a power of two from 16 to 65536,
@@ -176,8 +179,9 @@ int32_t armu_so_ifunc_apply(armu_so_set *s, armu_engine *e, size_t i, uint64_t v
    tls_block_align, and the call closes nothing; else they are those of the objects added so far, and it closes the layout (see above). */
 int32_t armu_so_tls_layout(armu_so_set *s, uint64_t *size, uint64_t *align);
 /* Fill the block of a thread at guest address block, a multiple of the alignment: zeros, then the initial image of each object, read from the
-   relocated guest memory. It writes from block to the end of the last object's block, the platform's reserved bytes included, so the embedder
-   writes its own words afterwards, and then sets TPIDR_EL0 = block for that thread. Call it after armu_so_relocate and the indirect functions. */
+   relocated guest memory. It writes from block to the end of the highest block of an object in the set (with tls_block = 0, to the end of the
+   layout), the platform's reserved bytes included, so the embedder writes its own words afterwards, and then sets TPIDR_EL0 = block for that
+   thread. Call it after armu_so_relocate and the indirect functions. */
 int32_t armu_so_tls_init(armu_so_set *s, armu_engine *e, uint64_t block);
 /* Fill the block of one object for one thread at guest address at: its initial image, read from the relocated guest memory, then zeros up to
    p_memsz (armu_so_info.tls_size). at is congruent to p_vaddr modulo p_align of PT_TLS; for a block in the layout it is the thread's block plus
@@ -240,8 +244,8 @@ const char *armu_so_unresolved(const armu_so_set *s, uint64_t addr);
 
 /* Take an object out of the set. [*lo, *hi) is what it occupied: the embedder calls armu_code_invalidate and unmaps or reuses it. Run its finalisers
    first (armu_so_fini_list). The other objects keep the addresses they resolved into it, those of a scope that saw it included, and no scope sees it
-   or the object that later takes its index. The object's thread-local block stays in the layout: the room is not given to an object added later,
-   and its module number is not given again. When the last object added to a scope is removed, the scope forgets what armu_so_scope_see told it. */
+   or the object that later takes its index. With armu_so_config.tls_block the room of its thread-local block is given to objects added later, so an
+   object that refers to its thread-local variables is removed with it. Its module number is not given again. When the last object added to a scope is removed, the scope forgets what armu_so_scope_see told it. */
 int32_t armu_so_remove(armu_so_set *s, uint32_t object, uint64_t *lo, uint64_t *hi);
 
 #ifdef __cplusplus

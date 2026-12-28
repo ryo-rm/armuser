@@ -73,6 +73,13 @@ impl Locks {
         found
     }
 
+    // The first lock of pid itself on start..=end.
+    pub fn own(&self, key: &Key, pid: i64, start: u64, end: u64) -> Option<Record> {
+        let locks = self.files.get(key)?.get(&pid)?;
+        let from = locks.range(..=start).next_back().filter(|(_, l)| l.0 >= start).map_or(start, |(&first, _)| first);
+        locks.range(from..=end).next().map(|(&first, &(last, write))| Record { key: key.clone(), pid, write, start: first, end: last })
+    }
+
     // The thread tid waits for the lock `wants`, which is its process's to hold.
     pub fn wait_begins(&mut self, tid: i64, wants: Record) {
         self.wait_ends(tid);

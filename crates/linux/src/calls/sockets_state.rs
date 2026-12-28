@@ -6,7 +6,7 @@
 // nobody accepted yet is a socket the queue of its listener owns. None of these holds a handle of the host, so a snapshot keeps every one of them.
 //
 // A connection outside the run is a socket with a stream of the host instead of a peer (State::stream; host.h, "Streams"): the layer keeps no byte of
-// it, and its reads, writes and events are the host's. It is the one thing here a snapshot does not keep. The stream ends when the host reports a
+// it but what a MSG_PEEK looked at, and its reads, writes and events are the host's. It is the one thing here a snapshot does not keep. The stream ends when the host reports a
 // failure, and when a restore leaves it with a host that is gone: the socket is from then on a connection of the run whose peer reset it, and
 // answers as one, so what a guest sees of a refusal and of a reset is the same inside and outside.
 //
@@ -487,6 +487,9 @@ impl Sock {
         // What arrives at a datagram socket waits in the host too. A stream of a host that a restore ended is no stream: the socket is reset.
         self.stream(state).is_some() || self.datagram.is_some()
     }
+    pub(crate) fn leaves_the_run(&self, state: &HostState) -> bool {
+        self.stream(state).is_some() || self.datagram.as_ref().is_some_and(|d| d.reached_outside())
+    }
     // The connection outside the run starts: the host makes it on the stream fd, to the address `to`.
     pub(crate) fn carry(&self, fd: i32, state: &HostState, to: Addr) {
         self.with(|st| {
@@ -565,6 +568,7 @@ impl Sock {
             return 0;
         }
         let got = h.poll(fd, (if no_reads { 0 } else { events & POLLIN }) | (if no_writes { 0 } else { events & POLLOUT }));
+        let got = got | (if self.held() != 0 { events & POLLIN } else { 0 });
         let failed = got & POLLERR != 0;
         let ended = no_reads || failed || got & POLLRDHUP != 0;
         (got & (POLLIN | POLLOUT | POLLERR))
@@ -576,7 +580,8 @@ impl Sock {
     // The socket closes: the stream of a connection outside the run closes with it, with a reset when the socket lingers for 0 seconds.
     fn drop_stream(&self, h: &Host) {
         let Some(fd) = self.stream(h.state()) else { return };
-        if self.with(|st| st.linger == [1, 0]) {
+        // A kernel resets on a close with unread data, and peeked bytes are unread.
+        if self.held() != 0 || self.with(|st| st.linger == [1, 0]) {
             h.shutdown(fd, ARMU_HOST_SHUT_RESET);
         }
         h.close(fd);
@@ -701,10 +706,16 @@ impl Sock {
         bits | if room { events & POLLOUT } else { 0 }
     }
 
+    // MSG_TRUNC on a TCP socket drops the bytes it counts. A stream of the local family does not look at the flag.
+    fn discards(&self, flags: u64) -> bool {
+        flags & super::sockets::MSG_TRUNC != 0 && !self.local()
+    }
+
     // What a read finds when the queue is empty: Some is the answer, None is a wait.
     fn drained(&self) -> Option<i64> {
         self.with(|st| match &st.phase {
-            Phase::Connected if st.fin => Some(0),
+            // A TCP socket that was told the end stays there; a stream of the local family tells a reset that came after it.
+            Phase::Connected if st.fin && (st.err == 0 || !self.local()) => Some(0),
             // A reset that waits is told before the end that shutdown of the reading side makes.
             Phase::Connected if st.err != 0 => Some(err(std::mem::take(&mut st.err))),
             Phase::Connected if st.rd_shut => Some(0),
@@ -724,6 +735,19 @@ impl Sock {
             let open = matches!(st.phase, Phase::Connected) && !st.fin && !st.rd_shut && !st.broken && st.err == 0;
             open && (outside || (st.rx.len() as u64) < n)
         })
+    }
+
+    pub(crate) fn closed_state(&self) -> bool {
+        self.with(|st| st.tcp_info().first() == Some(&TCP_CLOSE))
+    }
+
+    // TIOCOUTQ. A kernel counts nothing for TCP, whose peer acknowledges at once.
+    pub(crate) fn unsent(&self) -> u64 {
+        if self.packets() {
+            return self.wmem.get();
+        }
+        let peer = self.local().then(|| self.with(|st| st.peer.upgrade())).flatten();
+        peer.map_or(0, |p| p.with(|st| st.rx.len() as u64))
     }
 
     // The bytes a read would find (FIONREAD).
@@ -1090,9 +1114,17 @@ impl Proc {
         }
         let passcred = s.with(|st| st.passcred);
         if let Some(fd) = s.live(&self.h) {
-            let r = self.stream_receive(s, fd, parts, nonblock);
-            got.cred = (passcred && r >= 0).then_some(HOST_PEER);
-            return r;
+            // MSG_PEEK needs the bytes kept, and MSG_TRUNC on a TCP socket takes them from the host without giving them to the guest.
+            if flags & super::sockets::MSG_PEEK != 0 || s.discards(flags) {
+                if let Some(answer) = self.stream_fill(s, fd, parts, nonblock) {
+                    got.cred = (passcred && answer >= 0).then_some(HOST_PEER);
+                    return answer;
+                }
+            } else if s.held() == 0 {
+                let r = self.stream_receive(s, fd, parts, nonblock);
+                got.cred = (passcred && r >= 0).then_some(HOST_PEER);
+                return r;
+            }
         }
         if s.held() == 0 {
             return match s.drained() {
@@ -1115,15 +1147,24 @@ impl Proc {
             if len == 0 {
                 continue;
             }
-            // A range that reaches past the end of guest memory takes the bytes that fit.
-            let want = (self.mem.room(base, len.min(CAP as u64)) as usize).min(span - total);
-            let bytes = s.with(|st| st.rx.copy(total, want));
-            if want == 0 || self.put(base, &bytes).is_none() {
-                fault = true;
+            let discard = s.discards(flags);
+            let asked = len.min((span - total) as u64);
+            let fits = if discard { asked } else { self.mem.reach_to_write(base, asked) };
+            let want = if discard { asked as usize } else { self.mem.room(base, fits) as usize };
+            if !discard {
+                let bytes = s.with(|st| st.rx.copy(total, want));
+                if !bytes.is_empty() && self.put(base, &bytes).is_none() {
+                    fault = true;
+                    break;
+                }
+            }
+            if fits < asked {
+                // A kernel's TCP socket joins sends into one buffer, and takes nothing of a buffer it cannot copy.
+                (total, fault) = (if s.local() { s.with(|st| st.rx.boundary(total + want)) } else { 0 }, true);
                 break;
             }
-            total += bytes.len();
-            if (bytes.len() as u64) < len {
+            total += want;
+            if (want as u64) < len {
                 break;
             }
         }
@@ -1181,6 +1222,8 @@ impl Proc {
         };
         let mut room = room.min(total - done);
         let mut skip = done;
+        // The ranges of one call are one send.
+        let mut more = false;
         for &(base, len) in parts {
             if skip >= len {
                 skip -= len;
@@ -1200,7 +1243,7 @@ impl Proc {
             }
             let cred = with.cred.or_else(|| self.stamp(s, &peer));
             let files = std::mem::take(&mut with.files);
-            let left = peer.with(|st| st.rx.push(&bytes, cred, files));
+            let left = peer.with(|st| st.rx.push(&bytes, cred, files, std::mem::replace(&mut more, true)));
             passing_state::release(self.h.state(), left);
             done += k;
             room -= k;
@@ -1233,7 +1276,8 @@ impl Proc {
                 continue;
             }
             // The range is checked before the host is asked, so that no byte leaves the stream that the guest cannot take.
-            let want = self.mem.room(base, len.min(CAP as u64)) as usize;
+            let fits = self.mem.reach_to_write(base, len.min(CAP as u64));
+            let want = self.mem.room(base, fits) as usize;
             if want == 0 {
                 return if total != 0 { total as i64 } else { err(ARMU_ERRNO_EFAULT) };
             }
@@ -1270,6 +1314,49 @@ impl Proc {
             return s.drained().unwrap_or(0);
         }
         total as i64
+    }
+
+    // The host has no read that leaves the bytes, so MSG_PEEK keeps them in the queue of the socket. None: the queue has bytes. Some: the
+    // answer of the call, when there is nothing to show.
+    fn stream_fill(&mut self, s: &Rc<Sock>, fd: i32, parts: &[(u64, u64)], nonblock: bool) -> Option<i64> {
+        let want = parts.iter().fold(0u64, |n, &(_, len)| n.saturating_add(len)).min(CAP as u64) as usize;
+        if want == 0 || s.with(|st| st.fin || st.rd_shut) {
+            return (s.held() == 0).then_some(0);
+        }
+        while s.held() < want {
+            let room = want - s.held();
+            if !self.charge(room as u64) {
+                return (s.held() == 0).then(|| err(ENOBUFS));
+            }
+            let mut buf = vec![0u8; room];
+            let r = self.h.read(fd, &mut buf);
+            let got = buf.get(..usize::try_from(r).unwrap_or(0)).unwrap_or_default();
+            let left = s.with(|st| st.rx.push(got, Some(HOST_PEER), Vec::new(), false));
+            passing_state::release(self.h.state(), left);
+            self.h.state().release((room - got.len()) as u64);
+            if r > 0 {
+                continue;
+            }
+            // Bytes that came are the answer: the host says the same again to the call after this one.
+            if s.held() != 0 {
+                break;
+            }
+            if r == 0 {
+                s.with(|st| st.fin = true);
+                return Some(0);
+            }
+            if r == -ARMU_ERRNO_EAGAIN {
+                if nonblock {
+                    return Some(err(ARMU_ERRNO_EAGAIN));
+                }
+                self.h.state().host_wait.set(true);
+                return Some(self.socket_wait(s, false));
+            }
+            self.h.close(fd);
+            s.over_host(r);
+            return Some(s.drained().unwrap_or(0));
+        }
+        None
     }
 
     // A write to a connection outside the run: the guest ranges parts go to the host, at most CAP bytes a call. A host without room is a wait
@@ -1348,7 +1435,7 @@ impl Proc {
         let kept = if let (Some(peer), true) = (peer, got > 0) {
             let bytes = buf.get(..got as usize).unwrap_or_default();
             let cred = self.stamp(s, &peer);
-            let left = peer.with(|st| st.rx.push(bytes, cred, Vec::new()));
+            let left = peer.with(|st| st.rx.push(bytes, cred, Vec::new(), false));
             passing_state::release(self.h.state(), left);
             bytes.len()
         } else {

@@ -268,7 +268,7 @@ TEST_CASE("test_after_the_change_an_unmapped_page_of_the_region_faults") {
     store(c, 0, kBuf + 0x100 + 8 * i);
   }
   c.sys(NR_rt_sigaction, {11, kBuf + 0x100, 0, 8});
-  c.sys(NR_mmap, {0, 4 * kPage, 0, 0x22, ~0ull, 0}, 20);   // a reservation, below the stack
+  c.sys(NR_mmap, {kStackLo - 4 * kPage, 4 * kPage, 0, 0x32, ~0ull, 0}, 20);   // a reservation, below the stack
   c.spin();
   c.mov(1, kStackLo - 3 * kPage);
   c.raw({ldr(0, 1, 0)});
@@ -632,6 +632,43 @@ TEST_CASE("test_a_resident_limit_evicts_the_pages_that_hold_their_stored_content
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(totals_of(g).pages_evicted, t.pages_evicted);
+}
+
+// Where the changed pages alone are more than the limit, an eviction comes again only when a sixteenth of the limit, at least 16 pages, has
+// been added, not at every page.
+TEST_CASE("test_inside_a_step_the_pages_that_hold_their_stored_contents_are_evicted") {
+  constexpr uint64_t kPages = 256;
+  for (const bool store : {false, true}) {
+    Guest c;
+    c.spin();
+    c.mov(9, kData);
+    c.mov(11, kPages);
+    if (store) c.raw({0xf9000129u});                                     // str x9, [x9]
+    else c.raw({0xf940012cu});                                           // ldr x12, [x9]
+    c.raw({0x91400529u, 0xf100056bu, 0x54ffffa1u});                      // add x9, x9, #4096; subs x11, x11, #1; b.ne
+    c.finish();
+    Proc g;
+    g.start(c, kMemSize, 0, kImage);
+    to_pause(g, c);
+    const std::string image(kPages * kPage, 1);
+    g.put(kData, image.data(), image.size());
+    Store s;
+    REQUIRE_EQ(change(g, s), ARMU_OK);
+    const uint64_t limit = 64 * kPage;
+    REQUIRE_EQ(armu_linux_set_resident_limit(g.p, limit), ARMU_OK);
+    resume(g);
+    g.run();   // one step without a budget
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    const armu_page_source_totals t = totals_of(g);
+    if (!store) {
+      CHECK_EQ(t.resident_peak_bytes <= limit + 16 * kPage, true);
+      CHECK_EQ(t.evictions_above_limit, 0);
+    } else {
+      CHECK_EQ(t.resident_bytes >= kPages * kPage, true);
+      CHECK_EQ(t.evictions_above_limit > 0, true);
+      CHECK_EQ(t.evictions_above_limit <= kPages / 16, true);
+    }
+  }
 }
 
 // A thread that waits inside a system call goes on after the change with its registers, and its call ends as it would have.

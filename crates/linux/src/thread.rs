@@ -23,7 +23,7 @@ const CLONE_SIGHAND: u64 = 0x800;
 pub(crate) const CLONE_THREAD: u64 = 0x10000;
 const CLONE_SYSVSEM: u64 = 0x40000;
 const CLONE_SETTLS: u64 = 0x80000;
-const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+pub(crate) const CLONE_PARENT_SETTID: u64 = 0x10_0000;
 pub(crate) const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 const CLONE_DETACHED: u64 = 0x40_0000;
 pub(crate) const CLONE_CHILD_SETTID: u64 = 0x100_0000;
@@ -103,6 +103,7 @@ pub(crate) struct Thread {
     pub cpu_ns: u64,           // the host time the thread has run, which CLOCK_THREAD_CPUTIME_ID reads
     pub wall: Option<i64>, // the deadline of a wait for an absolute time of real time, on that clock (a restore moves the deadline: lib.rs, after_restore)
     pub comm: [u8; 16],    // the name of the thread (PR_SET_NAME), NUL padded: a new thread and a forked process start with their creator's
+    pub pdeathsig: u8,     // PR_SET_PDEATHSIG: a new thread and a forked process start with none
     pub sigevents: crate::syscall::calls::sigevents_state::PerThread,
     pub worker: Worker, // the thread's cpu is with a host thread of armu_linux_worker_run, or back from it with an event (lib.rs)
     pub prof_left: u64,
@@ -143,6 +144,7 @@ impl Thread {
             cpu_ns: 0,
             wall: None,
             comm: [0; 16],
+            pdeathsig: 0,
             sigevents: Default::default(),
             worker: Worker::None,
             prof_left: 0,
@@ -486,7 +488,8 @@ impl Proc {
         // The zero is filled in, not written: a page of a lazy area that has no memory reads as zero already, and takes none for it.
         if addr != 0
             && self.mapped(addr, addr.saturating_add(4))
-            && crate::abi!(self, self.mem.user_write(addr, &[0; 4]), self.mem.fill(addr, 4, 0)).is_some()
+            && self.mem.permits(addr, 4, crate::report::PROT_WRITE)
+            && crate::abi!(self, self.mem.embedder_write(addr, &[0; 4]), self.mem.fill(addr, 4, 0)).is_some()
         {
             self.core.invalidate(addr, 4);
             self.wake_one(addr);
@@ -778,6 +781,7 @@ impl ArmuLinux {
         }
         crate::syscall::calls::hooks::thread_exit(p);
         p.profile_flush(false);
+        let (pid, tid) = (p.pid, p.th.tid);
         // The wakes of the exit reach the waiters of every process.
         self.lending(|p| {
             p.thread_leaves();
@@ -788,6 +792,11 @@ impl ArmuLinux {
         // The exit may have woken a thread: the turns in a row that ended waiting count again from none.
         self.waiting = 0;
         self.calls = 0;
+        // The first thread that lives, in the order they were made, which is the order of their tids (find_new_reaper).
+        let heir = p.each_thread().map(|t| t.tid).min().unwrap_or(pid);
+        if let Some(i) = self.procs.iter().position(|p| p.pid == pid) {
+            self.parent_thread_left(i, |maker| maker == tid, heir);
+        }
         if more == Some(false) {
             self.cur = if self.cur + 1 < self.procs.len() { self.cur + 1 } else { 0 };
         }

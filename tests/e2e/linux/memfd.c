@@ -185,6 +185,50 @@ static void writes(void) {
   unmap(m, PAGE);
 }
 
+// A private mapping of a memory file that grows afterwards: the pages that are then inside the file are there.
+static void grown_private(void) {
+  long fd = memfd("late", 0);
+  sys(NR_ftruncate, fd, PAGE);
+  volatile char *p = (volatile char *)sys(NR_mmap, 0, 512 * PAGE, 3, 2, fd, 0);
+  int ready[2];
+  sys(NR_pipe2, ready, 0);
+  long child = fork();
+  if (child == 0) {
+    char c;
+    sys(NR_read, ready[0], &c, 1);
+    show("the grown page in a child made before", p[PAGE]);
+    quit(0);
+  }
+  show("ftruncate grows the file of a private mapping", sys(NR_ftruncate, fd, 2 * PAGE));
+  sys(NR_write, ready[1], "g", 1);
+  reap(child);
+  show("the grown page", p[PAGE]);
+  touch("the page past the new end", p + 2 * PAGE, 0);
+  show("pwrite past the end", sys(NR_pwrite64, fd, "x", 1, 2 * PAGE));
+  show("the page it grew the file by", p[2 * PAGE]);
+  show("fallocate", sys(NR_fallocate, fd, 0, 0, 4 * PAGE));
+  int out[2];
+  sys(NR_pipe2, out, 0);
+  show("write from a page that fallocate grew the file by", sys(NR_write, out[1], p + 3 * PAGE, 1));
+  touch("the page past that", p + 4 * PAGE, 0);
+  sys(NR_close, out[0]), sys(NR_close, out[1]), sys(NR_close, ready[0]), sys(NR_close, ready[1]);
+  sys(NR_close, fd);
+  sys(NR_munmap, p, 512 * PAGE);
+}
+
+// The same for a mapping of two pages.
+static void grown_small_private(void) {
+  long fd = memfd("small", 0);
+  sys(NR_ftruncate, fd, PAGE);
+  volatile char *p = (volatile char *)sys(NR_mmap, 0, 2 * PAGE, 3, 2, fd, 0);
+  p[0] = 's';
+  show("pwrite past the end of the file of a small private mapping", sys(NR_pwrite64, fd, "x", 1, PAGE));
+  show("the page it grew the file by", p[PAGE]);
+  show("what the mapping stored before", p[0]);
+  sys(NR_close, fd);
+  sys(NR_munmap, p, 2 * PAGE);
+}
+
 static void views(void) {
   long fd = memfd("v", 0);
   sys(NR_ftruncate, fd, 3 * PAGE);
@@ -465,7 +509,6 @@ static void splice_refusals(void) {
   show("splice from an empty memory file", sys(NR_splice, mem, 0, p[1], 0, 2, 0));
   show_text("the pipe is as it was", buffer, sys(NR_read, p[0], buffer, 8));
   show("splice out of an empty pipe to a memory file without waiting", sys(NR_splice, p[0], 0, mem, 0, 2, SPLICE_F_NONBLOCK));
-  // Without an offset pointer, the range that has to be a file offset starts at the position of the file.
   sys(NR_lseek, mem, 1, 0);
   sys(NR_lseek, file, 1, 0);
   long longest = 0x7fffffffffffffffL;
@@ -494,6 +537,8 @@ int main(int argc, char **argv, char **envp) {
   sizes();
   writes();
   views();
+  grown_private();
+  grown_small_private();
   passed_on();
   unlinked();
   allocations();

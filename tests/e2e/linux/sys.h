@@ -197,6 +197,28 @@ static void sleep_ms(long ms) {
   struct timespec t = { ms / 1000, ms % 1000 * 1000000 };
   sys(NR_nanosleep, &t, 0);
 }
+// Returns once the process pid sleeps in a call, as its /proc/PID/stat tells; ends the program with 99 when that process has ended.
+static void wait_blocked(long pid) {
+  char path[32] = "/proc/", digits[20], stat[128];
+  u64 n = 6, d = 0;
+  for (long v = pid; v; v /= 10) digits[d++] = (char)('0' + v % 10);
+  while (d) path[n++] = digits[--d];
+  memcpy(path + n, "/stat", 6);
+  for (;;) {
+    long fd = sys(NR_openat, AT_FDCWD, path, 0, 0);
+    if (fd < 0) quit(99);
+    long got = sys(NR_read, fd, stat, sizeof stat);
+    sys(NR_close, fd);
+    for (long i = got - 3; i > 0; i--)
+      if (stat[i] == ')') {
+        if (stat[i + 2] == 'S') return;
+        // A process that ended never sleeps again.
+        if (stat[i + 2] == 'Z' || stat[i + 2] == 'X') quit(99);
+        break;
+      }
+    sleep_ms(1);
+  }
+}
 // A child that sends sig to the calling process every 10 ms until stop_signals ends it. A call that a handler is to interrupt is interrupted
 // whether the first signal comes before the call or during it; a single signal that came before the call would leave the call waiting for ever,
 // so a test with one does not print the same on a machine that is slow for a moment.

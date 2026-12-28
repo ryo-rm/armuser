@@ -9,6 +9,7 @@ import { linuxTest as base } from './fixtures.ts';
 import { drive, start } from '@armuser/linux';
 import { nodeHost } from '@armuser/linux/host-node';
 import { SVC, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
+import { WHO, whoSaid } from './who_guest.ts';
 
 const USAGE = /^(armuser: [^\n]*\n)?usage: /;
 
@@ -124,7 +125,7 @@ describe('the command line', () => {
       const smaps = file('smaps');
       fs.writeFileSync(smaps, await program('smaps'));
       for (const direct of [false, true]) {
-        const result = await armuser(['--root', root, ...(direct ? ['--direct-mmap'] : []), smaps]);
+        const result = await armuser(['--root', root, ...(direct ? ['--direct-mmap'] : []), smaps, 'regions']);
         expect(result.status).toBe(0);
         const area = /^region area (0x[0-9a-f]+) /m.exec(result.stdout);
         expect(area).toBeTruthy();
@@ -284,7 +285,7 @@ describe('the command line', () => {
     test('its usage for --help', async ({ armuser }) => {
       const result = await armuser(['--help']);
       expect(result.status).toBe(0);
-      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--jit THRESHOLD\|default\] .*\[--jit-stats\] \[--core FILE\] \(ELF args\.\.\. \| --from-core FILE\)\n( {7}armuser --root DIR --write-assets OUT\n)?$/);
+      expect(result.stdout).toMatch(/^usage: armuser .*--module FILE\] \[--jit THRESHOLD\|default\] .*\[--jit-stats\] \[--core FILE\] \[--user UID\[:GID\]\] \[--cwd DIR\] \(ELF args\.\.\. \| --from-core FILE\)\n( {7}armuser --root DIR --write-assets OUT\n)?$/);
     });
 
     test('what was wrong and then the usage for an unknown option', async ({ armuser, files: { file } }) => {
@@ -313,6 +314,30 @@ describe('the command line', () => {
       const result = await armuser([file('hello')], { ARMUSER_MODULE: missing });
       expect(result.status).toBe(125);
       expect(result.stderr).toMatch(/^armuser: the module \/no\/such\/module.wasm: no such file or directory\n/);
+    });
+  });
+
+  describe('--user and --cwd', () => {
+    const userTest = test.extend('whoPath', ({ files: { root, file } }) => {
+      for (const dir of ['etc', 'work']) fs.mkdirSync(path.join(root, dir));
+      fs.writeFileSync(path.join(root, 'etc/passwd'), 'app:x:100:101::/work:/bin/sh\n');
+      fs.writeFileSync(path.join(root, 'etc/group'), 'extra:x:55:app\n');
+      fs.writeFileSync(file('who'), WHO);
+      return file('who');
+    });
+
+    // The ids of these tests are below 128, so the bytes that the guest writes come through a string as they are.
+    userTest.for<[string, number, number]>([['100:101', 100, 101], ['100', 100, 0]])(
+      'starts --user %s with those ids and no supplementary group, in the directory of --cwd', async ([user, uid, gid], { armuser, files: { root }, whoPath }) => {
+        const { status, stdout, stderr } = await armuser(['--root', root, '--user', user, '--cwd', '/work', whoPath]);
+        expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+        expect(whoSaid([Buffer.from(stdout)])).toEqual({ cwd: '/work', uid, gid, groups: [] });
+      });
+
+    userTest.for(['app', '100:extra', '100:', ':101', '1:2:3', '4294967295', '0:4294967295', '4294967296', '0:4294967296'])('refuses --user %s with the usage', async (user, { armuser, files: { root }, whoPath }) => {
+      const result = await armuser(['--root', root, '--user', user, whoPath]);
+      expect(result.status).toBe(125);
+      expect(result.stderr).toMatch(USAGE);
     });
   });
 

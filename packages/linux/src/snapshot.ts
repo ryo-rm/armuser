@@ -3,6 +3,8 @@ import { COMPACT_FORMAT, PAGE, checkPages, findGroup, groupSource, isZero, parse
 import { ArmuserError } from './error.js';
 export type { ArrivingSnapshot, CompactOptions, CompactSnapshot, FetchPages, FetchRequest, PageSource, PageSourceTotals, Snapshot, SnapshotOptions, SparseSnapshot, SwapOut } from './armuser.js';
 export { SNAPSHOT_FORMAT, COMPACT_FORMAT } from './compact.js';
+export { pageTier } from './tier.js';
+export type { OutsideStore, PageCodec, PageTier, PageTierOptions, PageTierTotals } from './tier.js';
 
 /** What `writeSnapshotParts` takes. */
 export interface WritePartsOptions {

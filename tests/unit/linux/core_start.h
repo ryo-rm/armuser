@@ -202,7 +202,7 @@ inline Bytes without_notes(const Bytes &core, const char *name, uint32_t type) {
 
 // The tags of the records of the note ARMUSER (crates/linux/src/core_note.rs).
 constexpr uint32_t kTagThread = 1, kTagSigactions = 2, kTagSiginfo = 3, kTagCwd = 4, kTagMaps = 5, kTagVm = 6, kTagRanges = 7, kTagTaken = 8, kTagLazy = 9,
-                   kTagLent = 10, kTagFile = 11, kTagFd = 12, kTagSched = 13, kTagClock = 14;
+                   kTagLent = 10, kTagFile = 11, kTagFd = 12, kTagSched = 13, kTagClock = 14, kTagGuards = 15;
 constexpr uint32_t kNtPrstatus = 1, kNtFpregset = 2, kNtPrpsinfo = 3, kNtAuxv = 6, kNtFile = 0x46494c45, kNtArmTls = 0x401;
 
 }  // namespace core_start

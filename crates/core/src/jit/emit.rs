@@ -295,19 +295,18 @@ impl E<'_> {
     pub(super) fn must_stop(&mut self) {
         self.must_stop_at(false);
     }
-    // caller: the budget is the caller's (JitCtx::slack), not the activation's.
-    pub(super) fn must_stop_at(&mut self, caller: bool) {
+    pub(super) fn must_stop_at(&mut self, callers_budget: bool) {
         self.get(CTX);
         self.mem(0x29, ctx!(used));
         self.get(CTX);
         self.mem(0x29, ctx!(limit));
-        if caller {
+        if callers_budget {
             self.get(CTX);
             self.pload(ctx!(slack));
             if !WIDE {
-                self.op(0xad); // i64.extend_i32_u
+                self.op(0xad);
             }
-            self.op(0x7c); // i64.add
+            self.op(0x7c);
         }
         self.op(0x5a); // i64.ge_u
         self.get(CTX);

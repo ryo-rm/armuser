@@ -2,7 +2,7 @@
 // sets an id only as a kernel lets a process do it that has given it up, and the file calls check its ids (identity_state.rs says what is privileged).
 // The rows of the call table (table.rs) that belong to this group, one each. The state of
 // the calls that set an id, a priority or a limit is in identity_state.rs.
-use super::identity_state::{self, creds, groups, limit, privileged, set_creds, set_groups, set_limit, Cred, MAX_GROUPS, NLIMITS, NO_ID};
+use super::identity_state::{self, capable, creds, groups, limit, set_creds, set_groups, set_limit, Cred, SetId, MAX_GROUPS, NLIMITS, NO_ID};
 use crate::host::{ArmuHostStat, ARMU_HOST_AT_SYMLINK_NOFOLLOW};
 use crate::syscall::*;
 use crate::Proc;
@@ -43,6 +43,15 @@ pub(crate) const ROWS: &[Call] = &[
 // Who owns what a process creates, and whether a directory it creates keeps the set-group-id bit. The kernel's rule: the file-system ids of the creator, except
 // that in a directory with the set-group-id bit the group is the directory's and a new directory has the bit too. A host gives a file it creates the owner 0:0
 // (host.h), so only a creation that differs from that is followed by a chown.
+// The capability that lets a process set any id of the kind (0 users, 1 groups).
+fn may_set(kind: usize) -> u32 {
+    if kind == 0 {
+        identity_state::CAP_SETUID
+    } else {
+        identity_state::CAP_SETGID
+    }
+}
+
 pub(crate) struct Birth {
     uid: u32,
     gid: u32,
@@ -97,10 +106,10 @@ impl Proc {
     fn kind(&self, kind: usize) -> Cred {
         creds(self)[kind]
     }
-    fn keep(&mut self, kind: usize, c: Cred) {
+    fn keep(&mut self, kind: usize, c: Cred, by: SetId) {
         let mut all = creds(self);
         all[kind] = c;
-        set_creds(self, all);
+        set_creds(self, all, by);
     }
 
     // getresuid and getresgid: the real, effective and saved id, stored one after the other.
@@ -121,7 +130,7 @@ impl Proc {
             return err(ARMU_ERRNO_EINVAL);
         }
         let mut c = self.kind(kind);
-        if privileged(self) {
+        if capable(self, may_set(kind)) {
             (c.real, c.eff, c.saved) = (id, id, id);
         } else if id == c.real || id == c.saved {
             c.eff = id;
@@ -129,14 +138,14 @@ impl Proc {
             return err(ARMU_ERRNO_EPERM);
         }
         c.fs = c.eff;
-        self.keep(kind, c);
+        self.keep(kind, c, SetId::Ids);
         0
     }
 
     // setreuid and setregid: -1 leaves an id as it is. The saved id follows the effective one when the real id is set or the effective id leaves the old real one.
     fn setreid(&mut self, kind: usize, real: u64, eff: u64) -> i64 {
         let (real, eff) = (real as u32, eff as u32);
-        let (mut c, may) = (self.kind(kind), privileged(self));
+        let (mut c, may) = (self.kind(kind), capable(self, may_set(kind)));
         let old = c;
         if real != NO_ID {
             if !may && real != old.real && real != old.eff {
@@ -154,16 +163,22 @@ impl Proc {
             c.saved = c.eff;
         }
         c.fs = c.eff;
-        self.keep(kind, c);
+        self.keep(kind, c, SetId::Ids);
         0
     }
 
     // setresuid and setresgid: without the privilege each id given must be one of the three the process has.
     fn setresid(&mut self, kind: usize, real: u64, eff: u64, saved: u64) -> i64 {
         let given = [real as u32, eff as u32, saved as u32];
-        let (mut c, may) = (self.kind(kind), privileged(self));
+        let (mut c, may) = (self.kind(kind), capable(self, may_set(kind)));
         if !may && given.iter().any(|&g| g != NO_ID && g != c.real && g != c.eff && g != c.saved) {
             return err(ARMU_ERRNO_EPERM);
+        }
+        // A call that changes nothing also leaves the file-system id, which follows an effective id only when one is given.
+        let [real, eff, saved] = given;
+        let same = |g: u32, id: u32| g == NO_ID || g == id;
+        if same(real, c.real) && same(saved, c.saved) && (eff == NO_ID || (eff == c.eff && eff == c.fs)) {
+            return 0;
         }
         for (slot, g) in [&mut c.real, &mut c.eff, &mut c.saved].into_iter().zip(given) {
             if g != NO_ID {
@@ -171,7 +186,7 @@ impl Proc {
             }
         }
         c.fs = c.eff;
-        self.keep(kind, c);
+        self.keep(kind, c, SetId::Ids);
         0
     }
 
@@ -180,9 +195,9 @@ impl Proc {
         let id = id as u32;
         let mut c = self.kind(kind);
         let before = c.fs;
-        if id != NO_ID && (privileged(self) || id == c.real || id == c.eff || id == c.saved || id == c.fs) {
+        if id != NO_ID && (capable(self, may_set(kind)) || id == c.real || id == c.eff || id == c.saved || id == c.fs) {
             c.fs = id;
-            self.keep(kind, c);
+            self.keep(kind, c, SetId::FileSystem);
         }
         before as i64
     }
@@ -206,16 +221,23 @@ impl Proc {
         n as i64
     }
 
-    // setgroups: the privilege first, then the count (at most MAX_GROUPS), then the list. The list is kept sorted, duplicates and all.
+    // setgroups: the privilege first, then the count (at most MAX_GROUPS), then the list, one id at a time: a bad address is
+    // EFAULT and the id that stands for no change EINVAL, whichever comes first. The list is kept sorted, duplicates and all.
     fn setgroups(&mut self, count: u64, list: u64) -> i64 {
-        if !privileged(self) {
+        if !capable(self, identity_state::CAP_SETGID) {
             return err(ARMU_ERRNO_EPERM);
         }
         if count > MAX_GROUPS {
             return err(ARMU_ERRNO_EINVAL);
         }
-        let Some(raw) = self.mem.read_vec(list, count * 4) else { return err(ARMU_ERRNO_EFAULT) };
-        let ids = raw.as_slice().as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let mut ids = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Some(id) = list.checked_add(i * 4).and_then(|at| self.mem.read_u32(at)) else { return err(ARMU_ERRNO_EFAULT) };
+            if id == u32::MAX {
+                return err(ARMU_ERRNO_EINVAL);
+            }
+            ids.push(id);
+        }
         if set_groups(self, ids) {
             0
         } else {
@@ -253,7 +275,9 @@ impl Proc {
                 return err(ARMU_ERRNO_EINVAL);
             }
             // The layer's table of descriptors is its fs.nr_open: a soft limit past it is refused as one past that is.
-            if (resource == identity_state::RLIMIT_NOFILE && (max > MAX_OPEN_LIMIT || cur > MAX_FDS as u64)) || (max > hard && !privileged(self)) {
+            if (resource == identity_state::RLIMIT_NOFILE && (max > MAX_OPEN_LIMIT || cur > MAX_FDS as u64))
+                || (max > hard && !capable(self, identity_state::CAP_SYS_RESOURCE))
+            {
                 return err(ARMU_ERRNO_EPERM);
             }
             // A limit that is only stored would be a wrong answer for a program that relies on it.

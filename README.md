@@ -67,7 +67,7 @@ In JavaScript, `withDevices` and `terminal` of `@armuser/linux/devices` lay them
 ## Small memory
 
 A restored guest loads each page from its snapshot on demand.
-A resident limit lets armuser evict unchanged pages between steps.
+A resident limit lets armuser evict unchanged pages while a run goes on.
 Modified pages can exceed the limit without swap.
 
 In workerd, a static BusyBox server uses at most 3 MiB of WebAssembly memory at restore and 9 MiB after two requests.

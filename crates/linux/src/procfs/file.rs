@@ -144,9 +144,8 @@ impl ProcFile {
     fn make(&self, p: &Proc) -> Result<Vec<u8>, i64> {
         use What::*;
         match self.node.what {
-            Auxv | Cgroup | Cmdline | Comm | Environ | FdInfo | Limits | Maps | Mountinfo | Mounts | PidStat | Statm | Status => {
-                p.process_text(self.node)
-            }
+            Auxv | Cgroup | Cmdline | Comm | Environ | FdInfo | GidMap | Limits | Maps | Smaps | Mountinfo | Mounts | PidStat | Statm | Status
+            | UidMap => p.process_text(self.node),
             _ => p.system_text(self.node),
         }
     }
@@ -176,7 +175,7 @@ impl ProcFile {
         if rest.is_empty() {
             return 0;
         }
-        let n = p.mem.reach(addr, n.min(IO_MAX).min(rest.len() as u64));
+        let n = p.mem.reach_to_write(addr, n.min(IO_MAX).min(rest.len() as u64));
         match rest.get(..n as usize) {
             Some(bytes) if n != 0 && p.put(addr, bytes).is_some() => n as i64,
             _ => err(ARMU_ERRNO_EFAULT),

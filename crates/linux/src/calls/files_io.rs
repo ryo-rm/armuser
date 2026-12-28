@@ -90,7 +90,7 @@ impl Proc {
             return 0;
         }
         // PUNCH_HOLE: the bytes of the range that the file has become zeros, through the position of the host, which the call puts back.
-        if f.hflags & ARMU_HOST_O_APPEND != 0 {
+        if f.hflags.get() & ARMU_HOST_O_APPEND != 0 {
             return self.limit("fallocate", "PUNCH_HOLE on a file opened with O_APPEND", "");
         }
         if self.write_stales("fallocate", &f) {
@@ -251,7 +251,7 @@ impl Proc {
         }
     }
 
-    // A kernel refuses a transfer whose end is no file offset. Without an offset pointer it starts at the position of the file.
+    // A kernel refuses a transfer whose end is no file offset.
     fn splice_range(file: &File, off: Option<i64>, len: u64) -> Result<(), i64> {
         let start = off.unwrap_or_else(|| file.pos.get());
         match i64::try_from(len).ok().and_then(|len| start.checked_add(len)) {

@@ -11,6 +11,7 @@ use crate::host::{
 };
 use crate::report::Seg;
 use crate::source::ArmuPageSourceFn;
+use crate::syscall::calls::identity_state::Cred;
 use crate::thread::Thread;
 use crate::{shared_of, ArmuLinux, Fd, File, Pipe, Proc, GUEST_LO, PAGE};
 use armuser_core::ffi::{ARMU_ERR_ARG, ARMU_ERR_BUSY, ARMU_ERR_FORMAT, ARMU_ERR_NOMEM, ARMU_ERR_STATE, ARMU_ERR_UNIMPL, ARMU_OK};
@@ -554,6 +555,11 @@ fn mark_segment(mem: &mut GuestMem, s: &CoreSegment, runs: &mut Vec<(u32, u32, u
     }
     let mut a = s.start;
     while a < end {
+        // A page past the end of its file takes no memory. No page of the block bounds these, so their range is passed whole.
+        if let Some(until) = mem.beyond_until(a) {
+            a = until;
+            continue;
+        }
         let page = if lazy {
             // The pages of a lazy area; where the process maps nothing the core has no pages to give.
             if !mem.lazy_covers(a, a + PAGE) {
@@ -698,6 +704,13 @@ fn check_note(n: &RunNote, size: u64) -> Result<(), (i32, String)> {
     if n.vm.iter().any(|(a, s)| !(*a < s.end && (*a | s.end).is_multiple_of(PAGE) && s.end <= crate::guest::LAZY_HI)) {
         return Err(bad("the note ARMUSER names a mapping that is empty, unaligned or outside the address space"));
     }
+    let mut floor = 0;
+    for &(a, b, bits) in &n.guards {
+        if !(a < b && a >= floor && (a | b).is_multiple_of(PAGE) && b <= crate::guest::LAZY_HI && GuestMem::guard_bits(bits)) {
+            return Err(bad("the note ARMUSER names protected ranges out of order, overlapping, unaligned or of no protection"));
+        }
+        floor = b;
+    }
     // mmap places nothing on the stack (mm.rs): every mapping lies below stack_lo, or above the memory.
     if n.vm.iter().any(|(a, s)| *a < hi && s.end > n.stack_lo) || n.maps.iter().any(|&(_, b)| b > n.stack_lo) {
         return Err(bad("the note ARMUSER names a mapping on the stack"));
@@ -742,6 +755,7 @@ fn from_note(q: &mut Proc, n: &RunNote) -> Result<(Option<i64>, Statuses), (i32,
     }
     (q.pid, q.ppid, q.pgid, q.sid) = (n.pid, n.ppid, n.pgid, n.sid);
     q.umask = n.umask & 0o777;
+    q.identity.caps = n.caps.map(|sets| sets.within(Cred { real: q.uid, eff: q.uid, saved: q.uid, fs: q.uid }));
     q.no_new_privs = n.flags & core_note::F_NO_NEW_PRIVS != 0;
     q.thp_disable = n.flags & core_note::F_THP_DISABLE != 0;
     q.execed = n.flags & core_note::F_EXECED != 0;
@@ -788,6 +802,9 @@ fn from_note(q: &mut Proc, n: &RunNote) -> Result<(Option<i64>, Statuses), (i32,
     q.maps = n.maps.clone();
     for (start, seg) in &n.vm {
         q.vm.map(*start, seg.end, seg.clone());
+    }
+    for &(a, b, bits) in &n.guards {
+        q.mem.restore_guard(a, b, bits as u8);
     }
     // The ranges of files, of MADV_DONTFORK and of MADV_WIPEONFORK lie where the process has mapped pages, as mmap and madvise leave them, in
     // order and apart as the layer keeps them: what a fork does with them stays inside the memory of the process.
@@ -1011,7 +1028,12 @@ fn from_standard(
         if name.is_some() {
             q.filed.push((s.start, end));
         }
-        q.vm.map(s.start, end, Seg { end, prot: s.prot as u8, shared: false, offset, name, dev: None, object: None, read_only: false });
+        q.mem.guard(s.start, end, s.prot as u8);
+        q.vm.map(
+            s.start,
+            end,
+            Seg { end, prot: s.prot as u8, shared: false, offset, name, dev: None, object: None, read_only: false, grows: false, past_end: None },
+        );
     }
     q.maps.sort_unstable();
     q.stack_lo = stack.map_or(hi, |s| s.start);

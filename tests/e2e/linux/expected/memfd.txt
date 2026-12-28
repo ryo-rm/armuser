@@ -133,6 +133,27 @@ a mapping that can be written, of it = EACCES
 mprotect to writing = EACCES
 the mapping for reading shows a store = 113
 a mapping of a descriptor for writing only = EACCES
+ftruncate grows the file of a private mapping = 0
+the grown page in a child made before = 0
+child status = 0
+the grown page = 0
+the page past the new end
+signal = 7
+si_code = 2
+si_addr past the byte touched = 0
+child status = 768
+pwrite past the end = 1
+the page it grew the file by = 120
+fallocate = 0
+write from a page that fallocate grew the file by = 1
+the page past that
+signal = 7
+si_code = 2
+si_addr past the byte touched = 0
+child status = 768
+pwrite past the end of the file of a small private mapping = 1
+the page it grew the file by = 120
+what the mapping stored before = 115
 maps line = rw-s 00000000 /memfd:passed (deleted)
 the child has it = yes
 the child reads the parent's store = 112

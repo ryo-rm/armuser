@@ -33,7 +33,7 @@ TEST_CASE("test_the_report_lists_each_mapping_with_what_the_guest_asked_and_what
       .sys(NR_mmap, {0, 0x2000, kProtRead, kMapPrivate, 3, 0x1000}, 21)                         // a file, from its second page
       .sys(NR_mmap, {0, 0x3000, kProtRw, kMapPrivate | kMapAnonymous, ~0ull, 0}, 22)            // three pages
       .sys(NR_munmap, {kStackLo - 0x5000 + 0x1000, 0x1000}, 0)                                  // the middle one goes
-      .sys(NR_mmap, {0, 0x4000, kProtNone, kMapPrivate | kMapAnonymous, ~0ull, 0}, 23)          // a reservation
+      .sys(NR_mmap, {kStackLo - 0x9000, 0x4000, kProtNone, kMapPrivate | kMapAnonymous | kMapFixed, ~0ull, 0}, 23)   // a reservation
       .sys(NR_mprotect, {kStackLo - 0x9000, 0x1000, kProtRw}, 0)                                 // its first page becomes usable
       .sys(NR_mmap, {0, 2 * kMiB, kProtRw, kMapPrivate | kMapAnonymous, ~0ull, 0}, 24)          // a lazy area
       .sys(NR_brk, {kBrk0 + 0x3000}, 25);
@@ -56,7 +56,7 @@ TEST_CASE("test_the_report_lists_each_mapping_with_what_the_guest_asked_and_what
   const Map image = at(all, 0x400000);
   CHECK_EQ(std::string(image.name.c_str()), "guest");
   CHECK_EQ(image.m.end, 0x401000);
-  CHECK_EQ(image.m.prot, kProtRx);
+  CHECK_EQ(image.m.prot, kProtRw | 4);
   CHECK_EQ(image.m.offset, 0);
   CHECK_EQ(image.m.rss_bytes, 0x1000);
   CHECK_EQ(image.m.private_dirty_bytes, ARMU_MEMORY_UNKNOWN);

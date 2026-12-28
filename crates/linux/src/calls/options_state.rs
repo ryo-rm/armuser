@@ -33,6 +33,9 @@ const SO_RCVTIMEO_NEW: u64 = 66;
 const SO_SNDTIMEO_NEW: u64 = 67;
 const NANOS: i64 = 1_000_000_000;
 
+const FIN_TIMEOUT_S: i32 = 60;
+const LINGER2_MAX_S: i32 = 120;
+
 // What a kernel does with a value.
 #[derive(Clone, Copy)]
 enum How {
@@ -41,6 +44,8 @@ enum How {
     Keep,
     Bool,
     Range(i32, i32, i32),
+    Linger,
+    Clamp,
     // The set succeeds and the get tells the value.
     Ignored(i32),
     // The get tells the value and the set is refused with the errno.
@@ -111,9 +116,9 @@ const RULES: &[Rule] = &[
     rule(IPPROTO_IPV6, 67, Range(0, 255, 0), 0, 0),                 // IPV6_TCLASS
     rule(IPPROTO_TCP, 2, Range(88, 65535, 536), 0, 536),            // TCP_MAXSEG
     rule(IPPROTO_TCP, 7, Range(1, 255, 6), 0, 6),                   // TCP_SYNCNT
-    rule(IPPROTO_TCP, 8, Keep, 0, 60),                              // TCP_LINGER2
+    rule(IPPROTO_TCP, 8, Linger, 0, FIN_TIMEOUT_S),                 // TCP_LINGER2
     rule(IPPROTO_TCP, 9, Keep, 0, 0),                               // TCP_DEFER_ACCEPT
-    rule(IPPROTO_TCP, 10, Keep, 0, 0),                              // TCP_WINDOW_CLAMP
+    rule(IPPROTO_TCP, 10, Clamp, 0, 0),                             // TCP_WINDOW_CLAMP
     rule(IPPROTO_TCP, 12, Bool, 0, 1),                              // TCP_QUICKACK
     rule(IPPROTO_TCP, 14, Refused(ENOPROTOOPT, ENOPROTOOPT), 0, 0), // TCP_MD5SIG
     rule(IPPROTO_TCP, 16, Bool, 0, 0),                              // TCP_THIN_LINEAR_TIMEOUTS
@@ -180,7 +185,9 @@ impl Proc {
             return Some(err(ARMU_ERRNO_EINVAL));
         }
         let Some(raw) = self.mem.read_u32(value).map(|v| v as i32) else { return Some(err(ARMU_ERRNO_EFAULT)) };
-        if rule.unprivileged != 0 && raw != 0 && self.uid != 0 {
+        // SO_DEBUG and TCP_REPAIR are for CAP_NET_ADMIN, the other rows also for CAP_NET_RAW.
+        let narrow = (level, option) == (SOL_SOCKET, 1) || (level, option) == (IPPROTO_TCP, 19);
+        if rule.unprivileged != 0 && raw != 0 && !(self.net_admin() || !narrow && self.net_raw()) {
             return Some(err(rule.unprivileged));
         }
         let kept = match rule.how {
@@ -193,13 +200,29 @@ impl Proc {
             }
             Bool => (raw != 0) as i32,
             Keep => raw,
+            Linger => match raw {
+                ..0 => -1,
+                0 => FIN_TIMEOUT_S,
+                _ => raw.min(LINGER2_MAX_S),
+            },
+            Clamp if raw != 0 => raw.max(super::sockets::MIN_RCVBUF / 2),
+            Clamp => {
+                if !s.closed_state() {
+                    return Some(err(ARMU_ERRNO_EINVAL));
+                }
+                0
+            }
             Range(low, high, default) => {
                 // -1 is the default of a value whose range starts at 0 or 1.
                 if raw == -1 && low >= 0 {
                     default
                 } else if !(low..=high).contains(&raw) {
                     // The priority above 6 belongs to a process with privilege.
-                    return Some(err(if (level, option) == (SOL_SOCKET, 12) && self.uid != 0 { EPERM } else { ARMU_ERRNO_EINVAL }));
+                    return Some(err(if (level, option) == (SOL_SOCKET, 12) && !self.net_admin() && !self.net_raw() {
+                        EPERM
+                    } else {
+                        ARMU_ERRNO_EINVAL
+                    }));
                 } else {
                     raw
                 }
@@ -231,7 +254,9 @@ impl Proc {
         } else if level == SOL_SOCKET && option == 16 {
             Ok(s.with(|st| st.passcred as i32).to_le_bytes().to_vec())
         } else if (level, option) == (IPPROTO_TCP, TCP_CONGESTION) {
-            Ok(s.with(|st| if st.congestion.is_empty() { b"cubic".to_vec() } else { st.congestion.clone() }))
+            let mut name = s.with(|st| if st.congestion.is_empty() { b"cubic".to_vec() } else { st.congestion.clone() });
+            name.resize(16, 0);
+            Ok(name)
         } else if (level, option) == (IPPROTO_TCP, 31) {
             Ok(Vec::new())
         } else if (level, option) == (IPPROTO_IP, 14) {
@@ -314,9 +339,16 @@ impl Proc {
         0
     }
 
+    fn net_admin(&self) -> bool {
+        identity_state::capable(self, identity_state::CAP_NET_ADMIN)
+    }
+    fn net_raw(&self) -> bool {
+        identity_state::capable(self, identity_state::CAP_NET_RAW)
+    }
+
     // SO_SNDBUFFORCE and SO_RCVBUFFORCE: the sizes of SO_SNDBUF and SO_RCVBUF without the largest the system allows, for a process with privilege.
     fn force_buffer(&mut self, s: &Rc<Sock>, option: u64, value: u64, len: u64) -> i64 {
-        if self.uid != 0 {
+        if !self.net_admin() {
             return err(EPERM);
         }
         if (len as i32) < 4 {

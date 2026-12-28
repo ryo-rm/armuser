@@ -22,12 +22,16 @@ const MAP_PRIVATE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
 pub(crate) const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const MAP_ANONYMOUS: u64 = 0x20;
+// A kernel ignores it. The loader of glibc sets it on the reservation that it maps the image of a library into.
+const MAP_DENYWRITE: u64 = 0x800;
+const MAP_GROWSDOWN: u64 = 0x100;
 const MAP_NORESERVE: u64 = 0x4000;
 const MAP_HUGETLB: u64 = 0x4_0000;
 const MAP_HUGE_SHIFT: u32 = 26;
 // The flags MAP_SHARED_VALIDATE takes: every MAP_* of Linux but MAP_SYNC.
 const MAP_KNOWN: u64 = 0x3f << 26 | 0x17_f933;
 const MREMAP_MAYMOVE: u64 = 1;
+const MREMAP_FIXED: u64 = 2;
 // No user address space of AArch64 Linux is larger (52 address bits).
 const USER_SPACE: u64 = 1 << 52;
 // The end of the address space of a process on a kernel with 48 bits of it: no fixed mapping passes it.
@@ -39,6 +43,10 @@ const LAZY_MIN: u64 = 1 << 20;
 // The most mappings a process has (Proc::vm), each a record the layer keeps: the limit of a kernel (MAX_AREAS), which the areas count without the
 // pieces of the program and of its interpreter (report.rs, map_image), and room for those.
 const MAPPINGS_MOST: usize = MAX_AREAS + 16;
+// No mapping that grows down comes within this many bytes of an accessible one below it (the stack guard gap of Linux).
+const GUARD_GAP: u64 = 256 * PAGE;
+const PROT_GROWSDOWN: u64 = 0x0100_0000;
+const GROW_ROOM: u64 = 1 << 32;
 // A move by mremap may make up to this many mappings more; a kernel refuses one with fewer left below its limit.
 const MOVE_ROOM: usize = 3;
 
@@ -125,6 +133,10 @@ impl Proc {
             self.mem.give(new, old - new);
             self.forget(new, old);
         }
+        // What the break grows over can be written, the rest of the last page of the image too.
+        if addr > self.brk {
+            self.mem.unguard(self.brk, new);
+        }
         #[cfg(feature = "aarch32")]
         if new > old {
             self.mem.protect(old, new, 3);
@@ -169,7 +181,8 @@ impl Proc {
                 return -(ARMU_ERRNO_EOPNOTSUPP as i64);
             }
         }
-        if len == 0 {
+        let grows = flags & MAP_GROWSDOWN != 0;
+        if len == 0 || (grows && shared) {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
         if flags & MAP_HUGETLB != 0 {
@@ -227,6 +240,8 @@ impl Proc {
         // A reservation (PROT_NONE, private, anonymous) is address space only: the pages are handed out when mprotect opens them (linux.h, "Memory
         // report").
         let reserve = prot & 7 == 0 && !fd_is_file && !shared && !contents;
+        // A guard page or an arena to open later. The image of a library is none: its text and data stay where their accesses are fastest.
+        let guards = reserve && flags & MAP_DENYWRITE == 0;
         if fd_is_file && self.filed.len() >= MAX_AREAS {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
@@ -286,7 +301,7 @@ impl Proc {
         if written && !fixed && self.mem.lazy_gap(len).is_none() {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
-        let hint = if fixed { None } else { self.hinted(addr, len, object || (file.is_none() && len >= LAZY_MIN), reserve) };
+        let hint = if fixed { None } else { self.hinted(addr, len, object || guards || grows || (file.is_none() && len >= LAZY_MIN), reserve) };
         let (addr, fixed) = hint.map_or((addr, fixed), |at| (at, true));
         let prefer_direct = self.h.state().direct_mmap.get()
             && addr == 0
@@ -305,8 +320,14 @@ impl Proc {
                 return -(ARMU_ERRNO_ENOMEM as i64);
             }
             addr
-        } else if !fixed && ((object && self.mem.lazy_gap(len).is_some()) || (file.is_none() && len >= LAZY_MIN && !prefer_direct)) {
-            match self.mem.lazy_place(len) {
+        } else if !fixed && grows {
+            match self.place_growing(len) {
+                Some(at) => at,
+                None => return -(ARMU_ERRNO_ENOMEM as i64),
+            }
+        // Such a reservation is lazy whatever its size: there its pages have the protection they are given.
+        } else if !fixed && (((object || guards) && self.mem.lazy_gap(len).is_some()) || (file.is_none() && len >= LAZY_MIN && !prefer_direct)) {
+            match self.place_lazy(len) {
                 Some(at) => at,
                 None => return -(ARMU_ERRNO_ENOMEM as i64),
             }
@@ -315,7 +336,7 @@ impl Proc {
                 Ok(at) => at,
                 // A mapping that finds no room or no pages in the direct region is lazy: its pages are asked for one by one. A shared one of a file
                 // or a device too: no other process has its pages (a fork of its holder stops the run), so it is the process's own memory.
-                Err(r) if r == -(ARMU_ERRNO_ENOMEM as i64) && !fixed && self.stopped.is_none() => match self.mem.lazy_place(len) {
+                Err(r) if r == -(ARMU_ERRNO_ENOMEM as i64) && !fixed && self.stopped.is_none() => match self.place_lazy(len) {
                     Some(at) => at,
                     None => return r,
                 },
@@ -325,6 +346,10 @@ impl Proc {
         if at < self.mem.lazy_lo() {
             self.core.invalidate(at, len);
         }
+        // The new mapping is filled whatever its protection, which it gets below.
+        self.mem.unguard(at, at + len);
+        // A private copy of a file in a lazy area ends where the file does: an access to a page past it is SIGBUS.
+        let held = if shared || contents || device || at < self.mem.lazy_lo() { None } else { self.held_of(file.as_deref(), offset) };
         if let Some(first) = first.filter(|first| backing.is_none() || at < self.mem.lazy_lo() || first.is_err()) {
             #[cfg(feature = "aarch32")]
             self.mem.protect(at, at + len, 2);
@@ -341,6 +366,9 @@ impl Proc {
                 // The copy of the file found no free page: the mapping fails, and the process goes on.
                 return if self.mem.take_short() { -(ARMU_ERRNO_ENOMEM as i64) } else { r };
             }
+        }
+        if let Some(held) = held.filter(|&held| held < len) {
+            self.mem.guard_beyond(at + held, at + len);
         }
         let of_file = backing.is_some() && at >= self.mem.lazy_lo();
         let read_only = read_only || (of_file && file.as_ref().is_some_and(|f| f.status.get() & 3 != 2));
@@ -362,7 +390,7 @@ impl Proc {
             ObjectAt { object: shared_object, offset: if fd_is_file { offset } else { 0 } }
         });
         if let Some(o) = &object {
-            self.mem.share(at, at + len, o.clone(), prot as u8 & PROT_WRITE != 0, prot as u8 & PROT_EXEC != 0, !read_only);
+            self.mem.share(at, at + len, o.clone(), prot as u8 & PROT_EXEC != 0, !read_only);
         }
         if shared && object.is_none() {
             if prot & 2 != 0 { &mut self.shared } else { &mut self.shared_ro }.push((at, at + len));
@@ -389,7 +417,8 @@ impl Proc {
             writable: f.status.get() & 3 == 2,
         });
         let offset = if fd_is_file && (object.is_none() || of_file) { offset } else { 0 };
-        self.vm.map(at, at + len, Seg { end: 0, prot: (prot & 7) as u8, shared, offset, name, dev, object, read_only });
+        self.mem.guard(at, at + len, (prot & 7) as u8);
+        self.vm.map(at, at + len, Seg { end: 0, prot: (prot & 7) as u8, shared, offset, name, dev, object, read_only, grows, past_end: None });
         at as i64
     }
 
@@ -421,22 +450,74 @@ impl Proc {
             addr
         } else {
             let hint = self.hinted(addr, len, true, false).filter(|&at| self.mem.lazy_map(at, at + len));
-            match hint.or_else(|| self.mem.lazy_place(len)) {
+            match hint.or_else(|| self.place_lazy(len)) {
                 Some(at) => at,
                 None => return nomem,
             }
         };
         let prot = (prot & 7) as u8;
-        self.mem.share(at, at + len, object.clone(), prot & PROT_WRITE != 0, prot & PROT_EXEC != 0, !read_only);
+        self.mem.guard(at, at + len, prot);
+        self.mem.share(at, at + len, object.clone(), prot & PROT_EXEC != 0, !read_only);
         #[cfg(feature = "aarch32")]
         self.mem.protect(at, at + len, prot);
         let offset = object.offset;
-        self.vm.map(at, at + len, Seg { end: 0, prot, shared: true, offset, name: None, dev: None, object: Some(object), read_only });
+        self.vm.map(
+            at,
+            at + len,
+            Seg { end: 0, prot, shared: true, offset, name: None, dev: None, object: Some(object), read_only, grows: false, past_end: None },
+        );
         at as i64
     }
 
+    // A new lazy area of len bytes, the highest that keeps the guard gap below every mapping that grows down.
+    fn place_lazy(&mut self, len: u64) -> Option<u64> {
+        let mut limit = u64::MAX;
+        loop {
+            let at = self.mem.lazy_gap_below(len, limit)?;
+            let end = at + len;
+            match self.vm.above(end - 1).filter(|(start, s)| s.grows && start - end < GUARD_GAP) {
+                Some((start, _)) => limit = start.checked_sub(GUARD_GAP)?,
+                None => return self.mem.lazy_map(at, end).then_some(at),
+            }
+        }
+    }
+
+    // A lazy area for a mapping that grows down: far from the others, which are placed from the top, so that what it grows into stays free.
+    fn place_growing(&mut self, len: u64) -> Option<u64> {
+        let middle = (self.mem.lazy_lo() / 2 + (1 << 46)) & !(GROW_ROOM - 1);
+        let free = (0..64).find_map(|i| {
+            let end = middle.checked_sub(i * GROW_ROOM)?;
+            let at = end.checked_sub(len)?;
+            let from = at.checked_sub(GROW_ROOM)?;
+            (self.mem.lazy_range(from, end) && self.mem.lazy_vacant(from, end)).then_some(at)
+        });
+        free.filter(|&at| self.mem.lazy_map(at, at + len)).or_else(|| self.place_lazy(len))
+    }
+
+    // Moves the start of the mapping that grows down above addr to the page of addr, within the limit of the stack and the guard gap. False when
+    // it cannot.
+    pub(crate) fn grow_down(&mut self, addr: u64) -> bool {
+        let page = addr & !(PAGE - 1);
+        if page < self.mem.lazy_lo() || self.vm.holds(addr) {
+            return false;
+        }
+        let Some((start, seg)) = self.vm.above(addr).filter(|(_, s)| s.grows && s.name.is_none() && s.object.is_none()) else { return false };
+        let seg = seg.clone();
+        let near = self.vm.below(page).is_some_and(|s| !s.grows && s.prot & 7 != 0 && page.saturating_sub(s.end) < GUARD_GAP);
+        // RLIMIT_STACK measures the mapping that grows, not those a protection split from it above.
+        let size = seg.end - page;
+        if near || size > identity_state::stack(self) || !identity_state::address_space(self, start - page) || !self.mem.lazy_map(page, start) {
+            return false;
+        }
+        let prot = seg.prot;
+        self.vm.map(page, start, seg);
+        self.mem.guard(page, start, prot);
+        true
+    }
+
     // The place a hint names for len bytes: its page, not below the lowest address, when the range is free where a mapping of this kind may lie. A
-    // large one (anonymous, LAZY_MIN or more) lies among the lazy areas only. None leaves the choice to the layer, as a kernel ignores a taken hint.
+    // large one (anonymous, LAZY_MIN or more) lies among the lazy areas only, and none lies within the guard gap below a mapping that grows down.
+    // None leaves the choice to the layer, as a kernel ignores a taken hint.
     fn hinted(&self, addr: u64, len: u64, large: bool, reserve: bool) -> Option<u64> {
         let page = addr & !(PAGE - 1);
         if page == 0 {
@@ -448,7 +529,8 @@ impl Proc {
         // place takes nothing between the start of the image and the break, a gap between two segments included.
         let outside = end <= self.image.lo || at >= page_up(self.brk);
         let direct = !large && end <= self.stack_lo && outside && !self.overlaps(at, end) && (reserve || self.mem.free_bytes() >= len);
-        (lazy || direct).then_some(at)
+        let guarded = self.vm.above(end - 1).is_some_and(|(start, s)| s.grows && start - end < GUARD_GAP);
+        ((lazy || direct) && !guarded).then_some(at)
     }
 
     // MAP_HUGETLB answers as a kernel on which no huge page is reserved (the default, and what a program such as PHP's opcache meets before it falls back
@@ -631,6 +713,7 @@ impl Proc {
         #[cfg(feature = "aarch32")]
         self.mem.protect(addr, end, 0);
         self.vm.cut(addr, end);
+        self.mem.unguard(addr, end);
     }
     fn grown(&mut self, end: u64, grown: u64) {
         for list in [&mut self.shared, &mut self.shared_ro, &mut self.filed, &mut self.dontfork, &mut self.wipefork] {
@@ -652,6 +735,14 @@ impl Proc {
         {
             list.extend(more);
         }
+    }
+
+    // How many bytes from offset on, in whole pages, the regular file f holds. None for no regular file, or a host that does not say.
+    fn held_of(&self, f: Option<&crate::File>, offset: u64) -> Option<u64> {
+        let f = f.filter(|f| !f.chr)?;
+        let mut st = crate::host::ArmuHostStat::default();
+        let hfd = f.handle();
+        (hfd >= 0 && self.h.fstat(hfd, &mut st) >= 0).then(|| page_up(st.size).saturating_sub(offset))
     }
 
     // The first piece of the len bytes of the file at offset, read through the host position of the file before the mapping exists: the
@@ -754,8 +845,9 @@ impl Proc {
             || self.maps.get(self.maps.partition_point(|m| m.1 <= addr)).is_some_and(|m| m.0 < end)
     }
 
-    // Both ABIs check coverage and open reservations. A32 also enforces the resulting access rights.
     pub(crate) fn sys_mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
+        let grows = prot & PROT_GROWSDOWN != 0;
+        let prot = prot & !PROT_GROWSDOWN;
         if prot & !7 != 0 {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
@@ -766,6 +858,15 @@ impl Proc {
             return 0;
         }
         let Some((_, end)) = span(addr, len) else { return -(ARMU_ERRNO_ENOMEM as i64) };
+        // With PROT_GROWSDOWN the range begins where the mapping that grows down does.
+        let addr = match self.vm.first_in(addr, end).filter(|_| grows) {
+            Some((start, s)) if s.grows => start,
+            None if !grows => addr,
+            // The main stack grows down too, and is no entry of vm.
+            None if addr >= self.stack_lo && addr < GUEST_LO + self.size => self.stack_lo,
+            None if !self.mapped(addr, addr + PAGE) => return -(ARMU_ERRNO_ENOMEM as i64),
+            _ => return -(ARMU_ERRNO_EINVAL as i64),
+        };
         // Over a range with a hole a kernel changes what is mapped before the hole, then answers ENOMEM.
         let whole = self.mapped(addr, end);
         let reach = if whole { end } else { self.mapped_parts(addr, end).iter().next().filter(|part| part.0 == addr).map_or(addr, |part| part.1) };
@@ -802,7 +903,8 @@ impl Proc {
         #[cfg(feature = "aarch32")]
         self.mem.protect(addr, end, prot as u8 & 7);
         self.vm.protect(addr, end, (prot & 7) as u8);
-        self.mem.share_protect(addr, end, prot as u8 & PROT_WRITE != 0, prot as u8 & PROT_EXEC != 0);
+        self.mem.guard(addr, end, prot as u8 & 7);
+        self.mem.share_exec(addr, end, prot as u8 & PROT_EXEC != 0);
         // What another process stored while the range could not be executed dropped no decoded code here.
         if prot as u8 & PROT_EXEC != 0 && self.mem.any_shared(addr, end) {
             self.core.invalidate(addr, end - addr);
@@ -982,8 +1084,12 @@ impl Proc {
             }
             return zeroed;
         }
-        // MADV_POPULATE_READ and WRITE cannot make a page that lies past its object.
-        if matches!(advice, 22 | 23) && self.mem.share_bound(addr, end) < end {
+        // MADV_POPULATE_READ and WRITE are EINVAL where the protection does not give the access, and cannot make a page that lies past its file or
+        // object.
+        if matches!(advice, 22 | 23) && !self.mem.protection_holds(addr, end, if advice == 22 { PROT_READ } else { PROT_WRITE }) {
+            return -(ARMU_ERRNO_EINVAL as i64);
+        }
+        if matches!(advice, 22 | 23) && (self.mem.share_bound(addr, end) < end || self.mem.beyond_page(addr, end - addr).is_some()) {
             return -(ARMU_ERRNO_EFAULT as i64);
         }
         // The advice about a fork is kept per range: the opposite advice takes the range out again. A kernel keeps it per mapping and refuses to
@@ -1036,7 +1142,7 @@ impl Proc {
     // mremap: shrinks in place, grows in place when the pages above are free, and otherwise moves with MREMAP_MAYMOVE. A lazy area stays one, and
     // moves without a copy: its pages get new addresses. An area of the direct region that moves goes where mmap would put a mapping of the new
     // size, and the pages of zeros are not copied.
-    pub(crate) fn sys_mremap(&mut self, addr: u64, old: u64, new: u64, flags: u64) -> i64 {
+    pub(crate) fn sys_mremap(&mut self, addr: u64, old: u64, new: u64, flags: u64, target: u64) -> i64 {
         if flags & !3 != 0 {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
@@ -1052,11 +1158,27 @@ impl Proc {
         if new > USER_SPACE {
             return -(ARMU_ERRNO_EINVAL as i64);
         }
-        let (old, new) = (page_up(old), page_up(new));
-        let Some(end) = addr.checked_add(old) else { return -(ARMU_ERRNO_EFAULT as i64) };
+        let (mut old, new) = (page_up(old), page_up(new));
+        let fixed = flags & MREMAP_FIXED != 0;
+        if fixed {
+            let apart = |end: u64| addr.saturating_add(old) <= target || end <= addr;
+            let fits = target.checked_add(new).filter(|&end| end <= USER_SPACE);
+            if flags & MREMAP_MAYMOVE == 0 || !target.is_multiple_of(PAGE) || !fits.is_some_and(apart) {
+                return -(ARMU_ERRNO_EINVAL as i64);
+            }
+        }
+        let Some(mut end) = addr.checked_add(old) else { return -(ARMU_ERRNO_EFAULT as i64) };
         let lazy = addr >= self.mem.lazy_lo();
-        // Every page of the old range must be in an mmap area.
-        if if lazy { !self.mem.lazy_covers(addr, end) } else { self.area_reach(addr) < end } {
+        // Every page of the old range must be in an mmap area. A kernel asks a call that does not grow it for the first page only.
+        let held = if new <= old { addr + PAGE } else { end };
+        if if lazy { !self.mem.lazy_covers(addr, held) } else { self.area_reach(addr) < held } {
+            return -(ARMU_ERRNO_EFAULT as i64);
+        }
+        if fixed && (target >= self.mem.lazy_lo()) != lazy {
+            return self.limit("mremap", "to a fixed address across the direct region and the lazy areas", "");
+        }
+        // A kernel grows one mapping, not a range that holds several. It moves several when their size stays, after a shrink has unmapped the tail.
+        if (new > old && self.vm.slice(addr, end).len() > 1) || (fixed && new < old && self.vm.slice(addr, addr + new).len() > 1) {
             return -(ARMU_ERRNO_EFAULT as i64);
         }
         if new <= old {
@@ -1065,25 +1187,39 @@ impl Proc {
                 if r != 0 {
                     return r;
                 }
+                (old, end) = (new, addr + new);
             }
-            return addr as i64;
+            if !fixed {
+                return addr as i64;
+            }
+            // Where the range has a hole, a kernel leaves what the target holds: each mapped part moves by itself.
+            if !self.mapped(addr, end) {
+                for (lo, hi) in self.mapped_parts(addr, end).iter() {
+                    let r = self.sys_mremap(lo, hi - lo, hi - lo, flags, target + (lo - addr));
+                    if r < 0 {
+                        return r;
+                    }
+                }
+                return target as i64;
+            }
         }
-        // A kernel grows one mapping, not a range that holds several.
-        if self.vm.slice(addr, end).len() > 1 {
-            return -(ARMU_ERRNO_EFAULT as i64);
-        }
-        if !identity_state::address_space(self, new - old) {
+        if new > old && !identity_state::address_space(self, new - old) {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
         let Some(grown) = addr.checked_add(new) else { return -(ARMU_ERRNO_ENOMEM as i64) };
         // The pages a mapping of a file grows by are the next pages of the file in a kernel. The layer copied the file when mmap ran and does not
         // keep the descriptor, so it has nothing to fill them with.
-        if self.filed.overlaps(end - 1, end) || self.vm.slice(end - 1, end).iter().any(|s| s.2.dev.is_some()) {
+        if new > old && (self.filed.overlaps(end - 1, end) || self.vm.slice(end - 1, end).iter().any(|s| s.2.dev.is_some())) {
             return self.limit("mremap", "that grows a mapping of a file", "");
         }
+        // The pages of a device are the host's, which the copy to a new address would not follow.
+        if self.vm.slice(addr, end).iter().any(|s| s.2.dev.is_some()) {
+            return self.limit("mremap", "that moves a mapping of a device", "");
+        }
         if lazy {
-            if self.mem.lazy_range(end, grown) && self.mem.lazy_vacant(end, grown) && self.mem.lazy_map(end, grown) {
+            if !fixed && self.mem.lazy_range(end, grown) && self.mem.lazy_vacant(end, grown) && self.mem.lazy_map(end, grown) {
                 self.mem.share_grow(end, grown);
+                self.mem.guard_grown(end, grown);
                 self.vm.extend(addr, end, grown);
                 self.grown(end, grown);
                 return addr as i64;
@@ -1101,11 +1237,20 @@ impl Proc {
             if self.mem.lazy_split_refused(addr, end, 1) {
                 return -(ARMU_ERRNO_ENOMEM as i64);
             }
-            let Some(to) = self.mem.lazy_place(new) else { return -(ARMU_ERRNO_ENOMEM as i64) };
+            if fixed {
+                let r = self.sys_munmap(target, new);
+                if r != 0 {
+                    return r;
+                }
+            }
+            let Some(to) = (if fixed { self.mem.lazy_map(target, target + new).then_some(target) } else { self.place_lazy(new) }) else {
+                return -(ARMU_ERRNO_ENOMEM as i64);
+            };
             if !self.mem.lazy_move(addr, to, old) {
                 return self.stop(ARMU_STOP_MEMORY, "mremap: the page map of the core has no memory for the pages that move");
             }
             self.mem.share_grow(to + old, to + new);
+            self.mem.guard_grown(to + old, to + new);
             // The mapping keeps what the layer knows of it (shared, of a file, the advice about a fork) at its new address.
             let carried = self.carried(addr, end, to);
             self.vm.copy_to(addr, end, to);
@@ -1118,10 +1263,11 @@ impl Proc {
         let above_free = grown <= self.stack_lo && self.maps.get(self.maps.partition_point(|m| m.1 <= end)).is_none_or(|m| m.0 >= grown);
         // A reservation takes nothing from the run, and neither does its growth.
         let reserved = !self.mem.any_taken(addr, old);
-        if above_free && (reserved || self.mem.take(end, grown - end)) {
+        if !fixed && above_free && (reserved || self.mem.take(end, grown - end)) {
             // The new pages touch the area they grow, so they are no area more.
             self.claim(end, grown);
             self.core.invalidate(end, grown - end);
+            self.mem.guard_grown(end, grown);
             self.vm.extend(addr, end, grown);
             self.grown(end, grown);
             return addr as i64;
@@ -1136,8 +1282,16 @@ impl Proc {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
         // An area of the new size, placed as mmap places one. The limit of the address space was asked above for what the call adds.
-        let direct = if new >= LAZY_MIN { None } else { self.place(0, new, false, reserved).ok() };
-        let Some(to) = direct.or_else(|| self.mem.lazy_place(new)) else { return -(ARMU_ERRNO_ENOMEM as i64) };
+        let to = if fixed {
+            match self.place(target, new, true, reserved) {
+                Ok(to) => Some(to),
+                Err(e) => return e,
+            }
+        } else {
+            let direct = if new >= LAZY_MIN { None } else { self.place(0, new, false, reserved).ok() };
+            direct.or_else(|| self.place_lazy(new))
+        };
+        let Some(to) = to else { return -(ARMU_ERRNO_ENOMEM as i64) };
         if to < self.mem.lazy_lo() {
             self.core.invalidate(to, new);
         }
@@ -1146,6 +1300,8 @@ impl Proc {
             self.sys_munmap(to, new);
             return if self.mem.take_short() { -(ARMU_ERRNO_ENOMEM as i64) } else { -(ARMU_ERRNO_EFAULT as i64) };
         }
+        self.mem.guard_copy(addr, end, to);
+        self.mem.guard_grown(to + old, to + new);
         let carried = self.carried(addr, end, to);
         self.vm.copy_to(addr, end, to);
         self.vm.extend(to, to + old, to + new);
