@@ -67,6 +67,9 @@ ARMUSER_FIELD(9, 0, 0, 8, 0xffffffffffffffff, ARMU_ERR_FORMAT)      // a lazy ar
 ARMUSER_FIELD(9, 0, 8, 8, 0xffffffffffffffff, ARMU_ERR_FORMAT)      // end
 ARMUSER_FIELD(10, 0, 0, 8, 0xffffffffffffffff, ARMU_ERR_FORMAT)     // a lent page: its address in pages
 ARMUSER_FIELD(10, 0, 8, 8, 0xffffffffffffffff, ARMU_ERR_FORMAT)     // its page of the block
+ARMUSER_FIELD(15, 0, 0, 8, 0xffffffffffffffff, ARMU_ERR_FORMAT)     // a protected range: start, past its end
+ARMUSER_FIELD(15, 0, 8, 8, 0xffffffffffffffff, ARMU_ERR_FORMAT)     // end, unaligned
+ARMUSER_FIELD(15, 0, 16, 8, 0xffffffffffffffff, ARMU_ERR_FORMAT)    // its protection
 ARMUSER_FIELD(11, 102, 0, 4, 0xffffffff, ARMU_ERR_UNIMPL)           // a file opened by its path: kind
 ARMUSER_FIELD(11, 102, 4, 4, 0xffffffff, ARMU_ERR_FORMAT)           // status
 ARMUSER_FIELD(11, 102, 8, 4, 0xffffffff, ARMU_ERR_FORMAT)           // the flags of the host

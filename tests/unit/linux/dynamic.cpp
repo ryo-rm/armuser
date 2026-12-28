@@ -386,7 +386,7 @@ TEST_CASE("test_mprotect_changes_nothing_and_checks_the_range_is_aligned_and_map
       .sys(NR_mprotect, {kStackLo - 0x3000, ~0ull - 0x800, 3}, 24)    // a length that wraps when rounded up
       .sys(NR_mprotect, {0x400000, 0x1000, 5}, 25)                    // the image
       .sys(NR_mprotect, {kBrk0, 0x1000, 3}, 26)                       // past the image, where nothing is mapped
-      .sys(NR_mprotect, {kStackLo, 0x1000, 0x1000000}, 27)            // PROT_GROWSDOWN
+      .sys(NR_mprotect, {0x400000, 0x1000, 0x1000000}, 27)            // PROT_GROWSDOWN of a mapping that does not grow down
       .finish();
   g.start(c);
   g.run();
@@ -436,14 +436,12 @@ TEST_CASE("test_prctl_options_the_layer_does_not_have_are_einval") {
   Proc g;
   Guest c;
   c.sys(NR_prctl, {22, 2, 0, 0, 0}, 19)     // PR_SET_SECCOMP
-      .sys(NR_prctl, {1, 9, 0, 0, 0}, 20)   // PR_SET_PDEATHSIG
       .sys(NR_prctl, {65, 1, 0, 0, 0}, 21)  // PR_SET_MDWE
       .finish();
   g.start(c);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), -kEinval);
-  CHECK_EQ(g.x(20), -kEinval);
   CHECK_EQ(g.x(21), -kEinval);
 }
 

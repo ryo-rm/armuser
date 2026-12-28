@@ -15,6 +15,7 @@ const SOCK_CLOEXEC: u64 = O_CLOEXEC;
 const SOCK_MAX: u64 = 11;
 const SOCK_PACKET: u64 = 10;
 const IPPROTO_MAX: i32 = 263;
+pub(crate) const MIN_RCVBUF: i32 = 2304;
 const SO_REUSEADDR: u64 = 2;
 const SO_KEEPALIVE: u64 = 9;
 const SO_LINGER: u64 = 13;
@@ -38,7 +39,7 @@ const MSG_WAITFORONE: u64 = 0x10000;
 pub(crate) const MSG_PEEK: u64 = 2;
 const MSG_CTRUNC: u32 = 8;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
-const MSG_TRUNC: u64 = 0x20;
+pub(crate) const MSG_TRUNC: u64 = 0x20;
 const EACCES: i32 = 13;
 const ENETUNREACH: i32 = 101;
 const EPROTOTYPE: i32 = 91;
@@ -63,7 +64,6 @@ const AF_PACKET: u16 = 17;
 const EPERM: i32 = 1;
 const ESOCKTNOSUPPORT: i32 = 94;
 const PF_UNIX: u64 = 1;
-const TRUNC_STREAM: &str = "with MSG_TRUNC on a stream";
 const WAITALL: &str = "with MSG_WAITALL that waits for all the bytes";
 const MSG_OOB: u64 = 1;
 const MSG_ERRQUEUE: u64 = 0x2000;
@@ -103,11 +103,11 @@ pub(crate) const ROWS: &[Call] = &[
         },
     ),
     // The stops of a datagram socket name recvfrom, whichever call receives.
-    call("recvfrom", "read close datagram receive", &[], &[NOTHING_SENT, TO_OUTSIDE, CLOSED_WHILE_WAITING, TRUNC_STREAM, WAITALL], |p, a| {
+    call("recvfrom", "read close datagram receive", &[], &[NOTHING_SENT, TO_OUTSIDE, CLOSED_WHILE_WAITING, WAITALL], |p, a| {
         let a = ints(a, [0, 3]);
         p.recvfrom(a)
     }),
-    call("recvmsg", "read close datagram receive", &[], &[CLOSED_WHILE_WAITING, TRUNC_STREAM, WAITALL], |p, a| {
+    call("recvmsg", "read close datagram receive", &[], &[CLOSED_WHILE_WAITING, WAITALL], |p, a| {
         let a = ints(a, [0, 2]);
         p.recvmsg(a[0], a[1], a[2])
     }),
@@ -207,7 +207,7 @@ pub(crate) const ROWS: &[Call] = &[
         "recvmmsg",
         "datagram receive",
         &[],
-        &["with a timeout", "that waits for more messages after the first", CLOSED_WHILE_WAITING, TRUNC_STREAM, WAITALL],
+        &["with a timeout that waits", "that waits for more messages after the first", CLOSED_WHILE_WAITING, WAITALL],
         |p, a| {
             let a = ints(a, [0, 2, 3]);
             p.recvmmsg(a)
@@ -271,13 +271,10 @@ impl Proc {
         if s.datagram.is_some() || s.packets() {
             return None;
         }
-        if flags & MSG_TRUNC != 0 {
-            return Some(self.limit(call, TRUNC_STREAM, ""));
-        }
         if flags & MSG_WAITALL != 0 && !nonblock && s.short_of(wanted, &self.h) {
             return Some(self.limit(call, WAITALL, ""));
         }
-        (flags & MSG_PEEK != 0 && s.stream(self.h.state()).is_some()).then_some(err(ARMU_ERRNO_EOPNOTSUPP))
+        None
     }
     fn sock(&self, fd: u64) -> Result<(Rc<File>, Rc<Sock>), i64> {
         let Some(f) = self.file(fd).filter(|f| f.status.get() as u64 & O_PATH == 0).cloned() else { return Err(err(ARMU_ERRNO_EBADF)) };
@@ -327,7 +324,7 @@ impl Proc {
         self.open_socket(Sock::new(family, self.cred()), kind & SOCK_NONBLOCK, kind & SOCK_CLOEXEC != 0)
     }
 
-    // The refusals of socket and socketpair, in the order a kernel makes them.
+    // In the order of a kernel.
     fn socket_refusal(domain: u64, kind: u64, protocol: u64) -> Option<i64> {
         if domain == 0 || domain >= 46 {
             return Some(err(ARMU_ERRNO_EAFNOSUPPORT));
@@ -476,7 +473,7 @@ impl Proc {
                 return err(ARMU_ERRNO_EINVAL);
             }
             // The ports below 1024 are root's.
-            if (1..1024).contains(&port) && self.uid != 0 {
+            if (1..1024).contains(&port) && !identity_state::capable(self, identity_state::CAP_NET_BIND_SERVICE) {
                 return err(EACCES);
             }
             let Ok(mut global) = self.h.state().sockets.try_borrow_mut() else { return err(ARMU_ERRNO_EIO) };
@@ -834,7 +831,7 @@ impl Proc {
                 return err(ARMU_ERRNO_ENOENT);
             }
             // Write permission on the file is what a kernel asks of the one who connects to it, before it asks what the file is.
-            if !missing && !self.fs_privileged() && !self.permits_fs(&found, 2) {
+            if !missing && !self.permits_fs(&found, 2) {
                 return err(EACCES);
             }
             // No file, or a socket file that is the host's own (the names of the run are regular files to the host): the host may serve the path.
@@ -1125,7 +1122,7 @@ impl Proc {
             (SOL_SOCKET, _) => {
                 // A negative value is a large one, as the kernel reads it as unsigned before it limits it.
                 let size = (v as u32).min(4_194_304) as i32 * 2;
-                s.with(|st| if option == SO_SNDBUF { st.bufs[0] = size.max(4608) } else { st.bufs[1] = size.max(9216) });
+                s.with(|st| if option == SO_SNDBUF { st.bufs[0] = size.max(4608) } else { st.bufs[1] = size.max(MIN_RCVBUF) });
             }
             (IPPROTO_TCP, TCP_NODELAY) => s.with(|st| st.nodelay = v != 0),
             (IPPROTO_TCP, TCP_CORK) => s.with(|st| st.cork = v != 0),
@@ -1203,8 +1200,8 @@ impl Proc {
             (SOL_SOCKET, SO_KEEPALIVE) => one(st.keepalive as i32),
             (SOL_SOCKET, SO_ACCEPTCONN) => one(matches!(st.phase, Phase::Listening { .. }) as i32),
             (SOL_SOCKET, SO_LINGER) => [one(st.linger[0]), one(st.linger[1])].concat(),
-            // The process on the other side when the connection was made: nobody, for a socket that is not connected.
-            (SOL_SOCKET, _) => match st.peer_cred.filter(|_| s.local()) {
+            // A kernel gives a listener its own credentials as those of its peer.
+            (SOL_SOCKET, _) => match st.peer_cred.or_else(|| matches!(st.phase, Phase::Listening { .. }).then_some(st.cred)).filter(|_| s.local()) {
                 Some(c) => [c.pid.to_le_bytes(), c.uid.to_le_bytes(), c.gid.to_le_bytes()].concat(),
                 None => [one(0), one(-1), one(-1)].concat(),
             },
@@ -1446,13 +1443,16 @@ impl Proc {
     // waits; the ones after it take what is there when the caller says so (MSG_WAITFORONE, or no waiting at all).
     fn recvmmsg(&mut self, a: [u64; 6]) -> i64 {
         let (fd, vec, count, flags, timeout) = (a[0], a[1], a[2], a[3], a[4]);
+        // A kernel reads and checks the timeout before it looks at the descriptor.
+        let span = match (timeout != 0).then(|| self.timespec(timeout)).transpose() {
+            Ok(span) => span,
+            Err(e) => return e,
+        };
         let (f, s) = match self.receive_sock(fd, "recvmmsg") {
             Ok(found) => found,
             Err(e) => return e,
         };
-        if timeout != 0 {
-            return self.limit("recvmmsg", "with a timeout", "");
-        }
+        let deadline = span.map(|span| self.h.clock(crate::host::ARMU_HOST_CLOCK_MONOTONIC).saturating_add(span));
         let nonblock = f.status.get() as u64 & O_NONBLOCK != 0 || flags & MSG_DONTWAIT != 0;
         if let Some(e) = self.receive_refusal(&s, flags, u64::MAX, nonblock, "recvmmsg") {
             return e;
@@ -1467,24 +1467,29 @@ impl Proc {
                 Err(e) => *e,
             };
             if !matches!(self.after, After::Return) || self.stopped.is_some() {
-                return r;
+                // The time a call has left is not known once it has waited.
+                return if span.is_some() && self.stopped.is_none() { self.limit("recvmmsg", "with a timeout that waits", "") } else { r };
             }
             if r == err(ARMU_ERRNO_EAGAIN) && received != 0 && !nonblock && flags & MSG_WAITFORONE == 0 {
                 return self.limit("recvmmsg", "that waits for more messages after the first", "");
             }
             if r < 0 || self.put(at.saturating_add(crate::abi!(self, 28, 56)), &(r as u32).to_le_bytes()).is_none() {
-                return if received != 0 {
-                    received as i64
-                } else if r < 0 {
-                    r
-                } else {
-                    err(ARMU_ERRNO_EFAULT)
-                };
+                if received != 0 {
+                    break;
+                }
+                return if r < 0 { r } else { err(ARMU_ERRNO_EFAULT) };
             }
             if let Ok(m) = &m {
                 self.message_received(&s, at, m, got, flags);
             }
             received += 1;
+            // The time is looked at after each message, as a kernel does.
+            if span == Some(0) {
+                break;
+            }
+        }
+        if let (Some(deadline), true) = (deadline, received != 0) {
+            self.leave_time(timeout, deadline);
         }
         received as i64
     }

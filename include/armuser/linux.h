@@ -12,11 +12,15 @@
    errno that a kernel without the feature, or one asked by a process without privilege, gives. A reserved encoding and an instruction of a feature the
    engine does not report are SIGILL; a known gap of the core stops the run ("Faults", below).
    Processes. clone makes a process for fork (SIGCHLD alone) and for vfork (CLONE_VM | CLONE_VFORK | SIGCHLD), each also with CLONE_CHILD_SETTID and
-   CLONE_CHILD_CLEARTID; a thread is described below, and every other flag stops the run. The child gets a copy of the registers of the calling thread
+   CLONE_CHILD_CLEARTID; CLONE_PIDFD gives the parent a pidfd of the child (EINVAL for a thread). Without SIGCHLD the parent is told nothing of the end of the child and takes it with __WCLONE or
+   __WALL alone, until the child execs or passes to another parent. A thread is described below, and every other flag stops the run. The child gets a copy of the registers of the calling thread
    and of the mapped memory (shared memory is shared: see "Shared memory"), has that one thread, and shares the open files with their positions. The child of a vfork runs on the memory of its parent, and the calling thread waits until the child execs or exits: it then finds what the child stored. A signal for the
    waiting thread is acted on after that. The child may not make a thread, and a shared mapping that a fork could not share (see "Shared memory") that it made stops the run when it gives the memory back. A parent with several
    threads waits the same, but its child gets a copy: what that child stores does not reach the parent, so glibc's posix_spawn reports success there for a program that cannot be
    executed, and the child exits with status 127. At most 64 processes exist at a time, children not waited for included (EAGAIN).
+   PR_SET_PDEATHSIG asks for a signal at the exit of the thread that made the calling process, also when its process goes on. A forked process and a new
+   thread start with none. A change of an effective or a file-system id takes the request back, which the change of a file-system id to the effective one by
+   execve is, and so does an execve that gives AT_SECURE 1 or gives a permitted capability back.
    ETXTBSY. execve of a file that a description of the run has open for writing (also a script's interpreter and the interpreter of an ELF file), and an
    open for writing, an O_TRUNC or a truncate of a file that a process of the run execed and still runs, fail with ETXTBSY. The program the embedder
    started the run with, and what is written from outside the run, are not seen.
@@ -34,7 +38,8 @@
    bit that would give ids the process does not have stops the run, unless the process may not gain privileges (PR_SET_NO_NEW_PRIVS). An ET_DYN program goes to one
    sixteenth of the memory, above the guest base, with the heap after it; the interpreter goes at the top of the mmap range, below the stack: the
    same addresses every run. The vector holds AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_FLAGS, AT_ENTRY, AT_UID, AT_EUID, AT_GID, AT_EGID,
-   AT_PLATFORM, AT_HWCAP, AT_CLKTCK, AT_SECURE, AT_RANDOM, AT_HWCAP2 and AT_EXECFN; it has no vDSO (AT_SYSINFO_EHDR). wait4 and waitid report children that exited, by pid or process group, with the processor time and the peak of
+   AT_PLATFORM, AT_HWCAP, AT_CLKTCK, AT_SECURE, AT_RANDOM, AT_HWCAP2 and AT_EXECFN; it has no vDSO (AT_SYSINFO_EHDR). AT_SECURE is 0 for the program
+   the run starts with, and after execve what a kernel makes of the ids and the capabilities. wait4 and waitid report children that exited, by pid or process group, with the processor time and the peak of
    memory the layer has for them and zeros for the rest; no child is ever reported stopped or continued. The run ends when the
    initial process exits, and the processes alive then are dropped.
    Threads. clone with CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD makes a thread: a cpu with a copy of the caller's registers,
@@ -73,8 +78,8 @@
    removed directory is ENOENT. A change from outside the run is not followed: calls act on what has the name. Renaming or removing /proc or /sys
    is EBUSY, as for a mount point. Where this differs from a kernel: "." of a removed directory (open, stat, chdir) and ".." past a removed
    parent are ENOENT, and below a directory whose path reached PATH_MAX every lookup is ENOENT.
-   Events. epoll watches are level-triggered or edge-triggered (EPOLLET), with EPOLLONESHOT; EPOLLEXCLUSIVE is taken and every set that watches
-   the file is told. An edge is a wake-up of the file as a kernel counts them: bytes or a connection that arrive, room that appears where there
+   Events. epoll watches are level-triggered or edge-triggered (EPOLLET), with EPOLLONESHOT; with EPOLLEXCLUSIVE an event of a pipe, an eventfd
+   or a socket of the run reaches one set whose waiter was blocked, and every other watch of the file is told as without it; a close or a shutdown is told to every watch. An edge is a wake-up of the file as a kernel counts them: bytes or a connection that arrive, room that appears where there
    was none, an expiry of a timerfd, a signal for a signalfd, a shutdown or a close of the other end. Of a stream of the host and of a
    connection or a datagram socket the host carries, the layer knows only what armu_host.poll says: such a file is reported again when it becomes
    ready after an epoll_pwait saw that it was not, and after the guest read from it or wrote to it, not when more arrives at a stream that was
@@ -98,7 +103,9 @@
    descriptor is a connection the peer reset (ECONNRESET), and a listening socket or a connection of the run is as it was. The address an
    outside connection leaves from is the host's, and the layer does not ask for it: getsockname reports the unspecified address of the family
    and the port the socket was bound to or one the layer chooses, the same on every host. A connect outside from a socket bound to a loopback address, and sendfile to
-   an outside connection stop the run by name; FIONREAD there is ENOTTY and MSG_PEEK EOPNOTSUPP. TCP_NODELAY, TCP_CORK, SO_KEEPALIVE, the keep-alive times and the buffer sizes are kept and read back for every
+   an outside connection stop the run by name; FIONREAD and TIOCOUTQ there are ENOTTY. MSG_PEEK keeps the bytes it looked at in the layer, at most 65536 of them,
+   for the receives that follow; a close that leaves some is a reset. On a socket of the run TIOCOUTQ tells the bytes sent that the other end
+   has not read, of the local family, and 0 of the internet families. TCP_NODELAY, TCP_CORK, SO_KEEPALIVE, the keep-alive times and the buffer sizes are kept and read back for every
    socket and are not passed to the host (host.h says why: nothing is held back). TCP_INFO (read only) tells tcpi_state, which a program tests to find a peer that
    went away (TCP_CLOSE for a socket that is not connected or whose two directions are done, TCP_LISTEN, TCP_ESTABLISHED, TCP_FIN_WAIT2 after the guest shut its
    writing, TCP_CLOSE_WAIT after the peer did), and a listener's queue and backlog; the layer models nothing else, so the timers, sizes, windows and counters that a kernel fills (rto, mss, pmtu,
@@ -125,7 +132,7 @@
    A sender whose user is not 0 and has more descriptors on their way than the sender may open gets ETOOMANYREFS, as does a send of one on a stream of the host.
    Credentials name a process, thread, process group or session of the run (ESRCH for another id). A stream of the host carries bytes alone: the
    credentials of a send are checked and not sent. A netlink socket takes SCM_CREDENTIALS as a local one does and answers SCM_RIGHTS with EINVAL. A socket of an
-   internet family drops SCM_RIGHTS and SCM_CREDENTIALS. Another control message to such a socket, and on a stream MSG_TRUNC and a MSG_WAITALL
+   internet family drops SCM_RIGHTS and SCM_CREDENTIALS. Another control message to such a socket, and on a stream a MSG_WAITALL
    that would wait stop the run by name. An option the layer does not have is ENOPROTOOPT. SO_REUSEPORT is kept, but no port is shared: a second bind is EADDRINUSE. A socket of a kind or a family it does not have is refused:
    EPERM for packet and raw sockets of the other families, ESOCKTNOSUPPORT or EAFNOSUPPORT for the others.
    Datagram sockets of the two internet families send to addresses outside the run through the host (armu_host.open_datagram, sendto, recvfrom; host.h,
@@ -154,12 +161,15 @@
    whose file has no path reads pipe:[n], socket:[n], anon_inode:[eventfd] (eventpoll, timerfd, signalfd, pidfd, mqueue), "/memfd:NAME (deleted)", or /dev/null,
    /dev/tty, a pipe or a socket for a standard stream; opening the link gives a new end of a pipe, a new open file of a memfd, the same open file for a standard
    stream, and ENXIO for the others. The first program is given as bytes: its exe is the file that argv[0] names (searched along PATH) when that file has the
-   same size as the program starts, and is not there otherwise. environ, auxv, maps, fdinfo and the links are read by the process itself, by one whose
+   same size as the program starts, and is not there otherwise. environ, auxv, maps, smaps, fdinfo and the links are read by the process itself, by one whose
    filesystem ids are the ids of the process, and by a privileged one; after PR_SET_DUMPABLE 0, only by itself and by a privileged one. The files keep their owner,
    and a change of ids does not clear "dumpable", so the layer lets some reads through that a kernel refuses.
-   status has no VmPeak. The inode numbers of these files fit 32 bits.
+   status has no VmPeak. smaps gives the sizes of the memory report (diagnostics.h) without Shared_Clean and Shared_Dirty: a fork copies, so the layer has no pages that a parent and its child share. It also
+   lacks Private_Clean and Private_Dirty for a shared mapping and for every mapping of a file, the writable data of a program included (their written pages are not
+   told apart), and Pss for a shared mapping: a sum over such a field leaves those mappings out. The inode numbers of these files fit 32 bits.
    /proc/meminfo, stat, cpuinfo, uptime, loadavg, version, filesystems and mounts; /proc/sys/kernel/ostype, osrelease, hostname ("armuser"), pid_max and
-   random/uuid and boot_id; /proc/sys/vm/overcommit_memory and max_map_count. MemTotal is memory_bytes, MemFree and MemAvailable are what the reading process
+   random/uuid and boot_id; /proc/sys/vm/overcommit_memory and max_map_count;
+   /proc/sys/kernel/tainted and version, /proc/sys/fs/pipe-max-size, and uid_map and gid_map of a process. MemTotal is memory_bytes, MemFree and MemAvailable are what the reading process
    can still take, and a field with no meaning here is 0. uptime, the btime of stat and the uptime of sysinfo count from armu_linux_new (armu_linux_exec_core
    does not move that start). The three averages of loadavg are 0, its numbers of threads are those of the run. stat and cpuinfo have one entry per configured
    processor: the time the threads have run is shared evenly between them, BogoMIPS is a constant, and Features are the hwcaps of the auxiliary vector (the list
@@ -186,6 +196,10 @@
    process (EAGAIN to all senders but kill, whose signal is dropped). Setting an action that ignores a signal discards the ones that wait.
    What a guest makes the layer keep is charged to the memory budget of the run (the size of guest memory): an epoll watch costs 128 bytes, and EPOLL_CTL_ADD fails with ENOSPC, the answer of a kernel at max_user_watches, when the budget has no room.
    F_SETLKW fails with EDEADLK when its wait would close a circle of processes that wait for each other's record locks.
+   The F_OFD_ commands lock for an open file instead of a process; its locks go when the file closes. No lease is granted: F_GETLEASE answers F_UNLCK.
+   preadv2 and pwritev2 take RWF_HIPRI, RWF_DSYNC, RWF_SYNC and RWF_NOAPPEND; RWF_NOWAIT, RWF_APPEND, and RWF_NOAPPEND on a file opened with
+   O_APPEND, stop the run by name. execveat with
+   AT_EMPTY_PATH runs a file that its path still reaches, and stops the run for one that has none (a memfd, a removed file).
    Faults. A fault of guest code is the signal Linux sends, delivered at once to the thread that faulted with si_code and si_addr set: SIGSEGV for
    a read, a write or a fetch outside guest memory (SEGV_MAPERR, or SEGV_ACCERR where a mapping holds the address), SIGBUS for an alignment fault (BUS_ADRALN) and for a page past the end of shared memory (BUS_ADRERR), SIGILL for every undefined instruction (ILL_ILLOPC):
    an encoding the architecture leaves unallocated, UDF, an instruction of a feature the engine does not report (AT_HWCAP and the ID registers say it is absent,
@@ -193,8 +207,8 @@
    that the core does not support, and a form of a feature of its list that the decoder has no case for. SIGTRAP is
    for BRK (TRAP_BRKPT). pc in the frame is the faulting instruction, and a handler that moves it on continues. A thread that blocks or ignores the signal, or has
    the default action, ends its process by it, as the kernel does (killed by that signal); for the initial process the message then names the fault too: the
-   instruction word, pc, and the feature when the core knows it. An mrs of an ID register the kernel does not answer is SIGILL too. A system register the layer
-   does not know stops the run by name.
+   instruction word, pc, and the feature when the core knows it. An mrs or msr of a system register that the engine does not report, or that a kernel does
+  not let a program use, is SIGILL too.
    Memory. memory_bytes (armu_linux_config) sets the size of the logical block of a process. Its direct region, [65536, 65536 + memory_bytes), holds the
    program, the heap, the stack and the mappings that are used whole, at their guest addresses. The plain WebAssembly module backs this region in pieces on first use. memory_bytes is also the limit of what the
    process holds, counted in 4 KiB pages, as the memory limit of a control group is: a mapping is granted whatever its size, as a kernel that
@@ -203,7 +217,7 @@
    memory for the guest (65536 bytes for each pipe, taken when it is made, the bytes of a socket, a queue, a file in memory, open host files, record locks, timers,
    queued signals, the System V objects and each direction of a connection from outside) may not sum to more than memory_bytes, and the call that
    would pass it fails with the errno of the kernel limit it stands for (ENOMEM, ENOBUFS, ENFILE, ENOSPC, EAGAIN or ENOLCK, by call) where a kernel would fail much later. It is not the budget of armu_linux_step, which counts instructions. A lazy area is a mapping whose pages get memory at their first touch: by default an anonymous mapping of 1 MiB or
-   more, and a mapping that the direct region has no room or no free pages for. Lazy areas lie above the direct region, from 2^47 down,
+   more, those that "Placement" below names, and a mapping that the direct region has no room or no free pages for. Lazy areas lie above the direct region, from 2^47 down,
    and their pages are on the page map of the core, which is slower to reach. The memory of such a page is a free page of the block: of the gap
    below the program first, then the lowest, and when the heap or a mapping of the direct region needs that page the contents move to another one.
    The stack is in the direct region and held whole from the start (one eighth of memory_bytes, at most 8 MiB), irrespective of when its backing is allocated. For page-by-page first touches see diagnostics.h, "First touch". Nothing writes a page before it is handed out: a page is read then and zeroed only if it
@@ -215,38 +229,55 @@
    range of the lazy areas (from the next 1 GiB above the direct region, 2^40 at least, to 2^47) stops the run by name: a kernel has that address
    space and the layer has not (at 2^48 and above it is ENOMEM, as for a kernel).
    An address given without MAP_FIXED is a hint: it is taken, rounded down to its page, where that range is free and a mapping of its kind may lie (an
-   anonymous one of 1 MiB or more among the lazy areas only); else the layer chooses the place, as a kernel ignores a taken hint.
+   anonymous one of 1 MiB or more, and one that "Placement" below puts among the lazy areas, there only); else the layer chooses the place, as a kernel ignores a taken hint.
    MAP_FIXED_NOREPLACE maps at the address as MAP_FIXED does and answers EEXIST where a page of the range is mapped (Ruby's YJIT reserves its code region so,
-   with PROT_NONE and mprotect later). The protection is taken and not enforced.
+   with PROT_NONE and mprotect later).
    MAP_HUGETLB answers as a kernel with no huge page reserved: ENOMEM, or EINVAL for a size, length or address no huge page could have (PHP's opcache then maps
    ordinary pages), also with MAP_NORESERVE. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (CLOCK_PROCESS_CPUTIME_ID, on the
    host's monotonic clock), both the same, and send SIGVTALRM and SIGPROF when it has passed; a process that waits is not signalled.
    Taken without effect, where the guest can tell only by what does not happen: O_SYNC and O_DSYNC (the layer has no cache of its own to bypass), the
-   locks of mlock and MS_INVALIDATE (nothing is locked or swapped by the layer's choice), MAP_GROWSDOWN (the mapping does not grow),
-   F_SETOWN, F_SETOWN_EX and F_SETSIG (kept and read back; no SIGIO is sent), PR_SET_KEEPCAPS (kept; capabilities do not change with it), and a
+   locks of mlock and MS_INVALIDATE (nothing is locked or swapped by the layer's choice),
+   F_SETOWN, F_SETOWN_EX and F_SETSIG (kept and read back; no SIGIO is sent), and a
    resource limit the layer does not enforce (kept and read back). A pipe holds 65536 bytes whatever F_SETPIPE_SZ asked for below that, and more is EPERM.
    No SIGIO is sent, so F_SETFL or FIOASYNC that turns on O_ASYNC of a pipe, a socket, a character device or a standard stream stops the run; a file
-   has nothing to signal and keeps the flag as its open gave it. A limit that would be passed without the layer noticing is not taken: lowering
-   RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_NPROC or RLIMIT_SIGPENDING below its default stops the run. PR_CAPBSET_DROP is EPERM.
+   has nothing to signal and keeps the flag as its open gave it. F_SETFL that changes O_APPEND of a host file opens it again by its path, and stops
+   the run for one that its path no longer reaches, one a shared mapping writes through, a directory or a device. A limit that would be passed without the layer noticing is not taken: lowering
+   RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_NPROC or RLIMIT_SIGPENDING below its default stops the run.
+   Capabilities. A process has the sets of capabilities(7) and the securebits, one of each for all its threads, where a kernel keeps them for each
+   thread. A process of user 0 starts with every capability and any other with none. capget, capset, the prctl options of the bounding and the
+   ambient set, of the securebits and of PR_SET_KEEPCAPS, the setuid family and execve change them as a kernel does, and what a capability
+   permits is asked of the effective set. A file has no capabilities of its own.
    Files. A file, a directory or a symbolic link a process creates belongs to its file-system ids (setfsuid, setfsgid, setuid), or to the group of the directory
    it is in when that has the set-group-id bit, which a new directory then has too; the layer gives the owner through the host table (host.h, chown) and the
-   permission bits are the mode asked less the umask. O_NOATIME is for the owner of the file and for a process whose file-system user is 0, and EPERM for the
+   permission bits are the mode asked less the umask. O_NOATIME is for the owner of the file and for a process with CAP_FOWNER, and EPERM for the
    others (the layer keeps no access times). lseek SEEK_DATA and SEEK_HOLE of a regular file answer as a kernel does for a file system without holes: data to
    the end of the file, one hole there, ENXIO from the end on and for a negative offset, EINVAL for a directory.
    MADV_DONTNEED, munmap of a part and a mapping with MAP_FIXED over a part give the pages of a lazy area back to the block, and what stays
    mapped there reads as zeros. mremap moves a lazy area by giving its pages new addresses, without a copy, and an area of the direct region that
-   grows to 1 MiB moves to a lazy area. fork copies the pages that hold something, of both kinds, and the child has the same lazy areas. mincore
+   grows to 1 MiB moves to a lazy area (MREMAP_FIXED does not move between the two: the run stops). fork copies the pages that hold something, of both kinds, and the child has the same lazy areas. mincore
    reports a page of a lazy area as in memory once it was touched and every page of the direct region that a mapping holds as in memory (a
    reservation that mprotect has not opened holds none: see diagnostics.h, "Memory report"); sysinfo reports
    memory_bytes as the total and the pages nothing holds as free; ru_maxrss of getrusage is the most the process held at a time. The lazy areas and
    the pages they hold are state of the process, inside the snapshot like the rest of it.
-   Guest memory is readable, writable and executable wherever it is mapped: mmap accepts private mappings, anonymous or of a file, anonymous MAP_SHARED
-   mappings (see "Shared memory"), of a file (see "Shared files") and of a memory file (see "Memory files"), and does not
-   enforce their protection: memory stays accessible when mprotect takes the access away.
+   mmap accepts private mappings, anonymous or of a file, anonymous MAP_SHARED mappings (see "Shared memory"), of a file (see "Shared files") and of
+   a memory file (see "Memory files").
+   Protection. In the lazy areas the guest is held to the protection of mmap and mprotect: a load, a store or an instruction fetch that it does not
+   allow is SIGSEGV (SEGV_ACCERR), where PROT_WRITE and PROT_EXEC give reading too, and a private mapping of a file there is SIGBUS (BUS_ADRERR) on
+   a page wholly past the end of the file. In the direct region the loads, stores and instructions of the guest are not held to it: memory there stays
+   accessible when mprotect takes the access away. A system call follows the protection in both: EFAULT for a buffer that it may not read or write.
+   Placement. MAP_FIXED maps at its address. Without it these lie among the lazy areas whatever their size: a shared object (see "Shared memory"),
+   a private anonymous PROT_NONE mapping without MAP_DENYWRITE (a guard page, or an arena to open later) and a mapping with MAP_GROWSDOWN. The
+   first two lie in the direct region where the lazy areas have no room. A PROT_NONE mapping with MAP_DENYWRITE, as the loader of glibc makes for a
+   library, is placed as any other mapping.
+   A private anonymous mapping with MAP_GROWSDOWN that lies among the lazy areas grows down to the page of an access below it, while the mapping
+   that grows stays within RLIMIT_STACK, and keeps 256 pages from an accessible mapping below; so do a signal frame, the buffer of read and write and
+   a result that a system call copies out below it, and no other access of a system call. In the direct region it does not grow. No hint places a
+   mapping within the 256 pages below it, and mprotect with PROT_GROWSDOWN reaches its start. MAP_SHARED with MAP_GROWSDOWN is EINVAL.
    Where the guest has no memory in the direct region, at an address that no mapping holds or in a reservation that mprotect has not opened (a
    private anonymous PROT_NONE mapping: see diagnostics.h, "Memory report"), a system call fails with EFAULT, for a buffer it would read as for one it would
-   write, and no byte moves; a read or a write whose buffer begins in memory and runs out of it moves the bytes that fit (a buffer whose end is not below 2^48 is EFAULT first, as a kernel
-   checks it); the count of a read or a write of a file is the whole of it, up to the end of the file and the end of the buffer's memory, whether the buffer is in the block or in a lazy area. An instruction of the
+   write, and no byte moves; a read or a write whose buffer begins in memory and runs out of it moves the bytes that fit; a receive from a unix stream of the run takes each send (all the ranges of one writev or sendmsg) whole or not at all, and is EFAULT when the first
+   does not fit (of the sends waiting on a stream, those past a bound on the record of their lengths count as one send); one from a TCP socket of the run takes nothing and is EFAULT; a datagram or a seqpacket is taken whole or is EFAULT (a buffer whose end is not below 2^48 is EFAULT first, as a kernel
+   checks it); the count of a read or a write of a file is the whole of it, up to the end of the file and the end of the buffer's memory (for a read, of the memory that may be written), whether the buffer is in the block or in a lazy area. An instruction of the
    guest is not stopped there, where a kernel sends SIGSEGV: the direct region permits instruction accesses throughout. What it reaches is a
    page of the block of its own process, and nothing else: a free page, which holds zeros or what this program left there, or a page that holds
    a page of one of the lazy areas of the process, the same bytes the process has at another address. execve makes every page zero that a
@@ -257,7 +288,7 @@
    instructions at unbooked addresses. Clearing the last run's pieces is deferred until the next run is created, before it can use or snapshot them. No memory of another process and none
    of the layer is in the block. With first_touch_frames set the instruction faults (see
    diagnostics.h, "First touch"). A file is read into a mapping when mmap is called (through the host's seek and read, the
-   position of the file restored), so a change of the file later does not show in the mapping, and pages past the end of the file read as zeros
+   position of the file restored), so a change of the file later does not show in the mapping, and pages past the end of the file read as zeros in the direct region
    instead of raising SIGBUS. A private mapping of a file has what its shared mappings stored before mmap. These stop the run by name: fork of a process that holds a writable shared mapping of a device of the host, or a MAP_SHARED mapping made with
    MAP_FIXED in the direct region or where the lazy areas have no room. Guest addresses below 65536 are unmapped, so address 0 faults.
 
@@ -295,7 +326,9 @@
 
    Memory files. The file of memfd_create is a shared object of the size of the file, which read, write and ftruncate reach and every MAP_SHARED
    mapping of the file shows, in every process that has the descriptor: by fork, or over a local socket. It lives while a descriptor or a mapping
-   does, and its pages are those of "Shared memory". A touch of a page wholly past its end is SIGBUS. F_ADD_SEALS and F_GET_SEALS of fcntl and the
+   does, and its pages are those of "Shared memory". A touch of a page wholly past its end is SIGBUS, until the
+   file grows over it: a private mapping made before shows what the file then holds there. It gets a copy of those bytes at once; in the lazy areas
+   only while a quarter of memory_bytes stays free in its process, and a page there is no such room for stays SIGBUS. F_ADD_SEALS and F_GET_SEALS of fcntl and the
    flags MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL and MFD_EXEC answer as in Linux; MFD_HUGETLB is ENOSYS. A mapping without PROT_WRITE keeps stores
    out: SIGSEGV for a store, EFAULT for a system call. An ic ivau through one mapping serves every address the bytes may be executed at.
    fallocate (mode 0, KEEP_SIZE and PUNCH_HOLE), MADV_REMOVE, fchmod, fsync and the advisory calls answer as for a file of tmpfs, seals
@@ -401,12 +434,19 @@ typedef struct {
   uint32_t host_devices;  /* 0 (the default): ioctl, waiting and mmap treat these files as any other file. 1 = the devices of the host: see "Devices of the host" above.
                            1 with armu_host.ioctl NULL, and any other value, is ARMU_ERR_ARG. */
   uint32_t reserved2;     /* 0; anything else is ARMU_ERR_ARG */
+  const char *cwd;      /* the working directory the program starts in: an absolute path of at most 4095 bytes, or NULL (the default) for "/".
+                           armu_linux_new copies it, and armu_linux_exec, armu_linux_exec_read and armu_linux_exec_path enter it as chdir does: ARMU_ERR_HOST
+                           when it cannot be entered. A relative or a longer path is ARMU_ERR_ARG. */
+  const uint32_t *groups;  /* the supplementary groups of the initial process, groups_len of them; armu_linux_new copies them. 4294967295, the
+                           id that stands for no change, among them is ARMU_ERR_ARG */
+  uint32_t groups_len;  /* 0 (the default) to 65536; more, or a length other than 0 with groups NULL, is ARMU_ERR_ARG */
+  uint32_t reserved3;   /* 0; anything else is ARMU_ERR_ARG */
 } armu_linux_config;
 /* The layout is checked where the language can, as in cpu.h. */
 #if defined(__cplusplus) && __cplusplus >= 201103L
-static_assert(sizeof(armu_linux_config) == 88 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72 && offsetof(armu_linux_config, host_devices) == 80, "armu_linux_config is 88 bytes with no padding at its end");
+static_assert(sizeof(armu_linux_config) == 96 + 2 * sizeof(void *) && offsetof(armu_linux_config, cwd) == 88 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72 && offsetof(armu_linux_config, host_devices) == 80, "armu_linux_config has no padding at its end");
 #elif !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(armu_linux_config) == 88 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72 && offsetof(armu_linux_config, host_devices) == 80, "armu_linux_config is 88 bytes with no padding at its end");
+_Static_assert(sizeof(armu_linux_config) == 96 + 2 * sizeof(void *) && offsetof(armu_linux_config, cwd) == 88 && offsetof(armu_linux_config, reserved) == 52 && offsetof(armu_linux_config, profile_limit) == 64 && offsetof(armu_linux_config, direct_mmap) == 72 && offsetof(armu_linux_config, host_devices) == 80, "armu_linux_config has no padding at its end");
 #endif
 #ifdef __cplusplus
 /* C++ has no designated members before C++20, and the braces `{ sizeof(armu_linux_config) }` draw -Wmissing-field-initializers. */
@@ -425,7 +465,8 @@ enum {
                            fault happened, when a fault was the cause. */
   ARMU_LINUX_STOP = 3,   /* the run cannot continue. reason is one of ARMU_STOP_*, pid the process that was running, and armu_linux_message names what
                            stopped it. */
-  ARMU_LINUX_YIELD = 4,  /* the budget ran out. Step again to continue. */
+  ARMU_LINUX_YIELD = 4,  /* the budget ran out, or the turn of a thread ended, or a write to swap failed with the run above its resident limit
+                            (paging.h, "Swap"). Step again to continue. */
   ARMU_LINUX_WAIT = 5,   /* every thread waits, for the host or for a deadline that the host did not sleep for. timeout_ns says for how long; step again
                            when that time has passed or the host has something new. */
   ARMU_LINUX_FETCH = 6,  /* the run needs contents the embedder holds elsewhere: the page source or the host answered ARMU_HOST_FETCH_FIRST (host.h).
@@ -499,6 +540,13 @@ typedef int32_t (*armu_linux_program_fn)(void *user, uint64_t offset, void *dst,
    function of the host table is, and may not call a function of the run. The codes are those of armu_linux_exec, with ARMU_ERR_ARG for a NULL read
    and ARMU_ERR_HOST when read failed. */
 int32_t armu_linux_exec_read(armu_linux *p, uint64_t size, armu_linux_program_fn read, void *user, const char *const *argv, const char *const *envp);
+/* armu_linux_exec of the file at path, which is looked up through the host as execve looks it up: from the working directory, following links, with the
+   execute permission a kernel asks of the user of the run, and through the interpreter a #! line names. argv is what the program gets (a script gets the
+   arguments execve gives it) and path is AT_EXECFN. A file that is not at hand is asked for, unlike with the other two: ARMU_LINUX_FETCH (positive),
+   with armu_linux_fetch_requests listing what is wanted; bring it and call again. The codes are otherwise those of armu_linux_exec, with ARMU_ERR_ARG
+   for a NULL path, ARMU_ERR_HOST for a file that cannot be run (the message names it and the errno) and ARMU_ERR_UNIMPL for a set-user-id or
+   set-group-id file that would give ids the process does not have. */
+int32_t armu_linux_exec_path(armu_linux *p, const char *path, const char *const *argv, const char *const *envp);
 /* Step the guest, all processes together, and fill *out with what ended the step (armu_linux_outcome): ARMU_OK, or ARMU_ERR_ARG for a NULL handle or out,
    ARMU_ERR_BUSY for a call from a function of the host table on the run that called it, and ARMU_ERR_STATE for a run that has no program yet (call
    armu_linux_exec first), with *out untouched. After an outcome of kind ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL or ARMU_LINUX_STOP every later call fills the
@@ -718,7 +766,7 @@ typedef struct {
 } armu_fetch_request;
 /* After ARMU_LINUX_FETCH: fills out[0 .. n) with the requests from the index `first` on, n being the smaller of cap and what is left, and stores
    the number of requests in *total (1 to ARMU_FETCH_REQUESTS_MAX), so that a caller that passes cap = 0 learns how many there are. Never writes
-   past out[cap - 1]. The list is that of the last return of armu_linux_step and stays until the next call of it; after any other result
+   past out[cap - 1]. The list is that of the last return of armu_linux_step or armu_linux_exec_path and stays until the next call of either; after any other result
    *total is 0. Call it between two calls of armu_linux_step. ARMU_OK; ARMU_ERR_ARG for a NULL handle or total, and for a NULL out with cap > 0;
    ARMU_ERR_BUSY from a function of the host table or of the page source. */
 int32_t armu_linux_fetch_requests(const armu_linux *p, size_t first, armu_fetch_request *out, size_t cap, size_t *total);
@@ -831,6 +879,7 @@ int32_t armu_linux_hostcall_resume(armu_linux *p, int64_t tid);
    guest does, and it too stops short at a page that needs memory when the process already holds all it may: nothing is killed for the embedder's
    write. A write drops the decoded code under the bytes, so the embedder may write code; with first_touch_frames the pages it touches first
    count as those of the loader (ARMU_FIRST_TOUCH_CALL with an empty chain).
+   The protection of the guest's mappings does not apply to these two calls.
    With a page source (armu_linux_set_page_source) a page in the source is brought in as a system call brings it, and the copy waits for the
    source. A source that does not give it at once refuses the copy whole: ARMU_ERR_UNIMPL (with *len as it was), and a write has written nothing (it brings in the
    pages it reaches before it writes a byte). A count would say that the page is no memory of the process, and a copy makes no round of

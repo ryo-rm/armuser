@@ -439,7 +439,7 @@ inline std::vector<uint8_t> elf_of(const std::vector<uint32_t> &code, uint64_t b
   put(16, 2, 2); put(18, 183, 2); put(20, 1, 4);   // ET_EXEC, EM_AARCH64, EV_CURRENT
   put(24, 0x400078, 8); put(32, 64, 8);            // e_entry, e_phoff
   put(52, 64, 2); put(54, 56, 2); put(56, 1, 2);   // e_ehsize, e_phentsize, e_phnum
-  put(64, 1, 4); put(68, 5, 4);                    // PT_LOAD, PF_R | PF_X
+  put(64, 1, 4); put(68, 7, 4);                    // PT_LOAD, PF_R | PF_W | PF_X
   put(80, 0x400000, 8); put(88, 0x400000, 8);      // p_vaddr, p_paddr
   const uint64_t size = 120 + code.size() * 4;
   put(96, size, 8); put(104, std::max(size + bss, least), 8); put(112, 0x1000, 8);

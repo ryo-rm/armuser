@@ -737,23 +737,126 @@ TEST_CASE("test_a_library_whose_thread_local_storage_does_not_fit_the_block_is_r
   }
 }
 
-// The block of a removed object stays in the layout: the same library does not fit a second time.
-TEST_CASE("test_the_thread_local_block_of_a_removed_library_is_not_used_again") {
+TEST_CASE("test_the_room_of_a_removed_library_is_used_again_and_its_module_number_is_not") {
   const Bytes a = file("liba.so");
   Machine probe(kUnresolvedSize, 0, kStub, kLate);
   const armu_so_info info = probe.info(probe.add("liba.so"));
   Machine m(kUnresolvedSize, 0, kStub, {64, info.tls_offset + info.tls_size, 64});
   const uint32_t first = m.add("liba.so");
-  REQUIRE_EQ(armu_so_remove(m.so, first, nullptr, nullptr), ARMU_OK);
-  CHECK_EQ(m.try_add(a, "liba.so"), ARMU_ERR_STATE);
+  uint64_t lo = 0, hi = 0;
+  REQUIRE_EQ(armu_so_remove(m.so, first, &lo, &hi), ARMU_OK);
+  REQUIRE_EQ(armu_mem_unmap(m.e, lo, hi - lo), ARMU_OK);
+  uint32_t again = ~0u;
+  REQUIRE_EQ(m.try_add(a, "liba.so", &again), ARMU_OK);
+  CHECK_EQ(m.info(again).tls_offset, info.tls_offset);
+  CHECK_EQ(m.info(again).tls_module, 2);
+}
 
-  // With room for both, the module number of the removed object is not given again either.
-  Machine roomy(kUnresolvedSize, 0, kStub, kLate);
-  const uint32_t removed = roomy.add("liba.so");
-  REQUIRE_EQ(armu_so_remove(roomy.so, removed, nullptr, nullptr), ARMU_OK);
-  const armu_so_info next = roomy.info(roomy.add("libb.so"));
-  CHECK_EQ(next.tls_module, 2);
-  CHECK_GE(next.tls_offset, info.tls_offset + info.tls_size);
+// libb.so with a PT_TLS segment of memsz bytes whose image is the word initial, at alignment align if one is given.
+Bytes libb_with_tls(uint64_t memsz, uint32_t initial = 9, uint64_t align = 0) {
+  Bytes b = file("libb.so");
+  const Elf elf(b);
+  for (size_t i = 0; i < elf.ph.size(); i++) {
+    if (elf.ph[i].type != 7) continue;
+    memcpy(b.data() + elf.phoff + 56 * i + 40, &memsz, sizeof memsz);
+    if (align) memcpy(b.data() + elf.phoff + 56 * i + 48, &align, sizeof align);
+    memcpy(b.data() + elf.ph[i].off, &initial, sizeof initial);
+  }
+  return b;
+}
+
+uint32_t load(Machine &m, const Bytes &b, const char *name) {
+  uint32_t object = ~0u;
+  REQUIRE_EQ(m.try_add(b, name, &object), ARMU_OK);
+  m.relocate();
+  return object;
+}
+
+void unload(Machine &m, uint32_t object) {
+  uint64_t lo = 0, hi = 0;
+  REQUIRE_EQ(armu_so_remove(m.so, object, &lo, &hi), ARMU_OK);
+  REQUIRE_EQ(armu_mem_unmap(m.e, lo, hi - lo), ARMU_OK);
+}
+
+TEST_CASE("test_a_library_with_thread_local_storage_is_added_and_removed_any_number_of_times") {
+  const Bytes b = libb_with_tls(12);
+  Machine m(kUnresolvedSize, 0, kStub, {64, 4096, 0});
+  for (int cycle = 1; cycle <= 1000; cycle++) {
+    CAPTURE(cycle);
+    const uint32_t object = load(m, b, "libb.so");
+    CHECK_EQ(m.info(object).tls_offset, 64);
+    unload(m, object);
+  }
+}
+
+TEST_CASE("test_threads_read_the_initial_values_of_a_library_in_the_room_of_a_removed_one") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  const uint32_t first = load(m, libb_with_tls(200), "first");
+  m.block(kTls);
+  const Bytes written(200, 0x5a);
+  REQUIRE_EQ(armu_mem_write(m.e, kTls + 64, written.data(), written.size()), ARMU_OK);
+  unload(m, first);
+  const uint32_t second = load(m, libb_with_tls(12, 31), "second");
+  CHECK_EQ(m.info(second).tls_offset, 64);
+  // The thread that ran before the object was added, and one made after.
+  REQUIRE_EQ(armu_so_tls_init_object(m.so, m.e, second, kTls + 64), ARMU_OK);
+  m.block(kTls2);
+  for (uint64_t block : {kTls, kTls2}) {
+    CHECK_EQ(m.word32(block + 64), 31);
+    CHECK_EQ(m.word32(block + 68), 0);
+    CHECK_EQ(m.word32(block + 72), 0);
+  }
+  CHECK_EQ(m.word32(kTls + 76), 0x5a5a5a5a);
+  // armu_so_tls_init writes up to the end of the highest block of the objects in the set, and no further.
+  CHECK_EQ(m.word32(kTls2 + 76), 0xa5a5a5a5);
+  unload(m, second);
+  m.block(kTls + 0x20000);
+  CHECK_EQ(m.word(kTls + 0x20000 + 56), 0);
+  CHECK_EQ(m.word32(kTls + 0x20000 + 64), 0xa5a5a5a5);
+}
+
+TEST_CASE("test_a_thread_local_block_gets_the_lowest_room_that_removed_libraries_left") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  const auto offset = [&](uint32_t object) { return m.info(object).tls_offset; };
+  const uint32_t a = load(m, libb_with_tls(100), "a"), b = load(m, libb_with_tls(100), "b"), c = load(m, libb_with_tls(100), "c");
+  CHECK_EQ(offset(a), 64);
+  CHECK_EQ(offset(b), 164);
+  CHECK_EQ(offset(c), 264);
+  unload(m, b);
+  const uint32_t d = load(m, libb_with_tls(40), "d");
+  CHECK_EQ(offset(d), 164);
+  const uint32_t e = load(m, libb_with_tls(80), "e");
+  CHECK_EQ(offset(e), 364);   // the 60 bytes below c are too few
+  // p_vaddr of the segment is 4 above a multiple of 16, and so is its block.
+  const uint32_t f = load(m, libb_with_tls(8, 9, 16), "f");
+  CHECK_EQ(offset(f), 212);
+  // The rooms of a, d and f and what was between and above them are one.
+  for (uint32_t object : {a, d, f}) unload(m, object);
+  const uint32_t g = load(m, libb_with_tls(200, 31), "g");
+  CHECK_EQ(offset(g), 64);
+  m.block(kTls);
+  CHECK_EQ(m.word32(kTls + 64), 31);
+  CHECK_EQ(m.word32(kTls + 264), 9);
+
+  // A refused object leaves the set as it was: the next one gets the module number and the offset the refused one would have had.
+  CHECK_EQ(m.try_add(libb_with_tls(4096 - 444 + 1), "h"), ARMU_ERR_STATE);
+  CHECK_EQ(std::string(armu_so_message(m.so)), "the object's PT_TLS segment does not fit the thread-local block (armu_so_config.tls_block)");
+  CHECK_EQ(armu_so_find(m.so, "h", nullptr), ARMU_SO_NONE);
+  const uint32_t i = load(m, libb_with_tls(4096 - 444), "i");
+  CHECK_EQ(offset(i), 444);
+  CHECK_EQ(m.info(i).tls_module, 8);
+}
+
+// An object takes the first free slot of the set, so the order of the slots is not that of the offsets.
+TEST_CASE("test_a_thread_local_block_is_apart_from_those_of_objects_in_any_slots") {
+  Machine m(kUnresolvedSize, 0, kStub, kLate);
+  const uint32_t a = load(m, libb_with_tls(100), "a"), b = load(m, libb_with_tls(100), "b");
+  unload(m, a);
+  const uint32_t c = load(m, libb_with_tls(200), "c");   // does not fit below b, and takes the slot of a
+  CHECK_EQ(c, a);
+  CHECK_EQ(m.info(b).tls_offset, 164);
+  CHECK_EQ(m.info(c).tls_offset, 264);
+  CHECK_EQ(m.info(load(m, libb_with_tls(150), "d")).tls_offset, 464);
 }
 
 // p_align of libb.so's PT_TLS raised to 16, which its p_vaddr is 4 above a multiple of: a block is where that remainder is, not at a multiple of 16.

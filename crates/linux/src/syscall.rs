@@ -7,11 +7,14 @@ use crate::host::*;
 use crate::lock::{self, Key};
 use crate::place::{Place, State};
 use crate::procfs::Opened;
+use crate::shared_file::mapped_through;
 use crate::table::{self, Arg, Call, Class};
 use crate::thread::Wait;
 use crate::{After, Fd, File, Pipe, Proc, Special, PAGE};
 use crate::{ARMU_STOP_HOST, ARMU_STOP_UNIMPLEMENTED};
-use calls::identity_state::{self, creds};
+use calls::identity_state::{
+    self, as_real, capable, caps, creds, Caps, CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_SETPCAP, SECBIT_KEEP_CAPS,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -25,7 +28,6 @@ pub(crate) const O_CREAT: u64 = 0o100;
 pub(crate) const O_EXCL: u64 = 0o200;
 pub(crate) const O_TRUNC: u64 = 0o1000;
 pub(crate) const O_APPEND: u64 = 0o2000;
-const CAP_SETPCAP: u32 = 8;
 const CAP_V1: u32 = 0x1998_0330;
 const CAP_V2: u32 = 0x2007_1026;
 const CAP_V3: u32 = 0x2008_0522;
@@ -57,6 +59,12 @@ const F_DUPFD_CLOEXEC: u64 = 1030;
 const F_GETLK: u64 = 5;
 const F_SETLK: u64 = 6;
 const F_SETLKW: u64 = 7;
+const F_OFD_GETLK: u64 = 36;
+const F_OFD_SETLK: u64 = 37;
+const F_OFD_SETLKW: u64 = 38;
+const F_SETLEASE: u64 = 1024;
+const F_GETLEASE: u64 = 1025;
+const F_UNLCK: i16 = 2;
 const F_ADD_SEALS: u64 = 1033;
 const F_GET_SEALS: u64 = 1034;
 const F_SETOWN: u64 = 8;
@@ -69,6 +77,10 @@ const F_GETOWN_EX: u64 = 16;
 const F_OWNER_PID: u32 = 1;
 const F_OWNER_PGRP: u32 = 2;
 pub(crate) const ASYNC_SET: &str = "F_SETFL that turns on O_ASYNC, which sends no SIGIO";
+pub(crate) const UNAME_VERSION: &[u8] = b"#1";
+pub(crate) const APPEND_KIND: &str = "F_SETFL that changes O_APPEND of a directory or a device";
+pub(crate) const APPEND_MAPPED: &str = "F_SETFL that changes O_APPEND of a file mapped through the descriptor";
+pub(crate) const APPEND_NAMELESS: &str = "F_SETFL that changes O_APPEND of a file without a name that leads to it";
 pub(crate) const ASYNC_REQUEST: &str = "FIOASYNC that turns on O_ASYNC, which sends no SIGIO";
 
 // Whether a kernel would send SIGIO for the file: a pipe, a socket, a character device and a stream of the host.
@@ -102,6 +114,7 @@ const SO_PROTOCOL: u64 = 38;
 const SO_DOMAIN: u64 = 39;
 const ARMU_ERRNO_ENOPROTOOPT: i32 = 92;
 const FIONREAD: u64 = 0x541b;
+pub(crate) const TIOCOUTQ: u64 = 0x5411;
 pub(crate) const FIONBIO: u64 = 0x5421;
 pub(crate) const FIONCLEX: u64 = 0x5450;
 pub(crate) const FIOCLEX: u64 = 0x5451;
@@ -203,6 +216,10 @@ impl Proc {
         calls::identity_state::nofile(self).min(MAX_FDS)
     }
 
+    pub(crate) fn has_free_fd(&self) -> bool {
+        (0..self.max_fds()).any(|fd| self.fds.get(fd).is_none_or(|e| e.file.is_none()))
+    }
+
     pub(crate) fn install(&mut self, f: Rc<File>, cloexec: bool, from: usize) -> i64 {
         let mut fd = from;
         while self.fds.get(fd).is_some_and(|e| e.file.is_some()) {
@@ -286,7 +303,7 @@ impl Proc {
     // path, which a walk made of rel, without the links of its directories, as tracked names are; path itself when they do not all resolve, or
     // the walk was physical.
     fn real_name(&self, dirfd: i64, rel: &[u8], path: Vec<u8>) -> Vec<u8> {
-        if !self.fs_privileged() {
+        if !self.searches_all() {
             return path;
         }
         self.walk(dirfd, rel, true).unwrap_or(path)
@@ -382,14 +399,18 @@ impl Proc {
 
     // The permission checks of a kernel (the owner, group and other classes of the mode, the supplementary groups, the override of the privilege), for the
     // file-system ids of the process: the host keeps the owners and modes, the layer keeps the ids. The hosts' own checks do not apply (a host runs as one user).
-    fn fs_privileged(&self) -> bool {
-        creds(self)[0].fs == 0
+    fn searches_all(&self) -> bool {
+        capable(self, CAP_DAC_OVERRIDE) || capable(self, CAP_DAC_READ_SEARCH)
     }
-    // Whether the ids uid and gid may do want (4 read, 2 write, 1 search or execute) to the file s describes. The privilege overrides everything but the
-    // execution of a file that no one may execute.
-    pub(crate) fn permits(&self, s: &ArmuHostStat, want: u32, uid: u32, gid: u32) -> bool {
-        if uid == 0 {
-            return want & 1 == 0 || s.mode & 0o170000 == 0o040000 || s.mode & 0o111 != 0;
+    // Whether the ids uid and gid with the capabilities effective may do want (4 read, 2 write, 1 search or execute) to the file s describes.
+    // CAP_DAC_OVERRIDE gives everything but the execution of a file that no one may execute, CAP_DAC_READ_SEARCH reading and the search of a directory.
+    pub(crate) fn permits(&self, s: &ArmuHostStat, want: u32, uid: u32, gid: u32, effective: u64) -> bool {
+        let directory = s.mode & 0o170000 == 0o040000;
+        if effective >> CAP_DAC_OVERRIDE & 1 != 0 && (want & 1 == 0 || directory || s.mode & 0o111 != 0) {
+            return true;
+        }
+        if effective >> CAP_DAC_READ_SEARCH & 1 != 0 && (want == 4 || (directory && want & 2 == 0)) {
+            return true;
         }
         let class = if s.uid == uid {
             s.mode >> 6
@@ -401,7 +422,7 @@ impl Proc {
         class & want == want
     }
     pub(crate) fn permits_fs(&self, s: &ArmuHostStat, want: u32) -> bool {
-        self.permits(s, want, creds(self)[0].fs, creds(self)[1].fs)
+        self.permits(s, want, creds(self)[0].fs, creds(self)[1].fs, caps(self).effective)
     }
     // Whether the process could open the file at the normalized absolute path for want (4 read, 2 write): a path shorter than PATH_MAX, the search
     // permission of every directory on the way, as the walk of an open asks it, and the permission of the file, which must be there. A run started
@@ -446,7 +467,7 @@ impl Proc {
     // (the host says EEXIST) or the directory is not there. A call that follows a symbolic link at the end of the name (follow: open without O_EXCL) makes the
     // name the link leads to, even a dangling one, and the directory of that name is the one checked.
     pub(crate) fn may_create(&self, path: &[u8], follow: bool) -> Result<(), i64> {
-        if self.fs_privileged() {
+        if capable(self, CAP_DAC_OVERRIDE) {
             return Ok(());
         }
         let end = if follow { self.follow_end(path)? } else { path.to_vec() };
@@ -462,7 +483,7 @@ impl Proc {
     // rest): the search permission of the directories the link goes through, which the host does not check (its own checks do not apply, as for the others). A
     // process with the privilege has nothing to be refused.
     pub(crate) fn follows(&self, path: &[u8], follow: bool) -> Result<(), i64> {
-        if follow && !self.fs_privileged() {
+        if follow && !self.searches_all() {
             self.follow_end(path)?;
         }
         Ok(())
@@ -480,7 +501,8 @@ impl Proc {
     // An entry that goes (unlink, rmdir, the name rename takes away or replaces) needs write and search permission on its directory, and in a sticky directory
     // the entry or the directory has to be the caller's.
     pub(crate) fn may_remove(&self, path: &[u8]) -> Result<(), i64> {
-        if self.fs_privileged() {
+        let any_owner = capable(self, CAP_FOWNER);
+        if any_owner && capable(self, CAP_DAC_OVERRIDE) {
             return Ok(());
         }
         let Some(entry) = self.stat_of(path, false) else { return Ok(()) };
@@ -489,19 +511,19 @@ impl Proc {
             return Err(err(ARMU_ERRNO_EACCES));
         }
         let me = creds(self)[0].fs;
-        if dir.mode & 0o1000 != 0 && entry.uid != me && dir.uid != me {
+        if dir.mode & 0o1000 != 0 && entry.uid != me && dir.uid != me && !any_owner {
             return Err(err(ARMU_ERRNO_EPERM));
         }
         Ok(())
     }
     // chmod, chown and the setting of times to a given time are for the owner of the file.
     fn owns(&self, s: &ArmuHostStat) -> bool {
-        self.fs_privileged() || s.uid == creds(self)[0].fs
+        capable(self, CAP_FOWNER) || s.uid == creds(self)[0].fs
     }
     // chown by a process without the privilege: the owner may give the file to its own group (or one it is a member of), nothing else changes hands. An id of
     // ARMU_HOST_ID_KEEP asks for no change.
     fn may_chown(&self, s: &ArmuHostStat, uid: u32, gid: u32) -> Result<(), i64> {
-        if self.fs_privileged() || (uid == ARMU_HOST_ID_KEEP && gid == ARMU_HOST_ID_KEEP) {
+        if capable(self, CAP_CHOWN) || (uid == ARMU_HOST_ID_KEEP && gid == ARMU_HOST_ID_KEEP) {
             return Ok(());
         }
         let me = creds(self);
@@ -566,7 +588,7 @@ impl Proc {
         if rel.ends_with(b"/") {
             plain.push(b'/');
         }
-        let physical = real || !self.fs_privileged() || parts.contains(&&b".."[..]) || own(&plain);
+        let physical = real || !self.searches_all() || parts.contains(&&b".."[..]) || own(&plain);
         let mut out = if physical {
             // The working directory is a path that chdir made physical. That of a descriptor is made so first, and no permission is asked of
             // the directories on the way to it, which were checked when it was opened.
@@ -701,7 +723,7 @@ impl Proc {
     // Search permission on the directory out ("" is the root), which a kernel checks at each lookup in it; known is what the host said of it, or nothing
     // yet. A directory the host cannot tell of is the call's to answer. A process with the privilege asks the host nothing.
     fn may_search(&self, out: &[u8], known: &mut Option<ArmuHostStat>, lookups: &mut u32) -> Result<(), i64> {
-        if self.fs_privileged() {
+        if self.searches_all() {
             return Ok(());
         }
         if known.is_none() {
@@ -857,17 +879,8 @@ impl Proc {
         // A file this call creates belongs to the creator (calls/identity.rs). Without O_EXCL the call does not say whether it created the file: ask first.
         let born = if flags & O_CREAT != 0 && flags & O_PATH == 0 { Some(self.birth(&path)) } else { None }.filter(|b| !b.plain());
         let existed = born.is_some() && flags & O_EXCL == 0 && self.h.stat(&path, 0, &mut ArmuHostStat::default()) >= 0;
-        // O_NOATIME requires ownership or privilege.
-        if flags & O_NOATIME != 0 && flags & O_PATH == 0 && creds(self)[0].fs != 0 {
-            let mut before = ArmuHostStat::default();
-            if self.h.stat(&path, if flags & O_NOFOLLOW != 0 { ARMU_HOST_AT_SYMLINK_NOFOLLOW } else { 0 }, &mut before) >= 0
-                && before.uid != creds(self)[0].fs
-            {
-                return err(ARMU_ERRNO_EPERM);
-            }
-        }
         // Check read and write access (including truncation) and directory permissions for creation.
-        if flags & O_PATH == 0 && !self.fs_privileged() {
+        if flags & O_PATH == 0 && !capable(self, CAP_DAC_OVERRIDE) {
             let follow = flags & O_NOFOLLOW == 0;
             match self.stat_of(&path, follow) {
                 Some(found) if flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL => {
@@ -888,6 +901,22 @@ impl Proc {
                     }
                 }
                 None => {}
+            }
+        }
+        // O_NOATIME requires ownership or privilege. The permission to open and O_EXCL are answered first, and so is what the type of the file refuses.
+        if flags & O_NOATIME != 0 && flags & O_PATH == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL && !capable(self, CAP_FOWNER) {
+            let mut before = ArmuHostStat::default();
+            if self.h.stat(&path, if flags & O_NOFOLLOW != 0 { ARMU_HOST_AT_SYMLINK_NOFOLLOW } else { 0 }, &mut before) >= 0
+                && before.uid != creds(self)[0].fs
+            {
+                match before.mode & 0o170000 {
+                    0o120000 => {} // seen only under O_NOFOLLOW: the host answers ELOOP
+                    // Not left to the host: not every host refuses to open a directory with O_CREAT.
+                    0o040000 if flags & O_CREAT != 0 => return err(ARMU_ERRNO_EISDIR),
+                    0o040000 if flags & (O_ACCMODE | O_TRUNC) != 0 => {} // EISDIR from the host
+                    k if k != 0o040000 && flags & O_DIRECTORY != 0 => {} // ENOTDIR from the host
+                    _ => return err(ARMU_ERRNO_EPERM),
+                }
             }
         }
         // A program that runs cannot be written. O_CREAT with O_EXCL is EEXIST for it, which the host answers.
@@ -1143,9 +1172,16 @@ impl Proc {
         }
         // A buffer that reaches past the end of guest memory still takes the bytes that fit, as in Linux.
         let asked = n;
+        self.grow_down(addr);
         let n = self.mem.room(addr, n.min(IO_MAX));
         if n == 0 {
-            return err(ARMU_ERRNO_EFAULT);
+            // A buffer that takes no byte is no fault when there is none to give.
+            if let Some(pipe) = &f.pipe {
+                if pipe.buf.try_borrow().is_ok_and(|b| b.is_empty()) {
+                    return self.pipe_read(pipe, f.status.get() as u64 & O_NONBLOCK != 0, addr, 0);
+                }
+            }
+            return if f.special.is_none() && self.at_end(f.handle()) { 0 } else { err(ARMU_ERRNO_EFAULT) };
         }
         if let Some(pipe) = &f.pipe {
             return self.pipe_read(pipe, f.status.get() as u64 & O_NONBLOCK != 0, addr, n);
@@ -1165,7 +1201,10 @@ impl Proc {
         }
         let h = self.h;
         // A short transfer ends the call, including when the next piece has no room.
-        let want = self.mem.reach(addr, asked.min(IO_MAX));
+        let want = self.mem.reach_to_write(addr, asked.min(IO_MAX));
+        if want == 0 {
+            return if self.at_end(hfd) { 0 } else { err(ARMU_ERRNO_EFAULT) };
+        }
         let mut total = 0u64;
         while total < want {
             let at = addr + total;
@@ -1201,6 +1240,15 @@ impl Proc {
             }
         }
         total as i64
+    }
+
+    // Whether hfd is a regular file whose position is at its end or past it.
+    fn at_end(&self, hfd: i32) -> bool {
+        let mut s = ArmuHostStat::default();
+        hfd >= 0 && self.h.fstat(hfd, &mut s) >= 0 && s.mode & 0o170000 == 0o100000 && {
+            let at = self.h.seek(hfd, 0, ARMU_HOST_SEEK_CUR);
+            u64::try_from(at).is_ok_and(|at| at >= s.size)
+        }
     }
 
     // Takes up to n bytes out of the pipe. An empty pipe is the end of the data once no write end is open, and a wait until then.
@@ -1344,6 +1392,9 @@ impl Proc {
         if !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
             return err(ARMU_ERRNO_EFAULT);
         }
+        if n != 0 {
+            self.grow_down(addr);
+        }
         match &f.special {
             Some(Special::Event(e)) => return self.event_write(&f, e, addr, n),
             Some(Special::Epoll(_)) => return err(ARMU_ERRNO_EINVAL),
@@ -1405,6 +1456,16 @@ impl Proc {
         total as i64
     }
 
+    pub(crate) fn release_open_locks(f: &File) {
+        if f.ofd.get() == 0 {
+            return;
+        }
+        let state = f.host.state();
+        let Ok(mut locks) = state.locks.try_borrow_mut() else { return };
+        let freed = locks.release_file(&lock_key(f), f.ofd.get());
+        state.release(freed);
+    }
+
     // preadv2 and pwritev2: the position -1 is the position of the file, as readv and writev use.
     fn vector_at(&mut self, is_write: bool, a: [u64; 6]) -> i64 {
         let name = if is_write { "pwritev2" } else { "preadv2" };
@@ -1412,7 +1473,11 @@ impl Proc {
         if offset < -1 {
             return err(ARMU_ERRNO_EINVAL);
         }
-        if !self.takes(name, "flags", a[5]) {
+        let flags = u64::from(a[5] as u32);
+        if flags & !0x3f != 0 {
+            return err(if self.data_file(a[0]).is_some() { ARMU_ERRNO_EOPNOTSUPP } else { ARMU_ERRNO_EBADF });
+        }
+        if !self.takes(name, "flags", flags) {
             return 0;
         }
         // A write at an offset goes there even to a file opened to append, which the host would append to.
@@ -1876,8 +1941,13 @@ impl Proc {
         let n = n.min(65536);
         // A kernel checks only that the buffer is user addresses, and writes records until one faults: the records that lie in guest memory are
         // the answer, and a first record that does not is EFAULT. The records past the memory stay for the next call, as for a shorter buffer.
-        let room = self.mem.reach(addr, n.max(1));
-        if room == 0 || !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
+        let room = self.mem.reach_to_write(addr, n.max(1));
+        // The call of the ARM EABI that predates linux_dirent64 (getdents) has the records of 32-bit words, with the type in their last byte.
+        let old = crate::arm_only!(self.arm_number() == Some(141), false);
+        // A kernel finds a record that does not fit the count before it writes: below the smallest record the answer is not EFAULT.
+        let faults = n >= if old { 16 } else { 24 };
+        // With no room, the records are made all the same: a directory at its end is no fault.
+        if !crate::abi!(self, crate::a32::user_buffer(addr, n), Self::user_buffer(addr, n)) {
             return err(ARMU_ERRNO_EFAULT);
         }
         let proc_dir = matches!(f.special, Some(Special::Proc(_)));
@@ -1893,8 +1963,6 @@ impl Proc {
         // The records are built in host memory and go over in one copy.
         let mut out = vec![0u8; room.min(n) as usize];
         let mut pos = 0usize;
-        // The call of the ARM EABI that predates linux_dirent64 (getdents) has the records of 32-bit words, with the type in their last byte.
-        let old = crate::arm_only!(self.arm_number() == Some(141), false);
         let len = room.min(n) as usize;
         let r = match &f.special {
             Some(Special::Proc(dir)) => Ok(dir.dirents(self, &f, &mut out[..len], &mut pos, old)),
@@ -1903,7 +1971,7 @@ impl Proc {
                 Self::dirents(&f, self.h, &mut out[..len], &mut pos, old, &extras)
             }
         };
-        if pos == 0 && room < n && r == Ok(err(ARMU_ERRNO_EINVAL)) {
+        if pos == 0 && room < n && faults && r == Ok(err(ARMU_ERRNO_EINVAL)) {
             return err(ARMU_ERRNO_EFAULT);
         }
         if pos > 0 && out.get(..pos).and_then(|made| self.put(addr, made)).is_none() {
@@ -2126,25 +2194,36 @@ impl Proc {
             F_SETFL if f.status.get() as u64 & O_PATH != 0 => err(ARMU_ERRNO_EBADF),
             F_SETFL => {
                 // The flags a file can change here: O_NONBLOCK, which only a pipe acts on, and O_APPEND, which a pipe and a standard stream (no position,
-                // no end to go to) record and do nothing with. A host file was opened with or without append, and the host cannot change that.
+                // no end to go to) record and do nothing with.
                 // O_LARGEFILE is always set on a 64-bit kernel.
                 let now = f.status.get() as u64;
                 if arg & O_DIRECT != 0 {
                     return err(ARMU_ERRNO_EINVAL);
                 }
-                if (arg ^ now) & O_APPEND != 0 && f.reopen {
-                    return self.limit("fcntl", "F_SETFL that changes O_APPEND of a host file", "");
+                let append = (arg ^ now) & O_APPEND != 0 && f.reopen;
+                if append && (f.dir || f.chr) {
+                    return self.limit("fcntl", APPEND_KIND, "");
+                }
+                if append && mapped_through(self.h, &f) {
+                    return self.limit("fcntl", APPEND_MAPPED, "");
                 }
                 // A file has nothing to signal: its O_ASYNC stays as the open left it.
                 if arg & !now & O_ASYNC != 0 && signals(&f) {
                     return self.limit("fcntl", ASYNC_SET, "");
                 }
-                let changes = if f.reopen { O_NONBLOCK } else { O_NONBLOCK | O_APPEND };
+                if append && !f.reopen_append(arg & O_APPEND != 0) {
+                    return self.limit("fcntl", APPEND_NAMELESS, "");
+                }
+                let changes = O_NONBLOCK | O_APPEND;
                 f.status.set(((now & !changes) | (arg & changes)) as u32);
                 0
             }
-            F_GETLK | F_SETLK | F_SETLKW => self.record_lock(&f, cmd, arg),
+            F_GETLK | F_SETLK | F_SETLKW => self.record_lock(&f, cmd, arg, false),
+            F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => self.record_lock(&f, cmd - F_OFD_GETLK + F_GETLK, arg, true),
             _ if f.status.get() as u64 & O_PATH != 0 => err(ARMU_ERRNO_EBADF),
+            // No lease is granted, as where fs.leases-enable is 0.
+            F_GETLEASE => i64::from(F_UNLCK),
+            F_SETLEASE if arg as u32 == F_UNLCK as u32 && f.reopen => err(ARMU_ERRNO_EAGAIN),
             F_SETOWN => {
                 let who = arg as i32;
                 f.owner.set((if who < 0 { F_OWNER_PGRP } else { F_OWNER_PID }, who.wrapping_abs()));
@@ -2199,10 +2278,9 @@ impl Proc {
 
     // F_GETLK, F_SETLK and F_SETLKW on the struct flock at addr: type, whence, start and length, which name the bytes (a length of 0 runs to the end of
     // the file, a negative one counts back from the start). F_SETLKW waits for a lock another process holds.
-    fn record_lock(&mut self, f: &Rc<File>, cmd: u64, addr: u64) -> i64 {
+    fn record_lock(&mut self, f: &Rc<File>, cmd: u64, addr: u64, ofd: bool) -> i64 {
         const F_RDLCK: i16 = 0;
         const F_WRLCK: i16 = 1;
-        const F_UNLCK: i16 = 2;
         // A descriptor that only names a file (O_PATH) takes no lock and tells of none.
         if f.status.get() as u64 & O_PATH != 0 {
             return err(ARMU_ERRNO_EBADF);
@@ -2211,7 +2289,8 @@ impl Proc {
         let word = |at: usize| i64::from_le_bytes(raw.get(at..at + 8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]));
         let half = |at: usize| i16::from_le_bytes(raw.get(at..at + 2).and_then(|b| b.try_into().ok()).unwrap_or([0; 2]));
         let (kind, whence, start, len) = (half(0), half(2), word(8), word(16));
-        if !matches!(kind, F_RDLCK | F_WRLCK | F_UNLCK) || (cmd == F_GETLK && kind == F_UNLCK) {
+        let pid_field = raw.get(24..28).is_some_and(|b| b != [0; 4]);
+        if !matches!(kind, F_RDLCK | F_WRLCK | F_UNLCK) || (cmd == F_GETLK && kind == F_UNLCK && !ofd) || (ofd && pid_field) {
             return err(ARMU_ERRNO_EINVAL);
         }
         let base = match whence {
@@ -2254,8 +2333,22 @@ impl Proc {
         let key = lock_key(f);
         let state = self.h.state();
         let write = kind == F_WRLCK;
+        // Below 0, where no process id is.
+        if ofd && cmd != F_GETLK && f.ofd.get() == 0 {
+            let next = state.ofd_holders.get() - 1;
+            state.ofd_holders.set(next);
+            f.ofd.set(next);
+        }
+        let pid = if ofd { f.ofd.get() } else { self.pid };
         if cmd == F_GETLK {
-            let found = if named { state.locks.borrow().conflict(&key, self.pid, write, first, last) } else { None };
+            // F_OFD_GETLK with F_UNLCK asks for the open file's own locks.
+            let locks = state.locks.borrow();
+            let found = match kind {
+                _ if !named => None,
+                F_UNLCK => locks.own(&key, pid, first, last),
+                _ => locks.conflict(&key, pid, write, first, last),
+            };
+            drop(locks);
             let mut out = raw;
             match found {
                 None => out[0..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
@@ -2264,7 +2357,7 @@ impl Proc {
                     out[2..4].copy_from_slice(&0i16.to_le_bytes());
                     out[8..16].copy_from_slice(&(r.start as i64).to_le_bytes());
                     out[16..24].copy_from_slice(&(if r.end == u64::MAX { 0 } else { (r.end - r.start + 1) as i64 }).to_le_bytes());
-                    out[24..28].copy_from_slice(&(r.pid as i32).to_le_bytes());
+                    out[24..28].copy_from_slice(&(if r.pid < 0 { -1 } else { r.pid as i32 }).to_le_bytes());
                 }
             }
             return if crate::abi!(self, return self.put_flock(addr, &out), self.put(addr, &out)).is_some() { 0 } else { err(ARMU_ERRNO_EFAULT) };
@@ -2273,7 +2366,7 @@ impl Proc {
             return 0;
         }
         // A call that waited and runs again, or a new one of the thread, starts as a thread that does not wait.
-        let (pid, tid) = (self.pid, self.th.tid);
+        let tid = self.th.tid;
         state.locks.borrow_mut().wait_ends(tid);
         let holder = if kind == F_UNLCK { None } else { state.locks.borrow().conflict(&key, pid, write, first, last).map(|r| r.pid) };
         if let Some(holder) = holder {
@@ -2281,10 +2374,13 @@ impl Proc {
                 return err(ARMU_ERRNO_EAGAIN);
             }
             // A wait that would close a circle of processes waiting for each other's locks fails instead (lock.rs).
-            if state.locks.borrow().deadlock(pid, holder) {
-                return err(EDEADLK);
+            // A kernel looks for a circle among processes alone: the wait of an open file is not in the table.
+            if pid > 0 {
+                if state.locks.borrow().deadlock(pid, holder) {
+                    return err(EDEADLK);
+                }
+                state.locks.borrow_mut().wait_begins(tid, crate::lock::Record { key, pid, write, start: first, end: last });
             }
-            state.locks.borrow_mut().wait_begins(tid, crate::lock::Record { key, pid, write, start: first, end: last });
             return self.wait_for(Wait::Retry, None);
         }
         // The records are charged to the budget of host memory: the most this set can add first, and what it did not use goes back.
@@ -2292,13 +2388,13 @@ impl Proc {
         if !self.charge(worst) {
             return err(ENOLCK);
         }
-        let grown = state.locks.borrow_mut().set(&key, self.pid, if kind == F_UNLCK { None } else { Some(write) }, first, last);
+        let grown = state.locks.borrow_mut().set(&key, pid, if kind == F_UNLCK { None } else { Some(write) }, first, last);
         state.release((worst as i64 - grown).max(0) as u64);
         0
     }
 
-    // The two requests of ioctl that carry an int by address. FIONBIO sets or clears O_NONBLOCK, which a pipe acts on and a file only records. FIONREAD gives
-    // the bytes a read would find: those in a pipe, or the size of a file less its position (as an int, so that a position past the end gives a
+    // The requests of ioctl that carry an int by address. FIONBIO sets or clears O_NONBLOCK, which a pipe acts on and a file only records. FIONREAD
+    // gives the bytes a read would find: those in a pipe, or the size of a file less its position (as an int, so that a position past the end gives a
     // negative count, as it does on Linux). A directory has no such request.
     fn ioctl_int(&mut self, fd: u64, request: u64, addr: u64) -> i64 {
         let Some(f) = self.data_file(fd) else { return err(ARMU_ERRNO_EBADF) };
@@ -2308,7 +2404,16 @@ impl Proc {
             f.status.set(((now & !O_NONBLOCK) | if on != 0 { O_NONBLOCK } else { 0 }) as u32);
             return 0;
         }
-        let count = if let Some(pipe) = &f.pipe {
+        let count = if request == TIOCOUTQ {
+            let Some(socket) = f.socket() else { return err(ARMU_ERRNO_ENOTTY) };
+            if socket.listening() && !socket.local() {
+                return err(ARMU_ERRNO_EINVAL);
+            }
+            if socket.leaves_the_run(self.h.state()) {
+                return err(ARMU_ERRNO_ENOTTY);
+            }
+            socket.unsent() as i64
+        } else if let Some(pipe) = &f.pipe {
             pipe.buf.borrow().len() as i64
         } else if let Some(socket) = f.socket().filter(|s| s.datagram.is_some()).cloned() {
             match self.datagram_pending(&socket) {
@@ -2723,7 +2828,7 @@ impl Proc {
         // struct utsname: sysname, nodename, release, version, machine, domainname
         // A 32-bit program is named the machine a kernel names under the personality of a 32-bit system (PER_LINUX32), as AT_PLATFORM is "v8l".
         let machine: &[u8] = crate::abi!(self, b"armv8l", b"aarch64");
-        let fields: [&[u8]; 6] = [b"Linux", b"armuser", table::BASELINE_RELEASE, b"#1", machine, b"(none)"];
+        let fields: [&[u8]; 6] = [b"Linux", b"armuser", table::BASELINE_RELEASE, UNAME_VERSION, machine, b"(none)"];
         let mut u = [0u8; 6 * 65];
         for (i, f) in fields.iter().enumerate() {
             if let Some(d) = u.get_mut(i * 65..i * 65 + f.len()) {
@@ -2865,7 +2970,7 @@ impl Proc {
         if flags & 6 == 6 {
             return err(ARMU_ERRNO_EINVAL); // GRND_RANDOM with GRND_INSECURE
         }
-        // The bytes go out in pieces. A piece that does not fit guest memory ends the call with the count so far, as a short copy does in Linux.
+        // The bytes go out in pieces. Where the memory that takes them ends, the call ends with the count so far, as a short copy does in Linux.
         let n = n.min(i32::MAX as u64);
         let mut buf = [0u8; 256];
         let mut done = 0u64;
@@ -2875,10 +2980,18 @@ impl Proc {
             if r < 0 {
                 return r as i64;
             }
-            let Some(at) = addr.checked_add(done).filter(|&at| self.put(at, window).is_some()) else {
-                return if done != 0 { done as i64 } else { err(ARMU_ERRNO_EFAULT) };
-            };
-            done = at - addr + window.len() as u64;
+            let efault = if done != 0 { done as i64 } else { err(ARMU_ERRNO_EFAULT) };
+            let Some(at) = addr.checked_add(done) else { return efault };
+            self.grow_down(at);
+            let fit = self.mem.reach_to_write(at, window.len() as u64);
+            let Some(bytes) = window.get(..fit as usize).filter(|b| !b.is_empty()) else { return efault };
+            if self.put(at, bytes).is_none() {
+                return efault;
+            }
+            done += fit;
+            if fit < window.len() as u64 {
+                break;
+            }
         }
         done as i64
     }
@@ -3408,12 +3521,12 @@ impl Proc {
             if named.ino != f.ino {
                 return self.limit("utimensat", "of a descriptor whose path names another file", "");
             }
-            if !self.fs_privileged() && !allowed(self, &named) {
+            if !capable(self, CAP_FOWNER) && !allowed(self, &named) {
                 return err(if given { ARMU_ERRNO_EPERM } else { ARMU_ERRNO_EACCES });
             }
             return self.h.utimens(&path, 0, ns[0], ns[1]) as i64;
         }
-        if !self.fs_privileged() {
+        if !capable(self, CAP_FOWNER) {
             let found = self
                 .resolve_following(dirfd, path_addr, flags & AT_SYMLINK_NOFOLLOW == 0)
                 .ok()
@@ -3641,7 +3754,7 @@ impl Proc {
         };
         let from = if flags & AT_SYMLINK_FOLLOW != 0 {
             // A process without the privilege walks the link with the search permission of every directory checked.
-            let followed = if self.fs_privileged() { self.follow_last(&from) } else { self.follow_end(&from) };
+            let followed = if self.searches_all() { self.follow_last(&from) } else { self.follow_end(&from) };
             match followed {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -3751,9 +3864,9 @@ impl Proc {
         r as i64
     }
 
-    // faccessat: whether the file may be read, written or executed by the process, as the mode, the owner and the groups of the file say. access(2) tests with
-    // the real ids (and the privilege of the real user), AT_EACCESS with the file-system ids, which a kernel checks files by; the root of either passes the read and write tests whatever the
-    // bits say, and the execute test when any bit allows it.
+    // faccessat: whether the file may be read, written or executed by the process, as the mode, the owner and the groups of the file say. access(2) walks
+    // the path and tests with the real ids (identity_state::as_real), AT_EACCESS with the file-system ids, which a kernel checks files by; the root of either
+    // passes the read and write tests whatever the bits say, and the execute test when any bit allows it.
     fn faccessat(&mut self, dirfd: i64, path_addr: u64, mode: u64, flags: u64) -> i64 {
         if mode & !7 != 0 {
             return err(ARMU_ERRNO_EINVAL);
@@ -3761,6 +3874,14 @@ impl Proc {
         if !self.takes("faccessat2", "flags", flags) {
             return 0;
         }
+        if flags & 0x200 != 0 {
+            self.access_path(dirfd, path_addr, mode as u32, flags)
+        } else {
+            as_real(self, |p| p.access_path(dirfd, path_addr, mode as u32, flags))
+        }
+    }
+
+    fn access_path(&mut self, dirfd: i64, path_addr: u64, want: u32, flags: u64) -> i64 {
         let path = match self.resolve_following(dirfd, path_addr, flags & AT_SYMLINK_NOFOLLOW == 0) {
             Ok(p) => p,
             Err(e) => return e,
@@ -3770,9 +3891,7 @@ impl Proc {
         if r < 0 {
             return r as i64;
         }
-        let ids = creds(self);
-        let (uid, gid) = if flags & 0x200 != 0 { (ids[0].fs, ids[1].fs) } else { (ids[0].real, ids[1].real) };
-        if self.permits(&s, mode as u32, uid, gid) {
+        if self.permits_fs(&s, want) {
             0
         } else {
             err(ARMU_ERRNO_EACCES)
@@ -3857,43 +3976,63 @@ impl Proc {
         n as i64
     }
 
-    // prctl: the no_new_privs bit, which only ever goes from 0 to 1 and which exec keeps. The layer has no privileges to give or to take away.
+    // Changes the capability sets as change says, which is false for a change a kernel does not permit.
+    fn change_caps(&mut self, change: impl FnOnce(&mut Caps) -> bool) -> i64 {
+        let mut sets = caps(self);
+        if !change(&mut sets) {
+            return err(ARMU_ERRNO_EPERM);
+        }
+        self.identity.caps = Some(sets);
+        0
+    }
+
+    // prctl: the no_new_privs bit only ever goes from 0 to 1, and exec keeps it.
     fn prctl(&mut self, option: u64, a: [u64; 4]) -> i64 {
         // The default timer slack of a kernel, 50 us.
         const TIMER_SLACK: u64 = 50_000;
         let einval = err(ARMU_ERRNO_EINVAL);
         match option as i32 {
+            // PR_SET_PDEATHSIG and PR_GET_PDEATHSIG, of the calling thread.
+            1 if a[0] <= 64 => {
+                self.th.pdeathsig = a[0] as u8;
+                0
+            }
+            2 => {
+                let sig = u32::from(self.th.pdeathsig).to_le_bytes();
+                self.put(a[0], &sig).map_or(err(ARMU_ERRNO_EFAULT), |()| 0)
+            }
             3 => !self.identity.undumpable as i64,
             4 if a[0] <= 1 => {
                 self.identity.undumpable = a[0] == 0;
                 0
             }
-            7 => self.identity.keepcaps as i64,
-            // Kept for the guest to read: the capabilities capget reports follow the user ids alone.
-            8 if a[0] <= 1 => {
-                self.identity.keepcaps = a[0] != 0;
-                0
-            }
+            7 => i64::from(caps(self).securebits & SECBIT_KEEP_CAPS != 0),
+            8 if a[0] <= 1 => self.change_caps(|sets| sets.set_keep_caps(a[0] != 0)),
+            27 => i64::from(caps(self).securebits),
+            28 => self.change_caps(|sets| sets.set_securebits(a[0])),
             38 if a[0] == 1 && a[1..].iter().all(|&v| v == 0) => {
                 self.no_new_privs = true;
                 0
             }
             39 if a.iter().all(|&v| v == 0) => self.no_new_privs as i64,
             // The bounding set starts with every capability up to the last one of the pinned kernel: libcap probes the numbers until the kernel refuses one.
-            23 if a[0] <= CAP_LAST_CAP => 1,
-            // No capability leaves the set: the next program would have it all the same.
-            24 if a[0] > CAP_LAST_CAP && calls::identity_state::capabilities(self).0 >> CAP_SETPCAP & 1 != 0 => einval,
-            24 => err(ARMU_ERRNO_EPERM),
-            // The ambient set: no process has an inheritable capability, so none can be raised and none is set.
+            23 if a[0] <= CAP_LAST_CAP => (caps(self).bounding >> a[0] & 1) as i64,
+            24 if !capable(self, CAP_SETPCAP) => err(ARMU_ERRNO_EPERM),
+            24 if a[0] <= CAP_LAST_CAP => self.change_caps(|sets| {
+                sets.bounding &= !(1 << a[0]);
+                true
+            }),
             47 => match a[0] {
-                4 if a[1..].iter().all(|&v| v == 0) => 0,
-                1..=3 if a[1] <= CAP_LAST_CAP && a[2] == 0 && a[3] == 0 => {
-                    if a[0] == 2 {
-                        err(ARMU_ERRNO_EPERM)
-                    } else {
-                        0
-                    }
-                }
+                4 if a[1..].iter().all(|&v| v == 0) => self.change_caps(|sets| {
+                    sets.ambient = 0;
+                    true
+                }),
+                1 if a[1] <= CAP_LAST_CAP && a[2] == 0 && a[3] == 0 => (caps(self).ambient >> a[1] & 1) as i64,
+                2 if a[1] <= CAP_LAST_CAP && a[2] == 0 && a[3] == 0 => self.change_caps(|sets| sets.raise_ambient(a[1])),
+                3 if a[1] <= CAP_LAST_CAP && a[2] == 0 && a[3] == 0 => self.change_caps(|sets| {
+                    sets.ambient &= !(1 << a[1]);
+                    true
+                }),
                 _ => einval,
             },
             29 => {
@@ -3945,9 +4084,8 @@ impl Proc {
         }
     }
 
-    // capget: a process holds the capabilities its user ids give it (identity_state::capabilities), and inherits none. live is the ids a query can
-    // name, with the sets of their processes.
-    pub(crate) fn capget(&mut self, header: u64, data: u64, live: &[(i64, (u64, u64))]) -> i64 {
+    // capget: the sets of a process, which a kernel keeps for each thread. live is the ids a query can name, with the sets of their processes.
+    pub(crate) fn capget(&mut self, header: u64, data: u64, live: &[(i64, [u64; 3])]) -> i64 {
         let (Some(version), Some(pid)) = (self.mem.read_u32(header), header.checked_add(4).and_then(|at| self.mem.read_u32(at))) else {
             return err(ARMU_ERRNO_EFAULT);
         };
@@ -3967,13 +4105,13 @@ impl Proc {
             return err(ARMU_ERRNO_EINVAL);
         }
         let sets = if pid == 0 { Some(calls::identity_state::capabilities(self)) } else { live.iter().find(|l| l.0 == pid as i64).map(|l| l.1) };
-        let Some((effective, permitted)) = sets else { return err(ESRCH) };
+        let Some(sets) = sets else { return err(ESRCH) };
         if data == 0 {
             return 0;
         }
         // Per group the effective, permitted and inheritable sets: the low 32 capabilities, then the ones up to CAP_LAST_CAP.
         let mut out = [0u8; 24];
-        for (at, set) in [(0, effective), (4, permitted)] {
+        for (at, set) in [0, 4, 8].into_iter().zip(sets) {
             put_u32(&mut out, at, set as u32);
             put_u32(&mut out, at + 12, (set >> 32) as u32);
         }
@@ -3983,7 +4121,7 @@ impl Proc {
         }
     }
 
-    // capset: a set that is the one the process has succeeds; any other would have to be kept and enforced, and is EPERM.
+    // capset: of the calling thread alone.
     pub(crate) fn capset(&mut self, header: u64, data: u64) -> i64 {
         let (Some(version), Some(pid)) = (self.mem.read_u32(header), header.checked_add(4).and_then(|at| self.mem.read_u32(at))) else {
             return err(ARMU_ERRNO_EFAULT);
@@ -4000,16 +4138,14 @@ impl Proc {
             return err(ARMU_ERRNO_EPERM);
         }
         let Some(raw) = self.mem.read_vec(data, 12 * groups) else { return err(ARMU_ERRNO_EFAULT) };
-        let (effective, permitted) = calls::identity_state::capabilities(self);
-        let same = raw.as_slice().as_chunks::<12>().0.iter().enumerate().all(|(i, c)| {
-            let word = |at: usize| u32::from_le_bytes([c[at], c[at + 1], c[at + 2], c[at + 3]]);
-            word(0) == (effective >> (32 * i)) as u32 && word(4) == (permitted >> (32 * i)) as u32 && word(8) == 0
-        });
-        if same {
-            0
-        } else {
-            err(ARMU_ERRNO_EPERM)
+        let mut sets = [0u64; 3];
+        for (i, c) in raw.as_slice().as_chunks::<12>().0.iter().enumerate() {
+            for (set, at) in sets.iter_mut().zip([0, 4, 8]) {
+                *set |= u64::from(u32::from_le_bytes([c[at], c[at + 1], c[at + 2], c[at + 3]])) << (32 * i);
+            }
         }
+        let [effective, permitted, inheritable] = sets;
+        self.change_caps(|held| held.set(effective, permitted, inheritable))
     }
 
     // Whether the layer takes the value v of the argument arg of a call, as the row of the call says. If not, the run stops and names what was asked.
@@ -4228,9 +4364,10 @@ const READ_CLOCKS: &[(&str, u64)] = &[
 ];
 const OTHER_CLOCKS: &[(&str, u64)] = &[("CLOCK_PROCESS_CPUTIME_ID", 2), ("CLOCK_REALTIME_ALARM", 8), ("CLOCK_BOOTTIME_ALARM", 9), ("CLOCK_TAI", 11)];
 const AT_NOFOLLOW: &[(&str, u64)] = &[("AT_SYMLINK_NOFOLLOW", AT_SYMLINK_NOFOLLOW)];
-// The flags of preadv2 and pwritev2 (the pwritev2 row is the same shape).
+// The flags of preadv2 and pwritev2 (the pwritev2 row is the same shape). RWF_HIPRI asks for nothing here, and RWF_DSYNC and RWF_SYNC for no more
+// than fsync does.
 const RWF: Arg =
-    bits("flags", 16, &[("RWF_NOAPPEND", 0x20)], &[("RWF_HIPRI", 1), ("RWF_DSYNC", 2), ("RWF_SYNC", 4), ("RWF_NOWAIT", 8), ("RWF_APPEND", 0x10)]);
+    bits("flags", 16, &[("RWF_HIPRI", 1), ("RWF_DSYNC", 2), ("RWF_SYNC", 4), ("RWF_NOAPPEND", 0x20)], &[("RWF_NOWAIT", 8), ("RWF_APPEND", 0x10)]);
 const IDS: fn(&mut Proc, [u64; 6]) -> i64 = |p, _| p.uid as i64;
 
 // The highest or lowest priority of a policy: the real-time policies 1 and 2 have 1 to 99 and the others 0 (SCHED_OTHER 0, BATCH 3, IDLE 5, DEADLINE 6,

@@ -1,0 +1,19 @@
+edge-triggered, one write = woke 1
+edge-triggered, three writes = woke 3
+level-triggered, one write = woke 1
+level-triggered, two writes = woke 2
+two shared sets, one write = woke 3
+two shared sets, two writes = woke 4
+two connections = woke 2
+bytes and room of one socket = woke 2
+the write end closed, level-triggered = woke 4
+the write end closed, edge-triggered = woke 4
+a write and then the close = woke 4
+a unix peer closed = woke 4
+a unix peer shut down = woke 4
+waiting for an exited child to block ends with = 99
+the first set nobody waited on = 1
+the second set nobody waited on = 1
+the first set again = 1
+a set made afterwards = 1
+exit 0

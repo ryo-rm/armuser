@@ -12,8 +12,8 @@ extern "C" {
 #endif
 
 /* Memory report. What the memory of the run is made of, for an embedder that has to choose how much guest memory to configure, without a debugger and
-   without changing the guest. The layer answers only the few files of /proc and /sys listed under "Files the layer answers", so this is an API of the embedder and not a file of the
-   guest; the fields are those of /proc/PID/smaps, whose words a reader knows. Call these functions between two calls of armu_linux_step, as for a snapshot.
+   without changing the guest. This is the API of the embedder; the guest reads the same numbers in /proc/PID/smaps (linux.h, "Files
+   the layer answers"). The fields are those of smaps, whose words a reader knows. Call these functions between two calls of armu_linux_step, as for a snapshot.
    A report is computed when it is asked for and costs nothing before: the layer keeps what the guest asked for each mapping (protection, offset, file)
    as it goes, and the held memory is counted from its page books. It holds no state of its own, so it is the same across a snapshot and a restore.
    Processes are the live processes of the run, by index, in the order the layer keeps them: the initial process first, and it stays after it exited, with
@@ -21,14 +21,15 @@ extern "C" {
    Mappings. The mappings the guest made with mmap and shmat, those of the program and of its interpreter as a kernel maps them (the part of a segment the file
    holds under the file's name, the zeros after it anonymous), the heap (the name [heap]) and the stack ([stack]); neighbours that a kernel holds as one
    mapping (anonymous, or of one file at the next offset, with the same protection) are one. The name is the path of a file mapping, the bracket name of the
-   heap and the stack, and empty for anonymous memory. prot is what the guest asked for (ARMU_PROT_R, _W and _X of mem.h), though the layer does not
-   enforce it. Offset is the offset in the file, 0 for anonymous memory. An mmap and an mprotect cut a mapping as they cut it in a kernel.
+   heap and the stack, and empty for anonymous memory. prot is what the guest asked for (ARMU_PROT_R, _W and _X of mem.h); linux.h, "Protection", says where
+   the guest is held to it. Offset is the offset in the file, 0 for anonymous memory. An mmap and an mprotect cut a mapping as they cut it in a kernel.
    rss_bytes is what the process holds for the mapping, the bytes whose pages have memory. The direct region (linux.h, "Memory") holds a mapping whole, so
    there it is the size, with one exception: a reservation, a private anonymous PROT_NONE mapping (not one of a memory file, which has the bytes of the
    file, and not one that is a lazy area), holds nothing and takes nothing from memory_bytes until mprotect
    opens it (mmap grants it whatever its size, and Rss is 0 as in a kernel); mprotect then takes the pages of the range that no mapping has taken, whole,
    and fails with ENOMEM, changing nothing, where fewer bytes are free. Pages once taken stay held when a protection takes the access away again.
-   By default an anonymous nonfixed mapping of 1 MiB or more is lazy, including with MAP_NORESERVE. With direct_mmap (linux.h) a mapping
+   By default an anonymous nonfixed mapping of 1 MiB or more is lazy, including with MAP_NORESERVE, and so are those that linux.h ("Memory",
+   "Placement") puts among the lazy areas whatever their size. With direct_mmap (linux.h) a mapping
    placed in the direct region counts its pages immediately. The stack counts whole from the start: eight times what a kernel shows for a stack that has just begun. The pages of a lazy area
    count once they were touched, as in a kernel. With first_touch_frames set, every page of every mapping counts once it was touched.
    private_dirty_bytes is what rss_bytes holds that no file has: the same number for anonymous memory (a page that holds something was written, or read
@@ -193,11 +194,11 @@ int32_t armu_linux_profile_clear(armu_linux *p);
 int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn sink, void *user, uint64_t *size);
 
 /* The note of armuser in a core file: name "ARMUSER", type ARMU_LINUX_CORE_NOTE. It holds what a standard core does not and a run started from the
-   core needs to go on as the run that wrote it: the memory size of the process, its ids and the next id of the run, user, group and umask, the
+   core needs to go on as the run that wrote it: the memory size of the process, its ids and the next id of the run, user, group and umask, its capability sets and securebits, the
    program break, the stack, the program (armu_elf_image), the turn of the scheduler, the monotonic clock, the cpu time and the interval timers, for each thread its tid, blocked and pending signals,
    alternate signal stack, set_tid_address and robust list words, name and whether it waits in a way a start cannot redo, the signal actions,
    the information of pending signals, the working directory, the mappings as the guest made them (protection, file, offset, the ranges of
-   madvise), the pages of the memory that are taken and the pages of the lazy areas that have memory, and the descriptor table with each open
+   madvise, which of them grow down, and what the accesses to each range may do), the pages of the memory that are taken and the pages of the lazy areas that have memory, and the descriptor table with each open
    file: a stream of the host by its number, a file the layer opened by its path, flags, position and identity, or an end of a pipe with the bytes
    the pipe holds; any other file is named by kind only. And flags for what the process had that a start does not carry. A record, little
    endian: a header (u32 size, u32 version, then the members above that have a fixed size) and tagged records (u32 tag, u32 length, payload

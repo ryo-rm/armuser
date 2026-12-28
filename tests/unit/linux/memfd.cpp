@@ -225,6 +225,33 @@ TEST_CASE("test_the_pages_of_a_mapped_memory_file_are_charged_once_and_freed_wit
   CHECK_EQ(g.x(20), 16 * kMiB);
 }
 
+// The copy that a private mapping gets when its file grows may not take the memory the guest still has to have: no call asked for it.
+TEST_CASE("test_a_memory_file_that_grows_under_a_private_mapping_leaves_a_quarter_of_the_memory_free") {
+  const uint64_t size = 28 * kMiB, chunk = 4 * kMiB, view = kLazyHi - size, buffer = view - chunk, other = buffer - chunk;
+  Guest c;
+  c.sys(NR_memfd_create, {kPath, 0}, 0)
+      .sys(NR_mmap, {0, size, 1, 2, 3, 0}, 19)
+      .sys(NR_mmap, {0, chunk, 3, 0x22, ~0ull, 0})
+      .sys(NR_mmap, {0, chunk, 3, 0x22, ~0ull, 0});
+  poke(c, buffer, 0x41);
+  for (uint64_t at = 0; at < size; at += chunk) c.sys(NR_pwrite64, {3, buffer, chunk, at}, 20);
+  touch_pages(c, other, chunk / kPage);
+  peek(c, view, 21);
+  c.fork();
+  peek(c, view + size - chunk, 22);
+  c.finish().parent();
+  c.sys(NR_wait4, {~0ull, kBuf, 0, 0});
+  c.finish();
+  Proc g;
+  Store s;
+  run(g, s, c, false, 32 * kMiB);
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), view);
+  CHECK_EQ(g.x(20), chunk);
+  CHECK_EQ(g.x(21), 0x41);
+  CHECK_EQ(g.get32(kBuf), kKilledBySigbus);   // a page there was no memory for
+}
+
 TEST_CASE("test_memfd_create_gives_the_seals_its_flags_ask_for") {
   Guest c;
   c.sys(NR_memfd_create, {kPath, 0}, 0)

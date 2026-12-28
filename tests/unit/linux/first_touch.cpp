@@ -283,7 +283,7 @@ TEST_CASE("test_an_access_to_a_reservation_is_the_fault_of_a_mapping_without_acc
     store(c, 0, kBuf + 0x100 + 8 * i);
   }
   c.sys(NR_rt_sigaction, {11, kBuf + 0x100, 0, 8});
-  c.sys(NR_mmap, {0, 4 * kPage, 0, 0x22, ~0ull, 0}, 20);   // a reservation, below the stack
+  c.sys(NR_mmap, {kStackLo - 4 * kPage, 4 * kPage, 0, 0x32, ~0ull, 0}, 20);   // a reservation, below the stack
   c.mov(1, kStackLo - 3 * kPage);
   c.raw({ldr(0, 1, 0)});
   c.mov(9, kRec);

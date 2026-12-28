@@ -65,10 +65,15 @@ extern "C" {
    for it now; a failure of that call, ARMU_HOST_FETCH_FIRST included, leaves the page resident and stops nothing. A page that was stored to, even
    with the bytes it had, and a page that was never in the source, stay resident for as long as they are mapped: the layer keeps no changed
    page outside memory, unless the embedder gives it a place to write pages to ("Swap" below). An evicted page is in the source again, its frame goes back to the allocator, and its decoded code is dropped (mem.h,
-   armu_code_invalidate). Eviction happens only at those two places, never while a thread runs or in the middle of a system call, so the
-   limit is no cap: a step holds every page it touches until it ends, an access never fails or waits because of the limit, and resident_bytes
-   may stay above it when the changed pages alone are more; evictions_above_limit counts the evictions that ended so. Which of the pages that can go are evicted is not promised; it follows from the state of the run alone,
-   never from a clock or from chance, and the guest observes none of it.
+   armu_code_invalidate). Eviction also happens inside a call of armu_linux_step, between two stretches of guest threads, never while a thread
+   runs or in the middle of a system call: once the resident pages are a headroom above the limit, which is a sixteenth of the limit, at least
+   16 pages and at most 256. Where more than the limit was resident when the call began or stayed so after its last eviction, the headroom
+   counts from there, as far as that much is still resident. After an eviction in which a write to swap failed and that left more pages above
+   the limit than it took, the headroom is at least what was left above, so that a store that takes nothing is not offered every page again for
+   each few new ones. The limit is no cap: a stretch or a system call holds every page it touches
+   until it ends, an access never fails or waits because of the limit, and resident_bytes may stay above it when the changed pages alone are
+   more; evictions_above_limit counts the evictions that ended so. Which of the pages that can go are evicted is not promised; it follows from
+   the state of the run alone, never from a clock or from chance, and the guest observes none of it.
    fork and execve. The child of a fork has the form of its parent. It gets tables of its own, a frame of its own with a copy for every page
    its parent has a frame for, and for a page its parent has in the source the same block and the same page number: a child reads the pages of
    the block its parent came from, and so do its children. The cost of a fork follows the resident pages and the size of the tables, not what is
@@ -128,7 +133,7 @@ int32_t armu_linux_page_source_totals(const armu_linux *p, armu_page_source_tota
    has no clean bit, is written out whenever it goes. A page that holds zeros only is not written: it loses its frame and reads as zeros. A later touch brings it back
    through the page source, as any page in the source, and it comes back clean, so that it goes again without a write unless it is stored to.
    So a run whose memory is larger than the limit runs to the end it has without one, with resident_bytes at the limit at every return of
-   armu_linux_step but for the pages the step that asks for contents keeps ("Fetch"); inside a step it holds what the step touches.
+   armu_linux_step but for the pages the step that asks for contents keeps ("Fetch"); inside a step it holds what "Eviction" says.
    Keys. The layer writes page p of a process to (block, p), where the block is one the process has for itself: the blocks of the source are
    0 to blocks - 1 (armu_page_source_totals) and are never written, and a block a process writes to is numbered from blocks on. A block is
    given to a process at its first write and is its own until it ends (its exit, or the end of the run); then its number serves the next
@@ -140,7 +145,8 @@ int32_t armu_linux_page_source_totals(const armu_linux *p, armu_page_source_tota
    and returns ARMU_OK once it holds them; the bytes are valid only during the call. It is called inside armu_linux_step and inside
    armu_linux_set_resident_limit, on the calling thread, and follows the rule of the page source: it calls no function of this header on the
    run but armu_linux_notify. Any other return value is a failure that loses nothing: the page stays resident with its bytes, the eviction
-   goes on with the other pages, and swap_out_failures counts it. There is no asking form: a store that cannot take a page at once answers
+   goes on with the other pages, and swap_out_failures counts it. When an eviction inside a step had such a failure and ends above the limit,
+   the step returns ARMU_LINUX_YIELD, before its budget is used up, so that the embedder can make room. There is no asking form: a store that cannot take a page at once answers
    a failure. A page that was written out and that the source does not give (any value but ARMU_OK, or ARMU_HOST_FETCH_FIRST where "Fetch" does not
    take it) stops the run by name as for any page of the source; the layer does not check the bytes the source gives.
    fork. The child gets a block of its own: each page its parent has written out and has no frame for is read through the source and written

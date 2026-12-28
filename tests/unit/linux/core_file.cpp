@@ -510,3 +510,48 @@ TEST_CASE("test_a_core_with_a_descriptor_of_a_link_is_refused_by_that_name") {
   CHECK_EQ(s.start(bytes) == ARMU_OK, false);
   CHECK_EQ(s.message().find("descriptor 3 is an eventfd") != std::string::npos, true);
 }
+
+// A run started from a core has the capability sets of the process that wrote it, and a note cannot give a user other than 0 any.
+TEST_CASE("test_a_core_keeps_the_capability_sets_and_gives_a_user_other_than_0_none") {
+  constexpr uint64_t kCapget = 90, kCapset = 91, kHeader = kBuf, kData = kBuf + 0x40, kRead = kBuf + 0x80;
+  constexpr uint32_t kTagCaps = 16;
+  Proc whole;
+  Guest c;
+  put64(c, kHeader, 0x20080522);              // version 3, the calling process
+  put64(c, kData, 0x3ull << 32);              // permitted 3, nothing effective or inheritable
+  c.sys(kCapset, {kHeader, kData}, 19);
+  c.spin();
+  c.sys(kCapget, {kHeader, kRead}, 20);
+  c.sys(NR_exit_group, {0});
+  whole.start(c.finish());
+  to_pause(whole, c);
+  REQUIRE_EQ(whole.x(19), 0);
+  const core_start::Bytes core = core_start::core_of(whole);
+
+  core_start::Started s;
+  { const int32_t r = s.start(core); REQUIRE_MESSAGE(r == ARMU_OK, s.message()); }
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.get32(kRead), 0u);       // effective
+  CHECK_EQ(s.g.get32(kRead + 4), 3u);   // permitted
+  CHECK_EQ(s.g.get32(kRead + 16), 0u);  // permitted, the capabilities from 32 on
+
+  // The same program run by user 1000, whose note is given every set.
+  Proc user;
+  user.uid = 1000;
+  user.start(c);
+  to_pause(user, c);
+  const core_start::Bytes all = core_start::with_note(core_start::core_of(user), [&](core_start::Bytes &d) {
+    core_start::Bytes p(44, 0xff);
+    d = core_start::with_appended(d, kTagCaps, p);
+  });
+  core_start::Started other;
+  other.cfg.uid = 1000;
+  { const int32_t r = other.start(all); REQUIRE_MESSAGE(r == ARMU_OK, other.message()); }
+  resume(other.g);
+  other.g.run();
+  REQUIRE_EQ(other.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(other.g.get32(kRead), 0u);
+  CHECK_EQ(other.g.get32(kRead + 4), 0u);
+}

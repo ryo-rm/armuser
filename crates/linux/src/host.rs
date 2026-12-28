@@ -371,6 +371,7 @@ pub(crate) struct HostState {
     pub objects: Cell<u64>,     // the shared objects made since the run began (shared.rs)
     pub ran_ns: Cell<u64>,      // the host time every thread of every process has run since the run began (the user time of /proc/stat)
     pub(crate) locks: std::cell::RefCell<crate::lock::Locks>, // the record locks of every process
+    pub(crate) ofd_holders: Cell<i64>,
     pub(crate) shared_maps: std::cell::RefCell<crate::lock::SharedMaps>, // the files that processes map MAP_SHARED as copies (mm.rs)
     // The shared objects of files (shared_file.rs), one for each file that a mapping shares, and whether one could not be written back.
     pub(crate) files: std::cell::RefCell<std::collections::BTreeMap<crate::shared_file::FileKey, std::rc::Weak<crate::shared::Object>>>,

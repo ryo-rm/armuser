@@ -574,8 +574,8 @@ TEST_CASE("the_memory_and_first_touch_reports_are_refused_from_a_host_function")
 
 // The last member of the configuration ends where the structure does, so a member that a newer header adds makes the structure longer and an older
 // library sees it; the structure begins with its size, which is how a library tells the version of its caller.
-TEST_CASE("the_configuration_is_88_bytes_and_begins_with_its_size") {
-  CHECK_EQ(sizeof(armu_linux_config), 88);
+TEST_CASE("the_configuration_ends_with_its_last_member_and_begins_with_its_size") {
+  CHECK_EQ(sizeof(armu_linux_config), 88 + 2 * sizeof(void *) + 8);
   CHECK_EQ(offsetof(armu_linux_config, size), 0);
   CHECK_EQ(offsetof(armu_linux_config, hostcall_region_size), 40);
   CHECK_EQ(offsetof(armu_linux_config, processors), 48);

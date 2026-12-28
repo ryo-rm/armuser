@@ -272,6 +272,31 @@ TEST_CASE("test_mremap_moves_shrinks_and_grows_a_lazy_area") {
   CHECK_EQ(g.x(18), -kEfault);
 }
 
+TEST_CASE("test_mremap_fixed_moves_a_lazy_area_over_what_is_at_the_address") {
+  Proc g;
+  Guest c;
+  const uint64_t a = kLazyHi - 2 * kMiB, to = kLazyHi - 8 * kMiB;
+  c.sys(NR_mmap, {0, 2 * kMiB, 3, 0x22, ~0ull, 0}, 19);
+  poke(c, a, 0x5a);
+  c.sys(NR_mremap, {a, 2 * kMiB, 4 * kMiB, 3, to}, 20);
+  peek(c, to, 21);
+  poke(c, to + 3 * kMiB, 0x6b);
+  c.sys(NR_mremap, {to, 4 * kMiB, kPage, 3, a}, 22);
+  peek(c, a, 23);
+  c.sys(NR_mremap, {to, kPage, kPage, 1}, 24)
+      .sys(NR_mremap, {a, kPage, kPage, 3, kBuf & ~(kPage - 1)}, 25)  // the direct region
+      .finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mremap to a fixed address across the direct region and the lazy areas");
+  CHECK_EQ(g.x(20), to);
+  CHECK_EQ(g.x(21), 0x5a);
+  CHECK_EQ(g.x(22), a);
+  CHECK_EQ(g.x(23), 0x5a);
+  CHECK_EQ(g.x(24), -kEfault);
+}
+
 // The child of a fork has the touched pages of the lazy areas as its own copies, without the pages of MADV_DONTFORK and with those of
 // MADV_WIPEONFORK as zeros.
 TEST_CASE("test_fork_copies_the_touched_pages_of_a_lazy_area") {
@@ -938,7 +963,7 @@ TEST_CASE("test_mincore_reports_no_page_of_an_unopened_reservation") {
   Proc g;
   Guest c;
   const uint64_t a = kStackLo - 16 * kPage;
-  c.sys(NR_mmap, {0, 16 * kPage, 0, 0x22, ~0ull, 0}, 19)
+  c.sys(NR_mmap, {a, 16 * kPage, 0, 0x32, ~0ull, 0}, 19)
       .sys(NR_mincore, {a, 16 * kPage, kBuf}, 20)
       .sys(NR_mprotect, {a + 4 * kPage, 2 * kPage, 3}, 21)
       .sys(NR_mincore, {a, 16 * kPage, kBuf + 0x100}, 22)
@@ -1059,14 +1084,14 @@ TEST_CASE("test_calls_over_many_adjacent_mappings_stay_cheap") {
   c.raw({0x54000001u | ((uint32_t) (top - c.code.size()) & 0x7ffff) << 5});   // b.ne top
   c.mov(20, 100);
   top = c.code.size();
-  c.sys(NR_mprotect, {kStackLo - span, span, 0}, 21);
+  c.sys(NR_mprotect, {kLazyHi - span, span, 0}, 21);
   c.raw({0xf1000694u});
   c.raw({0x54000001u | ((uint32_t) (top - c.code.size()) & 0x7ffff) << 5});
   c.finish();
   g.start(c);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
-  CHECK_EQ(g.x(19), kStackLo - span);
+  CHECK_EQ(g.x(19), kLazyHi - span);
   CHECK_EQ(g.x(21), 0);
 }
 

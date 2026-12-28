@@ -117,10 +117,46 @@ static void linker(void) {
   sys(NR_close, fd);
 }
 
+enum { MREMAP_MAYMOVE = 1, MREMAP_FIXED = 2 };
+// mremap to an address of the caller's choice moves a mapping of a file, and several mappings whose size stays.
+static void moved_to(const char *what, char *from, u64 old, u64 new) {
+  char *to = (char *)map(0, 2 * PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  long r = sys(NR_mremap, from, old, new, MREMAP_MAYMOVE | MREMAP_FIXED, to);
+  label(what);
+  if (r != (long)to) result(r);
+  else say("moved, first "), num(to[0]), say(", second "), num(new > PAGE ? to[PAGE] : 0);
+  end();
+}
+static void moves(void) {
+  int fd = (int)sys(NR_openat, AT_FDCWD, "/work/moves", O_RDWR | O_CREAT, 0644);
+  static char page[PAGE];
+  for (int i = 1; i <= 2; i++) {
+    memset(page, i, PAGE);
+    sys(NR_write, fd, page, PAGE);
+  }
+  moved_to("a mapping of a file moves", (char *)map(0, 2 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0), 2 * PAGE, 2 * PAGE);
+  moved_to("a mapping of a file shrinks as it moves", (char *)map(0, 2 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0), 2 * PAGE, PAGE);
+  char *two = (char *)map(0, 2 * PAGE, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  two[0] = 3, two[PAGE] = 4;
+  sys(NR_mprotect, two + PAGE, PAGE, PROT_READ);
+  moved_to("two mappings move", two, 2 * PAGE, 2 * PAGE);
+  char *three = (char *)map(0, 3 * PAGE, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  three[0] = 5, three[PAGE] = 6;
+  sys(NR_mprotect, three + PAGE, 2 * PAGE, PROT_READ);
+  moved_to("two mappings move and shrink", three, 3 * PAGE, 2 * PAGE);
+  char *kept = (char *)map(0, 3 * PAGE, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  kept[0] = 7, kept[PAGE] = 8;
+  sys(NR_mprotect, kept + 2 * PAGE, PAGE, PROT_READ);
+  moved_to("a mapping shrinks as it moves and loses the one behind it", kept, 3 * PAGE, 2 * PAGE);
+  show("the page it lost", sys(NR_mprotect, kept + 2 * PAGE, PAGE, PROT_READ));
+  sys(NR_close, fd);
+}
+
 int main(int argc, char **argv, char **envp) {
   make_big();
   small();
   arguments();
   linker();
+  moves();
   return 0;
 }

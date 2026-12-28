@@ -79,6 +79,10 @@ pub(crate) struct State {
     pub(crate) limit: Cell<u64>, // the resident limit in pages, 0 for none
     hand: Cell<usize>,           // the process the next eviction begins with
     above: Cell<u64>,            // evictions that ended above the limit
+    // The last eviction had writes to swap fail and left more pages above the limit than it took: the next one inside a step waits for longer.
+    stuck: Cell<bool>,
+    // The step under way ends right after an eviction, with no guest code in between: none is made at its return.
+    pub(crate) just_evicted: Cell<bool>,
     // With a resident limit: the pages (block, page) the source wrote into a frame during the call of armu_linux_step under way, which an
     // eviction at its return of ARMU_LINUX_FETCH keeps (ArmuLinux::evict).
     brought_now: RefCell<Vec<(u32, u32)>>,
@@ -118,6 +122,8 @@ impl Default for State {
             limit: Cell::new(0),
             hand: Cell::new(0),
             above: Cell::new(0),
+            stuck: Cell::new(false),
+            just_evicted: Cell::new(false),
             brought_now: RefCell::new(Vec::new()),
             failed: Cell::new(false),
             reason: Cell::new(0),
@@ -334,6 +340,9 @@ impl State {
             b.clear();
         }
     }
+    pub(crate) fn resident_pages(&self) -> u64 {
+        self.resident.get()
+    }
     // Whether more pages are resident than the limit allows.
     pub(crate) fn over_limit(&self) -> bool {
         self.limit.get() != 0 && self.resident.get() > self.limit.get()
@@ -350,7 +359,44 @@ impl State {
     }
 }
 
+// How far above the resident limit, in pages, a step lets the resident pages grow before it evicts: far enough that a page the eviction
+// takes and the instruction under way needs does not set off the next one before the instruction has run.
+fn headroom(limit: u64) -> u64 {
+    (limit / 16).clamp(16, 256)
+}
+
+// Whether an eviction inside a step is due, and the floor it was judged against: the limit, or what more was resident when the step began or
+// its last eviction ended, as far as it still is. So pages that cannot go, or that a round of "Fetch" brought, do not set off an eviction at
+// every turn of the run loop. stuck: an eviction would offer a store that refuses them every page again, so the headroom is what stays above
+// the limit, and the calls of the store stay in proportion to the pages.
+fn due(resident: u64, limit: u64, floor: u64, stuck: bool) -> (u64, bool) {
+    let floor = floor.min(resident).max(limit);
+    let room = if stuck { headroom(limit).max(floor - limit) } else { headroom(limit) };
+    (floor, resident >= floor.saturating_add(room))
+}
+
 impl ArmuLinux {
+    // Eviction inside a step (paging.h, "Eviction"), between two stretches. True when a write to swap failed and more pages than the limit
+    // are still resident: the step then ends, so that the embedder can make room.
+    pub(crate) fn evict_in_step(&mut self, floor: &mut u64) -> bool {
+        let st: &State = &self.state.source;
+        let limit = st.limit.get();
+        if limit == 0 {
+            return false;
+        }
+        let (at, now) = due(st.resident.get(), limit, *floor, st.stuck.get());
+        *floor = at;
+        if !now {
+            return false;
+        }
+        let failures = st.swap_failures.get();
+        self.evict(false);
+        let st: &State = &self.state.source;
+        *floor = st.resident.get();
+        let ends = st.swap_failures.get() != failures && st.over_limit();
+        st.just_evicted.set(ends);
+        ends
+    }
     // The page source could not give a page that a thread or a system call needed: the run stops by name, whatever the call answered.
     pub(crate) fn stop_for_source(&mut self) -> bool {
         match self.state.source.failure() {
@@ -370,8 +416,10 @@ impl ArmuLinux {
         let st: &State = &self.state.source;
         let limit = st.limit.get();
         if limit == 0 || self.procs.is_empty() || !st.over_limit() {
+            st.stuck.set(false);
             return;
         }
+        let (evicted, failures) = (st.evicted.get(), st.swap_failures.get());
         let mut keep = Vec::new();
         if asking {
             st.fetch.step_pages_into(&mut keep);
@@ -399,6 +447,7 @@ impl ArmuLinux {
         if st.over_limit() {
             add(&st.above, 1);
         }
+        st.stuck.set(st.swap_failures.get() != failures && st.resident.get().saturating_sub(limit) > st.evicted.get().saturating_sub(evicted));
     }
 }
 
@@ -606,4 +655,25 @@ pub unsafe extern "C" fn armu_linux_page_source_totals(p: *const ArmuLinux, out:
         reserved: [0; 4],
     });
     ARMU_OK
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{due, headroom};
+
+    #[kani::proof]
+    fn an_eviction_inside_a_step_is_due_a_headroom_above_the_floor() {
+        let (resident, limit, before, stuck): (u64, u64, u64, bool) = (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(limit != 0 && limit <= u64::MAX / 4096 && resident <= u64::MAX / 4096);
+        let h = headroom(limit);
+        assert!((16..=256).contains(&h));
+        let (floor, now) = due(resident, limit, before, stuck);
+        assert!(floor >= limit);
+        let room = if stuck && floor - limit > h { floor - limit } else { h };
+        assert!(now == (resident >= floor + room));
+        assert!(!now || resident >= limit + 16);
+        kani::cover!(now && floor > limit);
+        kani::cover!(!now && resident > limit);
+        kani::cover!(now && stuck && room > h);
+    }
 }

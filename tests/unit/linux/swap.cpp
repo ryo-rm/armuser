@@ -154,7 +154,7 @@ TEST_CASE("test_with_swap_a_run_that_needs_more_than_the_limit_gets_every_byte_b
     }
     CHECK_EQ(most <= limit, true);
     CHECK_EQ(t.evictions_above_limit, 0);
-    CHECK_EQ(t.resident_peak_bytes > limit, true);              // a step holds what it touches until it ends
+    CHECK_EQ(t.resident_peak_bytes > limit, true);              // a step goes above it before it evicts
     CHECK_EQ(t.pages_swapped_out, s.written);
     CHECK_EQ(t.pages_swapped_out >= kBssPages + kBrkPages + kMapPages + kLazyPages, true);
     CHECK_EQ(t.swap_out_failures, 0);
@@ -164,7 +164,101 @@ TEST_CASE("test_with_swap_a_run_that_needs_more_than_the_limit_gets_every_byte_b
   }
 }
 
+// The headroom of these limits is its least, 16 pages; with swap every page can go, the changed ones too.
+TEST_CASE("test_a_step_that_touches_several_times_the_limit_stays_near_it") {
+  Guest c;
+  c.spin();
+  regions(c);
+  fill_regions(c);
+  c.mov(13, 0);
+  xor_words(c, 22, kBssPages);
+  xor_words(c, 19, kBrkPages);
+  xor_words(c, 20, kMapPages);
+  xor_words(c, 21, kLazyPages);
+  c.finish();
+  const Plain want = plain_run(c, true);
+  for (const uint64_t limit : {kPage, 16 * kPage}) {
+    Proc g;
+    g.start(c, kMemSize, 0, kImage);
+    to_pause(g, c);
+    fill_bss(g);
+    SwapStore s;
+    REQUIRE_EQ(change(g, s), ARMU_OK);
+    REQUIRE_EQ(armu_linux_set_swap_out(g.p, SwapStore::take, &s), ARMU_OK);
+    REQUIRE_EQ(armu_linux_set_resident_limit(g.p, limit), ARMU_OK);
+    resume(g);
+    g.run();   // one step without a budget
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(13), want.x13);
+    const armu_page_source_totals t = totals_of(g);
+    CHECK_EQ(t.resident_peak_bytes <= limit + 16 * kPage, true);
+    CHECK_EQ(t.evictions_above_limit, 0);
+    CHECK_EQ(t.swap_out_failures, 0);
+    CHECK_EQ(s.unknown + s.too_many, 0);
+  }
+}
+
+TEST_CASE("test_a_swap_out_that_fails_inside_a_step_ends_the_step_with_a_yield") {
+  Guest c;
+  c.spin();
+  regions(c);
+  fill_regions(c);
+  c.mov(13, 0);
+  xor_words(c, 19, kBrkPages);
+  xor_words(c, 20, kMapPages);
+  xor_words(c, 21, kLazyPages);
+  c.finish();
+  const Plain want = plain_run(c, false);
+  Proc g;
+  g.start(c, kMemSize, 0, kImage);
+  to_pause(g, c);
+  SwapStore s;
+  REQUIRE_EQ(change(g, s), ARMU_OK);
+  REQUIRE_EQ(armu_linux_set_swap_out(g.p, SwapStore::take, &s), ARMU_OK);
+  REQUIRE_EQ(armu_linux_set_resident_limit(g.p, 16 * kPage), ARMU_OK);
+  s.fail_writes = 9;
+  resume(g);
+  CHECK_EQ(g.step(), ARMU_LINUX_YIELD);
+  armu_page_source_totals t = totals_of(g);
+  CHECK_EQ(t.swap_out_failures > 0, true);
+  CHECK_EQ(t.evictions_above_limit > 0, true);
+  CHECK_EQ(t.resident_peak_bytes <= (16 + 16) * kPage, true);
+  int steps = 1;
+  while (g.result == ARMU_LINUX_YIELD && steps < 1000) g.step(), steps++;
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(13), want.x13);
+  CHECK_EQ(steps > 1, true);
+}
+
 // The counts between two steps: what is written out and not resident is swap_bytes, and it is part of source_bytes.
+// A store that takes nothing is offered every dirty page at an eviction, so evictions are spaced further apart as more pages stay above the limit.
+TEST_CASE("test_a_swap_out_that_takes_nothing_is_called_in_proportion_to_the_pages") {
+  constexpr uint64_t kPages = 768;
+  Guest c;
+  c.spin();
+  c.sys(NR_mmap, {0, kPages * kPage, 3, 0x22, ~0ull, 0}, 20);
+  fill_words(c, 20, kPages);
+  c.mov(13, 0);
+  xor_words(c, 20, kPages);
+  c.finish();
+  const Plain want = plain_run(c, false);
+  Proc g;
+  g.start(c, kMemSize, 0, kImage);
+  to_pause(g, c);
+  SwapStore s;
+  REQUIRE_EQ(change(g, s), ARMU_OK);
+  REQUIRE_EQ(armu_linux_set_swap_out(g.p, SwapStore::take, &s), ARMU_OK);
+  REQUIRE_EQ(armu_linux_set_resident_limit(g.p, 16 * kPage), ARMU_OK);
+  s.fail_writes = ARMU_ERR_NOMEM;
+  resume(g);
+  int steps = 0;
+  do g.step(), steps++;
+  while (g.result == ARMU_LINUX_YIELD && steps < 1000);
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(13), want.x13);
+  CHECK_EQ(s.writes <= 6 * kPages, true);
+}
+
 TEST_CASE("test_swap_bytes_count_the_written_pages_that_have_no_frame") {
   Guest c;
   c.spin();

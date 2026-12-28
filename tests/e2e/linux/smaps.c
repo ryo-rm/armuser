@@ -1,7 +1,8 @@
 // The memory report against the smaps of a kernel (linux.h, "Memory report"). The program maps a file, anonymous memory that it cuts and protects, a
 // reservation it opens a page of, reservations it never touches and one it opens and touches in part, a MAP_NORESERVE area, an area it touches in part and the heap, and describes its own mappings from /proc/self/smaps: size, protection, offset
-// and name of each, and the Rss of the area it touched. Addresses are not printed, since they differ between a kernel and the layer, which keeps no /proc:
-// there the program prints the places of its mappings ("region") and packages/linux/test/diagnostics_report.test.ts describes them from the report of the layer in the same words.
+// and name of each, and the Rss of the area it touched. Addresses are not printed, since they differ between a kernel and the layer.
+// With the argument "regions" the program prints the places of its mappings ("region") instead, and packages/linux/test/diagnostics_report.test.ts describes them from the
+// report of the layer in the same words.
 // Where the two cannot agree the program says nothing: the size of the stack, the Rss of memory the layer holds whole, and the order of the areas in the address space.
 #include "sys.h"
 
@@ -104,8 +105,6 @@ static void describe(const char *label, const struct record *m, int size, int rs
 }
 
 int main(int argc, char **argv, char **envp) {
-  (void)argc;
-  (void)argv;
   (void)envp;
   // The area that is touched in part comes first, so that nothing that follows is adjacent to it with the same protection.
   char *lazy = (char *)sys(NR_mmap, 0, 256 * PG, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -142,9 +141,7 @@ int main(int argc, char **argv, char **envp) {
   sys(NR_brk, heap + 3 * PG);
   extern char __ehdr_start, _end;
   add("image", (u64)&__ehdr_start, ((u64)&_end + PG - 1) & ~(PG - 1), 0);
-  long smaps_fd = sys(NR_openat, AT_FDCWD, "/proc/self/smaps", 0, 0);
-  if (smaps_fd < 0) {
-    // No /proc here: the places of the mappings, for the test that reads the report of the layer.
+  if (argc > 1 && same(argv[1], "regions")) {
     for (int i = 0; i < count; i++) {
       say("region ");
       say(regions[i].name);
@@ -157,6 +154,8 @@ int main(int argc, char **argv, char **envp) {
     }
     return 0;
   }
+  long smaps_fd = sys(NR_openat, AT_FDCWD, "/proc/self/smaps", 0, 0);
+  if (smaps_fd < 0) return 1;
   long n = 0, got;
   while ((got = sys(NR_read, smaps_fd, smaps + n, sizeof smaps - (u64)n - 1)) > 0) n += got;
   smaps[n] = 0;

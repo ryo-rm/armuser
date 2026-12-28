@@ -24,7 +24,10 @@ impl Proc {
         // A process without privilege locks at most RLIMIT_MEMLOCK bytes, and a kernel asks that before it looks at the range. One call for more
         // than the limit is refused whatever the process has locked; the layer keeps no count of what earlier calls locked, so calls that only pass
         // the limit together are not refused here.
-        if lock && !identity_state::privileged(self) && grown > identity_state::limit(self, identity_state::RLIMIT_MEMLOCK).0 {
+        if lock
+            && !identity_state::capable(self, identity_state::CAP_IPC_LOCK)
+            && grown > identity_state::limit(self, identity_state::RLIMIT_MEMLOCK).0
+        {
             return -(ARMU_ERRNO_ENOMEM as i64);
         }
         let Some(end) = start.checked_add(grown) else { return -(ARMU_ERRNO_EINVAL as i64) };
@@ -85,15 +88,20 @@ pub(crate) const ROWS: &[Call] = &[
         "mremap",
         "",
         // MREMAP_DONTUNMAP, and a flag that does not exist, is EINVAL.
-        &[bits("flags", 16, &[("MREMAP_MAYMOVE", 1)], &[("MREMAP_FIXED", 2)])],
-        &["with an old size of 0", "of a shared mapping of a file that moves", "that grows a mapping of a file"],
-        |p, a| p.sys_mremap(a[0], a[1], a[2], a[3]),
+        &[bits("flags", 16, &[("MREMAP_MAYMOVE", 1), ("MREMAP_FIXED", 2)], &[])],
+        &[
+            "with an old size of 0",
+            "of a shared mapping of a file that moves",
+            "that grows a mapping of a file",
+            "to a fixed address across the direct region and the lazy areas",
+        ],
+        |p, a| p.sys_mremap(a[0], a[1], a[2], a[3], a[4]),
     ),
     call(
         "mmap",
         "seek read",
-        // A flag and a protection bit that change nothing here are ignored, as a kernel ignores the ones it does not know: the protection is not
-        // enforced (mm.rs), every page is at hand (MAP_POPULATE, MAP_LOCKED, MAP_NONBLOCK) and a MAP_GROWSDOWN area does not grow.
+        // Ignored, as a kernel ignores what it does not know: the protection bits it does not define, and MAP_POPULATE, MAP_LOCKED and MAP_NONBLOCK,
+        // since every page is at hand.
         &[],
         &[
             "over the image or the stack",
@@ -107,7 +115,7 @@ pub(crate) const ROWS: &[Call] = &[
     call(
         "mprotect",
         "",
-        // Any other bit (PROT_BTI, PROT_MTE, PROT_GROWSDOWN, PROT_GROWSUP) is EINVAL.
+        // PROT_GROWSDOWN reaches the start of a mapping that grows down. Any other bit (PROT_BTI, PROT_MTE, PROT_GROWSUP) is EINVAL.
         &[],
         &["PROT_WRITE over a shared mapping of a file", "PROT_WRITE over a device mapping that the host granted read-only"],
         |p, a| p.sys_mprotect(a[0], a[1], a[2]),

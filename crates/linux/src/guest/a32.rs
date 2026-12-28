@@ -179,13 +179,6 @@ impl GuestMem {
         self.fr_check(addr, 1)?;
         self.fr_peek(addr / PAGE).ok().map(|_| ())
     }
-
-    pub(crate) fn user_write(&mut self, addr: u64, data: &[u8]) -> Option<()> {
-        if self.is_arm() {
-            self.permit(addr, data.len() as u64, 2)?;
-        }
-        self.write(addr, data)
-    }
 }
 
 // Both architectures share the frame backing.

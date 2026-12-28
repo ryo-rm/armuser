@@ -61,15 +61,16 @@ impl ArmuLinux {
 
 impl Proc {
     // Copies guest memory to out and returns how many bytes there were: all of them, or those up to the first page that is not memory of the process.
-    fn copy_out_pages(&self, addr: u64, out: &mut [u8]) -> usize {
-        if self.mem.read(addr, out).is_some() {
+    fn copy_out_pages(&self, addr: u64, out: &mut [u8], embedder: bool) -> usize {
+        let read = |at: u64, part: &mut [u8]| if embedder { self.mem.read_raw(at, part) } else { self.mem.read(at, part) };
+        if read(addr, out).is_some() {
             return out.len();
         }
         let mut done = 0;
         while let Some(at) = addr.checked_add(done as u64) {
             let step = (PAGE - at % PAGE).min((out.len() - done) as u64) as usize;
             let Some(part) = out.get_mut(done..done + step).filter(|part| !part.is_empty()) else { break };
-            if self.mem.read(at, part).is_none() {
+            if read(at, part).is_none() {
                 break;
             }
             done += step;
@@ -81,13 +82,14 @@ impl Proc {
     // page, and the mark that would end the process after a system call (GuestMem::take_short) is taken back: the embedder's write kills nothing.
     fn copy_in_pages(&mut self, addr: u64, data: &[u8], embedder: bool) -> usize {
         let mut done = 0;
-        if self.put(addr, data).is_some() {
+        let put = if embedder { Proc::put_for_embedder } else { Proc::put };
+        if put(self, addr, data).is_some() {
             done = data.len();
         } else {
             while let Some(at) = addr.checked_add(done as u64) {
                 let step = (PAGE - at % PAGE).min((data.len() - done) as u64) as usize;
                 let Some(part) = data.get(done..done + step).filter(|part| !part.is_empty()) else { break };
-                if self.put(at, part).is_none() {
+                if put(self, at, part).is_none() {
                     break;
                 }
                 done += step;
@@ -105,12 +107,12 @@ impl Proc {
     // In a run with a page source a page the copy reaches may be in the source. The source is called as from a lenient call (fetch.rs): it
     // gives the page at once, or the copy is refused whole (ARMU_ERR_UNIMPL), since a short count would say that the page is no memory of the
     // process and the layer makes up no page. A failure of the source is recorded as in a step, and the run stops at its next step.
-    pub(crate) fn copy_out(&self, addr: u64, out: &mut [u8]) -> i64 {
+    pub(crate) fn copy_out(&self, addr: u64, out: &mut [u8], embedder: bool) -> i64 {
         if !self.mem.framed() {
-            return self.copy_out_pages(addr, out) as i64;
+            return self.copy_out_pages(addr, out, embedder) as i64;
         }
         let source = &self.h.state().source;
-        let (n, met) = source.fetch.lenient_for(|| self.copy_out_pages(addr, out));
+        let (n, met) = source.fetch.lenient_for(|| self.copy_out_pages(addr, out, embedder));
         if met || source.failure().is_some() {
             return ARMU_ERR_UNIMPL as i64;
         }
@@ -127,7 +129,7 @@ impl Proc {
             let mut byte = [0u8; 1];
             let mut done = 0u64;
             while let Some(at) = addr.checked_add(done).filter(|_| done < data.len() as u64) {
-                if crate::abi!(self, self.mem.probe_write(at), self.mem.read(at, &mut byte)).is_none() {
+                if crate::abi!(self, self.mem.probe_write(at), self.mem.read_raw(at, &mut byte)).is_none() {
                     break;
                 }
                 done = done.saturating_add(PAGE - at % PAGE);
@@ -261,7 +263,7 @@ pub unsafe extern "C" fn armu_linux_mem_read(p: *mut ArmuLinux, pid: i64, addr: 
     let Some(q) = run.procs.iter().find(|q| q.pid == pid) else { return ARMU_ERR_ARG };
     // The page source may be called: a function of it that calls the layer on this run finds the run taken, as inside a step.
     shared_of(p).running.set(true);
-    let r = q.copy_out(addr, core::slice::from_raw_parts_mut(buf as *mut u8, n));
+    let r = q.copy_out(addr, core::slice::from_raw_parts_mut(buf as *mut u8, n), true);
     shared_of(p).running.set(false);
     store_count(r, len)
 }

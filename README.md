@@ -52,6 +52,13 @@ export default app;
 - [Serve HTTP from a snapshot](examples/worker-server/README.md)
 - [Call a Node add-on](examples/worker-addon/README.md) with [`@armuser/node-api`](packages/node-api/README.md)
 
+## Tested against Linux
+
+armuser passes 10,752 cases of [gVisor](https://gvisor.dev)'s system-call tests, run unmodified from a pinned upstream revision.
+The repository [lists each of them](tests/e2e/gvisor/passing.txt), and a run fails if a listed case stops passing.
+The project's own system-call programs must print what a Linux kernel prints, and instruction results are compared with an AArch64 CPU.
+[How to run the tests](CONTRIBUTING.md#how-correctness-is-established)
+
 ## Where it runs
 
 armuser runs in Node 24.19.0 or later, Cloudflare Workers, Chromium, Firefox and WebKit.
@@ -67,7 +74,7 @@ In JavaScript, `withDevices` and `terminal` of `@armuser/linux/devices` lay them
 ## Small memory
 
 A restored guest loads each page from its snapshot on demand.
-A resident limit lets armuser evict unchanged pages between steps.
+A resident limit lets armuser evict unchanged pages while a run goes on.
 Modified pages can exceed the limit without swap.
 
 In workerd, a static BusyBox server uses at most 3 MiB of WebAssembly memory at restore and 9 MiB after two requests.

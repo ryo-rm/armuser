@@ -80,6 +80,8 @@ const r = await run({ ...moduleOptions(), elf: fs.readFileSync('program'), argv:
 // r is { kind: 'exit', code }, { kind: 'signal', signal, ... } or { kind: 'stop', reason, message, ... }
 ```
 
+`start` and `run` take `path`, a program of the guest, in place of `elf`, with `cwd`, `uid`, `gid` and `groups`.
+
 The declarations (`armuser.d.ts`) document `start`, `step` and `drive` for a run in steps, snapshots, host calls (a guest that calls the embedder and is called by it) and the host interface.
 
 Sessions, Node hosts and the process, libraries and callbacks from `@armuser/linux/ffi` support `using`. Declare the owner first so its handles are released before it.
@@ -90,7 +92,18 @@ In a worker, import `@armuser/linux/armuser_linux.wasm` and pass it as `module`,
 
 Lazy restore: a compact snapshot (`session.compactSnapshot()` of a run started with `compactReserveBytes`) keeps the state of the layer apart from the guest pages, and `restore` begins with that kept memory alone. Demand paging: a page comes from the page source when the guest first touches it. In a worker the pages are fetched in parts (`readSnapshotParts` of `@armuser/linux/snapshot`), and `writeSnapshotParts` stores first the parts that one request touched first.
 
-Resident limit (`residentLimitBytes` of `restore`, `session.setResidentLimit`): at the end of a step, pages that still equal the snapshot are evicted, and they come back when touched; no access fails or waits because of the limit. Pages the guest wrote stay resident unless swap is given, so without swap the resident bytes can stay above the limit. With `swapOut`, the layer can also evict pages the guest wrote by saving them to the store. Resident bytes can still exceed the limit after a step if a swap write fails or the step has to keep pages while it waits for a fetch.
+Resident limit (`residentLimitBytes` of `restore`, `session.setResidentLimit`): inside a step and at its end, pages that still equal the snapshot are evicted, and they come back when touched; no access fails or waits because of the limit. Pages the guest wrote stay resident unless swap is given, so without swap the resident bytes can stay above the limit. With `swapOut`, the layer can also evict pages the guest wrote by saving them to the store. Resident bytes can still exceed the limit after a step if a swap write fails or the step has to keep pages while it waits for a fetch.
+
+`pageTier` of `@armuser/linux/snapshot` keeps the evicted pages compressed in the instance, within `budgetBytes` (their index included), before they go outside. Give its `pageSource` and `swapOut` to `restore`:
+
+```js
+const tier = pageTier({ source: compactPageSource(snapshot), budgetBytes: 16 << 20, outside });
+const session = await restore({ module, host, snapshot, pageSource: tier.pageSource, swapOut: tier.swapOut, residentLimitBytes: 8 << 20 });
+```
+
+`outside` is `{ write(block, page, bytes), read(block, page) }` and is optional: without it the tier refuses what it has no room for, and those pages stay resident. The pages of a process that ended count against the budget until another writes over them. A `read` that returns `FETCH_FIRST` ends the step with a fetch; the `fetchPages` of `restore` then brings the bytes to where `read` finds them and returns `tier.pageSource(block, page, count)`. A fork reads the written pages at once, so a guest that forks needs a `read` that never returns it. `codec` replaces the built-in LZ4 block coder, for example with the synchronous deflate of `node:zlib`.
+
+A snapshot of a run with a tier does not hold the pages the run wrote out. To restore one, note the block and page of each page `tier.swapOut` took and forget those of a call that returned false (they are resident again), store what `tier.pageSource` gives for them with the snapshot, and give those to the `swapOut` of the new tier before `restore`.
 
 | Program | Guest memory held at most, at start | WebAssembly memory at start | Stored snapshot | WebAssembly memory at restore | Pages the first request brings in | WebAssembly memory at the end | Under a resident limit |
 |---|---|---|---|---|---|---|---|
@@ -280,6 +293,7 @@ CTest runs the browser suite in Chromium, Firefox and WebKit on wasm32 and wasm6
 - Instructions: ARMv8.0-A with AdvSIMD, and the features listed in `crates/core/src/features.rs`. A feature appears in the ID registers and the hwcaps only when every instruction form of it is implemented and was compared with hardware (CI runs a smoke corpus only; the full hardware gate is run by hand before a release); an instruction of any other feature is `SIGILL`. In a checkout of the repository, `grep -h 'pub const REPORTS' crates/core/src/classes/*.rs` lists the features reported.
 - System calls: in a checkout of the repository, `cargo run -q -p armuser-linux --example syscalls` prints, for every AArch64 Linux system call, whether the layer answers it, routes it to the host, or fails it with an errno, and ends with the count.
 - Programs that run in the tests (`examples/node-program/test/`, and `tests/e2e/linux/cxx.cpp`): static busybox; dynamically linked busybox, xz and a C++ program with exceptions on musl; coreutils, grep, sed, gawk, dash, xz, tar and gzip on glibc; Lua, Perl, Python, Ruby, PHP, Node, SQLite and git. All are packages pinned by URL and SHA-256 (`cmake/tests.cmake`, `tests/e2e/inputs.cmake`); processes, threads, signals, `dlopen` and TLS are among what they exercise.
+- Linux behaviour: 10,752 cases of [gVisor](https://gvisor.dev)'s system-call tests pass, run unmodified from a pinned upstream revision. See [how correctness is established](https://github.com/ryo-rm/armuser/blob/main/CONTRIBUTING.md#how-correctness-is-established).
 
 ## Devices
 
@@ -313,7 +327,7 @@ tty.resize(120, 40);                            // columns, rows
 ## Entry points
 
 - `@armuser/linux`: `run`, and `start` with `step` and `drive` for a run in steps; snapshots (`session.snapshot()`, `restore`), compact snapshots whose pages come from a page source, swap, the memory report and connections from outside to a server of the guest.
-- `@armuser/linux/snapshot`: the stored forms of a snapshot and their page supply (`compactPageSource`, `writeSnapshotParts`, `readSnapshotParts`).
+- `@armuser/linux/snapshot`: the stored forms of a snapshot and their page supply (`compactPageSource`, `writeSnapshotParts`, `readSnapshotParts`, `pageTier`).
 - `@armuser/linux/diagnostics`: the memory report and the record of first touches as text (smaps layout, folded stacks, symbol names).
 - `@armuser/linux/host-node`: `nodeHost`, `moduleOptions` (the module this package ships) and `coreOptions` (the module of `@armuser/core`, a dependency of this package). To resume a regular file or directory kept open across a snapshot, supply `nodeHost({ root, fileIdentity })` on both runs. The callback receives the open OS descriptor and returns the file's persistent generation or `undefined`. Without that identity, the first operation that needs the restored handle stops the guest. A run can resume with fresh standard streams, and files opened after resume use the current root.
 - `@armuser/linux/host-memory`: `memoryHost` and `MemoryFs`, files in memory and virtual time, so that a run is reproducible; and `spawn`, a command started in a new guest with its standard streams as web streams and how it ended as a promise.

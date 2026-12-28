@@ -30,9 +30,21 @@ export interface LoadOptions {
 // An Emscripten ES module can start a run. Only the plain module can restore one.
 type Starting<T extends LoadOptions> = Omit<T, 'module'> & ({ module: ModuleSource; glue?: never } | { glue: URL; module?: never });
 
+// armu_linux_config.groups_len at most.
+const GROUPS_MAX = 65536;
+
 export interface StartOptions extends LoadOptions, CompiledCodeOptions {
-  /** An AArch64 or little-endian ARM EABI5 (hard-float or soft-float) Linux ELF file, static or dynamically linked (its interpreter and libraries are read through the host). */
-  elf: Uint8Array;
+  /** An AArch64 or little-endian ARM EABI5 (hard-float or soft-float) Linux ELF file, static or dynamically linked (its interpreter and libraries are read through the host). Give `elf` or `path`. */
+  elf?: Uint8Array;
+  /** The program as a file of the guest, run as `execve` runs it (linux.h, armu_linux_exec_path): from `cwd`, following links, through the interpreter of a `#!` line. Files that are not at hand are brought by `DriveHooks.supplyFile`. */
+  path?: string;
+  /** The working directory the program starts in, an absolute path. Default "/". */
+  cwd?: string;
+  /** The user and the group of the run, whole numbers from 0 to 2^32 - 2. Default 0. A user other than 0 has no capabilities. */
+  uid?: number;
+  gid?: number;
+  /** The supplementary groups, at most 65536. Default none. */
+  groups?: number[];
   /** The argument strings, argv[0] included. A string that holds a NUL is a TypeError, in `env` too. */
   argv: string[];
   /** The environment strings, each `NAME=value`. Default: none. */
@@ -110,7 +122,7 @@ export interface CoreFile {
   read(offset: bigint, length: number): Uint8Array;
 }
 /** What `start` takes to start from a core file instead of a program: `core` in place of `elf`, `argv` and `env`, which the core holds. */
-export interface CoreStartOptions extends Omit<StartOptions, 'elf' | 'argv' | 'env'> {
+export interface CoreStartOptions extends Omit<StartOptions, 'elf' | 'path' | 'argv' | 'env' | 'cwd'> {
   core: CoreFile;
 }
 
@@ -171,7 +183,7 @@ export interface RunOptions extends StartOptions, DriveOptions {
 export interface Mapping {
   start: number;
   end: number;
-  /** What the guest asked for the mapping (PROT_READ, PROT_WRITE, PROT_EXEC), not enforced; the form `Engine.map` of `@armuser/core` takes. */
+  /** What the guest asked for the mapping (PROT_READ, PROT_WRITE, PROT_EXEC; linux.h, "Protection", says what it holds); the form `Engine.map` of `@armuser/core` takes. */
   prot: { read: boolean; write: boolean; execute: boolean };
   /** MAP_SHARED. */
   shared: boolean;
@@ -257,7 +269,7 @@ export type Outcome =
   | { kind: 'signal'; signal: SignalName; signo: number; coreDumped: boolean; pid: number; message: string }
   /** The run cannot go on: a system call, flag or instruction that is not implemented, a deadlock, a host failure with no errno, no memory. `message` is for people. */
   | { kind: 'stop'; reason: StopReason; message: string; pid: number }
-  /** The budget ran out: step again. */
+  /** The budget ran out, or a write to swap failed and ended the step early (`Session.setSwapOut`): step again. */
   | { kind: 'yield' }
   /**
    * Every thread of the guest waits: for the host (a read or a write the host answered with EAGAIN, a wait for events on a standard stream), or for a
@@ -301,7 +313,8 @@ export interface DeviceMapping {
  * block `block`, as they were stored, for 1 to 16 pages. `drive` awaits it for every request of pages after a fetch outcome, at most 16 requests
  * at a time and all of them together, keeps what it resolved to until the step that asked has asked again (1 MiB at most), and holds
  * nothing afterwards: what stays in memory beyond that is the embedder's own cache, and its bound. `signal` aborts with the run. A rejection
- * ends `drive` with it: the layer never makes up a page. Reading ahead is the embedder's: the layer asks for what a step needs and no more.
+ * ends `drive` with it: the layer never makes up a page. Each answer is an array of its own: the calls of a round all run before the first
+ * answer is copied out. Reading ahead is the embedder's: the layer asks for what a step needs and no more.
  */
 export type FetchPages = (block: number, page: number, count: number, signal: AbortSignal) => Promise<Uint8Array>;
 
@@ -616,17 +629,19 @@ export interface Session extends Disposable {
    */
   compactSnapshot(options?: CompactOptions): CompactSnapshot;
   /**
-   * The resident limit of a run that has a page source, in bytes; 0 is none, the default. Above it the layer evicts, at the end of each step and at
+   * The resident limit of a run that has a page source, in bytes; 0 is none, the default. Above it the layer evicts, inside a step, at its end and at
    * this call, pages that hold what the page source gave for them and were not stored to since (a page of a lazy area: that still equal what the
    * source returns, which it asks to compare), and brings them in again when they are touched. Pages the run stored to stay, so the resident bytes
-   * can stay above the limit (PageSourceTotals.evictionsAboveLimit); no access fails or waits because of it. Throws an ArmuserError (ERR_ARMUSER_STATE) for a run
+   * can stay above the limit (PageSourceTotals.evictionsAboveLimit); inside a step they grow by a sixteenth of the limit (64 KiB to 1 MiB) before an
+   * eviction, and by what one stretch or system call holds; no access fails or waits because of it. Throws an ArmuserError (ERR_ARMUSER_STATE) for a run
    * without a page source, and a RangeError unless `bytes` is a multiple of 1048576 from 0 to 4293918720.
    */
   setResidentLimit(bytes: number): void;
   /**
    * Swap: with it the resident limit also takes the pages the run stored to, and those that never were in the page source (fresh memory, the
    * break, the stack), writing them out through `swapOut` first; a later touch brings them back through the page source. Resident bytes can still
-   * exceed the limit after a step if a swap write fails or the step has to keep pages while it waits for a fetch. A snapshot of the run holds
+   * exceed the limit after a step if a swap write fails or the step has to keep pages while it waits for a fetch; a step with a failed write
+   * that ends above the limit inside it yields before its budget, so that there is a chance to make room. A snapshot of the run holds
    * what is written out only in the store: keep a copy of its written blocks with it. Throws an ArmuserError (ERR_ARMUSER_STATE) for a run
    * without a `pageSource` function (one restored with `fetchPages` alone too).
    */
@@ -656,8 +671,9 @@ interface Exports {
   free(ptr: Pointer): void;
   armu_version(): number;
   // processors is a parameter of the module over a shared memory alone; another module drops it, as WebAssembly drops an argument a function does not declare.
-  armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, profilePeriod: bigint, profileLimit: bigint, hostDevices: number, processors: number): Pointer;
+  armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, profilePeriod: bigint, profileLimit: bigint, hostDevices: number, uid: number, gid: number, cwd: Pointer, groups: Pointer, groupsLen: number, processors: number): Pointer;
   armu_wasm_linux_exec_source(p: Pointer, size: bigint, strings: Pointer, argc: number, envc: number): number;
+  armu_wasm_linux_exec_path(p: Pointer, path: Pointer, strings: Pointer, argc: number, envc: number): number;
   armu_wasm_linux_step(p: Pointer, budget: number, out: Pointer): number;
   armu_wasm_linux_charged(p: Pointer): bigint;
   armu_wasm_linux_host_failed?(p: Pointer): void;
@@ -712,6 +728,7 @@ interface ModBase extends Underscored<Exports> {
   wide: boolean;
   fetchPages: FetchPages | null;
   fetched: { block: number; page: number; count: number; bytes: Uint8Array }[] | null;
+  fetchedUsed: boolean;
   pageSource: PageSource | null;
   swapOut: SwapOut | null;
   coreSink?: ((offset: bigint, bytes: Uint8Array) => number) | null;
@@ -927,6 +944,8 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
     // a failure, which keeps the pages resident and loses nothing.
     armu_swap_out: (block: number, page: number, count: number, src: Pointer): number => {
       if (!m.swapOut) return -1;
+      // What a round of drive brought of these pages is older than what is written now.
+      forgetBrought(m, block >>> 0, page >>> 0, count >>> 0);
       try {
         return m.swapOut(block >>> 0, page >>> 0, count >>> 0, view(src, (count >>> 0) * 4096).slice()) === true ? 0 : -1;
       } catch {
@@ -994,6 +1013,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
     compiled: jit,
     fetchPages: null,   // the function of restore that fetches pages (drive awaits it after a fetch outcome)
     fetched: null,      // what the last round of drive brought: [{ block, page, count, bytes }], held until the step that asked has run
+    fetchedUsed: false, // pages of it were written out since, so they were used
     pageSource: null,   // the page source of the session (restore, Session.compactSnapshot): (block, page, count) => Uint8Array
     swapOut: null,      // the place the session writes pages to (restore, Session.setSwapOut): (block, page, count, bytes) => boolean
     get HEAPU8() { return new Uint8Array(memory.buffer); },
@@ -1006,7 +1026,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       return decodeText(heap, ptr, end);
     },
   } as PlainMod;
-  for (const name of ['new', 'exec', 'exec_source', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of ['new', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of [...INBOUND, ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of PAGE_SOURCE) (m as PlainMod & Dyn)[`_armu_wasm_${name}`] = x[`armu_wasm_${name}`];
   for (const name of FETCH) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
@@ -1027,7 +1047,10 @@ async function load({ module, glue, fingerprint: given }: { module?: ModuleSourc
   if (glue !== undefined) {
     if (reserveMiB !== 0) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only the plain module has a compact snapshot: the Emscripten module keeps state in JavaScript');
     const { default: create } = await import(String(glue));
-    return { m: await create({ host }), fingerprint: null };
+    const m = await create({ host });
+    // Emscripten converts the pointers of its own functions, not those of the layer: a memory64 module refuses a null that is a Number.
+    try { m._armu_wasm_linux_free(0); } catch { m.wide = true; }
+    return { m, fingerprint: null };
   }
   const { compiled, fingerprint: print, why } = await compile(module as ModuleSource, given);
   return { m: await instantiatePlain(compiled, host, reserveMiB), fingerprint: print, why, compiled };
@@ -2088,10 +2111,16 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (options.directMmap !== undefined && typeof options.directMmap !== 'boolean') throw new TypeError('directMmap is a boolean');
   if (options.waitForSignal !== undefined && typeof options.waitForSignal !== 'boolean') throw new TypeError('waitForSignal is a boolean');
   const core = 'core' in options ? options.core : undefined;
-  const { elf = new Uint8Array(0), argv = [], env = [] } = 'core' in options ? {} : options;
+  const { elf = new Uint8Array(0), path, argv = [], env = [], cwd } = 'core' in options ? {} : options;
+  if (core === undefined && ((options as StartOptions).elf === undefined) === (path === undefined)) throw new TypeError('a start takes elf or path, one of them');
+  const { uid = 0, gid = 0, groups = [] } = options;
+  const id = (value: unknown): boolean => Number.isInteger(value) && (value as number) >= 0 && (value as number) < 0xffffffff;
+  if (!id(uid) || !id(gid)) throw new RangeError('uid and gid are whole numbers from 0 to 2^32 - 2');
+  if (!Array.isArray(groups) || groups.length > GROUPS_MAX || !groups.every(id)) throw new RangeError(`groups is at most ${GROUPS_MAX} whole numbers from 0 to 2^32 - 2`);
+  if (cwd !== undefined && !(typeof cwd === 'string' && cwd.startsWith('/') && !cwd.includes('\0') && new TextEncoder().encode(cwd).length < 4096)) throw new RangeError('cwd is an absolute path of at most 4095 bytes');
   if (core !== undefined && (typeof core?.read !== 'function' || !(typeof core.size === 'bigint' ? core.size >= 0n : Number.isSafeInteger(core.size) && core.size >= 0))) throw new TypeError('core is { size, read } with a size of whole bytes');
   // The layer takes the strings one after the other, each ended by a NUL: one that holds a NUL would be two, and the last string would be dropped.
-  for (const x of [...argv, ...env]) if (String(x).includes('\0')) throw new TypeError('an argument or an environment string holds a NUL');
+  for (const x of [...argv, ...env, path ?? '']) if (String(x).includes('\0')) throw new TypeError('an argument, an environment string or the path holds a NUL');
   // A number the layer would refuse as a bad argument is one here, before the module is touched (an ARMU_ERR_ARG is a RangeError).
   if (![0, 32, 64, 128, 256, 512, 1024].includes(codeChunkInsns)) throw new RangeError('codeChunkInsns is 0, 32, 64, 128, 256, 512 or 1024');
   if (!Number.isInteger(firstTouchFrames) || firstTouchFrames < 0 || firstTouchFrames > 128) throw new RangeError('firstTouchFrames is a whole number from 0 to 128');
@@ -2111,10 +2140,21 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   // The entry points of the Linux layer take and return pointers and sizes as BigInt in a memory64 module and as Number in a wasm32 module. Emscripten's own
   // malloc, free and UTF8ToString take Numbers in both. The process handle is opaque: it only goes back to the module. At the boundary, wide says which module
   // this is, big converts what goes in, and Number converts a pointer that comes out.
-  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), BigInt(profilePeriod), BigInt(profileLimitBytes), host.ioctl ? 1 : 0, processors);
-  const big = typeof p === 'bigint' ? BigInt : Number;
+  const big = m.wide ? BigInt : Number;
+  // The bytes in the memory of the module for the call that reads them; 0 where there are none or the module has no memory.
+  const copied = (bytes: Uint8Array): number => {
+    const at = bytes.length === 0 ? 0 : m._malloc(bytes.length);
+    if (at) m.HEAPU8.set(bytes, at);
+    return at;
+  };
+  const cwdBytes = new TextEncoder().encode(cwd === undefined ? '' : `${cwd}\0`), groupBytes = new Uint8Array(Uint32Array.from(groups).buffer);
+  const cwdPtr = copied(cwdBytes), groupsPtr = copied(groupBytes);
+  if ((!cwdPtr && cwdBytes.length !== 0) || (!groupsPtr && groupBytes.length !== 0)) throw new ArmuserError('ERR_ARMUSER_NOMEM', 'the module has no memory for the directory and the groups');
+  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), BigInt(profilePeriod), BigInt(profileLimitBytes), host.ioctl ? 1 : 0, uid, gid, big(cwdPtr), big(groupsPtr), groups.length, processors);
+  if (cwdPtr) m._free(cwdPtr);
+  if (groupsPtr) m._free(groupsPtr);
   const s = new SessionImpl(m, p, print, why, host);
-  if (core === undefined) s.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };
+  if (core === undefined && path === undefined) s.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };
   // A program that cannot be loaded is no run: the session is freed and start rejects, with the code of the refusal.
   const refuse = (code: ArmuserErrorCode | (string & {}), message: string): ArmuserError => {
     if (s.state === 'running') s.free();
@@ -2150,10 +2190,24 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
     dst.set(elf.subarray(at, at + dst.length));
     return 0;
   };
+  const pathBytes = new TextEncoder().encode(path === undefined ? '' : `${path}\0`), pathPtr = copied(pathBytes);
+  if (!pathPtr && pathBytes.length !== 0) throw refuse('ERR_ARMUSER_NOMEM', 'the module has no memory for the path of the program');
   let loaded;
   try {
-    loaded = m._armu_wasm_linux_exec_source(p, BigInt(elf.length), big(stringsPtr), argv.length, env.length);
+    if (path === undefined) loaded = m._armu_wasm_linux_exec_source(p, BigInt(elf.length), big(stringsPtr), argv.length, env.length);
+    // A start by path asks for the contents of files that are not at hand, as a step does.
+    else while ((loaded = m._armu_wasm_linux_exec_path(p, big(pathPtr), big(stringsPtr), argv.length, env.length)) === -1) {
+      let why;
+      try {
+        why = await fetchRound(s, s.fetchRequests(), undefined);
+      } catch (e) {
+        s.free();
+        throw e;
+      }
+      if (why !== null) throw refuse('ERR_ARMUSER_HOST', why);
+    }
   } catch (e) {
+    if (s.state !== 'running') throw e;
     // A host function threw while the program was loaded (the layer reads the interpreter of a dynamically linked program through the host): the module
     // stopped in the middle of a call, as in a step, so nothing enters it again, its buffers included.
     s.state = 'failed';
@@ -2162,6 +2216,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   }
   m.programSource = null;
   m._free(stringsPtr);
+  if (pathPtr) m._free(pathPtr);
   // Id 6 is a bad argument, which the checks above rule out: a TypeError names it should one get through.
   if (loaded === 6) throw new TypeError(messageOf(s));
   if (loaded !== 0) throw refuse(EXEC_CODES[loaded] ?? 'ERR_ARMUSER_HOST', messageOf(s));
@@ -2495,10 +2550,11 @@ async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: Dr
     }
     // A page source or a host answered FETCH_FIRST and the layer took it (linux.h, "Fetch"): what it lists is fetched, all together, and the step is made
     // again. No time of the guest passes meanwhile. The layer returns at the point of need, after the step ran part of its slice and not telling how
-    // much, so the step is charged what it was given, as for a yield: the budget then bounds the fetches a guest makes the embedder perform.
+    // much, so the step is charged what it was given: the budget then bounds the fetches a guest makes the embedder perform.
     if (outcome.kind === 'fetch') {
       executed += slice;
       const requests = session.fetchRequests(), key = JSON.stringify(requests);
+      if (session.m.fetchedUsed) asked = null;
       repeats = key === asked ? repeats + 1 : 0;
       asked = key;
       if (repeats >= FETCH_REPEATS_MAX) return stopOutcome('host', `the run asks again for what ${repeats} rounds in a row brought it: ${describe(requests[0])}`);
@@ -2517,7 +2573,8 @@ async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: Dr
       continue;
     }
     if (outcome.kind !== 'yield') return outcome;
-    executed += slice;
+    // Not the slice: a failed write to swap ends a step early (Session.setSwapOut).
+    executed += Math.max(session.charged(), Math.min(slice, CALL_COST));
     await turnIfDue(session, turn);
   }
 }
@@ -2537,6 +2594,18 @@ function broughtPages(fetched: Mod['fetched'], block: number, page: number, coun
     if (f.block === block && page >= f.page && page + count <= f.page + f.count) return f.bytes.subarray((page - f.page) * PAGE, (page - f.page + count) * PAGE);
   }
   return null;
+}
+
+// Takes [page, page + count) of a block out of what the last round brought. Bytes written out were resident, so the run made progress with them:
+// asking for them again is no repeat of the request.
+function forgetBrought(m: Mod, block: number, page: number, count: number): void {
+  if (!m.fetched?.some((f) => f.block === block && page < f.page + f.count && f.page < page + count)) return;
+  m.fetchedUsed = true;
+  m.fetched = m.fetched.flatMap((f) => {
+    if (f.block !== block || page >= f.page + f.count || f.page >= page + count) return [f];
+    const part = (from: number, to: number) => (from < to ? [{ block, page: from, count: to - from, bytes: f.bytes.subarray((from - f.page) * PAGE, (to - f.page) * PAGE) }] : []);
+    return [...part(f.page, page), ...part(page + count, f.page + f.count)];
+  });
 }
 
 // One round: every request of the list at once, the pages by fetchPages of the session and the files by supplyFile of the host. Resolves to null when
@@ -2578,6 +2647,7 @@ async function fetchRound(session: SessionImpl, requests: FetchRequest[], signal
   if (failure !== null && !signal?.aborted) throw failure.error;
   if (signal?.aborted) throw signal.reason;
   m.fetched = brought;
+  m.fetchedUsed = false;
   return null;
 }
 

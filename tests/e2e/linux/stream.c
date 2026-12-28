@@ -10,7 +10,7 @@ enum {
   NR_bind = 200, NR_listen = 201, NR_accept = 202,
   AF_INET = 2, SOCK_STREAM = 1, SOCK_NONBLOCK = 04000, SHUT_WR = 1,
   SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_ERROR = 4, SO_KEEPALIVE = 9, SO_LINGER = 13, IPPROTO_TCP = 6, TCP_NODELAY = 1,
-  MSG_NOSIGNAL = 0x4000,
+  MSG_PEEK = 2, MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000,
   POLLIN = 1, POLLOUT = 4, POLLRDHUP = 0x2000,
   CLOSED_PORT = 7001, SERVER_PORT = 7002, ECHO_PORT = 7003,
 };
@@ -57,6 +57,7 @@ static void events(const char *what, long s, short asked) {
   hex((u64)(u16)p.revents);
   end();
 }
+static long peek(long s, u64 n, int flags) { return sys(NR_recvfrom, s, buf, n, MSG_PEEK | flags, 0, 0); }
 static long send_quiet(long s, const char *bytes, u64 n) { return sys(NR_sendto, s, bytes, n, MSG_NOSIGNAL, 0, 0); }
 
 // The peer: four connections, one after the other.
@@ -154,10 +155,16 @@ int main(int argc, char **argv, char **envp) {
   shw("TCP_NODELAY", sys(NR_setsockopt, s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
   shw("SO_KEEPALIVE", sys(NR_setsockopt, s, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on));
   shw("write", sys(NR_write, s, "ping", 4));
+  show_text("peek at part of the answer", buf, peek(s, 2, 0));
+  show_text("peek at all of it", buf, peek(s, sizeof buf, 0));
+  events("the wait after a peek", s, POLLIN);
   show_text("read", buf, sys(NR_read, s, buf, sizeof buf));
+  shw("peek with nothing there", peek(s, sizeof buf, MSG_DONTWAIT));
   shw("shutdown of the writing", sys(NR_shutdown, s, SHUT_WR));
   shw("write after it", send_quiet(s, "x", 1));
+  show_text("peek after it", buf, peek(s, sizeof buf, 0));
   show_text("read after it", buf, sys(NR_read, s, buf, sizeof buf));
+  shw("peek at the end", peek(s, sizeof buf, 0));
   shw("read at the end", sys(NR_read, s, buf, sizeof buf));
   events("the wait at the end", s, POLLIN | POLLOUT | POLLRDHUP);
   pending("the error at the end", s);

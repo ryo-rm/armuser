@@ -155,7 +155,7 @@ pub(crate) fn write(state: &HostState, size: u64, end: i32, bytes: &[u8]) -> i32
     if !charge(state, size, n as u64) {
         return -ARMU_ERRNO_ENOMEM;
     }
-    let _ = peer.with(|st| st.rx.push(bytes.get(..n).unwrap_or_default(), None, Vec::new()));
+    let _ = peer.with(|st| st.rx.push(bytes.get(..n).unwrap_or_default(), None, Vec::new(), false));
     n as i32
 }
 

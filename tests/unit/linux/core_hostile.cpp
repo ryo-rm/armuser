@@ -33,7 +33,7 @@ void check_cases(const Bytes &core, const std::vector<Case> &cases, const std::f
     Run s;
     if (prepare) prepare(s);
     const int32_t r = s.start(with_note(core, k.change));
-    CHECK_MESSAGE(r == k.want, k.name, ": ", s.message());
+    CHECK_MESSAGE(r == k.want, std::string(k.name), ": ", s.message());
     CHECK_EQ(s.file.outside, 0u);
     if (r == ARMU_OK) {
       resume(s.g);
@@ -48,7 +48,7 @@ void check_cases(const Bytes &core, const std::vector<Case> &cases, const std::f
 TEST_CASE("test_the_rich_core_has_a_record_of_every_tag_and_starts") {
   const Bytes core = rich_core();
   const Bytes d = note_desc(core, "ARMUSER", kArmuserType);
-  for (uint32_t tag = kTagThread; tag <= kTagClock; tag++) {
+  for (uint32_t tag = kTagThread; tag <= kTagGuards; tag++) {
     const std::vector<Rec> rs = records_of(d);
     const Rec *r = record(rs, tag, 0);
     CAPTURE(tag);
@@ -183,6 +183,62 @@ TEST_CASE("test_a_note_of_armuser_that_names_what_no_process_has_is_refused") {
   CHECK_NE(s.message().find("more mappings than a process has"), std::string::npos);
 }
 
+namespace {
+// A payload of the record of protected ranges: start, end and bits of each.
+Bytes ranges_of(std::initializer_list<std::array<uint64_t, 3>> l) {
+  Bytes b(24 * l.size());
+  size_t i = 0;
+  for (const auto &r : l) {
+    for (size_t k = 0; k < 3; k++) put_le(b, i + 8 * k, r[k], 8);
+    i += 24;
+  }
+  return b;
+}
+constexpr uint64_t kLazyFrom = 1ull << 41, kLazyTo = 1ull << 47, kPastEnd = 8;
+}  // namespace
+
+TEST_CASE("test_a_note_of_armuser_with_protected_ranges_no_process_has_is_refused") {
+  const Bytes core = rich_core();
+  constexpr uint64_t a = kLazyFrom;
+  Bytes many;   // more ranges than a process has, in order and apart
+  for (uint64_t i = 0; i <= 2 * 65530; i++) {
+    const Bytes r = ranges_of({{a + 0x2000 * i, a + 0x1000 + 0x2000 * i, 0}});
+    many.insert(many.end(), r.begin(), r.end());
+  }
+  const std::vector<Case> cases = {
+      {"no whole number of ranges", replace(kTagGuards, Bytes(25, 0)), ARMU_ERR_FORMAT},
+      {"more ranges than a process has", replace(kTagGuards, many), ARMU_ERR_FORMAT},
+      {"an empty range", replace(kTagGuards, ranges_of({{a, a, 0}})), ARMU_ERR_FORMAT},
+      {"ranges out of order", replace(kTagGuards, ranges_of({{a + 0x2000, a + 0x3000, 0}, {a, a + 0x1000, 0}})), ARMU_ERR_FORMAT},
+      {"ranges that overlap", replace(kTagGuards, ranges_of({{a, a + 0x2000, 0}, {a + 0x1000, a + 0x3000, 1}})), ARMU_ERR_FORMAT},
+      {"an unaligned range", replace(kTagGuards, ranges_of({{a, a + 0x800, 0}})), ARMU_ERR_FORMAT},
+      {"a range past the lazy areas", replace(kTagGuards, ranges_of({{a, 1ull << 48, 0}})), ARMU_ERR_FORMAT},
+      {"a range of every right", replace(kTagGuards, ranges_of({{a, a + 0x1000, 7}})), ARMU_ERR_FORMAT},
+      {"bits that are no protection", replace(kTagGuards, ranges_of({{a, a + 0x1000, 16}})), ARMU_ERR_FORMAT},
+  };
+  check_cases(core, cases);
+}
+
+// The pages past the end of a file take no memory, so no page of the block bounds the walk of a segment over them: the range does. A start that
+// walks such a segment page by page, 2^35 pages here, hangs; the limit of the case only detects that.
+TEST_CASE("test_a_segment_over_a_vast_range_past_the_end_of_a_file_is_passed_in_one_step" * doctest::timeout(20)) {
+  const Bytes core = rich_core();
+  const uint64_t lazy = last_load(core);
+  REQUIRE_GE(lazy, 1ull << 40);
+  uint64_t end = 0;
+  constexpr uint64_t size = (1ull << 47) - kLazyFrom;
+  const Bytes vast = with_segment(with_note(core, replace(kTagGuards, ranges_of({{kLazyFrom, kLazyTo, kPastEnd}}))), lazy, [&](Bytes &b, uint64_t at) {
+    put_le(b, at + 16, kLazyFrom, 8);
+    put_le(b, at + 32, size, 8);
+    put_le(b, at + 40, size, 8);
+    end = core_reader::le(b, at + 8, 8) + size;
+  });
+  Run s;
+  const int32_t r = s.start(vast, std::max<uint64_t>(end, vast.size()));
+  CHECK_MESSAGE(r == ARMU_OK, s.message());
+  CHECK_EQ(s.file.outside, 0u);
+}
+
 // Files of the note opened by their path, as the open of the guest gave them: for writing, for reading and writing, with O_PATH alone, a directory,
 // and a file the host does not open at the start.
 TEST_CASE("test_a_note_of_armuser_reopens_its_files_as_their_open_gave_them") {
@@ -258,7 +314,7 @@ TEST_CASE("test_a_foreign_core_with_hostile_standard_notes_is_refused") {
   for (const Fc &k : cases) {
     Run s;
     const int32_t r = s.start(with_note_of(core, "CORE", kNtFile, k.change));
-    CHECK_MESSAGE(r == k.want, k.name, ": ", s.message());
+    CHECK_MESSAGE(r == k.want, std::string(k.name), ": ", s.message());
     CHECK_EQ(s.file.outside, 0u);
   }
 }

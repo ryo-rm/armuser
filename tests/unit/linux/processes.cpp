@@ -132,7 +132,7 @@ TEST_CASE("test_a_child_subreaper_waits_for_the_orphans_of_its_descendants") {
 }
 
 TEST_CASE("test_execveat_stops_on_flags_and_directories_it_does_not_resolve") {
-  stops_at(NR_execveat, {kAtFdcwd, kPath, 0, 0, 0x1000}, 0, "unimplemented execveat flags 0x1000 (AT_EMPTY_PATH)");
+  stops_at(NR_execveat, {1, kPath, 0, 0, 0x1000}, 0, "unimplemented execveat of a descriptor whose file has no path");
   stops_at(NR_execveat, {kAtFdcwd, kPath, 0, 0, 0x100}, 0, "unimplemented execveat flags 0x100 (AT_SYMLINK_NOFOLLOW)");
 }
 

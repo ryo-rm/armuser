@@ -163,6 +163,8 @@ pub const ARMU_LINUX_HOSTCALL_REGION_LO: u64 = guest::LAZY_HI;
 /// What the budget of `armu_linux_step` is charged, in instructions, for a system call, a fault, a signal acted on and the turn of a waiting thread.
 pub const ARMU_LINUX_CALL_COST: u64 = 1024;
 
+const NR_RT_SIGRETURN: u64 = 139;
+
 // The first guest address. Everything below it faults, address 0 included.
 pub(crate) const GUEST_LO: u64 = 0x10000;
 // The first address of a 32-bit guest: the vm.mmap_min_addr of the oracle machine, which a 64-bit program meets too, but this layer keeps for it GUEST_LO.
@@ -220,10 +222,19 @@ pub struct ArmuLinuxConfig {
     pub host_devices: u32,
     /// 0.
     pub reserved2: u32,
+    /// Null for "/", or the absolute path of the working directory the program starts in.
+    pub cwd: *const c_char,
+    /// The supplementary groups of the initial process.
+    pub groups: *const u32,
+    /// The number of them.
+    pub groups_len: u32,
+    /// 0.
+    pub reserved3: u32,
 }
 // No padding at the end, where a library that predates the next member would take it for nothing (linux.h).
 const _: () = {
-    assert!(core::mem::size_of::<ArmuLinuxConfig>() == 88);
+    assert!(core::mem::size_of::<ArmuLinuxConfig>() == 96 + 2 * core::mem::size_of::<usize>());
+    assert!(core::mem::offset_of!(ArmuLinuxConfig, cwd) == 88);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, host) == 8);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, memory_bytes) == 16);
     assert!(core::mem::offset_of!(ArmuLinuxConfig, hostcall_region_size) == 40);
@@ -252,6 +263,10 @@ impl Default for ArmuLinuxConfig {
             direct_mmap: 0,
             host_devices: 0,
             reserved2: 0,
+            cwd: core::ptr::null(),
+            groups: core::ptr::null(),
+            groups_len: 0,
+            reserved3: 0,
         }
     }
 }
@@ -295,6 +310,8 @@ pub(crate) struct Watch {
     pub queued: Option<u64>, // the place of the watch in the list of ready watches (Epoll::seq when it joined); None when it is not on it
     pub last: u16,           // the events the file was ready for when the set was last waited on
     pub seen: (u64, u64),    // the wake-ups of the file (events::wakes) at the last report
+    pub claimed: bool,       // with EPOLLEXCLUSIVE: the watch holds an event of its own since the file was last seen not ready
+    pub blocked: (u64, u64), // with EPOLLEXCLUSIVE: the wake-ups of the file when a waiter of the set last blocked
     // What the watch holds of the budget of host memory (WATCH_COST, taken by EPOLL_CTL_ADD), given back when the watch ends: by EPOLL_CTL_DEL, with
     // its closed file, or with its set.
     pub host: Host,
@@ -341,7 +358,7 @@ pub(crate) struct File {
     pub hfd: Cell<i32>, // the host fd, valid while epoch is the epoch of the host state; -1 for a pipe end
     pub epoch: Cell<u32>,
     pub reopen: bool,            // a host file the layer opened, as opposed to a standard stream or a pipe end
-    pub hflags: u32,             // the ARMU_HOST_O_* flags of an open again: the flags of the first open without O_CREAT, O_EXCL and O_TRUNC
+    pub hflags: Cell<u32>,       // the ARMU_HOST_O_* flags of an open again: the flags of the first open without O_CREAT, O_EXCL and O_TRUNC
     pub pos: Cell<i64>,          // the position of a file, as the host has it. The layer follows every call that moves it.
     pub entries: Cell<u64>,      // the host records a directory has returned: its position
     pub skip: Cell<u64>,         // the records an opened-again directory still has to pass over to be where it was
@@ -367,6 +384,8 @@ pub(crate) struct File {
     pub writing: Option<Rc<()>>,  // held while the file is open for writing (lock.rs, Busy)
     pub touched: Cell<u64>, // the system calls the guest made on a descriptor of the file: what stands for wake-ups where the layer sees none (events::wakes)
     pub charged: Cell<u64>, // the bytes of the budget of host memory that the file holds (its path, and what a directory keeps of the host's records), given back when it closes
+    pub ofd: Cell<i64>,     // the holder number of the record locks of the open file (F_OFD_SETLK), 0 before its first
+    pub taken: Cell<Option<(u64, u64)>>, // the wake-ups (events::wakes) that blocked waiters of watches with EPOLLEXCLUSIVE have claimed
 }
 impl File {
     pub fn new(host: Host, hfd: i32, status: u32) -> File {
@@ -375,7 +394,7 @@ impl File {
             hfd: Cell::new(hfd),
             epoch: Cell::new(host.state().epoch.get()),
             reopen: false,
-            hflags: 0,
+            hflags: Cell::new(0),
             pos: Cell::new(0),
             entries: Cell::new(0),
             skip: Cell::new(0),
@@ -400,13 +419,15 @@ impl File {
             writing: None,
             touched: Cell::new(0),
             charged: Cell::new(0),
+            ofd: Cell::new(0),
+            taken: Cell::new(None),
         }
     }
     // A host file opened at path with the host flags hflags.
     pub fn opened(host: Host, hfd: i32, status: u32, path: Vec<u8>, hflags: u32) -> File {
         let mut f = File::new(host, hfd, status);
         f.reopen = true;
-        f.hflags = hflags & !(ARMU_HOST_O_CREAT | ARMU_HOST_O_EXCL | ARMU_HOST_O_TRUNC);
+        f.hflags.set(hflags & !(ARMU_HOST_O_CREAT | ARMU_HOST_O_EXCL | ARMU_HOST_O_TRUNC));
         f.name = Some(place::Place::new(host, path, false, false));
         f
     }
@@ -468,7 +489,7 @@ impl File {
             self.host.state().stale.set(Some(RESTORE_DIR_REMOVED));
             return -ARMU_ERRNO_EIO;
         }
-        let fd = self.host.open(&self.path(), self.hflags, 0);
+        let fd = self.host.open(&self.path(), self.hflags.get(), 0);
         if fd < 0 {
             self.host.state().stale.set(Some(RESTORE_FILE_CHANGED));
             return -ARMU_ERRNO_EIO;
@@ -503,7 +524,7 @@ impl File {
     // the host is the call's answer, and the next use asks again. Another file at the path (a change from outside the run) leaves the directory
     // without a name.
     fn follow_move(&self, place: &place::Place) -> i32 {
-        let fd = self.host.open(&place.path(), self.hflags, 0);
+        let fd = self.host.open(&place.path(), self.hflags.get(), 0);
         if fd < 0 {
             return fd;
         }
@@ -539,6 +560,28 @@ impl File {
             (identity != s.file_identity).then_some(RESTORE_FILE_CHANGED)
         }
     }
+    // The host takes O_APPEND at an open alone. False, with the handle kept, where the path no longer leads to the file.
+    pub fn reopen_append(&self, on: bool) -> bool {
+        let old = self.handle();
+        let path = self.path();
+        if old < 0 || path.is_empty() {
+            return false;
+        }
+        let hflags = self.hflags.get() & !ARMU_HOST_O_APPEND | if on { ARMU_HOST_O_APPEND } else { 0 };
+        let fd = self.host.open(&path, hflags, 0);
+        if fd < 0 {
+            return false;
+        }
+        let at = self.pos.get();
+        if self.identity_failure(fd).is_some() || (at != 0 && self.host.seek(fd, at, ARMU_HOST_SEEK_SET) < 0) {
+            self.host.close(fd);
+            return false;
+        }
+        self.host.close(old);
+        self.hfd.set(fd);
+        self.hflags.set(hflags);
+        true
+    }
     // A host operation by the saved name (relative to a dirfd, or setting times by fd). A guest can rename or replace the path after a successful reopen.
     fn named_handle(&self) -> i32 {
         let current = self.current();
@@ -546,7 +589,7 @@ impl File {
         if handle < 0 || !current || !self.reopened.get() || self.nameless_dir() {
             return handle;
         }
-        let candidate = self.host.open(&self.path(), self.hflags, 0);
+        let candidate = self.host.open(&self.path(), self.hflags.get(), 0);
         let failure = if candidate < 0 {
             Some(RESTORE_FILE_CHANGED)
         } else {
@@ -571,7 +614,7 @@ impl File {
         if !self.reopen || self.dir || self.chr || n <= 0 {
             return;
         }
-        if self.hflags & ARMU_HOST_O_APPEND != 0 {
+        if self.hflags.get() & ARMU_HOST_O_APPEND != 0 {
             let at = self.host.seek(self.hfd.get(), 0, ARMU_HOST_SEEK_CUR);
             if at >= 0 {
                 self.pos.set(at);
@@ -603,6 +646,7 @@ impl Drop for File {
             kind.close(self);
         }
         handles_state::file_closed(self);
+        Proc::release_open_locks(self);
         match &self.pipe {
             Some(_) if self.status.get() as u64 & O_PATH != 0 => {}
             Some(pipe) => {
@@ -657,6 +701,8 @@ pub(crate) struct Proc {
     pub prof_seen: Cell<(u64, u64)>,
     pub pid: i64,
     pub ppid: i64,
+    pub maker: i64,        // the thread of the parent whose exit sends the signal of PR_SET_PDEATHSIG
+    pub clone_child: bool, // made with no exit signal: its end tells the parent nothing, and only a wait with __WCLONE or __WALL takes it
     pub h: Host,
     pub core: Core,                  // the cpu of th: the system calls act on the current thread
     pub th: Box<Thread>,             // the thread whose turn it is
@@ -681,6 +727,7 @@ pub(crate) struct Proc {
     pub pgid: i64,            // the process group, and the session the group belongs to: a fork inherits both
     pub sid: i64,
     pub execed: bool,            // the process has run execve: its parent can no longer move it to another group
+    pub execed_by: Option<i64>,  // the tid of the thread whose execve is under way: the scheduler tells the children after the call
     pub vforked: Vforked,        // the child of a vfork whose parent still waits: with a copy, or on the parent's address space
     pub lent: Option<Box<Proc>>, // the address space a child that borrowed gave up at execve, until the scheduler hands it back
     pub vfork_over: bool,        // the child of a vfork has execed: the scheduler tells the parent after the call
@@ -723,6 +770,7 @@ pub(crate) struct Proc {
 // An exited child its parent has not waited for yet.
 pub(crate) struct Zombie {
     pub pid: i64,
+    pub clone_child: bool,
     pub ppid: i64,
     pub pgid: i64,
     pub sid: i64, // its session: getsid still answers for a child that was not waited for
@@ -781,6 +829,7 @@ pub struct ArmuLinux {
     pub(crate) board: *const RunBoard, // shared with the workers (armu_linux_worker_run); the handle owns it
     pub(crate) lent: usize,            // slots of the board that hold a cpu or its event (workers.rs)
     pub(crate) refund: i64,            // given to slices that ended and not run, less what they ran past it, not yet taken off (workers.rs)
+    cwd: Option<Vec<u8>>,
     // Declared last, so that it is dropped after the processes whose files point at it.
     pub(crate) state: Shared,
 }
@@ -818,7 +867,21 @@ impl Proc {
     }
     // Writes guest memory and drops the decoded code the bytes overlap.
     pub(crate) fn put(&mut self, addr: u64, data: &[u8]) -> Option<()> {
-        arm_only!(self.mem.user_write(addr, data), self.mem.write(addr, data))?;
+        if self.mem.user_write(addr, data).is_none() {
+            // A kernel's store grows a mapping that grows down, as a store of the guest does.
+            if !self.grow_down(addr) {
+                return None;
+            }
+            self.mem.user_write(addr, data)?;
+        }
+        self.wrote(addr, data)
+    }
+    // The same for the embedder, whom the protection does not keep out.
+    pub(crate) fn put_for_embedder(&mut self, addr: u64, data: &[u8]) -> Option<()> {
+        self.mem.embedder_write(addr, data)?;
+        self.wrote(addr, data)
+    }
+    fn wrote(&mut self, addr: u64, data: &[u8]) -> Option<()> {
         if data.is_empty() {
             return Some(());
         }
@@ -919,6 +982,8 @@ impl Proc {
             prof_seen: Cell::new((0, 0)),
             pid: proc::FIRST_PID,
             ppid: proc::NO_PARENT,
+            maker: proc::NO_PARENT,
+            clone_child: false,
             h,
             core: machine.core(),
             th: Thread::new(proc::FIRST_PID, machine.core()),
@@ -943,6 +1008,7 @@ impl Proc {
             pgid: proc::FIRST_PID,
             sid: proc::FIRST_PID,
             execed: false,
+            execed_by: None,
             vforked: Vforked::No,
             lent: None,
             vfork_over: false,
@@ -1143,7 +1209,7 @@ impl Proc {
             [AT_PLATFORM, at_platform],
             [AT_HWCAP, hwcap],
             [AT_CLKTCK, 100],
-            [AT_SECURE, 0],
+            [AT_SECURE, u64::from(identity_state::secure(self))],
             [AT_RANDOM, at_random],
             [AT_HWCAP2, hwcap2],
             [AT_EXECFN, at_execfn],
@@ -1246,6 +1312,7 @@ impl ArmuLinux {
     }
 
     fn steps(&mut self, budget: u64, used: &mut u64) -> u32 {
+        let mut floor = self.state.source.resident_pages();
         while self.result == 0 {
             #[cfg(armuser_sched_trace)]
             self.trace_close(*used);
@@ -1288,6 +1355,10 @@ impl ArmuLinux {
             // The page source did not give a page that a call or the layer needed: whatever the call answered, no thread runs on it.
             if self.stop_for_source() {
                 break;
+            }
+            // Between two stretches, so that no thread inside a stretch or a call loses a page.
+            if self.evict_in_step(&mut floor) {
+                return ARMU_LINUX_YIELD;
             }
             // A timer is looked at between two stretches, which are never longer than a slice, so that a program that computes while it waits for
             // a signal gets it.
@@ -1459,6 +1530,21 @@ impl ArmuLinux {
                     return Some(ARMU_LINUX_YIELD);
                 }
             }
+            // A kernel's trampoline lies in the vDSO, which can be executed. The layer's lies in the signal frame, on a stack that may not be,
+            // so the layer makes its call.
+            ARMU_EV_FAULT if arm_only!(core.native() && self.at_trampoline(&ev, core), self.at_trampoline(&ev, core)) => {
+                *used = used.saturating_add(ARMU_LINUX_CALL_COST);
+                self.stretch = FIRST_STRETCH;
+                self.turn_ran = 0;
+                self.stretch_left = 0;
+                core.set_x(8, NR_RT_SIGRETURN);
+                core.set_pc(core.pc().wrapping_add(8));
+                self.syscall();
+                // A call that is made again starts at the fetch of the trampoline: the fetch of its svc is denied too, and is not taken for one.
+                if self.again {
+                    core.set_pc(core.pc().wrapping_sub(4));
+                }
+            }
             // A page without a frame (a run that has a page source) is handled where the first touch of a lazy page is, and is no fault
             // of the guest unless no mapping holds the page.
             ARMU_EV_FAULT | ARMU_EV_NO_FRAME => {
@@ -1506,6 +1592,13 @@ impl ArmuLinux {
             }
         }
         None
+    }
+
+    // Whether the fault is a fetch that the protection denies of the trampoline of a signal frame.
+    fn at_trampoline(&self, ev: &armuser_core::ffi::RawEvent, core: Core) -> bool {
+        use armuser_core::ffi::{ARMU_FAULT_FETCH, ARMU_FAULT_PROT};
+        ev.code & (0xff | ARMU_FAULT_PROT) == ARMU_FAULT_FETCH | ARMU_FAULT_PROT
+            && self.procs.get(self.cur).is_some_and(|p| p.at_trampoline(core.pc()))
     }
 
     // The turn of a parked thread. A wait that ended (a wake, the deadline) returns its result and the thread runs at once; a signal interrupts the
@@ -1704,13 +1797,20 @@ impl ArmuLinux {
                 self.waiting = 0;
                 return true;
             }
+            // The counters are the only registers a 32-bit program's mrc or mrrc reaches this way.
+            self.stop(ARMU_STOP_HOST, "the host has no monotonic clock for the counter");
+            return false;
         }
         if kind == ARMU_FAULT_SYSREG {
             let (reg, rt) = (ev.insn & 0xffff_ffe0, (ev.insn & 31) as usize);
             let now = self.procs.get(self.cur).map_or(-1, |p| p.h.clock(host::ARMU_HOST_CLOCK_MONOTONIC));
+            if reg == 0xd53b_e040 && now < 0 {
+                self.stop(ARMU_STOP_HOST, "the host has no monotonic clock for the counter");
+                return false;
+            }
             let value = match reg {
-                0xd53b_e000 => Some(1_000_000_000),          // mrs Xt, CNTFRQ_EL0
-                0xd53b_e040 if now >= 0 => Some(now as u64), // mrs Xt, CNTVCT_EL0
+                0xd53b_e000 => Some(1_000_000_000), // mrs Xt, CNTFRQ_EL0
+                0xd53b_e040 => Some(now as u64),    // mrs Xt, CNTVCT_EL0
                 _ => None,
             };
             if let (Some(v), Some(p)) = (value, self.procs.get_mut(self.cur)) {
@@ -1785,7 +1885,8 @@ impl ArmuLinux {
                     self.stop_for_source();
                     return false;
                 }
-                Some(guest::Touch::Beyond(page)) => {
+                // As on a kernel, an access that the protection denies is SIGSEGV past the end of a file too.
+                Some(guest::Touch::Beyond(page)) if self.procs.get(self.cur).is_some_and(|p| p.mem.shown_allows(page, kind)) => {
                     // A file that a restore could not open again has no page to give: that is no fault of the guest.
                     if let Some(why) = self.state.stale.take() {
                         self.stop(ARMU_STOP_UNIMPLEMENTED, why);
@@ -1794,6 +1895,10 @@ impl ArmuLinux {
                     beyond = Some(page);
                 }
                 _ => {}
+            }
+            if self.procs.get_mut(self.cur).is_some_and(|p| p.grow_down(at)) {
+                self.waiting = 0;
+                return true;
             }
         }
         // What follows is a fault, which clears the exclusive monitor in the core; the event of a page without a frame kept it.
@@ -1836,9 +1941,8 @@ impl ArmuLinux {
                 return false;
             }
             ARMU_FAULT_UNDEFINED => (SIGILL, ILL_ILLOPC, pc, esr(0x00, 0), format!("{} (0x{:08x}) at pc 0x{:x}", text, ev.insn, pc)),
-            ARMU_FAULT_SYSREG if ev.insn & 0xffff_f000 == 0xd538_0000 => {
-                (SIGILL, ILL_ILLOPC, pc, esr(0x00, 0), format!("{} (0x{:08x}) at pc 0x{:x}", text, ev.insn, pc))
-            }
+            // An mrs or msr the core refuses, a kernel refuses too.
+            ARMU_FAULT_SYSREG => (SIGILL, ILL_ILLOPC, pc, esr(0x00, 0), format!("{} (0x{:08x}) at pc 0x{:x}", text, ev.insn, pc)),
             ARMU_FAULT_BRK => (SIGTRAP, TRAP_BRKPT, pc, 0, format!("{} at pc 0x{:x}", text, pc)),
             ARMU_FAULT_FETCH if text.starts_with("out of memory") => {
                 self.stop(ARMU_STOP_MEMORY, &format!("core: {} at pc 0x{:x}", text, pc));
@@ -1999,6 +2103,9 @@ impl ArmuLinux {
         if p.mem.take_short() {
             return self.out_of_memory(self.cur);
         }
+        if let Some(by) = self.procs.get_mut(self.cur).and_then(|p| p.execed_by.take()) {
+            self.parent_execed(self.cur, by);
+        }
         // The child of a vfork has execed: its parent goes on.
         if let Some(p) = self.procs.get_mut(self.cur).filter(|p| p.vfork_over) {
             p.vfork_over = false;
@@ -2088,7 +2195,17 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         || i64::try_from(cfg.profile_period).is_err()
         || usize::try_from(cfg.profile_limit).is_err()
         || (cfg.profile_period != 0 && (1..864).contains(&cfg.profile_limit))
+        || cfg.groups_len > syscall::calls::identity_state::MAX_GROUPS as u32
     {
+        return ARMU_ERR_ARG;
+    }
+    let cwd = (!cfg.cwd.is_null()).then(|| CStr::from_ptr(cfg.cwd).to_bytes().to_vec());
+    if cwd.as_ref().is_some_and(|d| !d.starts_with(b"/") || d.len() as u64 >= syscall::PATH_MAX) {
+        return ARMU_ERR_ARG;
+    }
+    let mut groups: Vec<u32> = (0..cfg.groups_len as usize).map(|i| cfg.groups.add(i).read_unaligned()).collect();
+    groups.sort_unstable();
+    if groups.last() == Some(&u32::MAX) {
         return ARMU_ERR_ARG;
     }
     let profiler = match cfg.profile_period {
@@ -2110,10 +2227,13 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
     state.start_ns.set(state.host().clock(host::ARMU_HOST_CLOCK_MONOTONIC).max(0));
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     let blocks = guest::blocks::Run::new();
-    let first = match Proc::new(state.host(), size, cfg.uid, cfg.gid, code_chunk_insns) {
+    let mut first = match Proc::new(state.host(), size, cfg.uid, cfg.gid, code_chunk_insns) {
         Ok(p) => p,
         Err(r) => return r,
     };
+    if !syscall::calls::identity_state::set_groups(&mut first, groups) {
+        return ARMU_ERR_NOMEM;
+    }
     let (eng, cpu, st) = first.machine.handles();
     // A WebAssembly build without shared memory attaches no worker (linux.h), so its runs have no board.
     let board = if cfg!(all(target_family = "wasm", not(armuser_shared_memory))) {
@@ -2157,6 +2277,7 @@ pub unsafe extern "C" fn armu_linux_new(cfg: *const ArmuLinuxConfig, out: *mut *
         board,
         lent: 0,
         refund: 0,
+        cwd,
         state,
     };
     let shared = run.state.as_ptr();
@@ -2191,7 +2312,7 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
     // No structure of any version is longer.
     const SIZE_LIMIT: usize = 65536;
     // Where each member of the configuration after size ends: a smaller structure ends at one of these, or inside a member.
-    const CONFIG_MEMBER_ENDS: [usize; 15] = [
+    const CONFIG_MEMBER_ENDS: [usize; 19] = [
         core::mem::offset_of!(ArmuLinuxConfig, code_chunk_insns) + 4,
         core::mem::offset_of!(ArmuLinuxConfig, host) + core::mem::size_of::<usize>(),
         core::mem::offset_of!(ArmuLinuxConfig, memory_bytes) + 8,
@@ -2207,6 +2328,10 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
         core::mem::offset_of!(ArmuLinuxConfig, direct_mmap) + 8,
         core::mem::offset_of!(ArmuLinuxConfig, host_devices) + 4,
         core::mem::offset_of!(ArmuLinuxConfig, reserved2) + 4,
+        core::mem::offset_of!(ArmuLinuxConfig, cwd) + core::mem::size_of::<usize>(),
+        core::mem::offset_of!(ArmuLinuxConfig, groups) + core::mem::size_of::<usize>(),
+        core::mem::offset_of!(ArmuLinuxConfig, groups_len) + 4,
+        core::mem::offset_of!(ArmuLinuxConfig, reserved3) + 4,
     ];
     let from = cfg as *const u8;
     let size = (from as *const u32).read_unaligned() as usize;
@@ -2240,7 +2365,11 @@ unsafe fn read_config(cfg: *const ArmuLinuxConfig) -> Result<(ArmuLinuxConfig, A
     member!(direct_mmap);
     member!(host_devices);
     member!(reserved2);
-    if c.host.is_null() || c.reserved != 0 || c.reserved2 != 0 {
+    member!(cwd);
+    member!(groups);
+    member!(groups_len);
+    member!(reserved3);
+    if c.host.is_null() || c.reserved != 0 || c.reserved2 != 0 || c.reserved3 != 0 || (c.groups_len != 0 && c.groups.is_null()) {
         return Err(ARMU_ERR_ARG);
     }
     for at in whole..size {
@@ -2332,7 +2461,7 @@ pub unsafe extern "C" fn armu_linux_exec(p: *mut ArmuLinux, elf: *const u8, n: u
     let k = &mut *p;
     let r = refused_start(k, "armu_linux_exec", !elf.is_null()).unwrap_or_else(|| {
         let file = core::slice::from_raw_parts(elf, n);
-        exec_held(k, &file, argv, envp)
+        exec_started(k, &file, argv, envp)
     });
     shared.running.set(false);
     r
@@ -2363,7 +2492,7 @@ pub unsafe extern "C" fn armu_linux_exec_read(
     let r = refused_start(k, "armu_linux_exec_read", read.is_some()).unwrap_or_else(|| {
         let Some(read) = read else { return ARMU_ERR_ARG };
         let file = program::CallerFile::new(read, user, size);
-        let code = exec_held(k, &file, argv, envp);
+        let code = exec_started(k, &file, argv, envp);
         if code != ARMU_OK && file.unread() {
             k.set_message("armu_linux_exec_read: the program could not be read");
             return ARMU_ERR_HOST;
@@ -2386,6 +2515,102 @@ fn refused_start(k: &mut ArmuLinux, call: &str, given: bool) -> Option<i32> {
     };
     k.set_message(&format!("{call}: {why}"));
     Some(code)
+}
+
+#[allow(unsafe_code)]
+unsafe fn exec_started(k: &mut ArmuLinux, file: &dyn ElfSource, argv: *const *const c_char, envp: *const *const c_char) -> i32 {
+    match enter_cwd(k) {
+        ARMU_OK => exec_held(k, file, &strings(argv), &strings(envp), None, false),
+        refused => refused,
+    }
+}
+
+fn enter_cwd(k: &mut ArmuLinux) -> i32 {
+    let (Some(dir), Some(first)) = (&k.cwd, k.procs.first_mut()) else { return ARMU_OK };
+    match first.chdir_target(dir) {
+        Ok(real) => {
+            first.cwd = place::Place::new(first.h, real, true, false);
+            ARMU_OK
+        }
+        Err(e) => {
+            let why = format!("the working directory {} cannot be used: errno {}", String::from_utf8_lossy(dir), -e);
+            k.set_message(&why);
+            ARMU_ERR_HOST
+        }
+    }
+}
+
+/// `armu_linux_exec_path`: [`armu_linux_exec`] of the file at a path of the guest, found and run as `execve` does.
+///
+/// # Safety
+/// The pointers are as `include/armuser/linux.h` says.
+#[no_mangle]
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn armu_linux_exec_path(p: *mut ArmuLinux, path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> i32 {
+    if p.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    let shared = shared_of(p);
+    if shared.running.replace(true) {
+        return ARMU_ERR_BUSY;
+    }
+    let k = &mut *p;
+    let r = refused_start(k, "armu_linux_exec_path", !path.is_null()).unwrap_or_else(|| {
+        // The list of an earlier call is gone (linux.h, "Fetch").
+        shared.source.fetch.begin_run();
+        let code = match enter_cwd(k) {
+            ARMU_OK => exec_named(k, CStr::from_ptr(path).to_bytes(), strings(argv), &strings(envp)),
+            refused => refused,
+        };
+        // A call that asks for contents keeps the file it opened for the next one; any other is over with it.
+        if code != ARMU_LINUX_FETCH as i32 {
+            if let Some(first) = k.procs.first() {
+                first.close_held();
+            }
+        }
+        code
+    });
+    shared.running.set(false);
+    r
+}
+
+fn exec_named(k: &mut ArmuLinux, path: &[u8], args: Vec<Vec<u8>>, env: &[Vec<u8>]) -> i32 {
+    let Some(first) = k.procs.first_mut() else { return ARMU_ERR_STATE };
+    let found = first.exec_path(path).map_err(|e| (path.to_vec(), e)).and_then(|at| first.program_of(at, path, args));
+    let (at, file, args) = match found {
+        Ok(found) => found,
+        Err((name, e)) if e == fetch::AGAIN as i64 => return ask(k, &name),
+        Err((name, e)) => {
+            let code = if e == -(proc::ENOEXEC as i64) { ARMU_ERR_FORMAT } else { ARMU_ERR_HOST };
+            let why = format!("{} cannot be run: errno {}", String::from_utf8_lossy(&name), -e);
+            k.set_message(&why);
+            return code;
+        }
+    };
+    if first.gives_ids(&at) {
+        k.set_message(&table::limit("execve", proc::LIMIT_SETID, ""));
+        return ARMU_ERR_UNIMPL;
+    }
+    let code = exec_held(k, &file, &args, env, Some(path), true);
+    if code == ARMU_OK {
+        if let Some(first) = k.procs.first_mut() {
+            first.started_from(&at);
+        }
+    }
+    code
+}
+
+// ARMU_LINUX_FETCH: the file the host answered ARMU_HOST_FETCH_FIRST for goes on the list.
+fn ask(k: &mut ArmuLinux, name: &[u8]) -> i32 {
+    let Some(first) = k.procs.first() else { return ARMU_ERR_STATE };
+    let fetch = &first.h.state().source.fetch;
+    let Some((want, path)) = fetch.take_file() else {
+        k.set_message(&format!("{} cannot be run: the host answered ARMU_HOST_FETCH_FIRST without a read", String::from_utf8_lossy(name)));
+        return ARMU_ERR_HOST;
+    };
+    fetch.want_file(want, path, first.pid);
+    fetch.publish();
+    ARMU_LINUX_FETCH as i32
 }
 
 // Refuse unsupported ELF types here. The loader diagnoses malformed headers.
@@ -2414,7 +2639,9 @@ fn refusal(code: i32) -> i32 {
 }
 
 #[allow(unsafe_code)]
-unsafe fn exec_held(k: &mut ArmuLinux, file: &dyn ElfSource, argv: *const *const c_char, envp: *const *const c_char) -> i32 {
+// Loads file, and the interpreter it names, as the program of the initial process. execfn is the path of a start by path, and fetches says that the
+// call may ask for contents.
+fn exec_held(k: &mut ArmuLinux, file: &dyn ElfSource, args: &[Vec<u8>], env: &[Vec<u8>], execfn: Option<&[u8]>, fetches: bool) -> i32 {
     let Some(first) = k.procs.first_mut() else {
         return ARMU_ERR_STATE;
     };
@@ -2431,6 +2658,9 @@ unsafe fn exec_held(k: &mut ArmuLinux, file: &dyn ElfSource, argv: *const *const
     let interp = match first.interpreter_of(file) {
         Ok(i) => i,
         // armu_linux_exec is no step and does not fetch (linux.h, "Fetch"): the message names the file the host did not have at hand.
+        Err(proc::Refused::Errno(e)) if e == fetch::AGAIN as i64 && fetches => {
+            return ask(k, name.as_deref().unwrap_or_default().as_bytes());
+        }
         Err(proc::Refused::Errno(e)) if e == fetch::AGAIN as i64 => {
             let path = first.h.state().source.fetch.take_file().map(|(_, path)| path).unwrap_or_default();
             first.close_held();
@@ -2455,7 +2685,7 @@ unsafe fn exec_held(k: &mut ArmuLinux, file: &dyn ElfSource, argv: *const *const
         k.set_message(why);
         return ARMU_ERR_UNIMPL;
     }
-    match arm_only!(initial!(k, file, interp, argv, envp), first.exec(file, interp, &strings(argv), &strings(envp), None)) {
+    match arm_only!(initial!(k, file, interp, args, env, execfn), first.exec(file, interp, args, env, execfn)) {
         Ok(()) => ARMU_OK,
         Err((code, why)) => {
             // A host that did not give what it had given of the interpreter may have left a request, which no step has.
@@ -2515,7 +2745,7 @@ pub unsafe extern "C" fn armu_linux_step(p: *mut ArmuLinux, budget: u64, out: *m
     let kind = (*p).run(budget);
     // With a resident limit the pages that can go are evicted here, between two steps (linux.h, "Eviction"). A step that ended asking for
     // contents keeps what it needs: what a round brought stays until the step has run.
-    if shared.source.limit.get() != 0 {
+    if shared.source.limit.get() != 0 && !shared.source.just_evicted.replace(false) {
         (*p).evict(kind == ARMU_LINUX_FETCH);
     }
     shared.running.set(false);
@@ -2797,8 +3027,8 @@ pub(crate) use wire;
 
 #[cfg(feature = "aarch32")]
 macro_rules! initial {
-    ($k:expr,$file:expr,$interp:expr,$argv:expr,$envp:expr) => {
-        $k.load_initial($file, $interp, &strings($argv), &strings($envp))
+    ($k:expr,$file:expr,$interp:expr,$argv:expr,$envp:expr,$execfn:expr) => {
+        $k.load_initial($file, $interp, $argv, $envp, $execfn)
     };
 }
 #[cfg(feature = "aarch32")]

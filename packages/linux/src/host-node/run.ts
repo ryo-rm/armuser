@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--direct-mmap] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--profile FILE [--profile-period N] [--profile-raw]] [--module FILE] [--jit THRESHOLD|default] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)
+// node packages/linux/dist/host-node/run.js [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--direct-mmap] [--argv0 NAME] [--user UID[:GID]] [--cwd DIR] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--profile FILE [--profile-period N] [--profile-raw]] [--module FILE] [--jit THRESHOLD|default] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)
 // Runs an AArch64 or ARM EABI5 Linux program, static or dynamically linked (its libraries are files of DIR). ELF is a file of this machine. DIR is the directory the guest sees as "/". Without --root the guest sees no files.
 // The exit status is the guest's. A guest that a signal killed exits with 128 plus the signal, as a shell reports it (a fault that the guest does not handle
 // is the kill by SIGSEGV and the like: 139). The statuses of docker run, env and timeout otherwise: 125 for a failure of armuser itself (a usage error, a root
@@ -8,6 +8,7 @@
 // The guest starts with an empty environment (no PATH, no HOME): --env NAME=VALUE gives it one variable, and may be repeated. --memory SIZE sets the guest memory: bytes, or a number with K, M or G of 1024, 1 MiB to 1 TiB
 // (default 64M: a larger program is killed by the out-of-memory stop). --argv0 NAME is the name the program is started as (argv[0]; default the path of ELF on this
 // machine), the path it has in DIR for a program that looks at it.
+// --user UID[:GID] runs the program as that user and group (the group defaults to 0) with no supplementary group; --cwd DIR starts it in that directory of DIR.
 // --direct-mmap requests direct placement for eligible anonymous mappings (linux.h, armu_linux_set_direct_mmap).
 // --memory-report prints, to stderr when the run is over, the mappings of every process in the layout of /proc/PID/smaps and the totals (linux.h, "Memory report").
 // --first-touch FILE records the first touch of every page of guest memory (the run is slower) and writes the pages per call chain to FILE as folded stacks,
@@ -49,13 +50,14 @@ import { writeAssets } from './assets.js';
 import { HostError, moduleOptions, nodeHost } from './host.js';
 
 const USAGE = 'usage: armuser [--root DIR] [--env NAME=VALUE]... [--memory SIZE] [--direct-mmap] [--argv0 NAME] [--memory-report] [--first-touch FILE] [--first-touch-calls FILE] [--first-touch-frames N] [--profile FILE [--profile-period N] [--profile-raw]] [--module FILE]'
-  + ' [--jit THRESHOLD|default] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] (ELF args... | --from-core FILE)\n'
+  + ' [--jit THRESHOLD|default] [--jit-max-code-bytes N] [--aot FILE]... [--aot-record FILE [--aot-max-pages N] [--aot-max-bytes N]] [--jit-stats] [--core FILE] [--user UID[:GID]] [--cwd DIR] (ELF args... | --from-core FILE)\n'
   + '       armuser --root DIR --write-assets OUT\n';
 const OPTIONS = {
   root: { type: 'string' }, env: { type: 'string', multiple: true, default: [] }, memory: { type: 'string', default: '64M' }, argv0: { type: 'string' },
   'direct-mmap': { type: 'boolean', default: false }, 'memory-report': { type: 'boolean', default: false }, 'first-touch': { type: 'string' }, 'first-touch-calls': { type: 'string' },
   'first-touch-frames': { type: 'string', default: '32' }, profile: { type: 'string' }, 'profile-period': { type: 'string' }, 'profile-raw': { type: 'boolean', default: false }, module: { type: 'string' }, help: { type: 'boolean', short: 'h' },
-  jit: { type: 'string' }, 'jit-max-code-bytes': { type: 'string' }, aot: { type: 'string', multiple: true, default: [] }, 'aot-record': { type: 'string' }, 'aot-max-pages': { type: 'string' }, 'aot-max-bytes': { type: 'string' }, 'jit-stats': { type: 'boolean', default: false }, core: { type: 'string' }, 'from-core': { type: 'string' }, 'write-assets': { type: 'string' },
+  jit: { type: 'string' }, 'jit-max-code-bytes': { type: 'string' }, aot: { type: 'string', multiple: true, default: [] }, 'aot-record': { type: 'string' }, 'aot-max-pages': { type: 'string' }, 'aot-max-bytes': { type: 'string' }, 'jit-stats': { type: 'boolean', default: false }, core: { type: 'string' }, 'from-core': { type: 'string' },
+  user: { type: 'string' }, cwd: { type: 'string' }, 'write-assets': { type: 'string' },
 } satisfies ParseArgsOptionsConfig;
 // What a run ended with, as the exit status of this command. An outcome is the RunOutcome of the API (armuser.ts): the guest's own code, 128 plus the number of
 // the signal that killed it, and 125 for a stop (or a run that did not end). An ArmuserError that start throws for a program it cannot run is 126, any other error 125.
@@ -110,11 +112,14 @@ if (values.help) {
 const args = argv.slice(at);
 const { root, env, argv0, 'memory-report': report, 'first-touch': touchFile, 'first-touch-calls': callsFile } = values;
 const frames = Number(values['first-touch-frames']), memorySize = memoryBytes(values.memory);
-const { aot: aotFiles, 'aot-record': recordFile, 'jit-stats': jitStats, core: coreFile, 'from-core': fromCore } = values;
+const { aot: aotFiles, 'aot-record': recordFile, 'jit-stats': jitStats, core: coreFile, 'from-core': fromCore, user, cwd } = values;
 // A whole number written in decimal digits, at most max, or null.
 const whole = (text: string | undefined, max: number): number | null => (text !== undefined && /^\d+$/.test(text) && Number(text) <= max ? Number(text) : null);
 const maxPages = whole(values['aot-max-pages'], Number.MAX_SAFE_INTEGER), maxBytes = whole(values['aot-max-bytes'], Number.MAX_SAFE_INTEGER);
 const profileFile = values.profile, profilePeriod = whole(values['profile-period'] ?? '100000', Number.MAX_SAFE_INTEGER), profileRaw = values['profile-raw'];
+// The ids of --user, or null: whole numbers below (uid_t)-1, which stands for no id.
+const ids = /^(\d+)(?::(\d+))?$/.exec(user ?? '0');
+const uid = whole(ids?.[1], 0xfffffffe), gid = whole(ids?.[2] ?? '0', 0xfffffffe);
 const threshold = values.jit === 'default' ? undefined : whole(values.jit, 0xffffffff), maxCodeBytes = whole(values['jit-max-code-bytes'], Number.MAX_SAFE_INTEGER);
 // A variable is NAME=VALUE with a name: the other forms are a typo that would give the guest nothing.
 if (!Number.isInteger(frames) || frames < 1 || frames > 128 || memorySize === null || profilePeriod === null || profilePeriod < 1
@@ -122,7 +127,9 @@ if (!Number.isInteger(frames) || frames < 1 || frames > 128 || memorySize === nu
   || (values.jit !== undefined && threshold === null) || (recordFile !== undefined && values.jit === undefined)
   || (maxPages !== null ? maxPages < 1 : values['aot-max-pages'] !== undefined) || (maxBytes !== null ? maxBytes < 1 : values['aot-max-bytes'] !== undefined)
   || (recordFile === undefined && (values['aot-max-pages'] !== undefined || values['aot-max-bytes'] !== undefined)) || (values['jit-max-code-bytes'] !== undefined && (maxCodeBytes === null || values.jit === undefined))
-  || env.some((e) => !/^[^=]+=/.test(e)) || (values['write-assets'] !== undefined ? root === undefined || args.length !== 0 : fromCore === undefined ? args.length === 0 : args.length !== 0 || env.length !== 0 || argv0 !== undefined)) usage();
+  || env.some((e) => !/^[^=]+=/.test(e)) || (values['write-assets'] !== undefined ? root === undefined || args.length !== 0
+    : fromCore === undefined ? args.length === 0 : args.length !== 0 || env.length !== 0 || argv0 !== undefined || user !== undefined || cwd !== undefined)
+  || (cwd !== undefined && !cwd.startsWith('/')) || uid === null || gid === null) usage();
 // A file or a directory the command line names that is not there is the user's mistake, not a failure of the program: one line and a status, no stack.
 const missing: (what: string, e: unknown, status?: number) => never = (what, e, status = STATUS_OWN_FAILURE) => {
   process.stderr.write(`armuser: ${what}: ${(e as NodeJS.ErrnoException).code === 'ENOENT' ? 'no such file or directory' : (e as NodeJS.ErrnoException).code === 'ENOTDIR' ? 'not a directory' : (e as NodeJS.ErrnoException).message}\n`);
@@ -149,7 +156,7 @@ try {
   else if (code === 'EACCES' || code === 'EISDIR') status = STATUS_CANNOT_RUN;
   missing(args[0], e, status);
 }
-let realRoot;
+let realRoot: string | undefined;
 try {
   realRoot = root === undefined ? undefined : fs.realpathSync(root);
   if (realRoot !== undefined && !fs.statSync(realRoot).isDirectory()) throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
@@ -288,7 +295,8 @@ let outcome: RunOutcome;
 try {
   const common = { ...loaded, memoryBytes: memorySize, directMmap: values['direct-mmap'], host, firstTouchFrames: wanted ? frames : 0, profilePeriod: profileFile === undefined ? 0 : profilePeriod,
     jit: threshold === null ? undefined : { threshold, maxCodeBytes: maxCodeBytes ?? 0 }, aot, aotRecord };
-  const session = await start(core !== undefined ? { ...common, core } : { ...common, elf: elf!, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env });
+  const program = { elf: elf!, argv: argv0 === undefined ? args : [argv0, ...args.slice(1)], env, cwd, uid: uid!, gid: gid! };
+  const session = await start(core !== undefined ? { ...common, core } : { ...common, ...program });
   try {
     let failed = false;
     try {

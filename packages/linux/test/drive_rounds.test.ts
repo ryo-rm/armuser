@@ -43,6 +43,7 @@ function standIn({ script, requests, host = {}, fetchPages }: { script: Outcome[
       if (outcome.kind !== 'fetch') { s.m.fetched = null; s.stepNo++; }
       return outcome;
     },
+    charged: () => 1,
     fetchRequests: () => (typeof requests === 'function' ? requests(steps) : requests),
   };
   return { session: s as unknown as Session, steps: () => steps, seen, held: () => s.m.fetched };

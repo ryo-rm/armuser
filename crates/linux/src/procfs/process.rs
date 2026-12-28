@@ -1,7 +1,8 @@
 // The files below /proc/PID and /proc/PID/task/TID, each made from what the layer keeps of the process.
 use super::{Node, Task, What, TICK_NS};
 use crate::host::*;
-use crate::syscall::calls::identity_state::{self, capabilities, creds, Cred};
+use crate::report;
+use crate::syscall::calls::identity_state::{self, caps, creds, Cred};
 use crate::syscall::err;
 use crate::thread::{Thread, Wait};
 use crate::{Proc, Zombie, PAGE};
@@ -60,12 +61,13 @@ fn zombie_stat(z: &Zombie) -> Vec<u8> {
     let own = z.cpu_ns.saturating_sub(z.children_cpu_ns) / TICK_NS;
     out.extend_from_slice(
         format!(
-            ") Z {} {} {} 0 -1 0 0 0 0 0 {own} 0 {} 0 20 0 1 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 {}\n",
+            ") Z {} {} {} 0 -1 0 0 0 0 0 {own} 0 {} 0 20 0 1 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 0 0 0 0 0 {}\n",
             z.ppid,
             z.pgid,
             z.sid,
             z.children_cpu_ns / TICK_NS,
             z.started_ns / TICK_NS,
+            if z.clone_child { 0 } else { 17 },
             z.wstatus,
         )
         .as_bytes(),
@@ -142,11 +144,17 @@ impl Proc {
             What::Auxv => self.inspected(p.pid)?.auxv.clone(),
             What::Comm => [name_of(&t.comm), b"\n"].concat(),
             What::Cgroup => b"0::/\n".to_vec(),
+            // The one user namespace: every id is itself.
+            What::UidMap | What::GidMap => b"         0          0 4294967295\n".to_vec(),
             What::Mounts => super::system::mounts(),
             What::Mountinfo => super::system::mountinfo(),
             What::Maps => {
                 self.inspected(p.pid)?;
                 self.maps_text(p)
+            }
+            What::Smaps => {
+                self.inspected(p.pid)?;
+                self.smaps_text(p)
             }
             What::Limits => limits_text(p),
             What::PidStat => self.stat_line(p, t, node.tid != 0),
@@ -178,7 +186,7 @@ impl Proc {
         out.extend_from_slice(name_of(&t.comm));
         out.extend_from_slice(
             format!(
-                ") {} {} {} {} 0 -1 0 0 0 0 0 {} 0 {} 0 {} {nice} {} 0 {} {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 {} 0 0 0 0 0\n",
+                ") {} {} {} {} 0 -1 0 0 0 0 0 {} 0 {} 0 {} {nice} {} 0 {} {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0 0 {} 0 0 0 0 0\n",
                 self.state_of(t),
                 p.ppid,
                 p.pgid,
@@ -191,6 +199,7 @@ impl Proc {
                 s.mapped,
                 s.resident / PAGE,
                 identity_state::limit(p, 5).0,
+                if p.clone_child { 0 } else { 17 },
                 p.brk_lo,
             )
             .as_bytes(),
@@ -220,7 +229,7 @@ impl Proc {
         let top = (!processors.is_multiple_of(32)).then(|| format!("{:x}", (1u32 << (processors % 32)) - 1));
         let mask = top.into_iter().chain((0..processors / 32).map(|_| "ffffffff".to_string())).collect::<Vec<_>>().join(",");
         let list = if processors == 1 { "0".to_string() } else { format!("0-{}", processors - 1) };
-        let (effective, permitted) = capabilities(p);
+        let sets = caps(p);
         let peak = p.mem.peak_bytes().max(s.resident);
         let mut out = b"Name:\t".to_vec();
         out.extend_from_slice(&escaped(&t.comm));
@@ -252,11 +261,15 @@ impl Proc {
         );
         out.extend_from_slice(
             format!(
-                "SigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\nCapInh:\t{:016x}\nCapPrm:\t{permitted:016x}\nCapEff:\t{effective:016x}\nNoNewPrivs:\t{}\nCpus_allowed:\t{mask}\nCpus_allowed_list:\t{list}\n",
+                "SigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nCpus_allowed:\t{mask}\nCpus_allowed_list:\t{list}\n",
                 t.pending,
                 p.pending,
                 t.sigmask,
-                0,
+                sets.inheritable,
+                sets.permitted,
+                sets.effective,
+                sets.bounding,
+                sets.ambient,
                 u8::from(p.no_new_privs),
             )
             .as_bytes(),
@@ -264,54 +277,85 @@ impl Proc {
         out
     }
 
-    // proc(5), /proc/pid/maps. The device is that of every file the layer's stat reports.
+    // proc(5), /proc/pid/maps.
     fn maps_text(&self, p: &Proc) -> Vec<u8> {
         let mut out = Vec::new();
         for m in p.mappings() {
-            let flag = |bit: u8, c: char| if m.prot & bit != 0 { c } else { '-' };
-            // A shared object is what a kernel calls a deleted file of zeros.
-            let file = m.name.is_some() || m.object != 0;
-            let ino = m.name.as_deref().map_or_else(
-                || m.shown.as_ref().map_or(m.object, |s| s.0),
-                |name| {
-                    let mut s = ArmuHostStat::default();
-                    if self.h.stat(name, 0, &mut s) >= 0 {
-                        s.ino
-                    } else {
-                        0
-                    }
-                },
-            );
-            let line = format!(
-                "{:08x}-{:08x} {}{}{}{} {:08x} {} {} ",
-                m.start,
-                m.end,
-                flag(PROT_READ, 'r'),
-                flag(PROT_WRITE, 'w'),
-                flag(PROT_EXEC, 'x'),
-                if m.shared { 's' } else { 'p' },
-                if file { m.offset } else { 0 },
-                if file { "00:01" } else { "00:00" },
-                ino,
-            );
-            let name: &[u8] = match &m.shown {
-                Some((_, name)) => name,
-                None if m.object != 0 => b"/dev/zero (deleted)",
-                None => Proc::mapping_name(&m),
-            };
-            out.extend_from_slice(line.as_bytes());
-            if !name.is_empty() {
-                out.resize(out.len() + 73usize.saturating_sub(line.len()), b' ');
-                for &c in name {
-                    match c {
-                        b'\n' => out.extend_from_slice(b"\\012"),
-                        _ => out.push(c),
-                    }
-                }
-            }
-            out.push(b'\n');
+            self.maps_line(&m, &mut out);
         }
         out
+    }
+
+    // proc(5), /proc/pid/smaps: the line of maps and the sizes the memory report has. A field the layer cannot tell is left out, and so are
+    // Shared_Clean and Shared_Dirty: a fork copies here, so no number would be what a kernel says of pages a parent and its child share.
+    fn smaps_text(&self, p: &Proc) -> Vec<u8> {
+        let mut out = Vec::new();
+        for m in p.mappings() {
+            self.maps_line(&m, &mut out);
+            let (rss, dirty) = p.mapping_totals(&m);
+            let fields = [
+                ("Size", Some(m.end - m.start)),
+                ("KernelPageSize", Some(PAGE)),
+                ("MMUPageSize", Some(PAGE)),
+                ("Rss", Some(rss)),
+                ("Pss", (!m.shared).then_some(rss)),
+                ("Private_Clean", (dirty != report::UNKNOWN).then(|| rss.saturating_sub(dirty))),
+                ("Private_Dirty", (dirty != report::UNKNOWN).then_some(dirty)),
+                ("Swap", Some(0)),
+            ];
+            for (name, bytes) in fields {
+                if let Some(bytes) = bytes {
+                    out.extend_from_slice(format!("{:<16}{:>8} kB\n", format!("{name}:"), bytes / 1024).as_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    // The device is that of every file the layer's stat reports.
+    fn maps_line(&self, m: &report::Mapping, out: &mut Vec<u8>) {
+        let flag = |bit: u8, c: char| if m.prot & bit != 0 { c } else { '-' };
+        // A shared object is what a kernel calls a deleted file of zeros.
+        let file = m.name.is_some() || m.object != 0;
+        let ino = m.name.as_deref().map_or_else(
+            || m.shown.as_ref().map_or(m.object, |s| s.0),
+            |name| {
+                let mut s = ArmuHostStat::default();
+                if self.h.stat(name, 0, &mut s) >= 0 {
+                    s.ino
+                } else {
+                    0
+                }
+            },
+        );
+        let line = format!(
+            "{:08x}-{:08x} {}{}{}{} {:08x} {} {} ",
+            m.start,
+            m.end,
+            flag(PROT_READ, 'r'),
+            flag(PROT_WRITE, 'w'),
+            flag(PROT_EXEC, 'x'),
+            if m.shared { 's' } else { 'p' },
+            if file { m.offset } else { 0 },
+            if file { "00:01" } else { "00:00" },
+            ino,
+        );
+        let name: &[u8] = match &m.shown {
+            Some((_, name)) => name,
+            None if m.object != 0 => b"/dev/zero (deleted)",
+            None => Proc::mapping_name(m),
+        };
+        out.extend_from_slice(line.as_bytes());
+        if !name.is_empty() {
+            out.resize(out.len() + 73usize.saturating_sub(line.len()), b' ');
+            for &c in name {
+                match c {
+                    b'\n' => out.extend_from_slice(b"\\012"),
+                    _ => out.push(c),
+                }
+            }
+        }
+        out.push(b'\n');
     }
 }
 

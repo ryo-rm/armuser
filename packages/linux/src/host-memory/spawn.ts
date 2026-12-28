@@ -22,6 +22,12 @@ export interface SpawnOptions extends Pick<MemoryHostOptions, 'fs' | 'fetchFile'
    * "ENOENT", and a file that is no AArch64 Linux ELF file with the one `start` gives (ERR_ARMUSER_FORMAT).
    */
   path?: string;
+  /** `StartOptions.cwd`, `uid`, `gid`, `groups` and `memoryBytes`. */
+  cwd?: string;
+  uid?: number;
+  gid?: number;
+  groups?: number[];
+  memoryBytes?: number;
   /** The environment strings, each `NAME=value`. Default: none. */
   env?: string[];
   /**
@@ -195,7 +201,7 @@ async function programBytes(fs: MemoryFs, fetchFile: SpawnOptions['fetchFile'], 
  * a connection, the other options of the host) is not here: use them with `memoryHost`.
  */
 export function spawn(options: SpawnOptions): Child {
-  const { module, fingerprint, fetchFile, argv, env, budget, signal } = options;
+  const { module, fingerprint, fetchFile, argv, env, cwd, uid, gid, groups, memoryBytes, budget, signal } = options;
   const fs = options.fs ?? new MemoryFs(), standardError = options.stderr ?? 'inherit', path = options.path ?? argv?.[0];
   if (!Array.isArray(argv) || argv.length === 0) throw new TypeError('argv is an array of strings with the name of the command first');
   if (typeof path !== 'string' || !path.startsWith('/')) throw new TypeError('the program is named by an absolute path in the root: argv[0], or `path` when argv[0] is another name');
@@ -210,7 +216,7 @@ export function spawn(options: SpawnOptions): Child {
   }, { highWaterMark: 0 });
   const inheriting = standardError === 'inherit' ? inherited() : undefined;
   let state: 'starting' | 'running' | 'gone' | 'ended' = 'starting', failure: { reason: unknown } | undefined;
-  let live: Session | undefined, remembered: number | undefined, fetching = true;
+  let live: Session | undefined, remembered: number | undefined;
   const gone = new AbortController();
   const waiting = new Set<() => void>();
   const wake = (): void => { for (const waiter of [...waiting]) waiter(); waiting.clear(); };
@@ -223,7 +229,7 @@ export function spawn(options: SpawnOptions): Child {
     if (signo === 0 || IGNORED_BY_DEFAULT.has(signo)) return true;
     if (STOPPING_BY_DEFAULT.has(signo)) throw new ArmuserError('ERR_ARMUSER_UNIMPL', `${signalName(signo)} would stop the process, which the layer does not do`);
     remembered ??= signo;
-    if (fetching) gone.abort();
+    gone.abort();   // lets go of a fetch the start waits for
     return true;
   };
 
@@ -286,19 +292,18 @@ export function spawn(options: SpawnOptions): Child {
       if (remembered !== undefined) return unloaded(remembered);
       const elf = await programBytes(fs, fetchProgram, path, gone.signal);
       if (remembered !== undefined) return unloaded(remembered);
-      const interpreter = fetchProgram && interpreterPath(elf);
+      // A script is started by its path, which runs the interpreter it names; the files that start needs are brought as a step's are.
+      const script = elf[0] === 0x23 && elf[1] === 0x21;
+      const interpreter = fetchProgram && !script && interpreterPath(elf);
       if (interpreter) {
         await programBytes(fs, fetchProgram, interpreter, gone.signal);
         if (remembered !== undefined) return unloaded(remembered);
       }
-      fetching = false;
-      session = await start({ module, fingerprint, elf, argv, env, host, waitForSignal: true });
+      session = await start({ module, fingerprint, ...(script ? { path } : { elf }), argv, env, cwd, uid, gid, groups, memoryBytes, host, waitForSignal: true });
     } catch (e) {
       if (remembered !== undefined) return unloaded(remembered);
       state = 'gone';
       throw e;
-    } finally {
-      fetching = false;
     }
     live = session;
     state = 'running';

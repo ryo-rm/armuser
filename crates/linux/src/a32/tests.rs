@@ -188,8 +188,8 @@ fn linux_access_matrix() {
                     failures.push((arm, framed, rights, name, ok));
                 }
             };
-            let r = present && (!arm || bits & 1 != 0);
-            let w = present && (!arm || bits & 2 != 0);
+            let r = present && bits & if arm { 1 } else { 7 } != 0;
+            let w = present && bits & 2 != 0;
             check("copy in", p.mem.read_u32(target).is_some(), r);
             check("atomic", p.mem.load_u32(target).is_some(), r && !framed);
             if framed {

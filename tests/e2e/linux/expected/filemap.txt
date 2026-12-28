@@ -50,4 +50,10 @@ mprotect an address that is not a page = EINVAL
 mprotect 0 bytes = 0
 mprotect a length that wraps = ENOMEM
 mprotect unmapped pages = ENOMEM
+a mapping of a file moves = moved, first 1, second 2
+a mapping of a file shrinks as it moves = moved, first 1, second 0
+two mappings move = moved, first 3, second 4
+two mappings move and shrink = EFAULT
+a mapping shrinks as it moves and loses the one behind it = moved, first 7, second 8
+the page it lost = ENOMEM
 exit 0

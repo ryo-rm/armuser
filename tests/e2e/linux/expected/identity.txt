@@ -29,6 +29,14 @@ O_NOATIME of its own file = opened
 O_NOATIME of its own directory = opened
 O_NOATIME that creates a file = opened
 O_NOATIME with O_PATH = opened
+O_NOATIME of a file it may not read = EACCES
+O_NOATIME of a file it may not write = EACCES
+O_NOATIME that only creates, of a file that exists = EEXIST
+O_NOATIME of a link it does not follow = ELOOP
+O_NOATIME of another user's directory to write = EISDIR
+O_NOATIME of another user's directory to truncate = EISDIR
+O_NOATIME of another user's directory with O_CREAT = EISDIR
+O_NOATIME of another user's file as a directory = ENOTDIR
 at the start = uid 0 0 0 gid 0 0 0 getuid 0 0 getgid 0 0
 groups at the start = 0
 getpriority at the start = 20
@@ -130,7 +138,12 @@ prlimit64 of a bad old address = EFAULT
 setgroups of a negative size, as root = EINVAL
 setgroups of duplicates = 0
 groups after duplicates = 3 3 5 5
+setgroups with the id of no group = EINVAL
+groups after the id of no group = 3 3 5 5
 setgroups of the most, from a bad address = EFAULT
+setgroups with the id of no group before a bad address = EINVAL
+setgroups that runs into a bad address = EFAULT
+groups after the bad address part way = 3 3 5 5
 limit 0 soft infinity hard infinity
 limit 1 soft infinity hard infinity
 limit 2 soft infinity hard infinity

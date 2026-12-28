@@ -1,0 +1,11 @@
+mrs daif = SIGILL code 1 at the instruction
+msr daif = SIGILL code 1 at the instruction
+mrs of an implementation defined register = SIGILL code 1 at the instruction
+mrs cntpct_el0 = SIGILL code 1 at the instruction
+mrs scxtnum_el0 = SIGILL code 1 at the instruction
+msr ctr_el0 = SIGILL code 1 at the instruction
+msr cntfrq_el0 = SIGILL code 1 at the instruction
+mrs cntfrq_el0 = answered
+mrs cntvct_el0 = answered
+rndr answers as AT_HWCAP2 says = yes
+exit 0

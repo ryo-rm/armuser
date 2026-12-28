@@ -488,13 +488,15 @@ pub(crate) fn decode(nr: u32, regs: &[u32; 16]) -> Decoded {
         Args::Fcntl64 => {
             if (12..=14).contains(&a[1]) {
                 a[1] -= 7;
-            } else {
+            } else if !(36..=38).contains(&a[1]) {
                 layout = Layout::Flock;
             }
         }
     }
     // ARM direct IPC calls include IPC_64 in the command.
     match nr {
+        // The F_OFD_ commands are for fcntl64 alone.
+        55 if (36..=38).contains(&a[1]) => call.error = Some(err(ARMU_ERRNO_EINVAL)),
         300 => a[2] &= !0x100,
         304 | 308 => a[1] &= !0x100,
         _ => {}

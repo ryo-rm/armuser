@@ -223,7 +223,7 @@ TEST_CASE("test_dup3_and_fcntl_share_the_file_and_set_close_on_exec") {
       .sys(NR_fcntl, {3, 3, 0}, 27)                   // F_GETFL
       .sys(NR_close, {3}, 28)
       .sys(NR_read, {10, kBuf + 16, 8}, 29)            // still open through the copy
-      .sys(NR_fcntl, {10, 36, 0}, 18)                  // F_OFD_GETLK: no locks of an open file
+      .sys(NR_fcntl, {10, 1029, 0}, 18)                // F_CANCELLK: a command the layer does not have
       .finish();
   g.start(c);
   g.put_str(kPath, "/f");
@@ -776,7 +776,7 @@ TEST_CASE("test_system_calls_with_out_of_range_numbers_return_errno") {
       .sys(NR_rt_sigprocmask, {0, kTop - 4, 0, 8}, 25)
       .sys(NR_getgroups, {~0ull}, 26)
       .sys(NR_getrandom, {kBuf, ~0ull, 0}, 27)             // the bytes that fit the mapping
-      .sys(NR_getrandom, {kTop - 8, 256, 0}, 28)
+      .sys(NR_getrandom, {kTop - 8, 256, 0}, 28)          // the 8 bytes up to the end of memory
       .sys(NR_clock_gettime, {0, kTop - 8}, 29)
       .sys(NR_readlinkat, {kAtFdcwd, kPath, kTop - 1, ~0ull}, 30)
       .sys(NR_getcwd, {kBuf, 0}, 18)
@@ -796,7 +796,7 @@ TEST_CASE("test_system_calls_with_out_of_range_numbers_return_errno") {
   CHECK_EQ(g.x(25), -kEfault);
   CHECK_EQ(g.x(26), -kEinval);
   CHECK_EQ(g.x(27), kBrk0 - kBuf);                         // up to the first page that is not mapped
-  CHECK_EQ(g.x(28), -kEfault);
+  CHECK_EQ(g.x(28), 8);
   CHECK_EQ(g.x(29), -kEfault);
   CHECK_EQ(g.x(30), -kEinval);   // "/f" is not a link
   CHECK_EQ(g.x(18), -kErange);
@@ -2061,13 +2061,13 @@ TEST_CASE("test_mremap_moves_grows_and_shrinks_an_area_and_checks_its_arguments"
       .sys(NR_mremap, {b, 0x1000, 0, 1}, 26)
       .sys(NR_mremap, {b, ~0ull, 0x2000, 1}, 27)           // the old range wraps
       .sys(NR_mremap, {b, 0x1000, ~0ull, 1}, 28)
-      .sys(NR_mremap, {b, 0x1000, 0x2000, 2}, 29)          // MREMAP_FIXED
+      .sys(NR_mremap, {b, 0x1000, 0x2000, 2}, 29)          // MREMAP_FIXED without MREMAP_MAYMOVE
       .finish();
   g.start(c);
   g.host.in = "mapdata!";
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mremap flags 0x2 (MREMAP_FIXED)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(29), -kEinval);
   CHECK_EQ(g.x(19), a);
   CHECK_EQ(g.x(20), b);
   { const std::string t = text(g, b, 9); CHECK_EQ(std::string(t.c_str()), "mapdata!"); }

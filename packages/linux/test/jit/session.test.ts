@@ -33,7 +33,8 @@ const test = base
   })
   .extend('secondRun', ({ jitElf: elf }) => function (a: Session, mode: string): { b: Session; p: number | bigint } {
     const { m, host } = a as Inside;
-    const p = m._armu_wasm_linux_new(MEMORY >> 20, 0, 0, 0, 0n, 0n, 0n);
+    const none = (m as Inside['m'] & { wide: boolean }).wide ? 0n : 0;   // a null pointer of the module
+    const p = m._armu_wasm_linux_new(MEMORY >> 20, 0, 0, 0, 0n, 0n, 0n, 0, 0, 0, none, none, 0);
     const big = typeof p === 'bigint' ? BigInt : Number;
     const strings = new TextEncoder().encode(`/app/g\0${mode}\0`);
     const at = m._malloc(elf.length), sat = m._malloc(strings.length);
@@ -480,4 +481,12 @@ describe('the command line', () => {
     expect(crossed.status).toBe(125);
     expect(crossed.stderr).toMatch(/aot module 0 was made for another build: its wasmFloat is/);
   });
+});
+
+// MRS DAIF is refused to a program, interpreted or compiled.
+const READS_DAIF = tinyElf([0xd53b4220, movz(0, 0), movz(8, 94), SVC]);
+
+test.for([undefined, { threshold: 0 }])('a system register the kernel refuses is SIGILL with jit %o', async (jit, { jitModules }) => {
+  using session = await start({ module: jitModules.jit, elf: READS_DAIF, argv: ['guest'], host: memoryHost(), jit });
+  expect(await drive(session)).toMatchObject({ kind: 'signal', signal: 'SIGILL' });
 });

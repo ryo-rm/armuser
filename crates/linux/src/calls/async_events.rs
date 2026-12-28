@@ -21,7 +21,7 @@ pub(crate) const ROWS: &[Call] = &[
     }),
     call("epoll_create1", "", &[bits("flags", 8, &[("EPOLL_CLOEXEC", O_CLOEXEC)], &[])], &[], |p, a| p.epoll_create1(a[0])),
     // Level-triggered and edge-triggered watches (events.rs). The events of a file that has none to report (PRI, the band and message ones) are
-    // accepted and never come. EPOLLEXCLUSIVE is taken and every set that watches the file is told, which epoll_ctl(2) allows.
+    // accepted and never come.
     call(
         "epoll_ctl",
         "",

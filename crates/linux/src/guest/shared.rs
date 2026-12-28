@@ -3,6 +3,7 @@
 // engines of several processes write it.
 use super::{GuestMem, Touch, PAGE};
 use crate::host::{ARMU_ERRNO_EINVAL, ARMU_ERRNO_EPERM};
+use crate::report::PROT_WRITE;
 use crate::shared::{object_offset, position, span, Miss, Object, ObjectAt, Share};
 use crate::syscall::calls::handles_state::F_SEALS_AGAINST_WRITING;
 use armuser_core::ffi::{RawEngine, ARMU_ERR_UNMAPPED, ARMU_OK};
@@ -129,11 +130,11 @@ impl GuestMem {
     // Makes [lo, hi), a lazy area whose pages have no memory, show the object from at on.
     // may_write: mprotect can give the range write permission. The record of a run keeps it: a seal is refused for such a range.
     #[cfg_attr(not(armuser_sched_trace), allow(unused_variables))]
-    pub(crate) fn share(&mut self, lo: u64, hi: u64, at: ObjectAt, write: bool, exec: bool, may_write: bool) {
+    pub(crate) fn share(&mut self, lo: u64, hi: u64, at: ObjectAt, exec: bool, may_write: bool) {
         #[cfg(armuser_sched_trace)]
         self.share_record(crate::share_log::MAP, lo / PAGE, (hi - lo) / PAGE, 0, at.object.id, at.offset / PAGE, u32::from(may_write));
         if let Some(b) = self.book.as_mut() {
-            b.shares.insert(lo, Share { end: hi, at, exec, write });
+            b.shares.insert(lo, Share { end: hi, at, exec });
         }
         self.share_alias();
     }
@@ -189,43 +190,40 @@ impl GuestMem {
     pub(crate) fn shared_code(&self) -> Vec<(u64, u64)> {
         self.book.as_ref().map_or_else(Vec::new, |b| b.shares.iter().filter(|(_, s)| s.exec).map(|(a, s)| (a, s.end - a)).collect())
     }
-    pub(crate) fn share_protect(&mut self, lo: u64, hi: u64, write: bool, exec: bool) {
+    pub(crate) fn share_exec(&mut self, lo: u64, hi: u64, exec: bool) {
         let Some(b) = self.book.as_mut().filter(|b| !b.shares.is_empty()) else { return };
-        b.shares.set_permissions(lo, hi, write, exec);
+        b.shares.set_exec(lo, hi, exec);
         self.share_alias();
-        let Some(b) = self.book.as_mut() else { return };
-        if write {
-            return;
-        }
+    }
+    // A guarded page gets no leave to be written here, so that its next store asks (first_store).
+    pub(super) fn share_reprotect(&mut self, lo: u64, hi: u64) {
+        let Some(b) = self.book.as_ref().filter(|b| !b.shares.is_empty()) else { return };
         let eng = b.eng;
-        let mut at = Vec::new();
-        for (a, s) in b.shares.within(lo, hi) {
-            if s.at.object.guarded() {
-                let first = s.at.offset / PAGE;
-                at.extend(s.at.object.residents(first, first + (s.end - a) / PAGE).into_iter().map(|i| a + (i - first) * PAGE));
-            }
-        }
-        for v in at {
-            if !Self::protect_page(eng, v, false) {
+        for v in self.shared_residents(lo, hi) {
+            let at = v * PAGE;
+            let guarded = self.shared_page(at).is_some_and(|(o, _)| o.guarded());
+            let prot = self.shown_prot(at) & if guarded { !u32::from(PROT_WRITE) } else { !0 };
+            if !Self::protect_page(eng, at, prot) {
                 if let Some(b) = self.book.as_mut() {
                     b.short = true;
                 }
                 return;
             }
             #[cfg(armuser_sched_trace)]
-            self.share_record(crate::share_log::FILE_PROTECT, v / PAGE, 1, 0, 0, 0, 0);
+            if guarded && prot & u32::from(PROT_WRITE) == 0 {
+                self.share_record(crate::share_log::FILE_PROTECT, v, 1, 0, 0, 0, 0);
+            }
         }
     }
-    // Lets stores reach the page at v, or takes it out of their reach. A page that is on no page map stays as it is. False when the core
-    // refuses, and the page is as before.
+    // A page that is on no page map stays as it is. False when the core refuses, and the page is as before.
     #[allow(unsafe_code)]
     #[must_use]
-    fn protect_page(eng: *mut RawEngine, v: u64, write: bool) -> bool {
+    fn protect_page(eng: *mut RawEngine, v: u64, prot: u32) -> bool {
         if eng.is_null() {
             return true;
         }
         // SAFETY: eng is the engine of this memory.
-        let r = unsafe { armuser_core::ffi::armu_mem_protect(eng, v, PAGE, if write { 7 } else { 5 }) };
+        let r = unsafe { armuser_core::ffi::armu_mem_protect(eng, v, PAGE, prot) };
         r == ARMU_OK || r == ARMU_ERR_UNMAPPED
     }
     // No page map of this memory lets a store reach a page of `pages` of the object any more. False when one still may.
@@ -240,7 +238,7 @@ impl GuestMem {
             at.extend(within.map(|&i| a + (i - first) * PAGE));
         }
         for v in at {
-            if !Self::protect_page(eng, v, false) {
+            if !Self::protect_page(eng, v, self.shown_prot(v) & !u32::from(PROT_WRITE)) {
                 return false;
             }
             #[cfg(armuser_sched_trace)]
@@ -283,7 +281,7 @@ impl GuestMem {
     pub(crate) fn holds_unwritable(&self, addr: u64, n: u64) -> bool {
         let Some(b) = self.book.as_ref().filter(|b| !b.shares.is_empty()) else { return false };
         let end = addr.saturating_add(n.max(1));
-        b.shares.iter().any(|(a, s)| a < end && s.end > addr && !s.write && s.at.object.guarded())
+        b.shares.iter().any(|(a, s)| a < end && s.end > addr && s.at.object.guarded()) && !self.permits(addr, n, PROT_WRITE)
     }
     // Whether a mapping of this memory shows a file.
     pub(crate) fn shows_files(&self) -> bool {
@@ -303,7 +301,7 @@ impl GuestMem {
     }
     // Whether a mapping of this memory can write a file.
     pub(crate) fn writes_files(&self) -> bool {
-        self.book.as_ref().is_some_and(|b| b.shares.iter().any(|(_, s)| s.write && s.at.object.file.is_some()))
+        self.book.as_ref().is_some_and(|b| b.shares.iter().any(|(a, s)| s.at.object.file.is_some() && self.permits_some(a, s.end, PROT_WRITE)))
     }
     // False when [addr, addr + n) holds no page of a guarded object that may be written.
     pub(crate) fn first_store(&mut self, addr: u64, n: u64) -> bool {
@@ -314,9 +312,9 @@ impl GuestMem {
         for v in addr / PAGE..=addr.saturating_add(n.max(1) - 1) / PAGE {
             let Some((start, s)) = b.shares.find(v * PAGE) else { continue };
             let Some((index, _)) = position(v * PAGE, start, s.at.offset) else { continue };
-            if s.write && s.at.object.guarded() && s.at.object.resident(index).is_some() {
+            if self.permits(v * PAGE, 1, PROT_WRITE) && s.at.object.guarded() && s.at.object.resident(index).is_some() {
                 s.at.object.mark(index);
-                if Self::protect_page(eng, v * PAGE, true) {
+                if Self::protect_page(eng, v * PAGE, self.shown_prot(v * PAGE)) {
                     taken.push(v);
                 } else {
                     refused = true;
@@ -382,15 +380,16 @@ impl GuestMem {
     }
     // A page of a file takes stores only while it is dirty, so that the first one is seen.
     fn shown_as(&self, addr: u64) -> u32 {
-        let Some((start, s)) = self.book.as_ref().and_then(|b| b.shares.find(addr)) else { return 7 };
+        let prot = self.shown_prot(addr);
+        let Some((start, s)) = self.book.as_ref().and_then(|b| b.shares.find(addr)) else { return prot };
         if !s.at.object.guarded() {
-            return 7;
+            return prot;
         }
         let dirty = s.at.object.file.as_ref().is_none_or(|f| position(addr, start, s.at.offset).is_some_and(|(index, _)| f.is_dirty(index)));
-        if s.write && dirty {
-            7
+        if dirty {
+            prot
         } else {
-            5
+            prot & !u32::from(PROT_WRITE)
         }
     }
     #[cfg(armuser_sched_trace)]
