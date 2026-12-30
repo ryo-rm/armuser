@@ -13,6 +13,56 @@ constexpr uint64_t kOAppend = 02000, kORdwr = 2;
 
 }  // namespace
 
+TEST_CASE("rename_distinguishes_distinct_mounts_with_equal_flags") {
+  Proc g;
+  g.host.add("/a", true);
+  g.host.add("/b", true);
+  g.host.add("/a/file", false);
+  g.table.stat = [](void *u, const char *path, size_t len, uint32_t flags, armu_host_stat *out) -> int32_t {
+    const int32_t r = kTable.stat(u, path, len, flags, out);
+    if (r == 0 && len >= 2) {
+      out->reserved[0] = ARMU_HOST_ST_RDONLY;
+      out->reserved[1] = path[1] == 'a' ? 1 : 2;
+    }
+    return r;
+  };
+  Guest c;
+  c.sys(NR_renameat2, {kAtFdcwd, kPath, kAtFdcwd, kPath2, 0}, 19).finish();
+  g.start(c);
+  g.put_str(kPath, "/a/file");
+  g.put_str(kPath2, "/b/file");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -18);  // EXDEV
+}
+
+TEST_CASE("a_read_only_mount_follows_the_descriptor_for_changes_to_metadata") {
+  Proc g;
+  g.host.add("/f", false, "data");
+  g.table.fstat = [](void *u, int32_t fd, armu_host_stat *out) -> int32_t {
+    const int32_t r = kTable.fstat(u, fd, out);
+    if (r == 0 && fd >= 3) out->reserved[0] = ARMU_HOST_ST_RDONLY;
+    return r;
+  };
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0}, 19)
+      .sys(NR_fstatfs, {3, kBuf}, 20)
+      .sys(NR_fchmod, {3, 0600}, 21)
+      .sys(NR_fchown, {3, 1, 1}, 22)
+      .sys(NR_fsetxattr, {3, kPath2, 0, 0, 0}, 23)
+      .sys(NR_fremovexattr, {3, kPath2}, 24)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.put_str(kPath2, "user.test");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.get64(kBuf + 80), ARMU_HOST_ST_RDONLY);
+  for (unsigned reg = 21; reg <= 24; reg++) CHECK_EQ(g.x(reg), -ARMU_ERRNO_EROFS);
+}
+
 TEST_CASE("test_fallocate_grows_a_file_and_stops_by_name_on_a_mode_that_belongs_to_a_file_system") {
   Proc g;
   g.host.add("/f", false, "abcd");

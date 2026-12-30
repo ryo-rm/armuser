@@ -1,6 +1,6 @@
 {
   "name": "@armuser/core",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "The Arm CPU core of armuser alone, as WebAssembly: decode and run AArch64, ARM and Thumb instructions in guest memory you map, with no operating system",
   "keywords": ["aarch64", "arm64", "emulator", "webassembly", "wasm", "cpu", "interpreter"],
   "license": "MIT",
@@ -19,6 +19,6 @@
   "types": "./dist/core.d.ts",
   "files": ["dist", "THIRD-PARTY-NOTICES"],
   "devDependencies": { "@cloudflare/vitest-plugin": "1.10.3" },
-  "scripts": { "build": "node ../../tools/build_js.ts", "test": "tsc -p test --noEmit && vitest run --project unit", "lint": "publint --strict && attw --pack . --profile esm-only --exclude-entrypoints ./armuser_core.wasm ./armuser_core_jit.wasm ./armuser_core_aot.wasm" },
+  "scripts": { "build": "node ../../tools/build_js.ts && tsc -b --force tsconfig.json", "test": "tsc -p test --noEmit && vitest run --project unit", "lint": "publint --strict && attw --pack . --profile esm-only --exclude-entrypoints ./armuser_core.wasm ./armuser_core_jit.wasm ./armuser_core_aot.wasm" },
   "publishConfig": { "access": "public" }
 }

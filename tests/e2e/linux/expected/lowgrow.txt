@@ -1,0 +1,7 @@
+replace last page = yes
+lost below replacement = 0
+at hint = yes
+kept = yes
+other mapping kept = yes
+read below = 1
+exit 0

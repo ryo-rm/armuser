@@ -1,0 +1,4 @@
+landlock_v6_test:LandlockV6Test.AbstractUnixScopeAllowsPathnameSocket  # skipped at landlock_v6.cc:117
+landlock_v6_test:LandlockV6Test.AbstractUnixScopeBlocksConnectToOutsideSocket  # skipped at landlock_v6.cc:82
+landlock_v6_test:LandlockV6Test.SignalScopeAllowsSignalWithinDomain  # skipped at landlock_v6.cc:61
+landlock_v6_test:LandlockV6Test.SignalScopeBlocksSignalToOutsideProcess  # skipped at landlock_v6.cc:42

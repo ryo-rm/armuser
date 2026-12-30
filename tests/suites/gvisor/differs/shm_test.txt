@@ -1,0 +1,1 @@
+shm_test:ShmTest.RmidOwnershipPermissionDenied  # permission denied at shm.cc:589

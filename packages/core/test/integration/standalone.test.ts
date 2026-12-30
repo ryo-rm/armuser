@@ -8,6 +8,8 @@ interface Exports {
   memory: WebAssembly.Memory;
   armu_engine_new(cfg: Pointer, out: Pointer): number;
   armu_engine_free(engine: Pointer): void;
+  armu_mem_map(engine: Pointer, base: bigint, size: bigint, prot: number, host: Pointer): number;
+  armu_mem_read(engine: Pointer, address: bigint, buf: Pointer, size: Pointer): number;
   armu_mem_map_direct(engine: Pointer, base: bigint, size: bigint, host: Pointer, prot: number): number;
   armu_cpu_new(engine: Pointer, out: Pointer): number;
   armu_cpu_free(cpu: Pointer): void;
@@ -21,17 +23,18 @@ const test = base
   .override('modulePath', { scope: 'worker' }, ({ standalone }) => standalone.module)
   .extend('instance', ({ module, standalone }) => {
     const pointer = standalone.wide ? BigInt : Number;
+    const unsigned = (v: Pointer) => typeof v === 'number' ? v >>> 0 : Number(v);
     let top = 0, refuse = false;
     function calloc(n: Pointer, size: Pointer): Pointer {
       if (refuse) return pointer(0);
-      const bytes = (Number(n) * Number(size) + 15) & ~15;
+      const bytes = Math.ceil(unsigned(n) * unsigned(size) / 16) * 16;
       const memory = core.memory;
       if (top === 0) top = memory.buffer.byteLength;
       const need = top + bytes - memory.buffer.byteLength;
       if (need > 0) memory.grow(pointer(Math.ceil(need / 65536)) as number);
       const address = top;
       top += bytes;
-      new Uint8Array(memory.buffer, address, bytes).fill(0);
+      // The bump allocator never reuses bytes, so memory.grow supplies zeroed storage.
       return pointer(address);
     }
     const core = new WebAssembly.Instance(module, { env: { calloc, free() {} } }).exports as unknown as Exports;
@@ -59,7 +62,7 @@ const test = base
       return core.armu_cpu_run(cpu, 0n, 0, event);
     };
     const result = () => [view().getUint32(Number(event), true), view().getUint32(Number(event) + 4, true), pc()];
-    return { host, state, view, pc, run, result, cacheBytes: () => core.armu_code_cache_bytes(engine) };
+    return { engine, host, state, view, pc, run, result, cacheBytes: () => core.armu_code_cache_bytes(engine) };
   });
 
 test('the linked module has function names and contains no panic machinery', ({ standalone }) => {
@@ -72,6 +75,15 @@ test('the linked module has function names and contains no panic machinery', ({ 
 test('the optimized module imports only the allocator', ({ module }) => {
   const imports = WebAssembly.Module.imports(module).map(i => `${i.module}.${i.name}`);
   expect(imports.filter(name => !['env.calloc', 'env.free'].includes(name))).toEqual([]);
+});
+
+test('the host allocator can back a 2 GiB page mapping', ({ instance, machine }) => {
+  const { core, pointer } = instance;
+  const { engine, host, view } = machine(0);
+  expect(core.armu_mem_map(engine, 0x80000000n, 0x80000000n, 3, pointer(0))).toBe(0);
+  view().setUint8(host, 42);
+  expect(core.armu_mem_read(engine, 0xffffffffn, pointer(host), pointer(1))).toBe(0);
+  expect(view().getUint8(host)).toBe(0);
 });
 
 test('the C exports execute add and svc', ({ machine }) => {

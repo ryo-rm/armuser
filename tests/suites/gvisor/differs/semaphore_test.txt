@@ -1,0 +1,2 @@
+semaphore_test:SemaphoreTest.RemoveWithoutPermission  # operation not permitted at semaphore.cc:72
+semaphore_test:SemaphoreTest.SemOpNamespace  # operation not permitted at semaphore.cc:477

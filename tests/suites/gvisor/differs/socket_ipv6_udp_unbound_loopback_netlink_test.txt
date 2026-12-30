@@ -1,0 +1,2 @@
+socket_ipv6_udp_unbound_loopback_netlink_test:IPv6UDPSockets/IPv6UDPUnboundSocketNetlinkTest.JoinSubnet/0  # operation not permitted at socket_ipv6_udp_unbound_netlink.cc:60
+socket_ipv6_udp_unbound_loopback_netlink_test:IPv6UDPSockets/IPv6UDPUnboundSocketNetlinkTest.JoinSubnet/1  # operation not permitted at socket_ipv6_udp_unbound_netlink.cc:60

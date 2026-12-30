@@ -1,0 +1,2 @@
+reads and futex waits completed across handlers that wait = yes
+exit 0

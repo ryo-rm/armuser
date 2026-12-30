@@ -5,12 +5,12 @@ cut rw-p 4kB off=0x0
 reserved rw-p 4kB off=0x0
 reserved ---p 12kB off=0x0
 idle ---p 4096kB off=0x0 rss=0kB
-opened rw-p 32kB off=0x0
+opened rw-p 32kB off=0x0 rss=8kB
 opened ---p 4064kB off=0x0 rss=0kB
 noreserve rw-p 2048kB off=0x0 rss=8kB
 image r--p 4kB off=0x0 /bin/smaps
 image r-xp 8kB off=0x0 /bin/smaps
 image rw-p 148kB off=0x0
-heap rw-p 12kB off=0x0 [heap]
+heap rw-p 12kB off=0x0 [heap] rss=0kB
 stack rw-p [stack]
 exit 0

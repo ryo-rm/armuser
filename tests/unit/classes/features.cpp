@@ -203,6 +203,36 @@ TEST_CASE("test_engines_with_different_sets_decode_the_same_word_each_for_itself
   fx_free(&with); fx_free(&without);
 }
 
+TEST_CASE("test_sysreg_width") {
+  Fx f; fx_new(&f);
+  uint64_t v = 0;
+  REQUIRE_EQ(armu_sysreg_read(f.c, 0xc000, &v), ARMU_OK);
+  CHECK_EQ(armu_sysreg_read(f.c, 0x1c000, &v), ARMU_ERR_ARG);
+  CHECK_EQ(armu_sysreg_read(f.c, 0x8000c000, &v), ARMU_ERR_ARG);
+  fx_free(&f);
+}
+
+TEST_CASE("test_fixed_fp16") {
+  Fx f; fx_new_with(&f, fset_default() & ~with_dependents(fset_mask(index_of("FEAT_FP16"))));
+  for (uint32_t shape : {0x0f000000u, 0x4f000000u, 0x5f000000u}) {
+    for (uint32_t op : {0xe420u, 0x2000e420u, 0xfc20u, 0x2000fc20u}) {
+      for (uint32_t imm : {16u, 28u, 29u, 31u, 32u, 64u}) {
+        if (imm == 64 && shape == 0x0f000000) continue;
+        f.st->pc = kBase;
+        run_feature_word(&f, shape | op | (imm << 16));
+        if (imm < 32) {
+          CHECK_EQ(f.ev.kind, ARMU_EV_FAULT);
+          CHECK_EQ(f.ev.code, ARMU_FAULT_UNDEFINED);
+          CHECK_EQ(f.st->pc, kBase);
+        } else {
+          CHECK_EQ(f.ev.kind, ARMU_EV_YIELD);
+        }
+      }
+    }
+  }
+  fx_free(&f);
+}
+
 TEST_CASE("test_fz16_is_res0_in_an_engine_without_half_precision") {
   Fx f; fx_new_with(&f, fset_default() & ~with_dependents(fset_mask(index_of("FEAT_FP16"))));
   put(&f, kBase, 0xd51b4401);       // msr fpcr, x1

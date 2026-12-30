@@ -6,7 +6,7 @@ import { describe, expect } from 'vitest';
 import { drive, start } from '@armuser/linux';
 import * as diagnostics from '@armuser/linux/diagnostics';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
-import { built } from '../../../tests/support/built.ts';
+import { built } from '../../../tests/support/pinned.ts';
 import { SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { linuxTest as base } from './fixtures.ts';
 

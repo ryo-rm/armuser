@@ -1,4 +1,5 @@
 // Devices of the embedder laid over a host: the paths they answer to, and optionally the three standard streams.
+import { deviceChoices } from '../stdio.js';
 import type { Host, IoctlCall } from '../host.js';
 
 const EBUSY = 16, ENOTTY = 25, ENODEV = 19, ENOTDIR = 20, EEXIST = 17, ESPIPE = 29, EINVAL = 22;
@@ -108,6 +109,7 @@ export function withDevices<H extends Host>(host: H, devices: Devices): H {
   };
 
   const overrides = Object.assign(Object.create(Object.getPrototypeOf(host)), {
+    ...deviceChoices(host, devices),
     // A directory that holds devices stays as one with a mount in it does, and those above it stay too: the devices are known by their paths.
     unlink(path: Uint8Array, flags: number): number {
       return flags & AT_REMOVEDIR && inDirectory.has(text.decode(path)) ? -EBUSY : host.unlink(path, flags);

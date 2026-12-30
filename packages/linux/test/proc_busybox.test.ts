@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect } from 'vitest';
 import { linuxTest as base } from './fixtures.ts';
-import { run } from '@armuser/linux';
+import { run, type KillCall } from '@armuser/linux';
 import { moduleFingerprint } from '@armuser/linux/fingerprint';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { BUSYBOX_STATIC, pinned } from '../../../tests/support/pinned.ts';
@@ -37,6 +37,30 @@ const test = base
 const succeeded = { kind: 'exit', code: 0 };
 
 describe('busybox reads /proc', () => {
+  test('ps, pidof and kill see a process supplied by the host', async ({ module, busybox }) => {
+    const files = new MemoryFs();
+    files.add('/proc', 'dir');
+    files.add('/proc/1000', 'dir');
+    const enc = new TextEncoder();
+    files.add('/proc/1000/stat', 'file', { bytes: enc.encode(`1000 (server) S 1 1000 1000 0 -1 ${'0 '.repeat(44)}\n`) });
+    files.add('/proc/1000/cmdline', 'file', { bytes: enc.encode('server\0--local\0') });
+    const calls: KillCall[] = [];
+    for (const argv of [['ps'], ['pidof', 'server'], ['kill', '-0', '1000'], ['kill', '-9', '1000']]) {
+      const chunks: string[] = [];
+      const host = memoryHost({ fs: files, stdout: (b) => { chunks.push(new TextDecoder().decode(b)); } });
+      host.kill = (call) => {
+        calls.push(call);
+        return call.pid === 1000 ? 0 : -3;
+      };
+      expect(await run({ module, fingerprint: moduleFingerprint, elf: busybox, argv: ['busybox', ...argv], host, uid: 0xfffffffe })).toMatchObject(succeeded);
+      if (argv[0] === 'ps') expect(chunks.join('')).toMatch(/\b1000\s+.*server --local\n/);
+      if (argv[0] === 'pidof') expect(chunks.join('')).toBe('1000\n');
+    }
+    expect(calls).toEqual([0, 9].map((sig) => ({
+      pid: 1000, sig, senderPid: 100, senderUid: 0xfffffffe, senderEuid: 0xfffffffe, senderCapKill: false,
+    })));
+  });
+
   test.for([
     { argv: ['ps'], shape: /^\s*PID\s+USER\s+TIME\s+COMMAND\n\s*100\s+\S+\s+\d+:\d\d busybox ps\n$/ },
     { argv: ['top', '-bn1'], shape: /^Mem: \d+K used, \d+K free, .*\nCPU: .*\nLoad average: .*\n\s*PID\s+PPID\s+USER\s+STAT.*\n\s*100\s+1\s+.*busybox top -bn1\n+$/ },

@@ -1,0 +1,9 @@
+nonorphan stop = 20
+nonorphan stop = 21
+nonorphan stop = 22
+orphan passes = 20
+orphan passes = 21
+orphan passes = 22
+orphan STOP = 19
+caught and ignored pass = yes
+exit 0

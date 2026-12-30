@@ -2,10 +2,10 @@
 // snapshot and from a compact one. The setting waitForSignal is in that memory too, and restore may override it (include/armuser/linux.h, "Signals from outside").
 import { describe, expect } from 'vitest';
 import { linuxTest as test } from './fixtures.ts';
-import { restore, start, type Snapshot, type StartOptions } from '@armuser/linux';
-import { COMPACT_FORMAT, compactPageSource } from '@armuser/linux/snapshot';
+import { restore, start, type ProcessExit, type Snapshot, type StartOptions } from '@armuser/linux';
+import { COMPACT_FORMAT, compactPageSource, sparse } from '@armuser/linux/snapshot';
 import { hostFactory } from '../../../tests/support/hosts.ts';
-import { CAT, FUTEX_FOR_EVER } from './step_guests.ts';
+import { CAT, FUTEX_FOR_EVER, WAITING_FAMILY, stoppedChild } from './step_guests.ts';
 import { RESERVE } from './snapshot_run.ts';
 
 const waiting = () => new ReadableStream<Uint8Array>({ start() {} });
@@ -13,7 +13,65 @@ const SIGTERM = { kind: 'signal', signal: 'SIGTERM', signo: 15 };
 const WAIT_FOR_EVER = { kind: 'wait', timeoutNs: null };
 const DEADLOCK = { kind: 'stop', reason: 'deadlock' };
 
+test.for(['full', 'sparse', 'compact'])('a %s snapshot carries 65 live processes', async (format, { loaded }) => {
+  const host = hostFactory('memory');
+  using session = await start({ ...loaded, host: host(), elf: WAITING_FAMILY, argv: ['guest'], memoryBytes: 6 << 20, waitForSignal: true, compactReserveBytes: format === 'compact' ? RESERVE : 0 });
+  expect(session.step()).toMatchObject(WAIT_FOR_EVER);
+  expect(session.memoryReport().run.processes).toBe(65);
+  const compact = format === 'compact' ? session.compactSnapshot() : undefined;
+  const snapshot = compact ?? (format === 'sparse' ? sparse(session.snapshot()) : session.snapshot());
+  session.free();
+  using restored = await restore({ ...loaded, host: host(), snapshot, pageSource: compact && compactPageSource(compact) });
+  expect(restored.memoryReport().run.processes).toBe(65);
+  expect(restored.sendSignal('SIGKILL', { pid: 164 })).toBe(true);
+  expect(restored.step()).toMatchObject(WAIT_FOR_EVER);
+  expect(restored.memoryReport().run.processes).toBe(64);
+});
+
 describe('a signal sent before a snapshot', () => {
+  test.for([0, 100])('processExit reports a pending SIGKILL once after restore (tid %i)', async (tid, { loaded }) => {
+    const hosts = hostFactory('memory');
+    using session = await start({ ...loaded, host: hosts(), elf: FUTEX_FOR_EVER, argv: ['/bin/guest'] });
+    expect(session.sendSignal('SIGKILL', { tid })).toBe(true);
+    const host = hosts();
+    const exits: ProcessExit[] = [];
+    host.processExit = (event) => { exits.push(event); };
+    using restored = await restore({ ...loaded, host, snapshot: session.snapshot() });
+    expect(exits).toEqual([]);
+    expect(restored.step()).toMatchObject({ kind: 'signal', signo: 9 });
+    restored.step();
+    expect(exits).toEqual([{
+      size: 72, pid: 100, tid, wstatus: 9, signalCode: tid ? -6 : 0, faultAddress: 0n,
+      senderPid: 0, senderUid: 0, comm: 'guest', threadComm: tid ? 'guest' : '',
+    }]);
+  });
+
+  test.for([false, true])('a compact restore preserves whether the parent only peeked at a stop (%s)', async (peek, { loaded }) => {
+    const hosts = hostFactory('memory');
+    using session = await start({ ...loaded, elf: stoppedChild(peek), argv: ['guest'], host: hosts(), waitForSignal: true, compactReserveBytes: RESERVE });
+    expect(session.step()).toMatchObject(WAIT_FOR_EVER);
+    const compact = session.compactSnapshot();
+    using restored = await restore({ ...loaded, host: hosts(), snapshot: { format: COMPACT_FORMAT, head: compact.head }, pageSource: compactPageSource(compact) });
+    restored.sendSignal('SIGCONT', { pid: 100 });
+    expect(restored.step()).toMatchObject({ kind: 'exit', code: peek ? 101 : 0 });
+  });
+
+  test('a stopped job stays stopped across restore until CONT', async ({ loaded }) => {
+    const hosts = hostFactory('memory');
+    using session = await start({ ...loaded, elf: FUTEX_FOR_EVER, argv: ['guest'], host: hosts(), waitForSignal: true });
+    session.sendSignal('SIGSTOP');
+    expect(session.step()).toMatchObject(WAIT_FOR_EVER);
+    session.sendSignal('SIGTERM');
+    const host = hosts();
+    const changes: number[] = [];
+    host.jobChange = (_pid, _pgid, word) => { changes.push(word); };
+    using restored = await restore({ ...loaded, host, snapshot: session.snapshot() });
+    expect(restored.step()).toMatchObject(WAIT_FOR_EVER);
+    restored.sendSignal('SIGCONT');
+    expect(restored.step()).toMatchObject(SIGTERM);
+    expect(changes).toEqual([0xffff]);
+  });
+
   test('is taken by the run restored from a whole snapshot', async ({ loaded }) => {
     const hosts = hostFactory('memory');
     using session = await start({ ...loaded, elf: CAT, argv: ['guest'], host: hosts({ stdin: waiting() }) });

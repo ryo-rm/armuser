@@ -1,0 +1,5 @@
+landlock_v4_test:LandlockV4Test.AddNetPortRuleWithoutHandledNetFails  # skipped at landlock_v4.cc:123
+landlock_v4_test:LandlockV4Test.BindTcpAllowedPortAllowed  # skipped at landlock_v4.cc:58
+landlock_v4_test:LandlockV4Test.BindTcpDisallowedPortDenied  # skipped at landlock_v4.cc:37
+landlock_v4_test:LandlockV4Test.ConnectTcpAllowedPortAllowed  # skipped at landlock_v4.cc:101
+landlock_v4_test:LandlockV4Test.ConnectTcpDisallowedPortDenied  # skipped at landlock_v4.cc:79

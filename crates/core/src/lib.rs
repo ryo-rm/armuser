@@ -54,22 +54,37 @@
 // slow side of guest accesses) is safe Rust over the types those three export.
 #![no_std]
 #![deny(unsafe_code)]
+#![deny(
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    clippy::wildcard_enum_match_arm
+)]
 // The check of wasm-relaxed-simd (fp/float.rs) needs the SIMD intrinsics of wasm64, which only a nightly toolchain has; memory64 builds use one already.
-#![cfg_attr(all(target_arch = "wasm64", feature = "wasm-relaxed-simd"), feature(simd_wasm64))]
+#![cfg_attr(all(target_arch = "wasm64", feature = "aot", feature = "wasm-relaxed-simd"), feature(simd_wasm64))]
 
 #[rustfmt::skip]
 mod generated {
     pub mod a64_encodings;
 }
-// classes.rs holds the list of instruction classes as a macro, and decode.rs builds the pattern of their operations from it: both come before their users.
+// The class list generates both the operation tags and the dispatch arms.
 #[macro_use]
 mod classes;
 #[macro_use]
 mod decode;
+#[macro_use]
+mod dispatch;
 #[cfg(feature = "aarch32")]
 mod a32;
 #[allow(unsafe_code)]
 mod api;
+pub(crate) mod arch;
+mod bits;
 mod branch;
 mod chain;
 #[cfg(test)]
@@ -82,6 +97,7 @@ mod half;
 mod int;
 #[cfg(feature = "aot")]
 mod jit;
+mod load_post;
 mod mem_ops;
 mod memory;
 mod run;
@@ -89,6 +105,7 @@ mod safe;
 mod simd;
 mod simd_int;
 mod simd_lanes;
+mod simd_operands;
 mod state;
 mod sys;
 #[allow(unsafe_code)]
@@ -111,20 +128,20 @@ use features::{FEATURES, LEVELS};
 
 /// `armu_feature_count`: the number of architecture features the core lists, reported or not.
 pub fn feature_count() -> u32 {
-    FEATURES.len() as u32
+    u32::try_from(FEATURES.len()).unwrap_or_default()
 }
 /// `armu_feature_name`: the Arm name of feature `k` (`"FEAT_LSE"`), or `None` from [`feature_count`] on.
 pub fn feature_name(k: u32) -> Option<&'static str> {
-    FEATURES.get(k as usize).map(|f| without_nul(f.name))
+    FEATURES.get(bits::index(k)).map(|f| without_nul(f.name))
 }
 /// `armu_feature_mask`: the set of feature `k` alone, or `None` from [`feature_count`] on.
 pub fn feature_mask(k: u32) -> Option<Features> {
-    FEATURES.get(k as usize).map(|f| Features::of(1 << f.bit))
+    FEATURES.get(bits::index(k)).map(|f| Features::of(1 << f.bit))
 }
 /// `armu_feature_requires`: the features that feature `k` cannot be reported without, as a set, or `None` from [`feature_count`] on.
 pub fn feature_requires(k: u32) -> Option<Features> {
-    FEATURES.get(k as usize)?;
-    Some(Features::of(features::requires(k as usize)))
+    FEATURES.get(bits::index(k))?;
+    Some(Features::of(features::requires(bits::index(k))))
 }
 /// `armu_features_default`: the set of every feature the core reports, which an engine has when its [`Config`] names none.
 pub fn features_default() -> Features {
@@ -136,11 +153,11 @@ pub fn features_base() -> Features {
 }
 /// `armu_level_count`: the number of architecture levels an embedder can name.
 pub fn level_count() -> u32 {
-    LEVELS.len() as u32
+    u32::try_from(LEVELS.len()).unwrap_or_default()
 }
 /// `armu_level_name`: the name of level `k` (`"v8.2"`), or `None` from [`level_count`] on.
 pub fn level_name(k: u32) -> Option<&'static str> {
-    LEVELS.get(k as usize).map(|l| without_nul(l.name))
+    LEVELS.get(bits::index(k)).map(|l| without_nul(l.name))
 }
 /// `armu_level_features`: the features of the core that the level makes mandatory, with the base, as a set; `None` for a name of no level.
 pub fn level_features(name: &str) -> Option<Features> {
@@ -153,7 +170,7 @@ pub fn version() -> u32 {
 /// `armu_level_missing`: the name of the `i`-th feature that the level makes mandatory and that no engine of this core has, or `None`.
 pub fn level_missing(name: &str, i: u32) -> Option<&'static str> {
     let l = LEVELS.iter().find(|l| without_nul(l.name) == name)?;
-    features::level_missing(l, i as usize).map(without_nul)
+    features::level_missing(l, bits::index(i)).map(without_nul)
 }
 
 /// The C API of `include/armuser/cpu.h` and `include/armuser/mem.h` as this crate defines it: unsafe functions on raw handles.
@@ -219,6 +236,7 @@ pub mod __private {
     #[cfg(feature = "aot")]
     pub use crate::api::worker_key_failures;
     pub use crate::api::{abort, map_fixed_frames, published_fixed_pieces};
+    pub use crate::bits::index;
     pub mod chain {
         pub use crate::chain::*;
     }

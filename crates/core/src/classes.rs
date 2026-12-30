@@ -16,16 +16,21 @@
 //                                at once, and access memory before any register is written. m.cx holds the exclusive monitor and the run flags.
 // The classes decode before the rest of the decoder, in list order among those whose TOP has the word, and only words the encoding table has in
 // scope reach them.
+// The list fixes Op numbers and decoder priority. Append new classes to the marked block for their family.
 macro_rules! classes {
-    ($m:ident) => {
+    ($m:ident $($args:tt)*) => {
         $m! {
+            $($args)*
             AESPMULL aes_pmull,
             LSE lse,
             BF16_FCMA bf16_fcma,
             FRINT frint,
+
+            // Integer and memory
             RCPC rcpc,
             CACHE_WAIT cache_wait,
             LOR_XS_CLRBHB lor_xs_clrbhb,
+
             SHA sha1_sha256,
             SHA512_SHA3 sha512_sha3,
             FRCVT fp_round_convert,
@@ -36,8 +41,12 @@ macro_rules! classes {
             VEC_FP_CONVERT vec_fp_convert,
             INT_MISC int_misc,
             VFPARITH vec_fp_arith,
+
+            // Scalar floating point
             HALF_SCALAR half_scalar,
             HALF_CONVERT half_convert,
+
+            // SIMD
             HALF_VEC_MISC half_vec_misc,
             HALF_VEC_ARITH half_vec_arith,
         }
@@ -46,15 +55,18 @@ macro_rules! classes {
 
 use crate::decode::{Insn, Op};
 use crate::features::Feat;
+#[cfg(any(feature = "aarch32", target_arch = "wasm32"))]
 use crate::state::{CpuState, Flow};
+#[cfg(any(feature = "aarch32", target_arch = "wasm32"))]
 use crate::vmem::Mem;
 
 // The set of the values of bits 28:24 in list, one bit each: the TOP of a class.
 pub const fn top(list: &[u32]) -> u32 {
-    let (mut set, mut k) = (0, 0);
-    while k < list.len() {
-        set |= 1 << (list[k] & 31);
-        k += 1;
+    let mut set = 0;
+    let mut rest = list;
+    while let Some((&word, tail)) = rest.split_first() {
+        set |= 1 << (word & 31);
+        rest = tail;
     }
     set
 }
@@ -79,8 +91,11 @@ macro_rules! define {
             None
         }
 
-        // Called with an operation of class_ops!() only.
-        #[inline(always)]
+        // Shared NEON forms also reach this match from AArch32. Keep the large
+        // handlers out of both copies of the wasm32 interpreter loop.
+        #[cfg(any(feature = "aarch32", target_arch = "wasm32"))]
+        #[cfg_attr(target_arch = "wasm32", inline(never))]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         pub fn exec(i: &Insn, st: &mut CpuState, m: &mut Mem) -> Flow {
             match i.op {
                 $(Op::$op => $module::exec(i, st, m),)*

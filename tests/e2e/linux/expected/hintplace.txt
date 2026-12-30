@@ -1,0 +1,18 @@
+small = at hint
+large = at hint
+reservation = at hint
+shared = at hint
+grows down = at hint
+file = at hint
+small = at hint
+large = at hint
+reservation = at hint
+shared = at hint
+grows down = at hint
+file = at hint
+unaligned = at hint
+above limit = elsewhere
+wrap = elsewhere
+occupied = elsewhere
+fixed byte = 42
+exit 0

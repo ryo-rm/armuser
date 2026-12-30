@@ -243,3 +243,110 @@ TEST_CASE("test_device_ioctl_accessors_answer_fetch_first_for_a_page_the_source_
   CHECK_EQ(read, ARMU_HOST_FETCH_FIRST);
   CHECK_EQ(g.result, ARMU_LINUX_FETCH);
 }
+
+TEST_CASE("test_a_host_terminal_keeps_the_initial_session_when_it_opens_a_slave") {
+  Proc g;
+  g.host_devices = 1;
+  g.host.add("/dev", true);
+  g.host.add("/dev/tty", false);
+  g.host.files["/dev/tty"].rdev = kTty;
+  g.host.ioctl = [](int32_t, const armu_host_ioctl_call &) { return 7; };
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
+      .sys(NR_ioctl, {3, 0x40045431, kBuf})
+      .sys(NR_ioctl, {3, 0x5441, 2}, 20)
+      .sys(NR_ioctl, {4, 0x5429, kBuf}, 21)
+      .sys(NR_openat, {kAtFdcwd, kPath2, 2, 0}, 22)
+      .sys(NR_ioctl, {5, kTiocgwinsz, kBuf}, 23)
+      .sys(NR_close, {3})
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/dev/ptmx");
+  g.put_str(kPath2, "/dev/tty");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.x(20), 4);
+  CHECK_EQ(g.x(21), -kEnotty);
+  CHECK_EQ(g.x(22), 5);
+  CHECK_EQ(g.x(23), 7);
+}
+
+TEST_CASE("test_a_waiting_pty_read_keeps_its_interbyte_timer_after_vtime_is_cleared") {
+  Proc g;
+  g.host.add("/dev", true);
+  g.host.in_open = g.host.sleep_again = true;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0})
+      .sys(NR_ioctl, {3, 0x40045431, kBuf})
+      .sys(NR_ioctl, {3, 0x5441, 2})
+      .sys(NR_ioctl, {4, 0x5402, kBuf})
+      .sys(NR_write, {3, kPath2, 1})
+      .fork()
+      .sys(NR_read, {0, kPath2, 1})
+      .sys(NR_ioctl, {4, 0x5402, kBuf + 64})
+      .sys(NR_write, {3, kPath2, 1})
+      .sys(NR_read, {0, kPath2, 1})
+      .sys(NR_write, {3, kPath2, 1})
+      .finish()
+      .parent()
+      .sys(NR_read, {4, kBuf, 3}, 19)
+      .finish();
+  g.start(c, kSmallMem);
+  g.put_str(kPath, "/dev/ptmx");
+  g.put_str(kPath2, "a");
+  uint8_t settings[36] = {};
+  settings[22] = 1;  // VTIME
+  settings[23] = 3;  // VMIN
+  g.put(kBuf, settings, sizeof settings);
+  settings[0] = 128;  // IGNCR
+  settings[22] = 0;
+  g.put(kBuf + 64, settings, sizeof settings);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.out.timeout_ns, 100000000);
+  g.host.now_ns += 50000000;
+  g.host.in = "b";
+  REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.out.timeout_ns, 100000000);
+  g.host.now_ns += 50000000;
+  g.host.in = "\r";
+  REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.out.timeout_ns, 50000000);
+  g.host.now_ns = 0;
+  REQUIRE_EQ(armu_linux_after_restore(g.p), ARMU_OK);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+  CHECK_EQ(g.out.timeout_ns, 50000000);
+  g.host.now_ns += 50000000;
+  REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 2);
+  CHECK_EQ(text(g, kBuf, 2), "ab");
+}
+
+TEST_CASE("test_the_controlling_pty_covers_a_host_file_at_dev_tty") {
+  Proc g;
+  g.host.add("/dev", true);
+  g.host.add("/dev/tty", false);
+  g.host.files["/dev/tty"].perm = 0755;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0})
+      .sys(NR_ioctl, {3, 0x40045431, kBuf})
+      .sys(NR_ioctl, {3, 0x5441, 2})
+      .sys(NR_openat, {kAtFdcwd, kPath2, 2, 0}, 19)
+      .sys(NR_ioctl, {5, 0x5429, kBuf}, 20)
+      .sys(NR_faccessat, {kAtFdcwd, kPath2, 1}, 23)
+      .sys(NR_fchmodat, {kAtFdcwd, kPath2, 0600}, 21)
+      .sys(NR_newfstatat, {kAtFdcwd, kPath2, kBuf, 0}, 22)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/dev/ptmx");
+  g.put_str(kPath2, "/dev/tty");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 5);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(g.x(22), 0);
+  CHECK_EQ(g.x(23), -13);
+  CHECK_EQ(g.get32(kBuf + 16), 020600u);
+  CHECK_EQ(g.host.files["/dev/tty"].perm, 0755);
+}

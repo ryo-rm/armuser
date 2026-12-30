@@ -1,0 +1,1 @@
+msgqueue_test:MsgqueueTest.MsgCtlIpcRmidPermission  # operation not permitted at msgqueue.cc:72

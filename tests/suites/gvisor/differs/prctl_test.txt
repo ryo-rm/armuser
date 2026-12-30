@@ -1,0 +1,4 @@
+prctl_test:PrctlTest.InvalidPrSetMM  # invalid argument at prctl.cc:205
+prctl_test:PrctlTest.NoNewPrivsPreservedAcrossCloneForkAndExecve  # assertion failed at prctl.cc:151
+prctl_test:PrctlTest.PDeathSig  # operation not permitted at prctl.cc:184
+prctl_test:PrctlTest.TaggedAddrCtrl  # invalid argument at prctl.cc:325

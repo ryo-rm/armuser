@@ -438,6 +438,9 @@ fn inspect<S: ElfSource + ?Sized>(head: &Head, source: &S, dyn_base: u64) -> Res
         if ph.filesz > ph.memsz || ph.offset > n || ph.filesz > n - ph.offset {
             return Err((ARMU_ERR_FORMAT, BAD_SEGMENT));
         }
+        if pie && ph.align > 1 && !ph.align.is_power_of_two() {
+            return Err((ARMU_ERR_FORMAT, "the alignment of a PT_LOAD segment is not a power of two"));
+        }
         if pie && ph.align > 1 && dyn_base.checked_rem(ph.align) != Some(0) {
             return Err((ARMU_ERR_ARG, "dyn_base is not a multiple of the segment alignment"));
         }

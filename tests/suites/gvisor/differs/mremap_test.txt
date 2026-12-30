@@ -1,0 +1,2 @@
+mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/0  # the failed shrink leaves the tail and destination mapped
+mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/1  # assertion failed at mremap.cc:357

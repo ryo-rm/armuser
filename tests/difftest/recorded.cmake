@@ -1,0 +1,5 @@
+file(SHA256 "${ARCHIVE}" hash)
+if(NOT hash STREQUAL "8c52c67e366790b8be2cc0fb8e37ea1a3cf8bdd1d36503d730cb73c9abce7390")
+  message(FATAL_ERROR "recorded.tar.xz SHA-256 mismatch: ${hash}")
+endif()
+file(ARCHIVE_EXTRACT INPUT "${ARCHIVE}" PATTERNS recorded.bin)

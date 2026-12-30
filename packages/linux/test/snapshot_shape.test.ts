@@ -4,10 +4,24 @@ import { describe, expect } from 'vitest';
 import { linuxTest as base } from './fixtures.ts';
 import { restore, start, type Snapshot, type SparseSnapshot } from '@armuser/linux';
 import { hostFactory } from '../../../tests/support/hosts.ts';
-import { PAGE, TINY_OUTCOME, finish, tinyRun } from './snapshot_run.ts';
-import { sparse } from '@armuser/linux/snapshot';
+import { PAGE, RESERVE, TINY_OUTCOME, finish, tinyRun } from './snapshot_run.ts';
+import { compactPageSource, sparse } from '@armuser/linux/snapshot';
 
 const format = expect.objectContaining({ name: 'ArmuserError', code: 'ERR_ARMUSER_FORMAT' });
+base.for(['sparse', 'compact'])('restore refuses a self-parent in a %s snapshot', async (kind, { loaded }) => {
+  using session = await start(tinyRun(loaded, { compactReserveBytes: RESERVE }));
+  const snapshot = kind === 'compact' ? session.compactSnapshot() : session.snapshot();
+  const memory = 'head' in snapshot ? snapshot.head : snapshot.memory;
+  // Find the initial process by its pid, parent and creating thread in the saved run.
+  const bytes = Buffer.from(memory.buffer, memory.byteOffset, memory.byteLength);
+  const ids = Buffer.from(new BigInt64Array([100n, 1n, 1n]).buffer);
+  const at = bytes.indexOf(ids);
+  expect(at).toBeGreaterThan(0);
+  expect(bytes.lastIndexOf(ids)).toBe(at);
+  bytes.writeBigInt64LE(100n, at + 8);
+  const state = 'head' in snapshot ? { snapshot, pageSource: compactPageSource(snapshot) } : { snapshot: sparse(snapshot) };
+  await expect(restore({ ...loaded, ...state, host: hostFactory('memory')() }).then(s => s.free())).rejects.toThrow(format);
+});
 const arrive = <T>(items: T[]) => (async function* () { yield* items; })();
 const test = base
   .extend('snapshots', async ({ loaded }) => {

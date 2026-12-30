@@ -54,8 +54,7 @@ export default app;
 
 ## Tested against Linux
 
-armuser passes 10,752 cases of [gVisor](https://gvisor.dev)'s system-call tests, run unmodified from a pinned upstream revision.
-The repository [lists each of them](tests/e2e/gvisor/passing.txt), and a run fails if a listed case stops passing.
+The [gVisor and Linux Test Project syscall suites](packages/linux/README.md#what-is-supported) compare armuser with a Linux kernel.
 The project's own system-call programs must print what a Linux kernel prints, and instruction results are compared with an AArch64 CPU.
 [How to run the tests](CONTRIBUTING.md#how-correctness-is-established)
 
@@ -108,7 +107,7 @@ To run AArch64 or AArch32 instructions without an operating system, map guest me
 
 The shipped Rust crates use no third-party crates.
 The npm packages have no runtime dependencies outside armuser.
-The [default wasm32 modules](packages/linux/README.md#compiled-code) are 459.1 KiB for the core and 1800.0 KiB with the Linux layer.
+[Measure the wasm32 module sizes](packages/linux/README.md#compiled-code) for the core alone and with the Linux layer.
 
 ## Limits and what is supported
 

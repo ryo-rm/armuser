@@ -258,6 +258,7 @@ int32_t armu_engine_new(const armu_config *cfg, armu_engine **out);   /* *out is
 void armu_engine_free(armu_engine *e);                            /* free every cpu of the engine first; a cpu left behind may only be freed, by armu_cpu_free */
 /* From armu_jit_load, armu_aot_compare or armu_jit_recorded on the same engine
    returns ARMU_ERR_BUSY if another layout change holds the lock. */
+/* For nonzero n, addrs must be aligned for uint64_t or the call returns ARMU_ERR_ARG. */
 int32_t armu_engine_set_breakpoints(armu_engine *e, const uint64_t *addrs, size_t n);   /* pc == addrs[i] -> ARMU_EV_BREAKPOINT before the fetch, also for the first pc of a run; replaces the set with a copy of addrs, n = 0 clears it; applies to runs that start later; a run with breakpoints is exact */
 /* pc inside [lo, lo + size) -> ARMU_EV_HOSTCALL, addr = that pc, pc := x30, however pc got there: a branch, a run that starts there, code that runs on into it. One region
    per engine; size = 0 is none. It must not overlap the direct region and must end below 2^64 (ARMU_ERR_ARG). It may cover pages of the page map: their words inside
@@ -293,8 +294,9 @@ void armu_cpu_request_stop(armu_cpu *c);
    on a cpu that runs, from another thread or from its hook callback, the call does nothing. Like the three below, it holds the cpu for the length of
    the call: an armu_cpu_run that another thread starts meanwhile returns ARMU_ERR_BUSY. */
 void armu_cpu_clear_exclusive(armu_cpu *c);
-/* Host access to the system registers guest code can use, DIT among them. enc = bits 20:5 of the MRS/MSR word. An unknown register is ARMU_ERR_ARG, and so is a write
-   to one the guest can only read. Not while the cpu runs (ARMU_ERR_BUSY). These two and armu_event_text hold the cpu as armu_cpu_clear_exclusive does. */
+/* Host access to the system registers guest code can use, DIT among them. enc holds bits 20:5 of the MRS/MSR word. A nonzero upper half of enc,
+   an unknown register or a write to a read-only register returns ARMU_ERR_ARG. Not while the cpu runs (ARMU_ERR_BUSY). These two and armu_event_text
+   hold the cpu as armu_cpu_clear_exclusive does. */
 int32_t armu_sysreg_read(armu_cpu *c, uint32_t enc, uint64_t *val);
 int32_t armu_sysreg_write(armu_cpu *c, uint32_t enc, uint64_t val);
 /* The text of the last ARMU_EV_FAULT of this cpu (the instruction class or the register); any other event and a failed run leave it as it was, and a cpu that has

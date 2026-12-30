@@ -1,0 +1,21 @@
+stat_test:All/StatxMountRootTest.ClearBelowMountRoot/BindMount  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.ClearBelowMountRoot/Proc  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.ClearBelowMountRoot/Sysfs  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.ClearBelowMountRoot/Tmpfs  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.EmptyPathFd/BindMount  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.EmptyPathFd/Proc  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.EmptyPathFd/Sysfs  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.EmptyPathFd/Tmpfs  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.SetOnMountRoot/BindMount  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.SetOnMountRoot/Proc  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.SetOnMountRoot/Sysfs  # skipped at stat.cc:1083
+stat_test:All/StatxMountRootTest.SetOnMountRoot/Tmpfs  # skipped at stat.cc:1083
+stat_test:StatSparseTest.MemfdGrowSealedFallocateNoBlocks  # assertion failed at stat.cc:1225
+stat_test:StatSparseTest.TmpfsSparseBlocks  # assertion failed at stat.cc:1168
+stat_test:StatTest.StatxMntId  # assertion failed at stat.cc:896
+stat_test:StatTest.StatxMntIdBindMount  # operation not permitted at stat.cc:922
+stat_test:StatTest.StatxMountRootAdvertisedOnRegularFile  # skipped at stat.cc:963
+stat_test:StatTest.StatxMountRootBindMountFile  # skipped at stat.cc:997
+stat_test:StatTest.StatxMountRootBindMountSourceAndUnmount  # skipped at stat.cc:976
+stat_test:StatTest.StatxMountRootOnRootDirectory  # skipped at stat.cc:968
+stat_test:StatTest.TruncateClearsSetuidWithOpenFD  # assertion failed at stat.cc:657

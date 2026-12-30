@@ -1,0 +1,13 @@
+rseq_test:RseqTest.Abort  # skipped at rseq.cc:164
+rseq_test:RseqTest.AbortBefore  # skipped at rseq.cc:170
+rseq_test:RseqTest.AbortClearsCS  # skipped at rseq.cc:188
+rseq_test:RseqTest.AbortPreCommit  # skipped at rseq.cc:182
+rseq_test:RseqTest.AbortSignature  # skipped at rseq.cc:176
+rseq_test:RseqTest.CPU  # skipped at rseq.cc:157
+rseq_test:RseqTest.DoubleRegister  # skipped at rseq.cc:129
+rseq_test:RseqTest.InvalidAbortClearsCS  # skipped at rseq.cc:194
+rseq_test:RseqTest.Register  # skipped at rseq.cc:122
+rseq_test:RseqTest.RegisterUnregister  # skipped at rseq.cc:136
+rseq_test:RseqTest.Unaligned  # skipped at rseq.cc:115
+rseq_test:RseqTest.UnregisterDifferentPtr  # skipped at rseq.cc:143
+rseq_test:RseqTest.UnregisterDifferentSignature  # skipped at rseq.cc:150

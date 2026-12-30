@@ -1,28 +1,54 @@
+#![forbid(unsafe_code)]
 // Timers and the sources of events a program waits on: clocks, interval timers, timerfd, POSIX timers, polling, epoll, eventfd, fanotify and io_uring.
 // The rows of the call table (table.rs) that belong to this group, one each. The state of the
 // timerfd and POSIX timer calls is in timers_state.rs.
 use super::timers_state;
+use crate::fetch::{
+    Named::{By, Bytes},
+    PSELECT6, TIMESPEC,
+};
 use crate::syscall::*;
+use armuser_linux_logic::errno::Errno;
+use armuser_linux_logic::poll::Poll;
+
+const SIGSET: u64 = 8;
+const ITIMERVAL: u64 = 32;
+const ITIMERSPEC: u64 = 32;
 
 pub(crate) const ROWS: &[Call] = &[
     // The layer has no io_uring. It answers as a kernel with kernel.io_uring_disabled = 2 does (what the oracle machine is set to), EPERM before it looks at
     // the arguments, so a program that probes for io_uring falls back to the calls it can use.
-    call("io_uring_setup", "", &[], &[], |_, _| err(ARMU_ERRNO_EPERM)),
-    call("ppoll", "clock poll", &[], &[], |p, a| p.ppoll(a[0], a[1], a[2], a[3], a[4])),
-    call("times", "clock", &[], &[], |p, a| p.times(a[0])),
-    call("getitimer", "clock", &[value("which", 10, &[("ITIMER_REAL", 0), ("ITIMER_VIRTUAL", 1), ("ITIMER_PROF", 2)], &[])], &[], |p, a| {
-        p.getitimer(a[0], a[1])
-    }),
-    call("setitimer", "clock", &[value("which", 10, &[("ITIMER_REAL", 0), ("ITIMER_VIRTUAL", 1), ("ITIMER_PROF", 2)], &[])], &[], |p, a| {
-        p.setitimer(a[0], a[1], a[2])
-    }),
-    call("eventfd2", "", &[bits("flags", 8, &[("EFD_SEMAPHORE", 1), ("EFD_NONBLOCK", O_NONBLOCK), ("EFD_CLOEXEC", O_CLOEXEC)], &[])], &[], |p, a| {
-        p.eventfd2(a[0], a[1])
-    }),
-    call("epoll_create1", "", &[bits("flags", 8, &[("EPOLL_CLOEXEC", O_CLOEXEC)], &[])], &[], |p, a| p.epoll_create1(a[0])),
+    typed("io_uring_setup", "", &[], &[], &[], |_, _| Err(Errno::EPERM.into())),
+    typed("ppoll", "clock poll", &[], &[], &[By(Proc::name_poll), Bytes(2, TIMESPEC), Bytes(3, SIGSET)], |p, args| p.ppoll(Poll::parse(args))),
+    typed("times", "clock", &[], &[], &[Bytes(0, 32)], |p, [buf, ..]| p.times(buf)),
+    typed(
+        "getitimer",
+        "clock",
+        &[value("which", 10, &[("ITIMER_REAL", 0), ("ITIMER_VIRTUAL", 1), ("ITIMER_PROF", 2)], &[])],
+        &[],
+        &[Bytes(1, ITIMERVAL)],
+        |p, [which, at, ..]| p.getitimer(which, at),
+    ),
+    typed(
+        "setitimer",
+        "clock",
+        &[value("which", 10, &[("ITIMER_REAL", 0), ("ITIMER_VIRTUAL", 1), ("ITIMER_PROF", 2)], &[])],
+        &[],
+        &[Bytes(1, ITIMERVAL), Bytes(2, ITIMERVAL)],
+        |p, [which, new, old, ..]| p.setitimer(which, new, old),
+    ),
+    typed(
+        "eventfd2",
+        "",
+        &[bits("flags", 8, &[("EFD_SEMAPHORE", 1), ("EFD_NONBLOCK", O_NONBLOCK), ("EFD_CLOEXEC", O_CLOEXEC)], &[])],
+        &[],
+        &[],
+        Proc::eventfd2,
+    ),
+    typed("epoll_create1", "", &[bits("flags", 8, &[("EPOLL_CLOEXEC", O_CLOEXEC)], &[])], &[], &[], Proc::epoll_create1),
     // Level-triggered and edge-triggered watches (events.rs). The events of a file that has none to report (PRI, the band and message ones) are
     // accepted and never come.
-    call(
+    typed(
         "epoll_ctl",
         "",
         &[bits(
@@ -48,36 +74,39 @@ pub(crate) const ROWS: &[Call] = &[
             &[],
         )],
         &[],
-        |p, a| p.epoll_ctl(a[0], a[1], a[2], a[3]),
+        &[Bytes(3, 16)],
+        Proc::epoll_ctl,
     ),
-    call("epoll_pwait", "clock poll", &[], &[], |p, a| p.epoll_pwait(a[0], a[1], a[2], a[3], a[4], a[5])),
-    call(
+    typed("epoll_pwait", "clock poll", &[], &[], &[By(Proc::name_events), Bytes(4, SIGSET)], Proc::epoll_pwait),
+    typed("epoll_pwait2", "clock poll", &[], &[], &[By(Proc::name_events), Bytes(3, TIMESPEC), Bytes(4, SIGSET)], Proc::epoll_pwait2),
+    typed(
         "clock_getres",
         "",
         &[value("clock", 10, READ_CLOCKS, &[("CLOCK_REALTIME_ALARM", 8), ("CLOCK_BOOTTIME_ALARM", 9), ("CLOCK_TAI", 11)])],
         &[],
-        |p, a| p.clock_getres(a[0], a[1]),
+        &[Bytes(1, TIMESPEC)],
+        |p, [id, at, ..]| p.clock_getres(id, at),
     ),
-    call("pselect6", "clock poll", &[], &[], |p, a| p.pselect6(a[0], [a[1], a[2], a[3]], a[4], a[5])),
-    call("gettimeofday", "clock", &[], &[], |p, a| p.gettimeofday(a[0], a[1])),
-    call(
+    typed("pselect6", "clock poll", &[], &[], PSELECT6, Proc::pselect6),
+    typed("gettimeofday", "clock", &[], &[], &[Bytes(0, 16), Bytes(1, 8)], |p, [tv, tz, ..]| p.gettimeofday(tv, tz)),
+    typed(
         "clock_gettime",
         "clock",
         &[value("clock", 10, READ_CLOCKS, &[("CLOCK_REALTIME_ALARM", 8), ("CLOCK_BOOTTIME_ALARM", 9), ("CLOCK_TAI", 11)])],
         &["of the CPU time of another process"],
-        |p, a| p.clock_gettime(a[0], a[1]),
+        &[Bytes(1, TIMESPEC)],
+        |p, [id, at, ..]| p.clock_gettime(id, at),
     ),
     // A sleep parks the thread: the host sleeps only when every thread waits (lib.rs).
-    call("nanosleep", "sleep clock", &[], &[], |p, a| p.sleep_until(1, 0, a[0], a[1])),
-    call(
+    typed("nanosleep", "sleep clock", &[], &[], &[Bytes(0, TIMESPEC), Bytes(1, TIMESPEC)], Proc::nanosleep),
+    typed(
         "clock_nanosleep",
         "sleep clock",
         &[value("clock", 10, CLOCKS, OTHER_CLOCKS), bits("flags", 16, &[("TIMER_ABSTIME", TIMER_ABSTIME)], &[])],
         &[],
-        |p, a| p.sleep_until(a[0], a[1], a[2], a[3]),
+        &[Bytes(2, TIMESPEC), Bytes(3, TIMESPEC)],
+        Proc::clock_nanosleep,
     ),
-    // Calls added to Linux after the baseline (BASELINE in table.rs). A kernel of the baseline answers ENOSYS, and so does the layer.
-    absent("epoll_pwait2", 5, 11),
     // Administration and privilege: out of scope, each answers the errno given.
     out_of_scope("clock_settime", ARMU_ERRNO_EPERM),
     out_of_scope("settimeofday", ARMU_ERRNO_EPERM),
@@ -88,7 +117,7 @@ pub(crate) const ROWS: &[Call] = &[
     out_of_scope("io_uring_enter", ARMU_ERRNO_ENOSYS),
     out_of_scope("io_uring_register", ARMU_ERRNO_ENOSYS),
     // timerfd and POSIX timers (timers_state.rs). The clocks of real time, monotonic time and boot time; the clocks of CPU time and the alarm clocks stop the run.
-    call(
+    typed(
         "timerfd_create",
         "clock",
         &[
@@ -101,14 +130,20 @@ pub(crate) const ROWS: &[Call] = &[
             bits("flags", 8, &[("TFD_NONBLOCK", O_NONBLOCK), ("TFD_CLOEXEC", O_CLOEXEC)], &[]),
         ],
         &[],
-        |p, a| timers_state::timerfd_create(p, a[0], a[1]),
+        &[],
+        timers_state::calls::timerfd_create,
     ),
     // TFD_TIMER_CANCEL_ON_SET is taken and never cancels: no call the layer runs sets the clock.
-    call("timerfd_settime", "clock", &[bits("flags", 8, &[("TFD_TIMER_ABSTIME", 1), ("TFD_TIMER_CANCEL_ON_SET", 2)], &[])], &[], |p, a| {
-        timers_state::timerfd_settime(p, a[0], a[1], a[2], a[3])
-    }),
-    call("timerfd_gettime", "clock", &[], &[], |p, a| timers_state::timerfd_gettime(p, a[0], a[1])),
-    call(
+    typed(
+        "timerfd_settime",
+        "clock",
+        &[bits("flags", 8, &[("TFD_TIMER_ABSTIME", 1), ("TFD_TIMER_CANCEL_ON_SET", 2)], &[])],
+        &[],
+        &[Bytes(2, ITIMERSPEC), Bytes(3, ITIMERSPEC)],
+        timers_state::calls::timerfd_settime,
+    ),
+    typed("timerfd_gettime", "clock", &[], &[], &[Bytes(1, ITIMERSPEC)], timers_state::calls::timerfd_gettime),
+    typed(
         "timer_create",
         "clock",
         &[value(
@@ -118,11 +153,12 @@ pub(crate) const ROWS: &[Call] = &[
             &[("CLOCK_REALTIME_ALARM", 8), ("CLOCK_BOOTTIME_ALARM", 9)],
         )],
         &["with a clock of CPU time", "more timers than the layer keeps for one process"],
-        |p, a| timers_state::timer_create(p, a[0], a[1], a[2]),
+        &[Bytes(1, 64), Bytes(2, 4)],
+        timers_state::calls::timer_create,
     ),
     // The kernel ignores every flag of timer_settime but TIMER_ABSTIME, and so does the layer.
-    call("timer_settime", "clock", &[], &[], |p, a| timers_state::timer_settime(p, a[0], a[1], a[2], a[3])),
-    call("timer_gettime", "clock", &[], &[], |p, a| timers_state::timer_gettime(p, a[0], a[1])),
-    call("timer_getoverrun", "clock", &[], &[], |p, a| timers_state::timer_getoverrun(p, a[0])),
-    call("timer_delete", "clock", &[], &[], |p, a| timers_state::timer_delete(p, a[0])),
+    typed("timer_settime", "clock", &[], &[], &[Bytes(2, ITIMERSPEC), Bytes(3, ITIMERSPEC)], timers_state::calls::timer_settime),
+    typed("timer_gettime", "clock", &[], &[], &[Bytes(1, ITIMERSPEC)], timers_state::calls::timer_gettime),
+    typed("timer_getoverrun", "clock", &[], &[], &[], timers_state::calls::timer_getoverrun),
+    typed("timer_delete", "clock", &[], &[], &[], timers_state::calls::timer_delete),
 ];

@@ -1,0 +1,13 @@
+exec_binary_test:Cases/ElfInterpreterBadPathTest.Test/3  # assertion failed at exec_binary.cc:1644
+exec_binary_test:ElfTest.ELFInterpreterWrongArch  # assertion failed at exec_binary.cc:1775
+exec_binary_test:ElfTest.ExecuteOnlyELFInterpreter  # no such file or directory at exec_binary.cc:1119
+exec_binary_test:ElfTest.ExecuteOnlyScriptReadableInterpreter  # assertion failed at exec_binary.cc:1394
+exec_binary_test:ElfTest.ExecuteOnlyScriptReadableInterpreterEmptyPathFd  # assertion failed at exec_binary.cc:1394
+exec_binary_test:ElfTest.ExecuteOnlyScriptReadableInterpreterRelativeDirfd  # assertion failed at exec_binary.cc:1394
+exec_binary_test:ElfTest.MissingText  # assertion failed at exec_binary.cc:452
+exec_binary_test:ElfTest.NoRead  # assertion failed at exec_binary.cc:1813
+exec_binary_test:ElfTest.PIEOverflow  # assertion failed at exec_binary.cc:997
+exec_binary_test:ElfTest.ProcMemFdAcrossExecuteOnlyExec  # no such file or directory at exec_binary.cc:1494
+exec_binary_test:ElfTest.ProcessVMReadExecuteOnlyBinary  # no such file or directory at exec_binary.cc:1432
+exec_binary_test:ElfTest.PtraceExecuteOnlyBinary  # no such file or directory at exec_binary.cc:1203
+exec_binary_test:ElfTest.UnalignedOffset  # assertion failed at exec_binary.cc:643

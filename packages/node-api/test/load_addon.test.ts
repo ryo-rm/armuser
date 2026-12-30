@@ -162,8 +162,17 @@ describe('what is refused', () => {
     await expect(code(loadAddon('/path/to/addon.node' as unknown as ArrayBuffer))).resolves.toBe('ERR_ARMUSER_FORMAT');
   });
 
-  test('a memoryBytes too small for the add-on fails with the linker\'s text and the memoryBytes in force', async ({ argon2Bytes }) => {
-    await expect(loadAddon(argon2Bytes, { memoryBytes: 2 << 20 })).rejects.toThrow(/Out of memory.*memoryBytes 2097152/s);
+  test('a mapping that cannot fit fails with the linker\'s text and the memoryBytes in force', async ({ clockBytes }) => {
+    // Untouched pages cost no guest memory. Give the last PT_LOAD more bss than the address space can hold.
+    const addon = Buffer.from(clockBytes);
+    const start = Number(addon.readBigUInt64LE(32)), stride = addon.readUInt16LE(54);
+    for (let i = addon.readUInt16LE(56) - 1; i >= 0; i--) {
+      const at = start + i * stride;
+      if (addon.readUInt32LE(at) !== 1) continue;
+      addon.writeBigUInt64LE(1n << 53n, at + 40);
+      break;
+    }
+    await expect(loadAddon(addon, { memoryBytes: 2 << 20 })).rejects.toThrow(/Out of memory.*memoryBytes 2097152/s);
   });
 
   test('a memoryBytes that is not a multiple of 1 MiB is a RangeError of the loader', async ({ argon2Bytes }) => {

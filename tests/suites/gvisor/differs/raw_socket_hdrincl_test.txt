@@ -1,0 +1,15 @@
+raw_socket_hdrincl_test:RawHDRINCL.BindToInvalid  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.BindToLocalhost  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.ConnectToLoopback  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.FailAccept  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.FailListen  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.FailShutdownWithoutConnect  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.MultipleCreation  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.NotReadable  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.NotReadableAfterWrite  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.PollWritableImmediately  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.SendAndReceive  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.SendAndReceiveDifferentAddress  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.SendAndReceiveIPHdrIncl  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.SendWithoutConnectFails  # skipped at raw_socket_hdrincl.cc:70
+raw_socket_hdrincl_test:RawHDRINCL.WriteTooSmall  # skipped at raw_socket_hdrincl.cc:70

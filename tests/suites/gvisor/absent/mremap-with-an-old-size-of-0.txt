@@ -1,0 +1,4 @@
+mremap_test:MremapTest.InPlace_Copy
+mremap_test:MremapTest.MayMove_Copy
+mremap_test:MremapTest.MustMove_Copy
+mremap_test:MremapTest.MustMove_CopyOntoSource

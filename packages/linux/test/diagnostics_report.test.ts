@@ -4,11 +4,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect } from 'vitest';
-import { linuxTest as base } from './fixtures.ts';
+import { kernelOutput, linuxTest as base } from './fixtures.ts';
 import type { MemoryReport } from '@armuser/linux';
 import * as diagnostics from '@armuser/linux/diagnostics';
 import { HOST_KINDS } from '../../../tests/support/hosts.ts';
-import { kernelOutput } from '../../../tests/support/linux_programs.ts';
 import { observe } from './diagnostics_run.ts';
 
 type Mapping = MemoryReport['processes'][number]['mappings'][number];
@@ -16,14 +15,14 @@ const perms = (m: Mapping) => (m.prot.read ? 'r' : '-') + (m.prot.write ? 'w' : 
 const unmapped = (m: Mapping) => !m.prot.read && !m.prot.write && !m.prot.execute;
 
 // The words of smaps.c for the mappings of the guest in the report, in the order of the regions it listed.
-function smapsWords(regions: { name: string; lo: number; hi: number; rss: number }[], report: MemoryReport): string {
+function smapsWords(regions: { name: string; lo: number; hi: number; rss: boolean }[], report: MemoryReport): string {
   const maps = report.processes[0]!.mappings, lines: string[] = [];
   for (const r of regions) {
     for (const m of maps) {
-      if (m.start >= r.lo && m.end <= r.hi) lines.push(`${r.name} ${perms(m)} ${m.sizeBytes / 1024}kB off=0x${m.offset.toString(16)}${m.name ? ` ${m.name}` : ''}${r.rss === 1 || (r.rss === 2 && unmapped(m)) ? ` rss=${m.rssBytes / 1024}kB` : ''}`);
+      if (m.start >= r.lo && m.end <= r.hi) lines.push(`${r.name} ${perms(m)} ${m.sizeBytes / 1024}kB off=0x${m.offset.toString(16)}${m.name ? ` ${m.name}` : ''}${r.rss ? ` rss=${m.rssBytes / 1024}kB` : ''}`);
     }
   }
-  for (const m of maps) if (m.name === '[heap]') lines.push(`heap ${perms(m)} ${m.sizeBytes / 1024}kB off=0x${m.offset.toString(16)} [heap]`);
+  for (const m of maps) if (m.name === '[heap]') lines.push(`heap ${perms(m)} ${m.sizeBytes / 1024}kB off=0x${m.offset.toString(16)} [heap] rss=${m.rssBytes / 1024}kB`);
   for (const m of maps) if (m.name === '[stack]') lines.push(`stack ${perms(m)} [stack]`);
   return `${lines.join('\n')}\n`;
 }
@@ -43,9 +42,8 @@ describe.each(HOST_KINDS)('the memory report of the smaps guest on the %s host',
     expect(r.outcome.kind).toBe('exit');
     const regions = r.stdout.trim().split('\n').map((l) => {
       const [, name, lo, hi, rss] = l.split(' ') as [string, string, string, string, string?];
-      return { name, lo: Number(lo), hi: Number(hi), rss: rss === 'rss' ? 1 : rss === 'rss0' ? 2 : 0 };
+      return { name, lo: Number(lo), hi: Number(hi), rss: rss === 'rss' };
     });
-    // What cannot agree: the stack, which the layer reserves whole (8 MiB, held), and the Rss of what the layer holds whole: only the area of 1 MiB is compared.
     expect(smapsWords(regions, r.report)).toBe(kernelOutput('smaps').replace(/exit 0\n$/, ''));
   });
 
@@ -74,21 +72,22 @@ describe.each(HOST_KINDS)('the memory report of the smaps guest on the %s host',
     expect(Object.keys(maps[0]!.prot)).toEqual(['read', 'write', 'execute']);
   });
 
-  test('holds the pages of the heap that were touched, and says they are dirty', ({ observed: { by } }) => {
+  test('growing the heap without touching it makes no pages resident or dirty', ({ observed: { by } }) => {
     const [heap] = by('[heap]');
-    expect(heap!.rssBytes).toBe(3 * 4096);
-    expect(heap!.privateDirtyBytes).toBe(3 * 4096);
+    expect(heap!.sizeBytes).toBe(3 * 4096);
+    expect(heap!.rssBytes).toBe(0);
+    expect(heap!.privateDirtyBytes).toBe(0);
   });
 
   test('holds of a lazy area the pages that were touched', ({ observed: { maps } }) => {
     expect(maps.find((m) => m.sizeBytes === 1 << 20)!.rssBytes).toBe(3 * 4096);
   });
 
-  test('holds nothing of a reservation that was never touched, and whole what a reservation opened', ({ observed: { maps } }) => {
+  test('holds only the two pages touched in the opened part of a reservation', ({ observed: { maps } }) => {
     const idle = maps.find((m) => m.sizeBytes === 4 << 20 && unmapped(m))!;
     const opened = maps.find((m) => m.sizeBytes === 8 * 4096 && m.prot.read && m.prot.write && !m.prot.execute && m.start === 0x3000000)!;
     expect(idle.rssBytes).toBe(0);
-    expect(opened.rssBytes).toBe(8 * 4096);
+    expect(opened.rssBytes).toBe(2 * 4096);
     expect(maps.find((m) => m.start === opened.end)!.rssBytes).toBe(0);
   });
 

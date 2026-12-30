@@ -1,0 +1,5 @@
+mq_test:MqTest.ChangeIpcNamespace  # operation not permitted at mq.cc:307
+mq_test:MqTest.Mount  # operation not permitted at mq.cc:327
+mq_test:MqTest.MountSeveral  # operation not permitted at mq.cc:345
+mq_test:MqTest.OpenAsFile  # operation not permitted at mq.cc:363
+mq_test:MqTest.UnlinkAsFile  # operation not permitted at mq.cc:390

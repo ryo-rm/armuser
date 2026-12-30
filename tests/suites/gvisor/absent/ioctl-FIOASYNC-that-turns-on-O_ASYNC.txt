@@ -1,0 +1,7 @@
+ioctl_test:IoctlTest.FIOASYNCInvalidPID
+ioctl_test:IoctlTest.FIOASYNCNoTarget
+ioctl_test:IoctlTest.FIOASYNCSelfTarget
+ioctl_test:IoctlTest.FIOASYNCSelfTarget2
+ioctl_test:IoctlTest.FIOASYNCSelfTargetClose
+ioctl_test:IoctlTest.FIOASYNCSucceeds
+ioctl_test:IoctlTest.FIOASYNCUnsetTarget

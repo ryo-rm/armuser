@@ -104,7 +104,7 @@ int32_t armu_elf_core_write(armu_engine *e, const armu_elf_core *core, armu_elf_
    The file is untrusted: before anything else the reader checks its whole structure, and a file that fails is refused with nothing done. It takes
    an ELF64 core (ET_CORE) for AArch64, little endian, as armu_elf_core_write and Linux on arm64 write it: the program header table and every
    PT_LOAD and PT_NOTE segment inside the file, PT_LOAD segments page aligned, not empty, in increasing address order without overlap and with
-   p_filesz at most p_memsz, every note inside its segment, at most 2^24 program headers (extended numbering as in elf(5)) and 2^20 notes, and at
+   p_filesz at most p_memsz, the p_filesz of these segments no more than the file together, every note inside its segment, at most 2^24 program headers (extended numbering as in elf(5)) and 2^20 notes, and at
    least one thread: a note NT_PRSTATUS named "CORE", which is 392 bytes. Thread i is the i-th NT_PRSTATUS in the order of the file with the
    NT_FPREGSET ("CORE", at least 528 bytes) and NT_ARM_TLS ("LINUX", at least 8 bytes) that follow it before the next one; a register without
    its note is 0, and of pstate the flags of armu_cpu_state (N, Z, C, V and DIT) are kept. A segment reads as its p_filesz bytes from p_offset

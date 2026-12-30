@@ -11,11 +11,11 @@ CONSTANTS
   MaxBytes = 0
   MaxDup = 1
   Calls = 256
-  MaxFrames = 0
-  Ops = {"nop", "ppoll", "clone_thread", "exit", "exit_group", "sched_yield", "futex_wait", "futex_wake", "nanosleep", @fault_op@"store", "touch", "mmap", "clone", "wait"}
-  KillSigs = {}
-  CatchSigs = {}
-  Dispositions = {"dfl"}
+  MaxFrames = @frames@
+  Ops = {"nop", "ppoll", "clone_thread", "exit", "exit_group", "sched_yield", "futex_wait", "futex_wake", "nanosleep", @handler_ops@@job_op@@fault_op@"store", "touch", "mmap", "clone", "wait"}
+  KillSigs = {@handler_signal@}
+  CatchSigs = {@handler_signal@}
+  Dispositions = {"@disposition@"}
   FixThreadExit = TRUE
   HostStops = FALSE
   Budget <- TraceBudget

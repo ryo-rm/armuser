@@ -1,0 +1,7 @@
+TERM pending T = yes
+CONT death = 15
+TERM before CONT = 0xf
+TERM before directed CONT = 0x1200
+KILL death = 9
+shell = 137
+exit 0

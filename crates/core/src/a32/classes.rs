@@ -1,3 +1,8 @@
+//! The cache and emitter share the operation and IT placement. Only the cache specializes PC-free data instructions.
+#![forbid(unsafe_code)]
+use super::operands::{ItBlock, ThumbState};
+use crate::bits::{bit, byte, low16, Cond};
+
 // A32 class registration. Each row owns its allocation, operand decoder and executor.
 // The exhaustive test checks the resulting classes against independent encoding masks.
 use super::{alu, control, crc, dsp, dual, media, neon, sync, thumb, transfer, vfp, Mem, State, Stop};
@@ -6,10 +11,10 @@ use super::{alu, control, crc, dsp, dual, media, neon, sync, thumb, transfer, vf
 pub(crate) struct Word(pub u32);
 impl Word {
     pub fn bit(self, n: u32) -> bool {
-        self.0 >> n & 1 != 0
+        bit(self.0, n)
     }
     pub fn reg(self, n: u32) -> u8 {
-        (self.0 >> n & 15) as u8
+        byte(self.0, n, 4)
     }
 }
 
@@ -94,7 +99,17 @@ impl Op {
             Self::Transfer(t) => t.direction == transfer::Direction::Load(Destination::Exchange),
             Self::Multiple(t) => t.load && t.list & 0x8000 != 0,
             Self::Data(d) => matches!(d.dst, Some(Destination::Exchange | Destination::ThumbPc)),
-            _ => false,
+            Self::Control(_)
+            | Self::Thumb(_)
+            | Self::FlatData(_)
+            | Self::Sync(_)
+            | Self::Neon(_)
+            | Self::Crc(_)
+            | Self::Vfp(_)
+            | Self::Multiply(_)
+            | Self::Media(_)
+            | Self::Dsp(_)
+            | Self::Dual(_) => false,
         }
     }
 }
@@ -118,35 +133,56 @@ pub(crate) struct Instruction {
 
 pub(super) fn decode(bits: u32) -> Instruction {
     let op = operation(bits);
-    // CRC32 with a condition is UNPREDICTABLE; the Raspberry Pi 5 executes it unconditionally.
-    let condition = if matches!(op, Ok(Op::Crc(_)) | Err(Stop::Breakpoint)) || super::system::trap_arm(bits) { 14 } else { (bits >> 28) as u8 };
+    // The guest profile executes conditional CRC32 unconditionally.
+    let condition = if matches!(op, Ok(Op::Crc(_)) | Err(Stop::Breakpoint)) || super::system::trap_arm(bits) { 14 } else { byte(bits, 28, 4) };
     Instruction { condition, op, it_rule: ItRule::Predicated }
 }
 
-impl Instruction {
-    #[inline(always)]
-    pub(super) fn passes(&self, s: &State) -> Result<bool, Stop> {
-        let condition = if s.it == 0 {
-            self.condition
-        } else {
-            match self.it_rule {
-                ItRule::Undefined => return Err(Stop::Undefined),
-                ItRule::Outside => return Err(Stop::Unpredictable),
-                ItRule::Last if s.it & 7 != 0 => return Err(Stop::Unpredictable),
-                ItRule::Always => 14,
-                _ => s.it >> 4,
-            }
-        };
-        Ok(condition >= 14 || s.condition(condition))
-    }
+// The emitter and page cache store the condition code separately from IT placement.
+#[derive(Clone, Copy)]
+struct Predicate {
+    condition: Cond,
+    rule: ItRule,
+}
 
+impl Predicate {
+    #[inline]
+    fn passes(self, s: &State) -> Result<bool, Stop> {
+        let it = ItBlock::new(s.it);
+        if !it.active() {
+            return Ok(self.condition.holds(s.apsr));
+        }
+        match self.rule {
+            ItRule::Undefined => Err(Stop::Undefined),
+            ItRule::Outside => Err(Stop::Unpredictable),
+            ItRule::Last if !it.last() => Err(Stop::Unpredictable),
+            ItRule::Always => Ok(true),
+            ItRule::Predicated | ItRule::Last => Ok(it.condition().holds(s.apsr)),
+        }
+    }
+}
+
+impl Instruction {
     pub(super) fn checked(mut self, features: u64) -> Self {
         let required = match self.op {
             Ok(Op::Neon(n)) => crate::features::arm::NEON | crate::features::arm::VFP | n.features(),
             Ok(Op::Crc(_)) => crate::features::arm::CRC32,
             Ok(Op::Vfp(v)) => crate::features::arm::VFP | v.features(),
             Ok(Op::Control(control::Control::ReadTls(_))) => crate::features::arm::TLS,
-            _ => 0,
+            Ok(
+                Op::Control(_)
+                | Op::Thumb(_)
+                | Op::FlatData(_)
+                | Op::Sync(_)
+                | Op::Multiply(_)
+                | Op::Media(_)
+                | Op::Dsp(_)
+                | Op::Dual(_)
+                | Op::Transfer(_)
+                | Op::Multiple(_)
+                | Op::Data(_),
+            )
+            | Err(_) => 0,
         };
         if features & required != required {
             self.op = Err(Stop::Unsupported);
@@ -155,14 +191,15 @@ impl Instruction {
     }
 
     #[inline(always)]
-    pub(super) fn execute(self, m: &mut Mem, s: &mut State, sequential: bool) -> Result<Flow, Stop> {
-        if !self.passes(s)? {
+    pub(super) fn execute(self, m: &mut Mem, s: &mut State, next: Option<u32>) -> Result<Flow, Stop> {
+        let predicate = Predicate { condition: Cond::new(self.condition), rule: self.it_rule };
+        if !predicate.passes(s)? {
             return Ok(Flow::Next);
         }
         let op = self.op?;
         // CBZ/CBNZ have no effects on fall-through. All other fall-through
         // operations must have a successor before they can change registers or memory.
-        if !sequential && !op.writes_pc() && !matches!(op, Op::Thumb(thumb::Special::CompareBranch { .. })) {
+        if next.is_none() && !op.writes_pc() && !matches!(op, Op::Thumb(thumb::Special::CompareBranch { .. })) {
             return Err(Stop::Unpredictable);
         }
         macro_rules! plain {
@@ -184,11 +221,11 @@ pub(crate) struct Insn32 {
     pub op: Result<Op, Stop>,
 }
 impl Insn32 {
-    pub fn new(bits: u32, thumb: bool, features: u64) -> Self {
+    pub fn new(bits: u32, thumb: ThumbState, features: u64) -> Self {
         let Instruction { condition, it_rule, op } = super::decode_bytes(bits, thumb).checked(features);
         let tag = if !thumb {
             1
-        } else if bits as u16 >= 0xe800 {
+        } else if low16(u64::from(bits)) >= 0xe800 {
             3
         } else {
             2
@@ -200,16 +237,34 @@ impl Insn32 {
         Self { tag, condition, it_rule, bits, op }
     }
     pub fn len(self) -> u64 {
+        u64::from(self.bytes())
+    }
+    pub(super) fn bytes(&self) -> u32 {
         if self.tag == 2 {
             2
         } else {
             4
         }
     }
-    pub fn matches(self, thumb: bool) -> bool {
+    pub fn matches(self, thumb: ThumbState) -> bool {
         (self.tag != 1) == thumb
+    }
+    #[inline]
+    pub(super) fn passes(&self, s: &State) -> Result<bool, Stop> {
+        Predicate { condition: Cond::new(self.condition), rule: self.it_rule }.passes(s)
     }
     pub fn instruction(self) -> Instruction {
         Instruction { condition: self.condition, it_rule: self.it_rule, op: self.op }
     }
+}
+
+#[test]
+fn placement_precedes_a_failed_condition() {
+    let s = State { it: 0x0c, ..State::default() };
+    let passes = |rule| Predicate { condition: Cond::Al, rule }.passes(&s);
+    assert_eq!(passes(ItRule::Predicated), Ok(false));
+    assert_eq!(passes(ItRule::Always), Ok(true));
+    assert_eq!(passes(ItRule::Last), Err(Stop::Unpredictable));
+    assert_eq!(passes(ItRule::Outside), Err(Stop::Unpredictable));
+    assert_eq!(passes(ItRule::Undefined), Err(Stop::Undefined));
 }

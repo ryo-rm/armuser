@@ -3,9 +3,10 @@
 // tests/unit/linux/core_file.cpp has the rules of the format.
 import { describe, expect } from 'vitest';
 import { linuxTest as test } from './fixtures.ts';
-import { drive, run, start, type CoreFile, type RunOptions, type Session } from '@armuser/linux';
+import { drive, restore, run, start, type CoreFile, type RunOptions, type Session } from '@armuser/linux';
 import { moduleFingerprint } from '@armuser/linux/fingerprint';
 import { memoryHost } from '@armuser/linux/host-memory';
+import { BOOTTIME, WAITING_FAMILY } from './step_guests.ts';
 import { movz, tinyElf } from '../../../tests/support/guest.ts';
 
 // x20 = 0x1234; str xzr, [x9] with x9 = 8: SIGSEGV at the third word.
@@ -79,7 +80,30 @@ function inMemory(file: Uint8Array): CoreFile & { asked: number } {
   return core;
 }
 
+test.for([false, true])('monotonicPassthrough = %s across a snapshot and a core restart', async (monotonicPassthrough, { loaded }) => {
+  const clock = (seconds: number) => Object.assign(memoryHost(), { clock: () => BigInt(seconds) * 1_000_000_000n });
+  const host = clock(5);
+  using session = await start({ ...loaded, host, elf: BOOTTIME, argv: ['guest'], monotonicPassthrough });
+  host.clock = () => 8_000_000_000n;
+  const core = inMemory(collect(session, 100).file);
+  using restored = await restore({ ...loaded, snapshot: session.snapshot(), host: clock(42) });
+  using resumed = await start({ ...loaded, core, host: clock(42), monotonicPassthrough });
+  expect(session.step()).toMatchObject({ kind: 'exit', code: monotonicPassthrough ? 8 : 3 });
+  for (const run of [restored, resumed]) expect(run.step()).toMatchObject({ kind: 'exit', code: monotonicPassthrough ? 42 : 3 });
+});
+
 describe('start with core', () => {
+  test('starts the last child of a run with 65 live processes', async ({ loaded }) => {
+    const memoryBytes = 6 << 20;
+    using session = await start({ ...loaded, host: memoryHost(), elf: WAITING_FAMILY, argv: ['guest'], memoryBytes, waitForSignal: true });
+    expect(session.step().kind).toBe('wait');
+    const core = inMemory(collect(session, 164).file);
+    using resumed = await start({ ...loaded, host: memoryHost(), memoryBytes, core, waitForSignal: true });
+    expect(resumed.memoryReport().processes.map(p => p.pid)).toEqual([164]);
+    expect(resumed.sendSignal('SIGTERM')).toBe(true);
+    expect(await drive(resumed)).toMatchObject({ kind: 'signal', signal: 'SIGTERM' });
+  });
+
   test('goes on from the core of a run where it was written', async ({ module }) => {
     let file: Uint8Array;
     {

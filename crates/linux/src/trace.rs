@@ -1,6 +1,11 @@
+#![forbid(unsafe_code)]
+
 use crate::sched_log::{self, Event};
 use crate::thread::{Thread, Wait, Worker};
+use crate::workers::Origin;
 use crate::ArmuLinux;
+use alloc::collections::BTreeMap;
+use armuser_linux_logic::args::uint;
 use std::sync::Mutex;
 
 const CAP: usize = 1 << 20;
@@ -49,21 +54,22 @@ pub(crate) fn end_code(result: i32, ev: &armuser_core::ffi::RawEvent) -> u32 {
 #[cfg(not(feature = "aarch32"))]
 pub(crate) fn call_words(end: u32, core: crate::guest::Core) -> [u32; 8] {
     let (x0, x4) = (core.x(0), core.x(4));
-    [end, core.x(8) as u32, core.x(1) as u32, x0 as u32, (x0 >> 32) as u32, core.x(2) as u32, x4 as u32, (x4 >> 32) as u32]
+    [end, uint(core.x(8)), uint(core.x(1)), uint(x0), uint(x0 >> 32), uint(core.x(2)), uint(x4), uint(x4 >> 32)]
 }
 #[cfg(feature = "aarch32")]
 pub(crate) fn call_words(end: u32, call: Option<crate::entry::Decoded>) -> [u32; 8] {
     let Some(call) = call.filter(|_| end == 1) else { return [end, 0, 0, 0, 0, 0, 0, 0] };
     let [x0, x1, x2, _, x4, _] = call.args;
-    [end, call.original as u32, x1 as u32, x0 as u32, (x0 >> 32) as u32, x2 as u32, x4 as u32, (x4 >> 32) as u32]
+    [end, uint(call.original), uint(x1), uint(x0), uint(x0 >> 32), uint(x2), uint(x4), uint(x4 >> 32)]
 }
 
 // The wait of a thread: 0 none, 1 Retry, 2 Poll, 3 Futex, 4 Sleep, 5 a host call not held, 6 held, 7 Vfork; 9 for a thread that is gone.
 pub(crate) fn wait_code(t: Option<&Thread>) -> u32 {
-    match t.map(|t| t.wait) {
+    match t.map(|t| &t.wait) {
         None => 9,
         Some(Wait::None) => 0,
-        Some(Wait::Retry) => 1,
+        Some(Wait::TerminalRead(_)) if t.is_some_and(Thread::polling) => 2,
+        Some(Wait::Retry | Wait::TerminalRead(_)) => 1,
         Some(Wait::Poll) => 2,
         Some(Wait::Futex { .. }) => 3,
         Some(Wait::Sleep { .. }) => 4,
@@ -73,8 +79,8 @@ pub(crate) fn wait_code(t: Option<&Thread>) -> u32 {
     }
 }
 
+#[derive(Default)]
 struct Run {
-    id: usize,
     events: Vec<Event>,
     written: bool,
     dropped: u32,
@@ -82,19 +88,11 @@ struct Run {
     open: Option<(i64, u64)>,
 }
 
-static RUNS: Mutex<Vec<Run>> = Mutex::new(Vec::new());
+static RUNS: Mutex<BTreeMap<usize, Run>> = Mutex::new(BTreeMap::new());
 
 fn with_run<R>(p: *const ArmuLinux, f: impl FnOnce(&mut Run) -> R) -> R {
     let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
-    let id = p as usize;
-    let at = match runs.iter().position(|r| r.id == id) {
-        Some(at) => at,
-        None => {
-            runs.push(Run { id, events: Vec::new(), written: false, dropped: 0, open: None });
-            runs.len() - 1
-        }
-    };
-    f(&mut runs[at])
+    f(runs.entry(p.addr()).or_default())
 }
 
 fn append(r: &mut Run, kind: u32, v: &[u32]) {
@@ -103,8 +101,9 @@ fn append(r: &mut Run, kind: u32, v: &[u32]) {
         return;
     }
     let mut e = Event::default();
-    e[0] = kind;
-    for (to, from) in e[1..].iter_mut().zip(v) {
+    let [tag, args @ ..] = &mut e;
+    *tag = kind;
+    for (to, from) in args.iter_mut().zip(v) {
         *to = *from;
     }
     r.events.push(e);
@@ -122,6 +121,44 @@ impl ArmuLinux {
         });
     }
 
+    pub(crate) fn trace_event(&mut self, ran: &Result<armuser_core::ffi::RawEvent, i32>, event: &crate::event::Event<'_>, from: Origin) {
+        // Faults need the frame check first. Only prepare_call knows whether a posted call runs beside peers.
+        if matches!(event, crate::event::Event::Fault(_)) || matches!((from, event), (Origin::Worker, crate::event::Event::Call(_))) {
+            return;
+        }
+        let code = ran.as_ref().map_or(5, |ev| end_code(armuser_core::ffi::ARMU_OK, ev));
+        match from {
+            Origin::Worker => self.trace_ended(code, 0),
+            Origin::Here => {
+                #[cfg(not(feature = "aarch32"))]
+                let Some(p) = self.procs.get(self.cur) else {
+                    return;
+                };
+                let words = call_words(code, crate::arm_only!(self.trace_call(code, ran), p.core));
+                let [end, nr, arg, ..] = words;
+                self.trace(TURN, &[end, nr, arg]);
+            }
+        }
+    }
+
+    pub(crate) fn trace_fault(&self, from: Origin, code: u32) {
+        match from {
+            Origin::Worker => self.trace_ended(code, 0),
+            Origin::Here => {
+                let Some(p) = self.procs.get(self.cur) else { return };
+                let words = call_words(code, crate::arm_only!(Some(p.decode_entry()), p.core));
+                let [end, nr, arg, ..] = words;
+                self.trace(TURN, &[end, nr, arg]);
+            }
+        }
+    }
+
+    pub(crate) fn trace_ended(&self, code: u32, beside: u32) {
+        let Some(p) = self.procs.get(self.cur) else { return };
+        let [end, nr, x1, lo, hi, x2, lo4, hi4] = call_words(code, crate::arm_only!(Some(p.decode_entry()), p.core));
+        self.trace(ENDED, &[end, nr, x1, lo, hi, x2, lo4, hi4, beside]);
+    }
+
     fn thread_of(&self, tid: i64) -> Option<&Thread> {
         self.procs.iter().flat_map(|p| p.each_thread()).find(|t| t.tid == tid)
     }
@@ -131,7 +168,7 @@ impl ArmuLinux {
         let tid = self.procs.get(self.cur).map_or(0, |p| p.th.tid);
         with_run(self, |r| {
             r.written |= attached != 0;
-            append(r, STEP, &[budget as u32, (budget >> 32) as u32, attached, tid as u32]);
+            append(r, STEP, &[uint(budget), uint(budget >> 32), attached, uint(tid.cast_unsigned())]);
         });
     }
 
@@ -146,7 +183,7 @@ impl ArmuLinux {
         let (tid, wait) = (t.tid, wait_code(Some(t)));
         with_run(self, |r| {
             r.open = Some((tid, used));
-            append(r, BEGIN, &[tid as u32, worker, wait]);
+            append(r, BEGIN, &[uint(tid.cast_unsigned()), worker, wait]);
         });
     }
 
@@ -154,7 +191,7 @@ impl ArmuLinux {
     pub(crate) fn trace_close(&self, used: u64) {
         let Some((tid, began)) = with_run(self, |r| r.open.take()) else { return };
         let wait = wait_code(self.thread_of(tid));
-        let v = [word(self.waiting as u64), self.result, self.reason, wait, word(used.saturating_sub(began))];
+        let v = [u32::try_from(self.waiting).unwrap_or(u32::MAX), self.result, self.reason, wait, word(used.saturating_sub(began))];
         self.trace(END, &v);
     }
 }
@@ -163,11 +200,11 @@ impl ArmuLinux {
 pub(crate) fn flush(p: *const ArmuLinux) {
     let run = {
         let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(at) = runs.iter().position(|r| r.id == p as usize) else { return };
-        runs.swap_remove(at)
+        let Some(run) = runs.remove(&p.addr()) else { return };
+        run
     };
     let Some(to) = std::env::var_os("ARMUSER_SCHED_TRACE") else { return };
-    if let Err(e) = sched_log::write(to.as_ref(), &run.events, run.dropped, run.written) {
+    if let Err(e) = sched_log::write(run.written.then_some(to.as_ref()), &run.events, run.dropped) {
         eprintln!("armuser: could not write scheduler trace: {e}");
         std::process::exit(1);
     }

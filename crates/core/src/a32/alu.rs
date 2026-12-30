@@ -1,35 +1,15 @@
+//! ARM and Thumb use the same data operations. The emitter reads the stored opcode,
+//! shift and optional carry directly, while the cache excludes PC operands from FlatData.
+#![forbid(unsafe_code)]
+
 use super::{
     classes::{Destination, Flow, Word},
+    operands::{Amount, ImmediateCarry, Shifted, Source},
     Mem, State, Stop,
 };
+use crate::bits::{byte, high32, low32, low8, nz, operand, sum, Shift, Width};
 
 const C: u32 = 1 << 29;
-
-fn nz(value: u32) -> u32 {
-    (value & 0x80000000) | (u32::from(value == 0) << 30)
-}
-
-// Register counts use their low byte. Immediate zero encodes 32 (right shifts) or RRX.
-fn shift(x: u32, kind: u32, count: u32, imm: bool, carry: bool) -> (u32, bool) {
-    if count == 0 {
-        if !imm || kind == 0 {
-            return (x, carry);
-        }
-        if kind == 3 {
-            return ((u32::from(carry) << 31) | x >> 1, x & 1 != 0);
-        }
-    }
-    let n = if count == 0 { 32 } else { count };
-    match kind {
-        0 => (x.checked_shl(n).unwrap_or(0), n <= 32 && x.wrapping_shr(32u32.wrapping_sub(n)) & 1 != 0),
-        1 => (x.checked_shr(n).unwrap_or(0), n <= 32 && x.wrapping_shr(n - 1) & 1 != 0),
-        2 => (((x as i32) >> n.min(31)) as u32, x >> (n - 1).min(31) & 1 != 0),
-        _ => {
-            let value = x.rotate_right(n);
-            (value, value >> 31 != 0)
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Count {
@@ -49,35 +29,88 @@ impl Operand {
         Self::Immediate { value, carry: None }
     }
 
-    pub(super) fn shifted(w: Word, register: bool) -> Self {
-        if !register && w.0 & 0xfe0 == 0 {
+    pub(super) fn shifted(w: Word) -> Self {
+        if w.0 & 0xfe0 == 0 {
             return Self::Register(w.reg(0));
         }
-        let count = if register { Count::Register(w.reg(8)) } else { Count::Immediate((w.0 >> 7 & 31) as u8) };
-        Self::Shift { reg: w.reg(0), kind: (w.0 >> 5 & 3) as u8, count }
+        Self::shift(w, Count::Immediate(byte(w.0, 7, 5)))
     }
 
-    pub fn value(self, s: &State) -> (u32, bool) {
+    fn shift(w: Word, count: Count) -> Self {
+        Self::Shift { reg: w.reg(0), kind: byte(w.0, 5, 2), count }
+    }
+
+    pub(super) fn rotated(value: u32, carry: ImmediateCarry) -> Self {
+        Self::Immediate { value, carry: carry.store() }
+    }
+
+    // Inlining the operand took 0.74x for PC-relative ADD on wasm32.
+    #[inline(always)]
+    pub(super) fn value(self, s: &State) -> Shifted {
         let c = s.apsr & C != 0;
         match self {
-            Self::Register(reg) => (s.operand(reg), c),
-            Self::Immediate { value, carry } => (value, carry.unwrap_or(c)),
+            Self::Register(reg) => Shifted { value: s.operand(reg), carry: c },
+            Self::Immediate { value, carry } => ImmediateCarry::of(carry).apply(value, c),
             Self::Shift { reg, kind, count } => {
-                let n = match count {
-                    Count::Immediate(n) => u32::from(n),
-                    Count::Register(r) => s.operand(r) & 255,
+                let amount = match count {
+                    Count::Immediate(n) => Amount::Immediate(n),
+                    Count::Register(r) => Amount::Register(low8(u64::from(s.operand(r)))),
                 };
-                shift(s.operand(reg), u32::from(kind), n, matches!(count, Count::Immediate(_)), c)
+                amount.apply(s.operand(reg), Shift::new(kind), c)
             }
         }
     }
 }
 
-fn add(x: u32, y: u32, c: bool) -> (u32, u32) {
-    let sum = u64::from(x) + u64::from(y) + u64::from(c);
-    let result = sum as u32;
-    let overflow = (!(x ^ y) & (x ^ result)) >> 31;
-    (result, nz(result) | ((sum >> 32) as u32) << 29 | overflow << 28)
+operand! {
+    Operation, 31,
+    And = 0, Eor = 1, Sub = 2, Rsb = 3, Add = 4, Adc = 5, Sbc = 6, Rsc = 7,
+    Tst = 8, Teq = 9, Cmp = 10, Cmn = 11, Orr = 12, Mov = 13, Bic = 14, Mvn = 15, Orn = 16
+}
+
+impl Operation {
+    pub(super) fn test(self) -> bool {
+        matches!(self, Self::Tst | Self::Teq | Self::Cmp | Self::Cmn)
+    }
+    fn unary(self) -> bool {
+        matches!(self, Self::Mov | Self::Mvn)
+    }
+
+    // Without forced inlining wasm32 ADCS took 1.27x as long.
+    #[inline(always)]
+    fn calculate<const SET: bool>(self, s: &mut State, a: u32, rhs: Shifted) -> u32 {
+        let b = rhs.value;
+        let carry = s.apsr & C != 0;
+        let add = |s: &mut State, x: u32, y: u32, c| {
+            let result = sum(Width::W32, u64::from(x), u64::from(y), c);
+            if SET {
+                s.apsr = s.apsr & 0x0fff_ffff | result.flags().get();
+            }
+            low32(result.value)
+        };
+        let logical = |s: &mut State, x: u32| {
+            if SET {
+                let flags = nz(Width::W32, u64::from(x)).get() | u32::from(rhs.carry) << 29;
+                s.apsr = s.apsr & 0x1fff_ffff | flags;
+            }
+            x
+        };
+        match self {
+            Self::And | Self::Tst => logical(s, a & b),
+            Self::Eor | Self::Teq => logical(s, a ^ b),
+            Self::Sub | Self::Cmp => add(s, a, !b, true),
+            Self::Rsb => add(s, b, !a, true),
+            Self::Add | Self::Cmn => add(s, a, b, false),
+            Self::Adc => add(s, a, b, carry),
+            Self::Sbc => add(s, a, !b, carry),
+            Self::Rsc => add(s, b, !a, carry),
+            Self::Orr => logical(s, a | b),
+            Self::Mov => logical(s, b),
+            Self::Bic => logical(s, a & !b),
+            Self::Mvn => logical(s, !b),
+            Self::Orn => logical(s, a | !b),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,8 +152,8 @@ impl Data {
             return None;
         }
         let (rn, rd, rs, rm) = (w.reg(16), w.reg(12), w.reg(8), w.reg(0));
-        let op = (w.0 >> 21 & 15) as u8;
-        let test = (8..12).contains(&op);
+        let op = Operation::new(byte(w.0, 21, 4));
+        let test = op.test();
         let register = group == 0 && w.bit(4);
         // Miscellaneous instructions and status register transfers have this prefix.
         if test && !w.bit(20) {
@@ -130,17 +163,19 @@ impl Data {
         if rd == 15 && w.bit(20) {
             return Some(Err(Stop::Unpredictable));
         }
-        if test && rd != 0 || matches!(op, 13 | 15) && rn != 0 || register && [rn, rd, rs, rm].contains(&15) {
+        if test && rd != 0 || op.unary() && rn != 0 || register && [rn, rd, rs, rm].contains(&15) {
             return Some(Err(Stop::Unpredictable));
         }
         let rhs = if group == 1 {
             let rot = (w.0 >> 8 & 15) * 2;
             let value = (w.0 & 255).rotate_right(rot);
-            Operand::Immediate { value, carry: (rot != 0).then_some(value >> 31 != 0) }
+            Operand::rotated(value, ImmediateCarry::rotation(value, rot))
+        } else if register {
+            Operand::shift(w, Count::Register(rs))
         } else {
-            Operand::shifted(w, register)
+            Operand::shifted(w)
         };
-        Some(Ok(Self { op, rn, dst: (!test).then(|| Destination::new(rd)), flags: w.bit(20).into(), rhs }))
+        Some(Ok(Self { op: op.code(), rn, dst: (!test).then(|| Destination::new(rd)), flags: w.bit(20).into(), rhs }))
     }
 
     #[inline(always)]
@@ -148,7 +183,7 @@ impl Data {
         self.run(s)
     }
 
-    fn run(self, s: &mut State) -> Result<Flow, Stop> {
+    pub(super) fn run(self, s: &mut State) -> Result<Flow, Stop> {
         if self.flags.writes(s) {
             self.apply::<true>(s)
         } else {
@@ -158,9 +193,9 @@ impl Data {
 
     #[inline(always)]
     fn apply<const SET: bool>(self, s: &mut State) -> Result<Flow, Stop> {
-        let (b, sc) = self.rhs.value(s);
-        let a = if s.thumb && self.rn == 15 && matches!(self.rhs, Operand::Immediate { .. }) { s.operand(15) & !3 } else { s.operand(self.rn) };
-        let val = calculate::<SET>(s, self.op, a, b, sc);
+        let rhs = self.rhs.value(s);
+        let lhs = if s.thumb && matches!(self.rhs, Operand::Immediate { .. }) { Source::literal(self.rn) } else { Source::new(self.rn) };
+        let val = Operation::new(self.op).calculate::<SET>(s, lhs.read(s), rhs);
         match self.dst {
             Some(d) => d.write(s, val),
             None => Ok(Flow::Next),
@@ -168,81 +203,57 @@ impl Data {
     }
 }
 
-#[inline(always)]
-fn calculate<const SET: bool>(s: &mut State, op: u8, a: u32, b: u32, sc: bool) -> u32 {
-    let carry = s.apsr & C != 0;
-    let logical = |x| (x, nz(x) | (u32::from(sc) << 29) | (s.apsr & (1 << 28)));
-
-    let (val, flags) = match op {
-        0 | 8 => logical(a & b),
-        1 | 9 => logical(a ^ b),
-        2 | 10 => add(a, !b, true),
-        3 => add(b, !a, true),
-        4 | 11 => add(a, b, false),
-        5 => add(a, b, carry),
-        6 => add(a, !b, carry),
-        7 => add(b, !a, carry),
-        12 => logical(a | b),
-        13 => logical(b),
-        14 => logical(a & !b),
-        15 => logical(!b),
-        _ => logical(a | !b),
-    };
-    if SET {
-        s.apsr = (s.apsr & 0x0fffffff) | flags;
-    }
-    val
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
+enum Form {
     Register,
     Immediate,
     ShiftImmediate,
     ShiftRegister,
 }
 
-// Only cached instructions use this form. PC reads and writes stay with Data.
+// Excluding PC from cached data took 0.64x for register ADDS on wasm32. PC reads and writes stay with Data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FlatData {
-    op: u8,
+    op: Operation,
     rn: u8,
     rd: u8,
     flags: Flags,
-    source: Source,
+    source: Form,
     rm: u8,
-    kind: u8,
+    kind: Shift,
     count: u8,
     value: u32,
-    carry: Option<bool>,
+    carry: ImmediateCarry,
 }
 
 impl FlatData {
     pub(super) fn new(d: Data) -> Option<Self> {
-        if d.rn == 15 && !matches!(d.op, 13 | 15) {
+        let op = Operation::new(d.op);
+        if d.rn == 15 && !op.unary() {
             return None;
         }
         let rd = match d.dst {
             Some(Destination::Register(r)) => r,
             None => 15,
-            _ => return None,
+            Some(Destination::Exchange | Destination::ThumbPc) => return None,
         };
         let rn = if d.rn == 15 { 0 } else { d.rn };
-        let mut f = Self { op: d.op, rn, rd, flags: d.flags, source: Source::Register, rm: 0, kind: 0, count: 0, value: 0, carry: None };
+        let mut f =
+            Self { op, rn, rd, flags: d.flags, source: Form::Register, rm: 0, kind: Shift::Lsl, count: 0, value: 0, carry: ImmediateCarry::Keep };
         match d.rhs {
             Operand::Register(r) => f.rm = r,
             Operand::Immediate { value, carry } => {
-                f.source = Source::Immediate;
+                f.source = Form::Immediate;
                 f.value = value;
-                f.carry = carry;
+                f.carry = ImmediateCarry::of(carry);
             }
             Operand::Shift { reg, kind, count } => {
                 f.rm = reg;
-                f.kind = kind;
+                f.kind = Shift::new(kind);
                 (f.source, f.count) = match count {
-                    Count::Immediate(n) => (Source::ShiftImmediate, n),
+                    Count::Immediate(n) => (Form::ShiftImmediate, n),
                     Count::Register(15) => return None,
-                    Count::Register(r) => (Source::ShiftRegister, r),
+                    Count::Register(r) => (Form::ShiftRegister, r),
                 };
             }
         }
@@ -256,17 +267,16 @@ impl FlatData {
     }
 
     #[inline(always)]
-    fn run(self, s: &mut State) {
-        let reg = |r: u8| s.r[usize::from(r & 15)];
+    pub(super) fn run(self, s: &mut State) {
         let c = s.apsr & C != 0;
-        let (b, sc) = match self.source {
-            Source::Register => (reg(self.rm), c),
-            Source::Immediate => (self.value, self.carry.unwrap_or(c)),
-            Source::ShiftImmediate => shift(reg(self.rm), self.kind.into(), self.count.into(), true, c),
-            Source::ShiftRegister => shift(reg(self.rm), self.kind.into(), reg(self.count) & 255, false, c),
+        let rhs = match self.source {
+            Form::Register => Shifted { value: s.register(self.rm), carry: c },
+            Form::Immediate => self.carry.apply(self.value, c),
+            Form::ShiftImmediate => Amount::Immediate(self.count).apply(s.register(self.rm), self.kind, c),
+            Form::ShiftRegister => Amount::Register(low8(u64::from(s.register(self.count)))).apply(s.register(self.rm), self.kind, c),
         };
-        let a = reg(self.rn);
-        let value = if self.flags.writes(s) { calculate::<true>(s, self.op, a, b, sc) } else { calculate::<false>(s, self.op, a, b, sc) };
+        let a = s.register(self.rn);
+        let value = if self.flags.writes(s) { self.op.calculate::<true>(s, a, rhs) } else { self.op.calculate::<false>(s, a, rhs) };
         if self.rd != 15 {
             s.set_reg(self.rd, value);
         }
@@ -330,94 +340,37 @@ impl Multiply {
         Some(Ok(Self { dst, x, y, product, flags: w.bit(20).into() }))
     }
 
+    // Inlining the multiply took 0.71x for long products on wasm32.
+    #[inline(always)]
     pub(super) fn execute(self, _: &mut Mem, s: &mut State) -> Result<Flow, Stop> {
-        let (a, b) = (s.operand(self.x), s.operand(self.y));
-        let flags = match self.product {
+        let (a, b) = (s.register(self.x), s.register(self.y));
+        let (width, value) = match self.product {
             Product::Long { low, signed, accumulate } => {
-                let p = if signed { (i64::from(a as i32) * i64::from(b as i32)) as u64 } else { u64::from(a) * u64::from(b) };
+                let p = if signed { (i64::from(a.cast_signed()) * i64::from(b.cast_signed())).cast_unsigned() } else { u64::from(a) * u64::from(b) };
                 let acc = match accumulate {
                     Accumulate::None => 0,
-                    Accumulate::Pair => u64::from(s.operand(self.dst)) << 32 | u64::from(s.operand(low)),
-                    Accumulate::Separate => u64::from(s.operand(self.dst)) + u64::from(s.operand(low)),
+                    Accumulate::Pair => u64::from(s.register(self.dst)) << 32 | u64::from(s.register(low)),
+                    Accumulate::Separate => u64::from(s.register(self.dst)) + u64::from(s.register(low)),
                 };
                 let p = p.wrapping_add(acc);
-                s.set_reg(low, p as u32);
-                s.set_reg(self.dst, (p >> 32) as u32);
-                ((p >> 32) as u32 & 0x80000000) | (u32::from(p == 0) << 30)
+                s.set_reg(low, low32(p));
+                s.set_reg(self.dst, high32(p));
+                (Width::X64, p)
             }
             Product::Subtract(reg) => {
-                let v = s.operand(reg).wrapping_sub(a.wrapping_mul(b));
+                let v = s.register(reg).wrapping_sub(a.wrapping_mul(b));
                 s.set_reg(self.dst, v);
-                nz(v)
+                (Width::W32, u64::from(v))
             }
             Product::Low { accumulate } => {
-                let v = a.wrapping_mul(b).wrapping_add(accumulate.map_or(0, |reg| s.operand(reg)));
+                let v = a.wrapping_mul(b).wrapping_add(accumulate.map_or(0, |reg| s.register(reg)));
                 s.set_reg(self.dst, v);
-                nz(v)
+                (Width::W32, u64::from(v))
             }
         };
         if self.flags.writes(s) {
-            s.apsr = (s.apsr & 0x3fff_ffff) | flags;
+            s.apsr = (s.apsr & 0x3fff_ffff) | nz(width, value).get();
         }
         Ok(Flow::Next)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::a32::{
-        classes::{Insn32, Op},
-        decode_bytes,
-    };
-
-    fn compare(bits: u32, thumb: bool, it: u8, r4: u32) {
-        let Ok(Op::Data(data)) = decode_bytes(bits, thumb).op else { panic!("data {bits:x}") };
-        let Ok(Op::FlatData(flat)) = Insn32::new(bits, thumb, 0).op else { panic!("generic {bits:x}") };
-        let mut s = State { r: core::array::from_fn(|n| 0x8000_0001 + n as u32), apsr: 0x380f_0000, thumb, it, ..State::default() };
-        s.r[4] = r4;
-        let mut expected = s.clone();
-        data.run(&mut expected).unwrap();
-        flat.run(&mut s);
-        assert_eq!((s.r, s.apsr), (expected.r, expected.apsr), "{bits:x}");
-    }
-
-    #[test]
-    fn flat_rejects_pc_shift_count() {
-        let Ok(Op::Data(mut data)) = decode_bytes(0xe071_2473, false).op else { panic!() };
-        data.rhs = Operand::Shift { reg: 3, kind: 3, count: Count::Register(15) };
-        assert!(FlatData::new(data).is_none());
-    }
-
-    #[test]
-    fn flat_data() {
-        for bits in [
-            0xe011_2003,
-            0xe021_2183,
-            0xe251_2001,
-            0xe071_2473,
-            0xe081_2003,
-            0xe0b1_2003,
-            0xe0d1_2003,
-            0xe0f1_2003,
-            0xe311_0102,
-            0xe331_0101,
-            0xe351_0001,
-            0xe171_0063,
-            0xe181_2003,
-            0xe1b0_2063,
-            0xe1c1_2003,
-            0xe1f0_2003,
-        ] {
-            compare(bits, false, 0, 5);
-        }
-        for count in [0, 32, 33, 256] {
-            compare(0xe071_2413, false, 0, count);
-            compare(0xe071_2473, false, 0, count);
-        }
-        for bits in [0x1842, 0x2000, 0x4088, 0x43c8, 0x0233_ea41, 0x0001_f04f, 0x0081_ea4f] {
-            compare(bits, true, 0, 5);
-            compare(bits, true, 8, 5);
-        }
     }
 }

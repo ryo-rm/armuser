@@ -1,3 +1,5 @@
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+
 // The record of the steps of compiled code with shared memory that proofs/core/CoreJit.tla has as actions, for the check of runs against the
 // model (proofs/core/CoreJitTrace.tla). Built only with cfg(armuser_jit_trace), which the traced build of the thread tests
 // sets (cmake/compiled_modules.cmake): no other build has a line of it.
@@ -39,7 +41,7 @@ pub const ENGINE_NEW: u32 = 11; // e, serial
 pub const ENGINE_FREE: u32 = 12; // e
 pub const CPU_NEW: u32 = 13; // e, cpu: under mu
 pub const CPU_FREE: u32 = 14; // e, cpu: under mu
-pub const FREE_PAGE: u32 = 15; // page: freed (free_page)
+pub const FREE_PAGE: u32 = 15; // page: freed (Reclaim::page)
 pub const WORKER: u32 = 16; // take, number (u32::MAX for none): under SLOTS.lock
 pub const TAKE: u32 = 17; // n, who, first (0 for none): under SLOTS.lock
 pub const GIVE: u32 = 18; // first, n: under SLOTS.lock
@@ -83,22 +85,28 @@ fn unlock() {
     LOCK.store(0, Release);
 }
 
+fn thread_number() -> u32 {
+    // SAFETY: NEXT is a permanent atomic counter shared by the traced workers.
+    unsafe { armu_test_trace_thread(&NEXT) }
+}
+
 fn append(kind: u32, v: &[u32]) {
-    let at = LEN.load(Relaxed) as usize;
+    let len = LEN.load(Relaxed);
+    let at = crate::bits::index(len);
     let Some(slot) = BUF.get(at * EVENT..(at + 1) * EVENT) else {
         DROPPED.fetch_add(1, Relaxed);
         return;
     };
     let mut words = [0u32; EVENT];
     words[0] = kind;
-    words[1] = unsafe { armu_test_trace_thread(&NEXT) };
+    words[1] = thread_number();
     for (to, from) in words[2..].iter_mut().zip(v) {
         *to = *from;
     }
     for (to, from) in slot.iter().zip(words) {
         to.store(from, Relaxed);
     }
-    LEN.store(at as u32 + 1, Relaxed);
+    LEN.store(len + 1, Relaxed);
 }
 
 // One event.
@@ -127,7 +135,7 @@ impl Drop for Hold {
 
 // An address as the events hold it: the trace is of wasm32 builds.
 pub fn id<T: ?Sized>(p: *const T) -> u32 {
-    p as *const u8 as usize as u32
+    u32::try_from(p.addr()).unwrap_or_default()
 }
 
 // For the test entry armu_test_jit_trace (api.rs): the first word of the buffer, the events in it and those dropped.

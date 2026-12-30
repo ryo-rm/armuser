@@ -829,7 +829,9 @@ TEST_CASE("test_mmap_of_a_file_reads_on_after_a_short_answer_of_the_host") {
 TEST_CASE("test_brk_keeps_the_page_of_an_unaligned_break") {
   Program p;
   const uint64_t heap = 0x400000 + kImage;   // the heap begins where the image ends
-  p.code.sys(NR_brk, {heap + 0x123}, 18).spin().sys(NR_brk, {heap + 0x3000}, 19).sys(NR_write, {1, heap, 0x1000}, 21).finish();
+  p.code.sys(NR_brk, {heap + 0x123}, 18);
+  peek(p.code, heap, 10);   // Fault in the page before the fixture writes through the engine.
+  p.code.spin().sys(NR_brk, {heap + 0x3000}, 19).sys(NR_write, {1, heap, 0x1000}, 21).finish();
   p.data = [=](Proc &g) { pattern(g, heap, kPage, 9); };
   ends_as_at_hand(p);
   const Outcome want = outcome(p, nullptr);

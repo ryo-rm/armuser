@@ -449,7 +449,7 @@ TEST_CASE("test_the_real_interval_timer_is_due_again_a_whole_interval_after_it_w
   g.host.in_open = true;
   g.host.sleep_again = true;
   CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
-  CHECK_EQ(g.out.timeout_ns, 10000000);
+  CHECK_EQ(g.out.timeout_ns, -1);                       // blocked SIGALRM cannot end the read
   g.host.now_ns += 13000000;                             // the host comes back 3 ms late
   g.host.in = "x";
   CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
@@ -530,7 +530,7 @@ TEST_CASE("test_the_write_end_of_a_pipe_is_writable_while_pipe_buf_bytes_fit_and
   CHECK_EQ(g.x(20), -11);   // EAGAIN
   CHECK_EQ(g.x(21), 0);     // less than PIPE_BUF bytes of room: not writable
   CHECK_EQ(g.x(22), 0);
-  CHECK_EQ(g.x(23), 65500);
+  CHECK_EQ(g.x(23), 16 * 4000);   // each page holds forty complete writes
   CHECK_EQ(g.x(24), 1);
 }
 

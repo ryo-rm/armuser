@@ -181,7 +181,7 @@ int32_t armu_linux_profile_clear(armu_linux *p);
    Call it between two calls of armu_linux_step, as for a snapshot.
    Threads: each thread of the process, the one whose turn it was first: NT_PRSTATUS with its tid, the parent, group and session of the process, its
    blocked signals and those pending for it or the process, and for the first thread the signal that ended the process (0 for a process that lives).
-   Notes of the process: NT_PRPSINFO (ids, user and group, the name of the thread with the pid, the first 79 bytes of the arguments), NT_SIGINFO
+   Notes of the process: NT_PRPSINFO (ids, user and group, the leader's name even after its exit, the first 79 bytes of the arguments), NT_SIGINFO
    (si_signo) when a signal ended it, NT_AUXV (the auxiliary vector its program started with), NT_FILE (the mappings of files with their paths)
    and ARMU_LINUX_CORE_NOTE (below), which a debugger skips.
    Memory: one PT_LOAD segment for each mapping of the memory report (the program, the heap, the stack, mmap), with the protection the guest asked
@@ -195,14 +195,18 @@ int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn 
 
 /* The note of armuser in a core file: name "ARMUSER", type ARMU_LINUX_CORE_NOTE. It holds what a standard core does not and a run started from the
    core needs to go on as the run that wrote it: the memory size of the process, its ids and the next id of the run, user, group and umask, its capability sets and securebits, the
-   program break, the stack, the program (armu_elf_image), the turn of the scheduler, the monotonic clock, the cpu time and the interval timers, for each thread its tid, blocked and pending signals,
+   program break, the stack, the program (armu_elf_image), the turn of the scheduler, the monotonic clock and elapsed time, the cpu time and the interval timers, for each thread its tid, blocked and pending signals,
    alternate signal stack, set_tid_address and robust list words, name and whether it waits in a way a start cannot redo, the signal actions,
+   the optional job stop (tag 17, one little-endian uint32_t signal from 19 through 22, absent for a running process),
+   the number of tasks created and last id allocated (tag 18, two little-endian uint64_t values),
+   the process layout (tag 19, eight little-endian uint64_t values giving the start and end of code, the start and end of data,
+   the initial stack pointer, the start of the arguments and the start and end of the environment),
    the information of pending signals, the working directory, the mappings as the guest made them (protection, file, offset, the ranges of
    madvise, which of them grow down, and what the accesses to each range may do), the pages of the memory that are taken and the pages of the lazy areas that have memory, and the descriptor table with each open
    file: a stream of the host by its number, a file the layer opened by its path, flags, position and identity, or an end of a pipe with the bytes
-   the pipe holds; any other file is named by kind only. And flags for what the process had that a start does not carry. A record, little
-   endian: a header (u32 size, u32 version, then the members above that have a fixed size) and tagged records (u32 tag, u32 length, payload
-   padded to 8). A later version adds members at the end of the header and new tags; a reader skips what it does not know. */
+   the pipe holds. Any other file is named by kind only. The flags include monotonic_passthrough (bit 3) and what a start does not carry.
+   Version 2 keeps the 104-byte little-endian header of version 1 (u32 size, u32 version, then the fixed members) and tagged records
+   (u32 tag, u32 length, payload padded to 8). A reader skips unknown tags and any extension at the end of the header. */
 #define ARMU_LINUX_CORE_NOTE 0x41524d55   /* "ARMU" */
 
 /* Starting from a core file. armu_linux_exec_core takes the place of armu_linux_exec: the process of a core file becomes the initial process of a
@@ -218,13 +222,23 @@ int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn 
    (a segment that lies neither in that memory nor in the range of the lazy areas is ARMU_ERR_FORMAT), the threads in their order with their registers and state,
    the scheduler's turn, the signal actions and pending signals, the descriptors: a stream of the host as the same number of this host, a file
    opened again by its path at its first use and refused there as after a restore when the path names another file than it named at the start
-   (linux.h, "Snapshot and restore"), a pipe with its bytes. The monotonic clock goes on from where the core was written, as after a restore, and with it the interval
-   timers. A thread that waited in a system call runs the call again: the layer leaves pc at the svc of a call that waits. A core is of one
-   process, whose ppid then names no process of the run. Not carried, and refused with ARMU_ERR_UNIMPL by name: child processes (running, or
+   (linux.h, "Snapshot and restore"), a pipe with its bytes. The monotonic clock continues from the core unless the new configuration
+   enables monotonic_passthrough. For a core without elapsed time the saved monotonic reading is the guest time. Changing this setting
+   preserves the remaining time of interval timers. Only when both runs enable it does ITIMER_REAL keep its absolute host deadline.
+   A core without the setting counts as having it off. A thread that waited in a system call runs the call again at its svc.
+   A core holds one process. The writer keeps the original parent in the standard notes and uses 1 for a parent left behind in the
+   ARMUSER note. Version 1 cores without task counters can name that original parent in all notes. Restart uses 1 for it too.
+   Without an ARMUSER note, restart uses 1 for a valid parent outside the core, whether given by NT_PRPSINFO or the first NT_PRSTATUS.
+   A saved allocation cursor below 101 starts at 101. The parent id used at restart must be 0 or 1 and differ from the pid.
+   A different parent, a repeated ARMUSER or NT_PRPSINFO note, a repeated thread id or a thread id of 1 gives ARMU_ERR_FORMAT. In a core with an
+   ARMUSER note, NT_PRPSINFO, if present, must be 136 bytes with a NUL within the 16-byte leader name. A departed leader needs this note
+   with the process's pid. The note carries at most 64 signal records for the process and 64 for each thread. Violations give ARMU_ERR_FORMAT.
+   Not carried, and refused with ARMU_ERR_UNIMPL by name: child processes (running, or
    exited and not waited for), a working directory or an open file whose name was removed, POSIX timers, a shared mapping, a vfork in progress, queued real-time signals, an eventfd, epoll set,
-   socket or other file of a kind of its own, a descriptor of a symbolic link itself, and a thread waiting in a host call, a vfork, a write it had begun or with the result of a wait to
-   return. The user and group of the note must be those of the configuration, the access mode of a stream the one the run gave it, and the status flags of
-   each file those its open or pipe2 gave as F_SETFL changes them, else ARMU_ERR_FORMAT: a core gives the run nothing that a guest could not have reached by running. Credentials beyond the effective user and group, the
+   socket or other file of a kind of its own, a descriptor of a symbolic link itself, and a thread waiting in a host call, a vfork,
+   a pseudoterminal read, a socket transfer with saved state, a partial write, a call whose descriptor no longer names the same open file,
+   or with the result of a wait to return. The user and group of the note must be those of the configuration, the access mode of a stream
+   the one the run gave it, and the status flags of each file those its open or pipe2 gave as F_SETFL changes them, else ARMU_ERR_FORMAT: a core gives the run nothing that a guest could not have reached by running. Credentials beyond the effective user and group, the
    supplementary groups, resource limits, what prctl and personality keep, F_SETOWN and F_SETSIG, and which programs and written files
    ETXTBSY protects start anew.
    A core without the note, as Linux writes it (gcore, core(5)), gives what it holds: the registers of each thread (pstate kept as elf.h says),
@@ -242,7 +256,7 @@ int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn 
    that the layer lacks is answered as for any program (linux.h).
    Returns ARMU_OK; ARMU_ERR_ARG for NULL p or read; ARMU_ERR_BUSY from a function of the host table; ARMU_ERR_STATE for a run that has its
    program, has ended or has a page source; ARMU_ERR_UNIMPL and ARMU_ERR_FORMAT as elf.h says for the file, and ARMU_ERR_FORMAT for a note of
-   armuser that does not parse and for an id (pid, parent, group, session, tid) that is negative or 2^22, the largest pid_max of Linux, or more; ARMU_ERR_UNIMPL for what the layer does not carry (above), for registers no cpu of the engine holds (as elf.h says), for more than 256 threads, more segments than a
+   armuser that does not parse, for more than 1536 threads and for an id (pid, parent, group, session, tid) that is negative or 2^22, the largest pid_max of Linux, or more; ARMU_ERR_UNIMPL for what the layer does not carry (above), for registers no cpu of the engine holds (as elf.h says), for more segments than a
    process maps, more NT_FILE entries than that, an auxiliary vector longer than 1024 bytes, a note longer than 64 MiB and a run that records first touches; ARMU_ERR_NOMEM; the code of read. On an error the run has no
    program and takes armu_linux_exec or this call again, and armu_linux_message says why. */
 int32_t armu_linux_exec_core(armu_linux *p, uint64_t size, armu_elf_core_file_fn read, void *user);

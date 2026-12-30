@@ -38,7 +38,7 @@ After(x) ==
   /\ IF x.wk = "gone" THEN tg'[x.t] = 0 ELSE tg'[x.t] # 0 /\ wait'[x.t] = x.wk
 
 Iter(x) ==
-  /\ result = "run" /\ ~AtBudget /\ CurT(S) = x.t
+  /\ result = "run" /\ ~AtBudget /\ CurT(SelectTurn(S)) = x.t
   /\ \E n \in LoopTop([S EXCEPT !.refund = 0], Left) :
        \* Without workers the stepping thread makes a call of user code itself, which the model tells from a call its thread stands at.
        /\ (n.ran.k = x.rk \/ (Workers = 0 /\ x.rk = "svc" /\ n.ran.k = "user")) /\ (x.op = "" \/ n.ran.op = x.op)
@@ -65,7 +65,7 @@ Match(x) ==
     [] x.kind = "start" -> result = "run" /\ UNCHANGED vars
     [] x.kind = "resume" -> HostResume
     [] x.kind = "send" -> SignalSent(x.g, x.t, x.sig)
-    [] x.kind = "stop" -> result = x.r /\ UNCHANGED vars
+    [] x.kind = "stop" -> IF result = "run" /\ Active(S) = {} /\ x.r = "wait" THEN Step ELSE result = x.r /\ UNCHANGED vars
     [] OTHER -> FALSE
 
 \* WorkerStore, but for the clear-child-tid words, which the guests of the check never store to (the layer does, at clone and exit), and by one of

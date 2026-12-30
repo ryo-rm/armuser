@@ -1,0 +1,14 @@
+affinity_test:AffinityTest.ConsistentWithProcCpuInfo  # only one CPU in the affinity mask
+affinity_test:AffinityTest.ConsistentWithProcStat  # only one CPU in the affinity mask
+affinity_test:AffinityTest.LargeCpuMask  # invalid argument at affinity.cc:53
+affinity_test:AffinityTest.NewThread  # only one CPU in the affinity mask
+affinity_test:AffinityTest.Sanity  # invalid argument at affinity.cc:53
+affinity_test:AffinityTest.SchedGetAffinityImplemented  # only one CPU in the affinity mask
+affinity_test:AffinityTest.SchedGetAffinityInvalidPID  # only one CPU in the affinity mask
+affinity_test:AffinityTest.SchedSetAffinityInvalidPID  # only one CPU in the affinity mask
+affinity_test:AffinityTest.SchedSetAffinityInvalidSize  # only one CPU in the affinity mask
+affinity_test:AffinityTest.SchedSetAffinityNonexistentCPUDropped  # only one CPU in the affinity mask
+affinity_test:AffinityTest.SchedSetAffinityOnlyNonexistentCPUFails  # only one CPU in the affinity mask
+affinity_test:AffinityTest.SchedSetAffinityZeroMask  # only one CPU in the affinity mask
+affinity_test:AffinityTest.SetAffinityOtherUidRequiresCapSysNice  # only one CPU in the affinity mask
+affinity_test:AffinityTest.SmallCpuMask  # only one CPU in the affinity mask

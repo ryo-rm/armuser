@@ -1,0 +1,22 @@
+bad timeout first = EINVAL
+bad address = EFAULT
+zero timeout = 1
+single byte = 1
+remaining = 3
+wait for second = 2
+time left = yes
+second length = 3
+received = abcd
+wait for one = 1
+untouched = 99
+send both = 2
+first sent = 65536
+second sent = 3
+batch before reset = 1
+reset = -104
+EOF = 0
+send datagrams = 2
+receive datagrams = 2
+first datagram = 1
+second datagram = 3
+exit 0

@@ -153,6 +153,47 @@ TEST_CASE("arm_eabi_mmap_hint_in_a_gap_of_the_image_does_not_stop_the_run") {
   run_guest(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "hint-gap", "");
 }
 
+TEST_CASE("arm_eabi_kuser_retries_a_missing_operand_before_a_pending_signal") {
+  Proc g;
+  auto cfg = config_for(&g.table, kMemSize);
+  cfg.exact_budget = 1;
+  REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+  const auto elf = contents(std::filesystem::path(ARMUSER_A32_ASSEMBLY) / "hello");
+  const char *argv[] = {"hello", nullptr};
+  REQUIRE_EQ(armu_linux_exec(g.p, elf.data(), elf.size(), argv, nullptr), ARMU_OK);
+
+  // Compare and replace argc on the initial stack. The helper itself lives on the vector page.
+  armu_aarch32_state regs{};
+  REQUIRE_EQ(armu_cpu_aarch32_state(g.p->cpu, &regs, 0), ARMU_OK);
+  const auto addr = regs.r[13];
+  regs.r[0] = 1;
+  regs.r[1] = 42;
+  regs.r[2] = addr;
+  regs.r[15] = 0xffff0fc0;
+  REQUIRE_EQ(armu_cpu_aarch32_state(g.p->cpu, &regs, 1), ARMU_OK);
+  Store store;
+  REQUIRE_EQ(change(g, store), ARMU_OK);
+  // Bring in the vector page first so only the operand needs a fetch.
+  uint32_t word = 0;
+  size_t copied = 0;
+  REQUIRE_EQ(armu_linux_mem_read(g.p, kInitialPid, regs.r[15], &word, sizeof word, &copied), ARMU_OK);
+  REQUIRE_EQ(copied, sizeof word);
+  REQUIRE_EQ(word, 0xef000001);
+  store.fail = ARMU_HOST_FETCH_FIRST;
+  REQUIRE_EQ(g.step(1), ARMU_LINUX_FETCH);
+  REQUIRE_EQ(armu_cpu_aarch32_state(g.p->cpu, &regs, 0), ARMU_OK);
+  CHECK_EQ(regs.r[15], 0xffff0fc0);
+  CHECK_EQ(regs.r[0], 1);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 10), ARMU_OK);
+  store.fail = 0;
+  REQUIRE_EQ(g.step(1), ARMU_LINUX_YIELD);
+  REQUIRE_EQ(armu_linux_mem_read(g.p, kInitialPid, addr, &word, sizeof word, &copied), ARMU_OK);
+  REQUIRE_EQ(copied, sizeof word);
+  CHECK_EQ(word, 42);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 10);
+}
+
 TEST_CASE("arm_eabi_page_source") {
   const auto dir = std::filesystem::path(ARMUSER_A32_ASSEMBLY);
   SUBCASE("kuser and cross-class exec") {
@@ -291,7 +332,7 @@ TEST_CASE("arm_eabi_sigterm_from_outside_ends_a_guest_without_a_handler_in_thumb
   CHECK_EQ(w.g.host.out, "reading\n");
 }
 
-// The signals that the recorder (tests/e2e/a32/outside/record.sh) sends from outside the pid namespace of the program, in its order, one after each wait. The first of a scenario
+// The signals that the recorder (tests/e2e/a32/syscalls/record.sh outside) sends from outside the pid namespace of the program, in its order, one after each wait. The first of a scenario
 // of the table that has two goes to the process, the one of "read from tgkill" to the thread. A restarted read is given a byte after its signal, as the recorder writes it.
 namespace {
 struct Sent {
@@ -718,8 +759,16 @@ TEST_CASE("arm_eabi_hostcall") {
       s = armu_linux_hostcall_state_ptr(g.p, e.tid);
       REQUIRE_NE(s, nullptr);
       CHECK_EQ(s->x[0], 42);
+      REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+      REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 19), ARMU_OK);
+      REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
       REQUIRE_EQ(armu_linux_hostcall_resume(g.p, e.tid), ARMU_OK);
       CHECK_EQ(armu_linux_hostcall_state_ptr(g.p, e.tid), nullptr);
+      REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+      armu_aarch32_state regs{};
+      REQUIRE_EQ(armu_cpu_aarch32_state(g.p->cpu, &regs, 0), ARMU_OK);
+      CHECK_EQ(regs.r[0], 15);
+      REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 18), ARMU_OK);
     }
   }
   g.step(10000);

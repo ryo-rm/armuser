@@ -1,0 +1,14 @@
+fallocate_test:AllocateTest.FallocateRlimit
+mmap_test:MMapTest.ExceedLimitData
+mmap_test:MMapTest.ExceedLimitDataPrlimit
+mmap_test:MMapTest.ExceedLimitDataPrlimitPID
+splice_test:SpliceTest.FromPipeMaxFileSize
+timers_test:TimerTest.ProcessKilledOnCPUHardLimit
+timers_test:TimerTest.ProcessKilledOnCPUSoftLimit
+timers_test:TimerTest.ProcessPingedRepeatedlyAfterCPUSoftLimit
+timers_test:TimerTest.RlimitCpuInheritedAcrossFork
+truncate_test:FixtureTruncateTest.Ftruncate
+truncate_test:FixtureTruncateTest.Truncate
+truncate_test:TruncateTest.ChecksBeforeFileSizeLimit
+write_test:WriteTest.WriteExceedsRLimit
+write_test:WriteTest.WriteNoExceedsRLimit

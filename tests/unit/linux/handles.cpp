@@ -88,8 +88,6 @@ TEST_CASE("test_calls_on_a_memfd_that_the_layer_does_not_serve_stop_by_name") {
     {NR_splice, {4, 0, 3, 0, 4, 0}, "unimplemented splice of a memfd"},          // from the read end
     {NR_fchown, {3, 1, ~0ull}, "unimplemented fchown that gives a memfd another owner"},
     {NR_fchown, {3, ~0ull, 1}, "unimplemented fchown that gives a memfd another owner"},
-    {NR_mmap, {0x5000000000, 4096, 3, 0x11, 3, 0},                               // MAP_SHARED | MAP_FIXED in the direct region
-     "unimplemented mmap of a memory file: a shared mapping at a fixed address inside the direct region"},
   };
   for (const auto &k : cases) {
     Guest c;

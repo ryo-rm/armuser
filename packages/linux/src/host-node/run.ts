@@ -37,7 +37,6 @@
 // --module FILE (or the environment variable ARMUSER_MODULE) runs the module FILE, a plain armuser_linux.wasm. The default is
 // dist/armuser_linux.wasm of the package (the wasm32 build writes it in a checkout: cmake --build --preset wasm32 --target armuser_package).
 // @armuser/linux has this script as its one command, "armuser", which npx @armuser/linux runs. --help prints the usage.
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
@@ -248,15 +247,7 @@ const ended = async (session: Session, outcome: RunOutcome): Promise<void> => {
   if (touch.droppedEvents !== 0) process.stderr.write(`armuser: the record of first touches is full: ${touch.droppedEvents} events (${touch.droppedBytes} bytes) are in no chain\n`);
 };
 const wanted = touchFile !== undefined || callsFile !== undefined;
-// The identity of a file the guest opened (NodeHostOptions.fileIdentity): its device, its inode and its time of birth, where the file system keeps one,
-// hashed into 1 through 2^64 - 2. It tells another file at the same path from the one a core named (a file of another device with the same inode number,
-// or one made after it was removed), so that a run started from a core reads its pages from the file it mapped or stops.
-const fileIdentity = (fd: number): bigint => {
-  const st = fs.fstatSync(fd, { bigint: true });
-  const digest = createHash('sha256').update(`${st.dev}:${st.ino}:${st.birthtimeNs}`).digest();
-  return 1n + (digest.readBigUInt64LE(0) % 0xffff_ffff_ffff_fffen);
-};
-const host = nodeHost({ root, fileIdentity });
+const host = nodeHost({ root });
 // The loader takes the bytes of a plain module or the URL of the Emscripten glue; fetch reads no file path.
 const moduleFile = values.module ?? process.env.ARMUSER_MODULE;
 let loaded;

@@ -1,3 +1,7 @@
+//! Only GuestCpu exposes the ARM bank. The immutable architecture tag also
+//! selects the record format and the page geometry at engine creation.
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+
 // Both banks start as all zeroes. The immutable engine tag selects the only
 // member ever borrowed. Neither bank owns resources.
 use super::*;
@@ -10,8 +14,8 @@ pub(super) union Bank {
 }
 
 impl Regs<'_> {
-    // Only the architecture dispatch in cpu_run_entered selects this bank.
     pub(crate) fn arm_state(&mut self) -> &mut State {
+        // SAFETY: cpu_run_entered selects this bank for an ARM run with exclusive registers.
         unsafe { &mut *self.st.cast::<State>() }
     }
 }
@@ -28,14 +32,9 @@ impl ArmEngine<'static> {
 
     pub(crate) fn with_arm_features(bits: u64) -> Result<Self, Error> {
         let set = crate::features::arm::select(bits).map_err(|unknown| Error::new(if unknown { ARMU_ERR_UNIMPL } else { ARMU_ERR_ARG }))?;
-        let layout = NewLayout::empty().ok_or(Error::new(ARMU_ERR_NOMEM))?;
-        let e = alloc_one::<RawEngine>();
+        let e = Architecture::Arm { set, rights: core::ptr::null() }.allocate();
         if e.is_null() {
             return Err(Error::new(ARMU_ERR_NOMEM));
-        }
-        unsafe {
-            engine_write(e, layout, 0, Geo::HALFWORDS, true);
-            (*e).arm_features = set;
         }
         Ok(Self(Engine(e), PhantomData))
     }
@@ -165,11 +164,13 @@ impl GuestCpu<'_> {
 impl core::ops::Deref for GuestCpu<'_> {
     type Target = State;
     fn deref(&self) -> &Self::Target {
+        // SAFETY: GuestCpu owns a live ARM CPU and the borrow prevents a run.
         unsafe { &(*self.cpu.0).st.arm }
     }
 }
 impl core::ops::DerefMut for GuestCpu<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: The exclusive GuestCpu borrow owns the active ARM bank.
         unsafe { &mut (*self.cpu.0).st.arm }
     }
 }
@@ -202,6 +203,7 @@ impl sealed::Sealed for Insn32 {
             return;
         }
         let p = rec.0.get().cast::<Self>();
+        // SAFETY: Open holds the writer lock. Readers cannot see the payload until tag publication.
         unsafe {
             (&raw mut (*p).condition).write(condition);
             (&raw mut (*p).it_rule).write(it_rule);
@@ -211,21 +213,26 @@ impl sealed::Sealed for Insn32 {
         rec.op().store(tag, Release);
     }
 }
+pub(super) type Rights = [core::sync::atomic::AtomicU8; 1 << 20];
+
 impl RawEngine {
     #[cfg(feature = "aot")]
     pub(crate) fn arm_rights_addr(&self) -> usize {
-        self.arm_rights as usize
+        self.arm_rights.expose_provenance()
+    }
+
+    fn rights(&self) -> Option<&Rights> {
+        // SAFETY: linux_a32 installs a complete table that outlives the engine, or the field is null.
+        unsafe { self.arm_rights.as_ref() }
     }
 
     pub(crate) fn denied(&self, addr: u64, len: u64, need: u32) -> Option<u64> {
-        if self.arm_rights.is_null() {
-            return None;
-        }
+        let rights = self.rights()?;
         let mut at = addr;
-        while at < addr + len {
-            // The A32 access checked the exclusive end against 2^32.
-            let rights = unsafe { &*self.arm_rights.add((at >> 12) as usize) };
-            if rights.load(Relaxed) & need as u8 != need as u8 {
+        while at < addr.saturating_add(len) {
+            let Ok(page) = usize::try_from(at >> 12) else { return Some(at) };
+            let Some(word) = rights.get(page) else { return Some(at) };
+            if u32::from(word.load(Relaxed)) & need != need {
                 return Some(at);
             }
             at = (at | 4095) + 1;
@@ -239,14 +246,9 @@ impl ArmEngine<'static> {
     /// only between runs and invalidate code when removing execute permission. The caller takes ownership as for armu_engine_new.
     #[doc(hidden)]
     pub unsafe fn linux_a32(rights: &[core::sync::atomic::AtomicU8]) -> *mut RawEngine {
-        if rights.len() != 1 << 20 {
-            return core::ptr::null_mut();
-        }
-        let Ok(engine) = Self::new_a32() else { return core::ptr::null_mut() };
-        let raw = engine.as_raw();
-        (*raw).arm_rights = rights.as_ptr();
-        core::mem::forget(engine);
-        raw
+        let Ok(rights) = <&Rights>::try_from(rights) else { return null_mut() };
+        let Ok(set) = crate::features::arm::select(crate::features::arm::all()) else { return null_mut() };
+        Architecture::Arm { set, rights }.allocate()
     }
 }
 impl ArmEngine<'static> {
@@ -254,49 +256,54 @@ impl ArmEngine<'static> {
     /// The caller owns the stopped CPU for the duration of the copy.
     #[doc(hidden)]
     pub unsafe fn arm_regs(c: *mut RawCpu) -> Option<State> {
-        if c.is_null() || !RawCpu::state_ptr(c).is_null() {
+        // SAFETY: The caller supplies a live stopped CPU when non-null.
+        if c.is_null() || !unsafe { RawCpu::state_ptr(c) }.is_null() {
             return None;
         }
-        Some((*(*c).st.arm).clone())
+        // SAFETY: The architecture check selected the ARM bank, held stopped by the caller.
+        Some(unsafe { (*(*c).st.arm).clone() })
     }
     /// # Safety
     /// The caller exclusively owns the stopped CPU for the duration of the copy.
     #[doc(hidden)]
     pub unsafe fn restore_arm(c: *mut RawCpu, state: State) -> Result<(), i32> {
-        if c.is_null() || !RawCpu::state_ptr(c).is_null() || !state.valid() {
+        // SAFETY: The caller supplies a live stopped CPU when non-null.
+        if c.is_null() || !unsafe { RawCpu::state_ptr(c) }.is_null() || !state.valid() {
             return Err(ARMU_ERR_ARG);
         }
-        (*c).st.arm = ManuallyDrop::new(state);
+        // SAFETY: The caller has exclusive access to this checked ARM bank.
+        unsafe { (*c).st.arm = ManuallyDrop::new(state) };
         Ok(())
     }
 }
 
 #[cfg(test)]
 #[test]
-fn thumb_page_uses_two_slabs_and_rejects_word_records() {
-    let m = ArmEngine::new_a32().unwrap();
-    m.map(0x1000, 4096, Prot::X).unwrap();
-    let mut c = m.new_a32_cpu().unwrap();
+fn thumb_page_uses_two_slabs_and_rejects_word_records() -> Result<(), Error> {
+    let m = ArmEngine::new_a32()?;
+    m.map(0x1000, 4096, Prot::X)?;
+    let mut c = m.new_a32_cpu()?;
     let mut r = c.r;
     r[15] = 0x1000;
-    c.restore(r, 0x30).unwrap();
-    assert_eq!(c.run(2048, ARMU_RUN_EXACT).unwrap().ran, 2048);
+    c.restore(r, 0x30).map_err(|_| Error::new(ARMU_ERR_ARG))?;
+    assert_eq!(c.run(2048, ARMU_RUN_EXACT)?.ran, 2048);
     let page = core::mem::size_of::<PageBox>() + 64 * core::mem::size_of::<usize>();
     let slab = core::mem::size_of::<Slab>() + 32 * 1032;
-    assert_eq!(m.code_cache_bytes(), (page + 2 * slab) as u64);
+    assert_eq!(m.code_cache_bytes(), length(page + 2 * slab));
     {
         let e = m.raw();
         let mut g = e.lock();
         let (_, t, _) = g.parts();
-        let token = t.code[0].code;
+        let token = t.code.first().ok_or(Error::new(ARMU_ERR_ARG))?.code;
         assert!(e.page_of::<Insn>(token).is_none());
-        let header = e.page(token).unwrap();
+        let header = e.page(token).ok_or(Error::new(ARMU_ERR_ARG))?;
         assert!(header.view::<Insn>().is_none());
         assert!(header.view::<Insn32>().is_some());
-        let pg = e.page_of::<Insn32>(token).unwrap();
-        assert!(pg.load(2047).insn().unwrap().matches(true));
+        let pg = e.page_of::<Insn32>(token).ok_or(Error::new(ARMU_ERR_ARG))?;
+        assert!(pg.load(2047).insn().is_some_and(|i| i.matches(true)));
         assert!(Geo::DEFAULT.chunk(pg, 0).is_none());
     }
     m.code_invalidate(0x1000, 4096);
     assert_eq!(m.code_cache_bytes(), 0);
+    Ok(())
 }

@@ -1,0 +1,2 @@
+syslog_test:Syslog.ReadAll  # operation not permitted at syslog.cc:46
+syslog_test:Syslog.Size  # operation not permitted at syslog.cc:39

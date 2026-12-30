@@ -1,0 +1,8 @@
+mknod_test:MknodTest.BlockDeviceRequiresCapMknod  # operation not permitted at mknod.cc:126
+mknod_test:MknodTest.CharacterDeviceRequiresCapMknod  # operation not permitted at mknod.cc:103
+mknod_test:MknodTest.FifoDoesNotRequireCapMknod  # operation not permitted at mknod.cc:146
+mknod_test:MknodTest.FifoRacesWithOpenCreate  # assertion failed at mknod.cc:249
+mknod_test:MknodTest.FifoRacesWithOpenCreateExclusive  # assertion failed at mknod.cc:249
+mknod_test:MknodTest.MknodAtFIFO  # operation not permitted at mknod.cc:88
+mknod_test:MknodTest.Socket  # operation not permitted at mknod.cc:172
+mknod_test:MknodTest.SocketBindRacesWithOpenCreateExclusive  # assertion failed at mknod.cc:244

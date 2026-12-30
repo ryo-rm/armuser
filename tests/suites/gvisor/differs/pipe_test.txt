@@ -1,0 +1,59 @@
+pipe_test:NamedPipeTest.Truncate  # skipped at pipe.cc:279
+pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.BlockPartialWriteClosed/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.BlockWriteClosed/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.BlockWriteClosed/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.CloseTwice/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.CloseTwice/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.FionRead/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.FionRead/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.Flags/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.Flags/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.Inode/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.Inode/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.NonBlocking/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.NonBlocking/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.OffsetCalls/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.OffsetCalls/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.Permissions/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.Permissions/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.ProcFDInfoReleasesFile/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.ProcFDReleasesFile/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.ProcFDReleasesFile/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.ReadFromClosedFd/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.ReadFromClosedFd/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.ReadFromClosedFd/pipe  # broken pipe at pipe.cc:517
+pipe_test:Pipes/PipeTest.ReadFromClosedFd/pipe2blocking  # broken pipe at pipe.cc:517
+pipe_test:Pipes/PipeTest.ReadFromClosedFd/pipe2nonblocking  # broken pipe at pipe.cc:517
+pipe_test:Pipes/PipeTest.ReadFromClosedFd/smallbuffer  # broken pipe at pipe.cc:517
+pipe_test:Pipes/PipeTest.ReaderSideCloses/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.ReaderSideCloses/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.Seek/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.Seek/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.SizeChange/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.SizeChange/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.SizeChange/pipe  # operation not permitted at pipe.cc:616
+pipe_test:Pipes/PipeTest.SizeChange/pipe2blocking  # operation not permitted at pipe.cc:616
+pipe_test:Pipes/PipeTest.SizeChange/pipe2nonblocking  # operation not permitted at pipe.cc:616
+pipe_test:Pipes/PipeTest.SizeChange/smallbuffer  # operation not permitted at pipe.cc:616
+pipe_test:Pipes/PipeTest.SizeChangeFull/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.SizeChangeFull/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.SizeChangeFull/pipe  # assertion failed at pipe.cc:653
+pipe_test:Pipes/PipeTest.SizeChangeFull/pipe2blocking  # assertion failed at pipe.cc:653
+pipe_test:Pipes/PipeTest.SizeChangeFull/pipe2nonblocking  # assertion failed at pipe.cc:653
+pipe_test:Pipes/PipeTest.SizeChangeFull/smallbuffer  # assertion failed at pipe.cc:653
+pipe_test:Pipes/PipeTest.SizeChangeMax/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.SizeChangeMax/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.Streaming/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.Streaming/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.Write/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.Write/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.WritePage/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.WritePage/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.WriterSideCloses/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.WriterSideCloses/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.WriterSideClosesReadDataFirst/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.WriterSideClosesReadDataFirst/namednonblocking  # skipped at pipe.cc:783
+pipe_test:Pipes/PipeTest.ZeroSize/namedblocking  # skipped at pipe.cc:800
+pipe_test:Pipes/PipeTest.ZeroSize/namednonblocking  # skipped at pipe.cc:783

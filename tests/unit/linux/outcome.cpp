@@ -82,9 +82,9 @@ TEST_CASE("a_signal_sent_by_the_guest_to_itself_is_a_signal_outcome") {
 
 TEST_CASE("a_stop_has_a_reason_the_pid_it_concerns_and_the_flag_of_an_ended_run") {
   {
-    Proc g;                                  // mremap with an old size of 0, which the layer does not have
+    Proc g;                                  // duplicating a shared mapping with an old size of 0
     Guest c;
-    c.sys(216, {0x10000, 0, 4096, 0}, 0).finish();
+    c.sys(NR_mmap, {0, 4096, 3, 0x21, ~0ull, 0}).sys(NR_mremap, {(1ull << 47) - 4096, 0, 4096, 1}).finish();
     g.start(c);
     const armu_linux_outcome o = filled_by_step(g);
     CHECK_EQ(o.kind, ARMU_LINUX_STOP);

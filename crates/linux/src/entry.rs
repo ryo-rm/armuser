@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
 //! A system call retains its decoded operation and arguments until the calling thread returns.
 use crate::table::Call;
 use crate::*;
+use armuser_linux_logic::args::{uint, Args};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Decoded {
@@ -11,9 +13,8 @@ pub(crate) struct Decoded {
     pub it: u8,
     pub post_it: u8,
     pub row: Option<&'static Call>,
-    pub args: [u64; 6],
+    pub args: Args,
     pub arm: Option<crate::a32::calls::Eabi>,
-    pub error: Option<i64>,
 }
 impl Decoded {
     pub fn name(self) -> &'static str {
@@ -24,21 +25,14 @@ impl Decoded {
     }
 }
 impl Proc {
-    pub(crate) fn call_args<const ARM: bool>(&mut self) -> [u64; 6] {
+    pub(crate) fn call_args<const ARM: bool>(&mut self) -> Args {
         if ARM {
             self.pending_call().args
         } else {
-            std::array::from_fn(|i| self.core.x(i))
+            core::array::from_fn(|i| self.core.x(i))
         }
     }
-    pub(crate) fn retry_call<const ARM: bool>(&self) {
-        if ARM {
-            self.rewind_svc()
-        } else {
-            self.core.set_pc(self.core.pc().wrapping_sub(4))
-        }
-    }
-    pub(crate) fn dispatch_arm(&mut self, nr: u64, args: [u64; 6]) -> i64 {
+    pub(crate) fn dispatch_arm(&mut self, nr: u64, args: Args) -> i64 {
         if let Some(r) = self.th.call.and_then(|c| self.arm_special(c)) {
             return r;
         }
@@ -48,7 +42,7 @@ impl Proc {
         if let Some(state) = self.core.arm() {
             let mut call = crate::a32::calls::decode(state.r[7], &state.r);
             call.thumb = state.cpsr() & 32 != 0;
-            call.post_it = (((state.cpsr() >> 25) & 3) | ((state.cpsr() >> 8) & 0xfc)) as u8;
+            call.post_it = (((state.cpsr() >> 25) & 3) | ((state.cpsr() >> 8) & 0xfc)).to_le_bytes()[0];
             call.len = if call.thumb { 2 } else { 4 };
             call.pc = u64::from(state.r[15]).wrapping_sub(call.len);
             return call;
@@ -61,22 +55,20 @@ impl Proc {
             thumb: false,
             it: 0,
             post_it: 0,
-            row: crate::fetch::row_of(original),
-            args: std::array::from_fn(|i| self.core.x(i)),
+            row: crate::table::numbered(original),
+            args: core::array::from_fn(|i| self.core.x(i)),
             arm: None,
-            error: None,
         }
     }
-    pub(crate) fn position_svc(&self, call: Decoded, after: bool) {
-        let pc = if after { call.pc.wrapping_add(call.len) } else { call.pc };
+    fn position_svc(&self, call: Decoded, pc: u64, it: u8) {
         if call.arm.is_some() {
             self.core.update_arm(|s| {
-                let it = u32::from(if after { call.post_it } else { call.it });
+                let it = u32::from(it);
                 let cpsr = (s.cpsr() & !0x0600_fc20) | (u32::from(call.thumb) << 5) | ((it & 3) << 25) | ((it & 0xfc) << 8);
                 let mut r = s.r;
-                r[15] = pc as u32;
-                let result = s.restore(r, cpsr);
-                debug_assert!(result.is_ok());
+                r[15] = uint(pc);
+                // The core supplied both IT states at the SVC.
+                let _ = s.restore(r, cpsr);
             });
             return;
         }
@@ -84,7 +76,7 @@ impl Proc {
     }
     pub(crate) fn resume_svc(&self) {
         if let Some(call) = self.th.call {
-            self.position_svc(call, true);
+            self.position_svc(call, call.pc.wrapping_add(call.len), call.post_it);
         }
     }
     pub(crate) fn pending_call(&mut self) -> Decoded {
@@ -100,11 +92,11 @@ impl Proc {
             return;
         }
 
-        self.core.set_x(0, result as u64);
+        self.core.set_x(0, result.cast_unsigned());
     }
     pub(crate) fn rewind_svc(&self) {
         if let Some(c) = self.th.call {
-            self.position_svc(c, false);
+            self.position_svc(c, c.pc, c.it);
         }
     }
 }
@@ -132,16 +124,7 @@ impl Proc {
         crate::abi!(self, self.mem.read_u32(addr).map(u64::from), self.mem.read_u64(addr))
     }
     pub(crate) fn put_word(&mut self, addr: u64, v: u64) -> Option<()> {
-        self.put(addr, &v.to_le_bytes()[..self.pointer_size() as usize])
-    }
-}
-
-impl Proc {
-    pub(crate) fn time_values(&self, addr: u64) -> (Option<i64>, Option<i64>) {
-        if self.mem.is_arm() {
-            return self.arm_timespec(addr).map_or((None, None), |[a, b]| (Some(a), Some(b)));
-        }
-        (self.mem.read_u64(addr).map(|v| v as i64), addr.checked_add(8).and_then(|a| self.mem.read_u64(a)).map(|v| v as i64))
+        crate::abi!(self, self.put(addr, &uint(v).to_le_bytes()), self.put(addr, &v.to_le_bytes()))
     }
 }
 
@@ -173,5 +156,47 @@ impl ArmuLinux {
             return None;
         }
         Some(if p.core.native() { p.decode_entry() } else { p.pending_call() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::Shared;
+
+    #[test]
+    fn thumb_retry_restores_both_instruction_positions() {
+        let host = Shared::new(Default::default());
+        let mut p = Proc::bare(host.host(), ARMU_LINUX_MEMORY_BYTES_MIN, 0, 0, 32).unwrap();
+        p.make_arm().unwrap();
+        p.core.update_arm(|s| {
+            let mut regs = s.r;
+            regs[15] = 0x10002;
+            regs[7] = 20;
+            s.restore(regs, 0x30).unwrap();
+        });
+        let mut call = p.pending_call();
+        assert_eq!((call.name(), call.pc, call.len, call.post_it), ("getpid", 0x10000, 2, 0));
+        call.it = 8;
+        p.th.call = Some(call);
+        p.rewind_svc();
+        let before = p.core.arm().unwrap();
+        assert_eq!((before.r[15], before.cpsr()), (0x10000, 0x830));
+        p.resume_svc();
+        let after = p.core.arm().unwrap();
+        assert_eq!((after.r[15], after.cpsr()), (0x10002, 0x30));
+    }
+
+    #[test]
+    fn writing_a_pointer_overwrites_only_the_arm_word() {
+        let host = Shared::new(Default::default());
+        let mut p = Proc::bare(host.host(), ARMU_LINUX_MEMORY_BYTES_MIN, 0, 0, 32).unwrap();
+        p.make_arm().unwrap();
+        assert!(p.mem.take(GUEST_LO, PAGE));
+        p.mem.protect(GUEST_LO, GUEST_LO + PAGE, 3);
+        p.put(GUEST_LO, &[0xa5; 8]).unwrap();
+        p.put_word(GUEST_LO, 0xffff_ffff_8000_0007).unwrap();
+        assert_eq!(p.user_word(GUEST_LO), Some(0x8000_0007));
+        assert_eq!(p.mem.read_u64(GUEST_LO), Some(0xa5a5_a5a5_8000_0007));
     }
 }

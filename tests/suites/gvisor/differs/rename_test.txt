@@ -1,0 +1,9 @@
+rename_test:RenameTest.DirectoryDoesNotOverwriteDirectoryWithFifo  # operation not permitted at rename.cc:318
+rename_test:RenameTest.DirectoryOverwritesDirectoryEmptiedOfFifos  # operation not permitted at rename.cc:336
+rename_test:RenameTest.SysfsDirectoryToSelf  # no such file or directory at rename.cc:558
+rename_test:RenameTest.SysfsFileToSelf  # no such file or directory at rename.cc:551
+rename_test:RenameTest.WhiteoutOverWhiteoutOnTmpfs  # assertion failed at rename.cc:1110
+rename_test:Renameat2Test.ExchangeDirectoryWithFifo  # operation not permitted at rename.cc:640
+rename_test:Renameat2Test.MountPointIsBusy  # assertion failed at rename.cc:1080
+rename_test:Renameat2Test.OverHardLinkToSameFile
+rename_test:Renameat2Test.WhiteoutsAreDistinctFilesOnTmpfs  # assertion failed at rename.cc:1171

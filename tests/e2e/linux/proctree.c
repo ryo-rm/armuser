@@ -294,7 +294,13 @@ static void system_files(void) {
 
   slurp("/proc/uptime", file, sizeof file);
   u64 info[14];
+  struct timespec mono, before, after;
+  sys(NR_clock_gettime, 1, &mono);
+  sys(NR_clock_gettime, 7, &before);
   sys(NR_sysinfo, info);
+  sys(NR_clock_gettime, 7, &after);
+  yes("boot time includes monotonic", before.sec > mono.sec || (before.sec == mono.sec && before.nsec >= mono.nsec));
+  yes("rounded boot time", info[0] >= (u64)before.sec + !!before.nsec && info[0] <= (u64)after.sec + !!after.nsec);
   yes("uptime is the seconds of sysinfo", number(file) <= info[0] + 1 && info[0] <= number(file) + 2);
   int dots = 0;
   for (const char *c = file; *c; c++) dots += *c == '.';
@@ -358,9 +364,12 @@ static void child(long pid) {
   show_text("its comm", file, n);
   n = sys(NR_readlinkat, AT_FDCWD, of(c, "/cwd"), file, sizeof file);
   show_text("its cwd", file, n);
+  long net = open(of(c, "/net/unix"), 0);
   sys(NR_close, wait[1]);
   sys(NR_wait4, c, 0, 0, 0);
   show("a reaped child", open(of(c, "/status"), 0));
+  show("read its open socket table", sys(NR_read, net, file, 3));
+  sys(NR_close, net);
 }
 
 // A child that has ended and is not waited for: what is left of it.
@@ -382,11 +391,19 @@ static void zombie(void) {
     if (*p == ' ') {
       fields++;
       last = p + 1;
+      if (fields == 9) yes("exiting", number(p + 1) & 4);
       if (fields == 20) threads = p + 1;
     }
   show("fields of a zombie", fields);
   show("its threads", (long)number(threads));
   show("its exit code", (long)number(last));
+  struct stat st;
+  long net = open(of(c, "/net"), O_DIRECTORY);
+  show("zombie net directory", net < 0 ? net : 0);
+  show("zombie net getdents", sys(NR_getdents64, net, file, sizeof file));
+  sys(NR_close, net);
+  show("zombie unix stat", sys(NR_newfstatat, AT_FDCWD, of(c, "/net/unix"), &st, 0));
+  show("zombie unix open", open(of(c, "/net/unix"), 0));
   sys(NR_wait4, c, 0, 0, 0);
 }
 
@@ -446,5 +463,49 @@ int main(int argc, char **argv, char **envp) {
   zombie();
   again();
   spellings();
+  const char *names[] = { "kernel/cap_last_cap", "kernel/overflowuid", "kernel/overflowgid", "kernel/randomize_va_space",
+    "kernel/shmmax", "kernel/shmall", "kernel/shmmni", "kernel/sem", "kernel/msgmni", "kernel/msgmax", "kernel/msgmnb",
+    "user/max_user_namespaces", "vm/mmap_min_addr" };
+  for (u64 i = 0; i < sizeof names / sizeof names[0]; ++i) {
+    char path[128];
+    put(put(path, "/proc/sys/"), names[i]);
+    show_text(path, file, slurp(path, file, sizeof file));
+  }
+  slurp("/proc/sys/fs/file-max", file, sizeof file);
+  u64 max = number(file);
+  slurp("/proc/sys/fs/file-nr", file, sizeof file);
+  char *field = file;
+  for (int i = 0; i < 2; i++) {
+    while (*field && *field != '\t') field++;
+    if (*field) field++;
+  }
+  yes("open files", number(file) > 0 && max && number(field) == max);
+  yes("boot arguments", slurp("/proc/cmdline", file, sizeof file) > 0);
+  yes("memory devices", slurp("/proc/devices", file, sizeof file) > 0 && holds(file, "1 mem\n"));
+  u64 st[16];
+  if (sys(NR_newfstatat, AT_FDCWD, "/proc", st, 0)) return 1;
+  show("proc inode", st[1]);
+  char fdpath[64];
+  put_number(put(fdpath, "/proc/self/fd/"), sys(NR_eventfd2, 0, 0));
+  show("truncate event", sys(45, fdpath, 0));
+  show("create in proc", open("/proc/missing", O_CREAT));
+  show("link in proc", sys(37, AT_FDCWD, "/proc/self/task", AT_FDCWD, "/proc/missing", 0));
+  show("mkdir in proc", sys(NR_mkdirat, AT_FDCWD, "/proc/missing", 0700));
+  show("link in sys", sys(37, AT_FDCWD, "/a\nb", AT_FDCWD, "/sys/newfile", 0));
+  char longname[300];
+  char *end = put(longname, "/proc/");
+  while (end < longname + sizeof longname - 1) *end++ = 'a';
+  *end = 0;
+  show("existing proc directory", sys(NR_mkdirat, AT_FDCWD, "/proc/fs/.", 0700));
+  show("long name", open(longname, O_CREAT));
+  const char *topology[] = { "core_id", "cluster_id", "physical_package_id", "thread_siblings", "core_cpus_list",
+    "core_siblings", "package_cpus_list", "cluster_cpus_list" };
+  for (int i = 0; i < 8; ++i) {
+    char path[128];
+    put(put(path, "/sys/devices/system/cpu/cpu0/topology/"), topology[i]);
+    show_text(topology[i], file, slurp(path, file, sizeof file));
+  }
+  show("proc seek", sys(NR_lseek, open("/proc", 0), 0, 2));
+  show("sys seek", sys(NR_lseek, open("/sys", 0), 0, 2));
   return 0;
 }

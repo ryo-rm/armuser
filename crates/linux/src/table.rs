@@ -1,7 +1,13 @@
+#![forbid(unsafe_code)]
+
 // The shape of the system-call table (calls/ holds the rows) and the coverage report made from it.
 // The dispatcher runs a call through its row, and a handler asks its row which flags and values it takes, so the report cannot say more than the code does.
 use crate::generated::syscalls::SYSCALLS;
 use crate::Proc;
+use alloc::collections::BTreeMap;
+use armuser_linux_logic::args::Args;
+use core::cell::Cell;
+use std::sync::OnceLock;
 
 // One argument whose flags or values the layer tells apart. `done` lists what the layer takes, and `stop` names the values Linux defines and the
 // layer does not implement, so that the stop can name them. A value in neither list gets what the handler answers: an errno or a stop.
@@ -60,6 +66,28 @@ pub(crate) enum Class {
     Todo { errno: i32 },        // ordinary programs use it and the layer does not implement it: the errno of a kernel built without it
 }
 
+/// Descriptor arguments used for readiness notifications and retry ownership.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Files {
+    None,
+    First,
+    FirstTwo,
+    FirstAndThird,
+    Hold,
+}
+
+impl Files {
+    pub(crate) const fn of(name: &str) -> Self {
+        match name.as_bytes() {
+            b"read" | b"readv" | b"write" | b"writev" | b"recvfrom" | b"recvmsg" | b"recvmmsg" | b"accept" | b"accept4" => Self::Hold,
+            b"connect" | b"shutdown" | b"vmsplice" => Self::First,
+            b"sendfile" | b"tee" => Self::FirstTwo,
+            b"splice" => Self::FirstAndThird,
+            _ => Self::None,
+        }
+    }
+}
+
 // One system call of the pinned table. Every call has a row, and the row says which class it is.
 #[derive(Clone, Copy)]
 pub(crate) struct Call {
@@ -69,8 +97,13 @@ pub(crate) struct Call {
     pub args: &'static [Arg],
     pub limits: &'static [&'static str], // the uses of the call that stop the run by name, flags and values aside
     pub names: &'static [crate::fetch::Named], // the guest memory the call may touch, as its arguments say: named before the handler runs (fetch.rs)
-    pub run: fn(&mut Proc, [u64; 6]) -> i64,
+    pub run: Run,
+    pub files: Files,
 }
+
+/// Only the dispatcher converts a typed result to the return register.
+#[derive(Clone, Copy)]
+pub(crate) struct Run(pub fn(&mut Proc, Args) -> crate::answer::Answer);
 
 impl Arg {
     pub fn mask(&self) -> u64 {
@@ -93,27 +126,71 @@ impl Arg {
     }
 }
 
-// The release string and the baseline are the same release; every Absent row is newer than it.
-const _: () = {
-    assert!(
-        BASELINE_RELEASE[0] == b'0' + BASELINE.0 && BASELINE_RELEASE[2] == b'0' + BASELINE.1 / 10 && BASELINE_RELEASE[3] == b'0' + BASELINE.1 % 10
-    );
-    let calls = crate::syscall::CALLS;
-    let mut i = 0;
-    while i < calls.len() {
-        if let Class::Absent { since } = calls[i].class {
-            assert!(since.0 > BASELINE.0 || (since.0 == BASELINE.0 && since.1 > BASELINE.1), "an Absent row names a call the baseline kernel has");
+const _: () = assert!(matches!(BASELINE_RELEASE, [major, b'.', tens, ones, b'.', b'0']
+    if *major == b'0' + BASELINE.0 && *tens == b'0' + BASELINE.1 / 10 && *ones == b'0' + BASELINE.1 % 10));
+
+// Each number names exactly one row. Reject gaps in coverage, duplicates and stale rows at build time.
+static NUMBERED: [Option<&Call>; 512] = {
+    let mut index = [None; 512];
+    let mut slots = index.as_mut_slice();
+    let mut pinned = SYSCALLS.as_slice();
+    let mut number = 0u32;
+    assert!(pinned.len() == crate::syscall::CALLS.len());
+    while let Some((slot, rest)) = slots.split_first_mut() {
+        if let Some((&(nr, name), more)) = pinned.split_first() {
+            if nr == number {
+                *slot = named(name);
+                assert!(slot.is_some(), "missing system call");
+                pinned = more;
+            }
         }
-        i += 1;
+        slots = rest;
+        number = number.saturating_add(1);
     }
+    assert!(pinned.is_empty(), "system call number outside the table");
+    index
 };
 
+const fn same(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    while let (Some((left, more_a)), Some((right, more_b))) = (a.split_first(), b.split_first()) {
+        if *left != *right {
+            return false;
+        }
+        a = more_a;
+        b = more_b;
+    }
+    true
+}
+
+const fn named(name: &str) -> Option<&'static Call> {
+    let mut calls = crate::syscall::CALLS;
+    while let Some((call, rest)) = calls.split_first() {
+        if same(name, call.name) {
+            if let Class::Absent { since } = call.class {
+                assert!(since.0 > BASELINE.0 || (since.0 == BASELINE.0 && since.1 > BASELINE.1), "the baseline kernel has this call");
+            }
+            return Some(call);
+        }
+        calls = rest;
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn numbered(nr: u64) -> Option<&'static Call> {
+    NUMBERED.get(usize::try_from(nr).ok()?).copied().flatten()
+}
+
 // The rows by name, built on first use: every system call finds its row. An ordered map, so that no run depends on a hash seed. The row found last is
-// kept, so that the checks of the arguments of a call (Proc::takes, Proc::limit) find it with one compare of its name and not in the map again.
+// kept, so that the checks of the arguments of a call (Proc::check_arg, Proc::limit_halt) find it with one compare of its name and not in the map again.
 pub(crate) fn call(name: &str) -> Option<&'static Call> {
-    static INDEX: std::sync::OnceLock<std::collections::BTreeMap<&'static str, &'static Call>> = std::sync::OnceLock::new();
+    static INDEX: OnceLock<BTreeMap<&'static str, &'static Call>> = OnceLock::new();
     thread_local! {
-        static LAST: std::cell::Cell<Option<&'static Call>> = const { std::cell::Cell::new(None) };
+        static LAST: Cell<Option<&'static Call>> = const { Cell::new(None) };
     }
     if let Some(row) = LAST.with(|l| l.get()).filter(|row| row.name == name) {
         return Some(row);
@@ -136,53 +213,62 @@ pub(crate) fn limit(call_name: &str, text: &str, detail: &str) -> String {
     format!("unimplemented {} {}{}{}", call_name, detail, text, if listed { "" } else { " (a limit the call table does not list)" })
 }
 
-// Every name of a row is a system call of the pinned table: a misspelt row would never run.
-const _: () = {
-    let calls = crate::syscall::CALLS;
-    let mut i = 0;
-    while i < calls.len() {
-        let name = calls[i].name.as_bytes();
-        let mut found = false;
-        let mut j = 0;
-        while j < SYSCALLS.len() {
-            let s = SYSCALLS[j].1.as_bytes();
-            if s.len() == name.len() {
-                let mut k = 0;
-                while k < s.len() && s[k] == name[k] {
-                    k += 1;
-                }
-                if k == s.len() {
-                    found = true;
+#[derive(Default)]
+struct Totals {
+    layer: usize,
+    host: usize,
+    absent: usize,
+    oos: usize,
+    todo: usize,
+    done_args: usize,
+    stop_args: usize,
+    limits: usize,
+}
+
+impl Totals {
+    fn status(&mut self, call: &Call) -> String {
+        match call.class {
+            Class::Absent { since: (major, minor) } => {
+                self.absent = self.absent.saturating_add(1);
+                format!("absent\t{major}.{minor}")
+            }
+            Class::OutOfScope { errno } => {
+                self.oos = self.oos.saturating_add(1);
+                format!("out-of-scope\t{errno}")
+            }
+            Class::Todo { errno } => {
+                self.todo = self.todo.saturating_add(1);
+                format!("todo\t{errno}")
+            }
+            Class::Done if call.host.is_empty() => {
+                self.layer = self.layer.saturating_add(1);
+                "layer".into()
+            }
+            Class::Done => {
+                self.host = self.host.saturating_add(1);
+                format!("host\t{}", call.host)
+            }
+        }
+    }
+
+    fn describe(&mut self, out: &mut String, nr: u32, call: &Call) {
+        let name = call.name;
+        out.push_str(&format!("call\t{nr}\t{name}\t{}\n", self.status(call)));
+        for a in call.args {
+            self.done_args = self.done_args.saturating_add(a.done.len());
+            self.stop_args = self.stop_args.saturating_add(a.stop.len());
+            for (status, list) in [("done", a.done), ("stop", a.stop)] {
+                for (value, _) in list {
+                    out.push_str(&format!("arg\t{name}\t{}\t{value}\t{status}\n", a.name));
                 }
             }
-            j += 1;
         }
-        assert!(found, "a row of the call table names no system call of the pinned table");
-        i += 1;
-    }
-    // And the other way: a call of the pinned table without a row would answer nothing, so every one has a row.
-    let mut j = 0;
-    while j < SYSCALLS.len() {
-        let s = SYSCALLS[j].1.as_bytes();
-        let mut found = false;
-        let mut i = 0;
-        while i < calls.len() {
-            let name = calls[i].name.as_bytes();
-            if s.len() == name.len() {
-                let mut k = 0;
-                while k < s.len() && s[k] == name[k] {
-                    k += 1;
-                }
-                if k == s.len() {
-                    found = true;
-                }
-            }
-            i += 1;
+        self.limits = self.limits.saturating_add(call.limits.len());
+        for limit in call.limits {
+            out.push_str(&format!("limit\t{name}\t{limit}\tstop\n"));
         }
-        assert!(found, "a system call of the pinned table has no row in the call table");
-        j += 1;
     }
-};
+}
 
 /// The coverage of the AArch64 Linux system-call table, as tab-separated text. One `call` line per system call of the pinned table: number, name,
 /// status and, for a call that reaches the host table, the host functions. The status is `layer` (answered inside the layer), `host` (routed to the
@@ -192,56 +278,14 @@ const _: () = {
 /// and `in scope: implemented N of M`, where M counts the calls that are not absent and not out of scope.
 pub fn coverage() -> String {
     let mut out = String::new();
-    let (mut layer, mut host, mut absent, mut oos, mut todo, mut done_args, mut stop_args, mut limits) = (0, 0, 0, 0, 0, 0, 0, 0);
-    for &(nr, name) in SYSCALLS.iter() {
-        let Some(c) = call(name) else {
-            // Unreachable: a const check above makes a missing row a build error. Counted as a call to do rather than left out of the totals.
-            todo += 1;
-            out.push_str(&format!("call\t{}\t{}\ttodo\n", nr, name));
-            continue;
-        };
-        match c.class {
-            Class::Absent { since } => {
-                absent += 1;
-                out.push_str(&format!("call\t{}\t{}\tabsent\t{}.{}\n", nr, name, since.0, since.1));
-                continue;
-            }
-            Class::OutOfScope { errno } => {
-                oos += 1;
-                out.push_str(&format!("call\t{}\t{}\tout-of-scope\t{}\n", nr, name, errno));
-                continue;
-            }
-            Class::Todo { errno } => {
-                todo += 1;
-                out.push_str(&format!("call\t{}\t{}\ttodo\t{}\n", nr, name, errno));
-                continue;
-            }
-            Class::Done => {}
-        }
-        if c.host.is_empty() {
-            layer += 1;
-            out.push_str(&format!("call\t{}\t{}\tlayer\n", nr, name));
-        } else {
-            host += 1;
-            out.push_str(&format!("call\t{}\t{}\thost\t{}\n", nr, name, c.host));
-        }
-        for a in c.args {
-            for (status, list) in [("done", a.done), ("stop", a.stop)] {
-                for v in list {
-                    if status == "done" {
-                        done_args += 1;
-                    } else {
-                        stop_args += 1;
-                    }
-                    out.push_str(&format!("arg\t{}\t{}\t{}\t{}\n", name, a.name, v.0, status));
-                }
-            }
-        }
-        for l in c.limits {
-            limits += 1;
-            out.push_str(&format!("limit\t{}\t{}\tstop\n", name, l));
+    let mut totals = Totals::default();
+    for &(nr, _) in &SYSCALLS {
+        if let Some(call) = numbered(u64::from(nr)) {
+            totals.describe(&mut out, nr, call);
         }
     }
+    let Totals { layer, host, absent, oos, todo, done_args, stop_args, limits } = totals;
+    let implemented = layer.saturating_add(host);
     out.push_str(&format!(
         "total\tcalls\t{}\tlayer\t{}\thost\t{}\tabsent\t{}\tout-of-scope\t{}\ttodo\t{}\n",
         SYSCALLS.len(),
@@ -251,8 +295,24 @@ pub fn coverage() -> String {
         oos,
         todo
     ));
-    out.push_str(&format!("total\targs\t{}\tdone\t{}\tstop\t{}\n", done_args + stop_args, done_args, stop_args));
+    out.push_str(&format!("total\targs\t{}\tdone\t{}\tstop\t{}\n", done_args.saturating_add(stop_args), done_args, stop_args));
     out.push_str(&format!("total\tlimits\t{}\n", limits));
-    out.push_str(&format!("in scope: implemented {} of {}\n", layer + host, layer + host + todo));
+    out.push_str(&format!("in scope: implemented {} of {}\n", implemented, implemented.saturating_add(todo)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_uses_the_same_row_for_dispatch_and_prefetch() {
+        for &(nr, name) in &SYSCALLS {
+            let row = numbered(u64::from(nr)).unwrap();
+            assert!(core::ptr::eq(row, call(name).unwrap()));
+        }
+        for nr in [300, 512, 1 << 32, u64::MAX] {
+            assert!(numbered(nr).is_none());
+        }
+    }
 }

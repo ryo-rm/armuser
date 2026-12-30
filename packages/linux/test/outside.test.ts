@@ -6,10 +6,9 @@
 import net from 'node:net';
 import path from 'node:path';
 import { describe, expect } from 'vitest';
-import { linuxTest as test } from './fixtures.ts';
+import { buildProgram, kernelOutput, linuxTest as test } from './fixtures.ts';
 import { memoryHost } from '@armuser/linux/host-memory';
 import { nodeHost } from '@armuser/linux/host-node';
-import { buildProgram, kernelOutput } from '../../../tests/support/linux_programs.ts';
 import { close, listen, refusedPort } from '../../../tests/support/net.ts';
 import { transcript } from './transcript.ts';
 

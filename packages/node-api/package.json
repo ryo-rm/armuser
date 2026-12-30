@@ -1,6 +1,6 @@
 {
   "name": "@armuser/node-api",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Load Node add-ons built for arm64 Linux (musl) into an armuser guest and call them from JavaScript as require() would, in Node and in workers",
   "keywords": ["aarch64", "arm64", "emulator", "webassembly", "wasm", "node-api", "napi", "addon"],
   "license": "MIT",
@@ -14,7 +14,7 @@
   },
   "types": "./dist/index.d.ts",
   "files": ["dist", "THIRD-PARTY-NOTICES"],
-  "scripts": { "build": "node ../../tools/build_js.ts", "test": "tsc -p test --noEmit && vitest run", "lint": "publint --strict && attw --pack . --profile esm-only --exclude-entrypoints ./libnode_api.so" },
+  "scripts": { "build": "node ../../tools/build_js.ts && tsc -b --force tsconfig.json tsconfig.node.json", "test": "tsc -p test --noEmit && vitest run", "lint": "publint --strict && attw --pack . --profile esm-only --exclude-entrypoints ./libnode_api.so" },
   "dependencies": { "@armuser/linux": "workspace:^" },
   "publishConfig": { "access": "public" }
 }

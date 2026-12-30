@@ -50,11 +50,7 @@ if(PROJECT_IS_TOP_LEVEL)
   option(ARMUSER_WASI_TESTS "Build only the single-threaded wasm32 WASI interpreter tests" OFF)
   option(ARMUSER_BUILD_PROOFS "Add the machine-checked models of proofs/ to the tests (needs BUILD_TESTING and Java)" OFF)
   option(ARMUSER_COMPILED_MODULES "wasm32 or wasm64 with tests: also build the WebAssembly modules with compiled code (features jit and aot of the core and of the Linux layer), which the wasm32 build also writes into the npm packages, and add their tests (label jit)" OFF)
-  option(ARMUSER_GVISOR_SYSCALLS "wasm32 with tests: also build the system-call tests of gVisor and run them on the Linux layer (label gvisor-syscalls)" OFF)
   set(ARMU_BUILD_TESTS ${BUILD_TESTING})
-  if(ARMUSER_GVISOR_SYSCALLS AND (NOT BUILD_TESTING OR NOT EMSCRIPTEN OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4 OR ARMUSER_WASI_TESTS))
-    message(FATAL_ERROR "ARMUSER_GVISOR_SYSCALLS needs the wasm32 preset with BUILD_TESTING")
-  endif()
   if(ARMUSER_BUILD_PROOFS AND NOT BUILD_TESTING)
     message(FATAL_ERROR "ARMUSER_BUILD_PROOFS needs BUILD_TESTING")
   endif()
@@ -69,7 +65,7 @@ if(PROJECT_IS_TOP_LEVEL OR ARMUSER_SHARED_MEMORY)
 endif()
 
 option(ARMUSER_WASM_FLOAT "On WebAssembly, compute the common case of single-precision arithmetic with WebAssembly's floating-point instructions (feature wasm-float of the core)" OFF)
-option(ARMUSER_WASM_RELAXED_SIMD "Fuse single-precision vector FMLA and FMLS in compiled code after a runtime check (implies wasm-float, needs ARMUSER_JIT and an engine with relaxed SIMD)" OFF)
+option(ARMUSER_WASM_RELAXED_SIMD "Fuse single-precision FMADD, FMSUB, FNMADD, FNMSUB, FMLA and FMLS in compiled code after a runtime check (implies wasm-float, needs ARMUSER_JIT and an engine with relaxed SIMD)" OFF)
 # Compiled code (include/armuser/jit.h) in the libraries: a configuration of its own, whose libraries keep their names and define for their users
 # what they hold (ARMU_COMPILED_DEFINITIONS below). ARMUSER_JIT builds the compiler with the installer of code compiled ahead of time (feature jit), ARMUSER_AOT the installer alone (feature aot).
 option(ARMUSER_JIT "On WebAssembly, build the libraries with the compiler to WebAssembly (feature jit of the core and of the Linux layer, include/armuser/jit.h)" OFF)
@@ -112,7 +108,7 @@ if(ARMU_MEMORY64 OR ARMUSER_SHARED_MEMORY OR (EMSCRIPTEN AND ARMU_BUILD_TESTS AN
   if(NOT ARMU_NIGHTLY MATCHES "^nightly-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$")
     message(FATAL_ERROR "expected ARMU_NIGHTLY=nightly-YYYY-MM-DD for memory64 or shared memory")
   endif()
-  # One code generation unit per function in compiler_builtins, as in the prebuilt library: tools/drop_builtin_mem.sh can then remove memcpy and the like alone.
+  # One code generation unit per function in compiler_builtins, as in the prebuilt library: cmake/drop_builtin_mem.ts can then remove memcpy and the like alone.
   set(ARMU_CB_UNITS --config profile.release.package.compiler_builtins.codegen-units=10000)
   set(ARMU_SHARED_STD -Zbuild-std=core,alloc,std,panic_abort ${ARMU_CB_UNITS})
 endif()
@@ -223,18 +219,18 @@ if(EMSCRIPTEN)
   # The Rust libraries carry compiler_builtins' weak memcpy, memmove, memset, memcmp and bcmp, which would win over the C library of the embedder's link and are slower.
   execute_process(COMMAND em-config LLVM_ROOT OUTPUT_VARIABLE ARMU_SDK_LLVM_BIN OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE ARMU_EM_CONFIG_RESULT ERROR_QUIET)
   if(NOT ARMU_EM_CONFIG_RESULT EQUAL 0 OR ARMU_SDK_LLVM_BIN STREQUAL "")
-    message(FATAL_ERROR "em-config LLVM_ROOT failed: Emscripten 7.0.3 must be on the PATH (tools/drop_builtin_mem.sh needs its llvm-nm)")
+    message(FATAL_ERROR "em-config LLVM_ROOT failed: Emscripten 7.0.3 must be on the PATH (cmake/drop_builtin_mem.ts needs its llvm-nm)")
   endif()
   # Cargo restores its own archive if it is edited. Only publish the checked copy when its contents differ.
   function(armu_wasm_archive target input output)
     get_filename_component(dir "${input}" DIRECTORY)
     get_filename_component(name "${input}" NAME)
     set(file ${dir}/stripped/${name})
-    set(script ${PROJECT_SOURCE_DIR}/tools/drop_builtin_mem.sh)
+    set(script ${PROJECT_SOURCE_DIR}/cmake/drop_builtin_mem.ts)
     add_custom_command(OUTPUT ${file}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}/stripped
       COMMAND ${CMAKE_COMMAND} -E copy ${input} ${file}.tmp
-      COMMAND ${script} ${ARMU_SDK_LLVM_BIN} ${file}.tmp
+      COMMAND node ${script} ${ARMU_SDK_LLVM_BIN} ${file}.tmp
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${file}.tmp ${file}
       COMMAND ${CMAKE_COMMAND} -E rm -f ${file}.tmp
       DEPENDS ${target} ${input} ${script} VERBATIM)

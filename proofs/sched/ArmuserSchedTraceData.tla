@@ -20,6 +20,7 @@ Outcome(n, reason) == CASE n = 0 -> "run" [] n \in {1,2} -> "exit" [] n = 3 /\ r
 LoggedSyscall(v) ==
     CASE v[2] \in {64,113,172,178} -> "nop" [] v[2] = 73 -> "ppoll" [] v[2] = 93 -> "exit"
       [] v[2] = 94 -> "exit_group" [] v[2] = 101 -> "nanosleep" [] v[2] = 124 -> "sched_yield" [] v[2] = 220 -> "clone_thread" [] v[2] = 222 -> "mmap" [] v[2] = 260 -> "wait"
+      [] v[2] = 129 -> "kill" [] v[2] = 134 -> "sigaction" [] v[2] = 139 -> "sigreturn"
       [] v[2] = 98 /\ v[3] % 128 \in {0,9} -> "futex_wait"
       [] v[2] = 98 /\ v[3] % 128 \in {1,10} -> "futex_wake" [] OTHER -> "unknown"
 
@@ -51,14 +52,16 @@ Pending(s) == s.before \o s.pending
 Push(s, x) == [s EXCEPT !.pending = Append(@, x)]
 
 WorkerEnd(s, i, v) ==
-    LET h == IF v[2] = 1 THEN Handling(i, v[1]) ELSE 0
+    \* POST reports the raw fetch fault. ENDED can recognize the frame trampoline only after quiescence.
+    LET h == IF v[2] \in {1,4} THEN Handling(i, v[1]) ELSE 0
         a == IF h = 0 THEN <<>> ELSE Args(h)
-        op == IF h = 0 THEN "" ELSE LoggedSyscall(a)
+        trampoline == v[2] = 4 /\ h # 0 /\ a[1] = 1 /\ a[2] = 139
+        op == IF h = 0 \/ (v[2] = 4 /\ ~trampoline) THEN "" ELSE LoggedSyscall(a)
         word == CASE op \in {"futex_wait","futex_wake"} -> <<a[4],a[5]>>
                   [] op = "clone_thread" /\ a[4] % 4194304 >= 2097152 -> <<a[7],a[8]>>
                   [] OTHER -> <<>>
         words == IF word = <<>> \/ Rank(s.addrs, word) # 0 THEN s.addrs ELSE Append(s.addrs, word)
-        p == [raw |-> i, kind |-> "post", t |-> Rank(s.ids, v[1]), ek |-> EndName(v[2]), op |-> op,
+        p == [raw |-> i, kind |-> "post", t |-> Rank(s.ids, v[1]), ek |-> IF trampoline THEN "svc" ELSE EndName(v[2]), op |-> op,
               a |-> IF word # <<>> THEN Rank(words, word) ELSE IF op = "clone_thread" THEN 0 ELSE -1,
               n |-> IF op # "futex_wake" THEN -1 ELSE IF a[6] = 1 THEN 1 ELSE -2,
               b |-> IF s.budget = 0 THEN -1 ELSE Positive(v[3])]
@@ -73,8 +76,8 @@ WorkerEnd(s, i, v) ==
 \* An iteration with no branch found no free worker. Only its queued posts survive.
 FinishIter(s, i, v) ==
     LET it == s.iter
-        k == CASE it.worker = 1 -> "running" [] it.worker = 2 -> "ended" [] it.wait \in {3,4,7} -> "unpark"
-               [] it.wait = 6 -> "held" [] it.deliver -> "deliver" [] it.dispatch # -1 -> "dispatch" [] OTHER -> it.turn
+        k == CASE it.deliver -> "deliver" [] it.worker = 1 -> "running" [] it.worker = 2 -> "ended" [] it.wait \in {3,4,7} -> "unpark"
+               [] it.wait = 6 -> "held" [] it.dispatch # -1 -> "dispatch" [] OTHER -> it.turn
         x == [raw |-> i, kind |-> "iter", t |-> Rank(s.ids, it.tid), rk |-> k,
               op |-> CASE k = "ended" -> it.ended [] k \in {"svc","user"} -> it.op [] OTHER -> "",
               g |-> IF k = "dispatch" /\ s.budget = 1 THEN it.dispatch ELSE -1,

@@ -1,4 +1,4 @@
-// a64spec.ts : the A64 instruction leaves of the Arm AARCHMRS open JSON (BSD-3-Clause, pinned in cmake/generated.cmake) as bit cubes, and the feature list of the core.
+// a64spec.ts : the instruction leaves of the Arm AARCHMRS open JSON (BSD-3-Clause, pinned in cmake/generated.cmake) as bit cubes, and the feature list of the core.
 // A cube is [mask, value] over the 32 bits of a word, both unsigned; a set of words is a list of cubes.
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -98,6 +98,14 @@ function cond(c: any, fields: Map<string, Range>, feats: Set<string> | null, use
       for (const x of c.right.values) r.push(...pat(fields, c.left.value, x.value));
       return r;
     }
+    if (op === '==' && c.left._type === 'AST.SquareOp' && c.right._type === 'Values.Value') {
+      const name = c.left.var.value, [slice] = c.left.arguments;
+      const [, width] = fields.get(name)!;
+      const high = slice.left.value, low = slice.right.value;
+      const bits = unquote(c.right.value);
+      check(slice._type === 'AST.Slice' && bits.length === high - low + 1 && high < width && low >= 0, name);
+      return pat(fields, name, 'x'.repeat(width - high - 1) + bits + 'x'.repeat(low));
+    }
     if ((op === '==' || op === '!=') && c.left._type === 'AST.Identifier' && c.right._type === 'Values.Value') {
       const cube = pat(fields, c.left.value, c.right.value);
       return op === '==' ? cube : c_not(cube);
@@ -114,14 +122,14 @@ function present(x: any): boolean {
 }
 
 const parsed = new Map<string, any>();
-// [meta, leaves] of the A64 instruction set. A leaf: name, group (top-level group), parent (innermost group), inc (its words when only the scope features
+// [meta, leaves] of the selected instruction set. A leaf: name, group (top-level group), parent (innermost group), inc (its words when only the scope features
 // are implemented), allc (its words when every feature is), feats (every feature its condition or an ancestor's names). Aliases are not leaves. skip: top-level groups left out.
 // The JSON is parsed once per file: a generator loads the leaves once for each feature of the scope.
-export function load(file: string, scope: Set<string> | null, skip: string[] = []): [any, Leaf[]] {
+export function load(file: string, scope: Set<string> | null, skip: string[] = [], isa: 'A64' | 'A32' | 'T32' = 'A64'): [any, Leaf[]] {
   if (!parsed.has(file)) parsed.set(file, JSON.parse(fs.readFileSync(file, 'utf8')));
   const d = parsed.get(file);
-  const a64 = d.instructions.filter((x: any) => x.name === 'A64');
-  if (a64.length !== 1) fail('RED: no A64 instruction set in ' + file);
+  const sets = d.instructions.filter((x: any) => x.name === isa);
+  if (sets.length !== 1) fail(`RED: no ${isa} instruction set in ${file}`);
   const leaves: Leaf[] = [];
   function walk(n: any, inc: Cube[], allc: Cube[], outer: Map<string, Range>, at: string[], feats: Set<string>): void {
     const ev: any[] = (present(n.encoding) && n.encoding.values) || [];
@@ -153,7 +161,7 @@ export function load(file: string, scope: Set<string> | null, skip: string[] = [
     if (t === 'Instruction.InstructionAlias') return;
     for (const ch of n.children ?? []) walk(ch, inc, allc, fields, [...at, n.name], feats);
   }
-  for (const g of a64[0].children) {
+  for (const g of sets[0].children) {
     if (skip.includes(g.name)) continue;
     walk(g, ALL, ALL, new Map(), [g.name], new Set());
   }

@@ -1,0 +1,69 @@
+bind unspecified = 0
+zero port = 0
+peer = ENOTCONN
+disconnect = 0
+port after disconnect = 0
+mapped connect = 0
+native send = EAFNOSUPPORT
+connect native = 0
+reconnect mapped = 0
+send native = 1
+unspecified bind = 0
+poll = 276
+unspecified bind = EAFNOSUPPORT
+poll = 276
+unspecified bind = 0
+poll = 772
+unspecified bind = EAFNOSUPPORT
+poll = 772
+unspecified bind = EAFNOSUPPORT
+poll = 276
+unspecified bind = EAFNOSUPPORT
+poll = 276
+unspecified bind = EAFNOSUPPORT
+poll = 772
+unspecified bind = EAFNOSUPPORT
+poll = 772
+bind mapped = 0
+send any = 1
+connect any = 0
+cross family connect = -101
+cross family connect = EAFNOSUPPORT
+cross family connect = -101
+cross family send = -101
+cross family connect = EAFNOSUPPORT
+cross family send = EAFNOSUPPORT
+tcp 0/6 set 0 connect 0 send 1
+tcp 0/7 set 0 connect 0 send 1
+tcp 0/8 set 0 connect 0 send 1
+tcp 0/11 set 0 connect 0 send 1
+tcp 0/12 set 0 connect 0 send 1
+tcp 0/13 set 0 connect 0 send 1
+tcp 0/18 set 0 connect 0 send 1
+tcp 0/20 set 0 connect 0 send 1
+tcp 0/23 set 0 connect 0 send 1
+tcp 0/26 set 0 connect 0 send 1
+tcp 0/49 set 0 connect 0 send 1
+udp 0/6 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/7 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/8 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/11 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/12 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/13 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/18 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/20 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/23 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/25 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/26 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 0/49 set 0 outside port zero -22 sendto 1 connect 0 send 1
+tcp 41/25 set 0 connect 0 send 1
+tcp 41/49 set 0 connect 0 send 1
+tcp 41/51 set 0 connect 0 send 1
+tcp 41/66 set 0 connect 0 send 1
+tcp 41/74 set 0 connect 0 send 1
+udp 41/25 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 41/49 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 41/51 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 41/66 set 0 outside port zero -22 sendto 1 connect 0 send 1
+udp 41/74 set 0 outside port zero -22 sendto 1 connect 0 send 1
+exit 0

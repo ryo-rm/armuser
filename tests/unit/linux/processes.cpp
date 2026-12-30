@@ -19,26 +19,79 @@ void stops_at(uint64_t nr, std::initializer_list<uint64_t> args, uint32_t word, 
   CHECK_EQ(std::string(armu_linux_message(g.p)), message);
 }
 
-// linux.h: at most 64 processes exist at a time, and a child nobody has waited for still counts. Each process has its own copy of the memory, and 64 of
-// kSmallMem are more than the 256 MiB of a WebAssembly build of this test, so only the native build runs it.
-#ifndef __EMSCRIPTEN__
-TEST_CASE("test_the_65th_process_is_refused_with_eagain_until_a_child_is_waited_for") {
+// Keep the children as zombies so the test needs only two address spaces at a time.
+TEST_CASE("test_fork_and_thread_creation_share_the_limit_including_unreaped_children") {
   Proc g;
   Guest c;
-  for (int i = 0; i < 62; i++) c.fork().sys(NR_exit_group, {0}).parent();
-  c.fork(18).sys(NR_exit_group, {0}).parent();                               // the 64th process, with the parent: it must be made, so a lower limit fails
+  c.mov(22, 1023);
+  const size_t loop = c.code.size();
+  c.fork(0, 0x4111).finish().parent();  // vfork
+  c.raw({0xf10006d6});                  // subs x22, x22, #1
+  c.code.push_back(0x54000001u | ((uint32_t) (loop - c.code.size()) & 0x7ffffu) << 5);  // b.ne loop
+  c.mov(22, 512);
+  const size_t threads = c.code.size();
+  thread(c, 18, kStacks).sys(NR_futex, {kBuf, kFutexWait, 0, 0}).spin().parent();
+  c.raw({0xf10006d6});
+  c.code.push_back(0x54000001u | ((uint32_t) (threads - c.code.size()) & 0x7ffffu) << 5);
+  thread(c, 23, kStacks).sys(NR_exit, {0}).parent();
   c.fork(19).sys(NR_exit_group, {0}).parent()
       .sys(NR_wait4, {~0ull, kBuf, 0, 0}, 20)
       .fork(21).sys(NR_exit_group, {0}).parent()
       .finish();
   g.start(c, kSmallMem);
   g.run();
-  CHECK_LE(1, g.x(18));                                                       // a process id, not an errno
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(18), 100 + 1535);
+  CHECK_EQ(g.x(23), -kEagain);
   CHECK_EQ(g.x(19), -11);                                                    // EAGAIN
   CHECK_LE(1, g.x(20));                                                       // the child that was waited for
   CHECK_LE(1, g.x(21));                                                       // its place is free again
 }
-#endif
+
+TEST_CASE("test_fork_charges_mapping_and_descriptor_copies_and_releases_them_at_exit") {
+  enum Copy { Descriptors, Mappings, Groups };
+  for (Copy copy : {Descriptors, Mappings, Groups}) {
+    CAPTURE(copy);
+    Proc g;
+    Guest c;
+    // Leave one page of the run's budget, enough for a small fork.
+    constexpr uint64_t chunk = 4 << 20;
+    c.sys(NR_memfd_create, {kPath, 0}, 19);
+    for (int i = 0; i < 4; ++i)
+      c.sys(NR_pwrite64, {3, kBuf, i == 3 ? chunk - 4096 : chunk, i * chunk}, 20);
+    if (copy == Descriptors) {
+      c.sys(NR_dup3, {1, 1023, 0}, 21);
+    } else if (copy == Mappings) {
+      for (int i = 0; i < 64; ++i)
+        c.sys(NR_mmap, {0xd10000ull + i * 8192, 4096, 3, 0x32, ~0ull, 0}, 21);
+    } else {
+      c.sys(NR_setgroups, {768, kBuf}, 21);
+    }
+    c.fork(22).finish().parent()
+        .sys(NR_wait4, {~0ull, 0, 1, 0}, 23)
+        .sys(NR_setgroups, {0, 0})
+        .sys(NR_pwrite64, {3, kBuf, 4096, kSmallMem - 4096}, 24)
+        .sys(NR_ftruncate, {3, 0})
+        .fork(25).finish().parent()
+        .sys(NR_wait4, {~0ull, 0, 0, 0}, 26);
+    for (int i = 0; i < 4; ++i)
+      c.sys(NR_pwrite64, {3, kBuf, chunk, i * chunk}, 27);
+    c.finish();
+    g.start(c, kSmallMem, 9 << 20);
+    g.put_str(kPath, "m");
+    g.run();
+    REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+    REQUIRE_EQ(g.x(19), 3);
+    REQUIRE_EQ(g.x(20), chunk - 4096);
+    REQUIRE_EQ(g.x(21), copy == Descriptors ? 1023 : copy == Mappings ? 0xd10000 + 63 * 8192 : 0);
+    CHECK_EQ(g.x(22), -kEnomem);
+    CHECK_EQ(g.x(23), -kEchild);
+    CHECK_EQ(g.x(24), 4096);
+    CHECK_EQ(g.x(25), 101);
+    CHECK_EQ(g.x(26), 101);
+    CHECK_EQ(g.x(27), chunk);
+  }
+}
 
 // One call with the arguments given, and its result.
 int64_t answer(uint64_t nr, std::initializer_list<uint64_t> args, uint32_t word = 0) {
@@ -103,7 +156,7 @@ TEST_CASE("test_ioprio_of_another_value_is_eperm_and_of_no_process_esrch") {
 }
 
 TEST_CASE("test_calls_about_another_thread_or_no_process_answer_an_errno") {
-  CHECK_EQ(answer(NR_get_robust_list, {1, kBuf, kBuf + 8}), -1);
+  CHECK_EQ(answer(NR_get_robust_list, {1, kBuf, kBuf + 8}), -3);
   CHECK_EQ(answer(NR_sched_getattr, {1, kBuf, 56, 0}), -3);
   CHECK_EQ(answer(NR_sched_setaffinity, {1, 8, kBuf}, 1), -3);
   CHECK_EQ(answer(NR_sched_rr_get_interval, {1, kBuf}), -3);
@@ -297,7 +350,7 @@ TEST_CASE("test_the_cpu_lists_of_sys_name_the_one_cpu_and_refuse_a_write_that_a_
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(20), 2);
   CHECK_EQ(text_at(g, kBuf, 2) == "0\n", true);
-  CHECK_EQ(g.x(21), -13);   // EACCES
+  CHECK_EQ(g.x(21), -ARMU_ERRNO_EROFS);
   CHECK_EQ(g.x(22), 4);
   CHECK_EQ(g.x(23), -5);    // EIO
   CHECK_EQ(g.x(24), -20);   // ENOTDIR
@@ -692,4 +745,22 @@ TEST_CASE("test_wait_arguments_are_taken_as_32_bits") {
   REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), 0);
   CHECK_EQ(g.x(20), 101);
+}
+
+TEST_CASE("test_a_stopped_vfork_child_keeps_the_parent_parked") {
+  Proc g;
+  Guest c;
+  c.fork(19, kVfork);
+  c.sys(NR_kill, {101, 19}).sys(NR_write, {1, kBuf, 1}).finish();
+  c.parent().sys(NR_write, {1, kBuf + 1, 1}).finish();
+  g.start(c);
+  g.put(kBuf, "cp", 2);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 100, 0, 18), ARMU_OK);
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+  CHECK(g.host.out.empty());
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 101, 0, 18), ARMU_OK);
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, "cp");
 }

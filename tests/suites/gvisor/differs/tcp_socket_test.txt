@@ -1,0 +1,44 @@
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.CleanupOnConnectionRefused/0  # address already in use at tcp_socket.cc:1931
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.CleanupOnConnectionRefused/1  # address already in use at tcp_socket.cc:1931
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.NonBlockingConnectNoListenerPeek/0  # assertion failed at tcp_socket.cc:1602
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.NonBlockingConnectNoListenerPeek/1  # assertion failed at tcp_socket.cc:1602
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.NonBlockingConnectNoListenerRead/0  # assertion failed at tcp_socket.cc:1585
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.NonBlockingConnectNoListenerRead/1  # assertion failed at tcp_socket.cc:1585
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SelfConnectRecvShutdownRead/0  # connection refused at tcp_socket.cc:1740
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SelfConnectRecvShutdownRead/1  # connection refused at tcp_socket.cc:1740
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SelfConnectSend/0  # connection refused at tcp_socket.cc:1675
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SelfConnectSend/1  # connection refused at tcp_socket.cc:1675
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SelfConnectSendRecv/0  # connection refused at tcp_socket.cc:1622
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SelfConnectSendRecv/1  # connection refused at tcp_socket.cc:1622
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SelfConnectSendShutdownWrite/0  # connection refused at tcp_socket.cc:1709
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SelfConnectSendShutdownWrite/1  # connection refused at tcp_socket.cc:1709
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SetMaxSeg/0  # assertion failed at tcp_socket.cc:2173
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SetMaxSeg/1  # assertion failed at tcp_socket.cc:2173
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SetSocketAttachDetachFilter/0  # protocol not available at tcp_socket.cc:2521
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.SetSocketAttachDetachFilter/1  # protocol not available at tcp_socket.cc:2521
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownReadConnectingSocket/0  # transport endpoint is not connected at tcp_socket.cc:2731
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownReadConnectingSocket/1  # transport endpoint is not connected at tcp_socket.cc:2731
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownReadWriteConnectingSocket/0  # transport endpoint is not connected at tcp_socket.cc:2731
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownReadWriteConnectingSocket/1  # transport endpoint is not connected at tcp_socket.cc:2731
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownWriteConnectingSocket/0  # transport endpoint is not connected at tcp_socket.cc:2731
+tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownWriteConnectingSocket/1  # transport endpoint is not connected at tcp_socket.cc:2731
+tcp_socket_test:AllInetTests/TcpSocketTest.ClosedReadBlockingSocket/0  # bad file descriptor at tcp_socket.cc:624
+tcp_socket_test:AllInetTests/TcpSocketTest.ClosedReadBlockingSocket/1  # bad file descriptor at tcp_socket.cc:624
+tcp_socket_test:AllInetTests/TcpSocketTest.ClosedWriteBlockingSocket/0  # bad file descriptor at tcp_socket.cc:592
+tcp_socket_test:AllInetTests/TcpSocketTest.ClosedWriteBlockingSocket/1  # bad file descriptor at tcp_socket.cc:592
+tcp_socket_test:AllInetTests/TcpSocketTest.LargeSendDontWait/0  # assertion failed at tcp_socket.cc:477
+tcp_socket_test:AllInetTests/TcpSocketTest.LargeSendDontWait/1  # assertion failed at tcp_socket.cc:477
+tcp_socket_test:AllInetTests/TcpSocketTest.NonblockingLargeSend/0  # assertion failed at tcp_socket.cc:501
+tcp_socket_test:AllInetTests/TcpSocketTest.NonblockingLargeSend/1  # assertion failed at tcp_socket.cc:501
+tcp_socket_test:AllInetTests/TcpSocketTest.NonblockingLargeWrite/0  # assertion failed at tcp_socket.cc:416
+tcp_socket_test:AllInetTests/TcpSocketTest.NonblockingLargeWrite/1  # assertion failed at tcp_socket.cc:416
+tcp_socket_test:AllInetTests/TcpSocketTest.SendProgressesAfterRcvBufShrinkWithUnreadData/0  # assertion failed at tcp_socket.cc:1152
+tcp_socket_test:AllInetTests/TcpSocketTest.SendProgressesAfterRcvBufShrinkWithUnreadData/1  # assertion failed at tcp_socket.cc:1152
+tcp_socket_test:AllInetTests/TcpSocketTest.ShutdownWriteInTimeWait/0  # assertion failed at tcp_socket.cc:285
+tcp_socket_test:AllInetTests/TcpSocketTest.ShutdownWriteInTimeWait/1  # assertion failed at tcp_socket.cc:285
+tcp_socket_test:AllInetTests/TcpSocketTest.TcpInq/0  # protocol not available at tcp_socket.cc:926
+tcp_socket_test:AllInetTests/TcpSocketTest.TcpInq/1  # protocol not available at tcp_socket.cc:926
+tcp_socket_test:AllInetTests/TcpSocketTest.TcpInqSetSockOpt/0  # protocol not available at tcp_socket.cc:889
+tcp_socket_test:AllInetTests/TcpSocketTest.TcpInqSetSockOpt/1  # protocol not available at tcp_socket.cc:889
+tcp_socket_test:AllInetTests/TcpSocketTest.TcpSCMPriority/0  # protocol not available at tcp_socket.cc:1001
+tcp_socket_test:AllInetTests/TcpSocketTest.TcpSCMPriority/1  # protocol not available at tcp_socket.cc:1001

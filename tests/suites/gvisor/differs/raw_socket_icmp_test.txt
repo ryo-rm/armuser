@@ -1,0 +1,17 @@
+raw_socket_icmp_test:AllRawSocketTests/RawSocketICMPv6TypeTest.FilterDeliveredPackets/0  # skipped at raw_socket_icmp.cc:585
+raw_socket_icmp_test:AllRawSocketTests/RawSocketICMPv6TypeTest.FilterDeliveredPackets/1  # skipped at raw_socket_icmp.cc:585
+raw_socket_icmp_test:RawSocketICMPTest.BindConnectSendAndReceive  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.BindSendAndReceive  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.GetSocketAcceptConn  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.ICMPv6FilterNotSupported  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.IPv6ChecksumNotSupported  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.MultipleSocketReceive  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.SendAndReceive  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.SendAndReceiveBadChecksum  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.SendAndReceiveViaConnect  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPTest.SetAndGetSocketLinger  # skipped at raw_socket_icmp.cc:97
+raw_socket_icmp_test:RawSocketICMPv6Test.GetPartialFilterSucceeds  # skipped at raw_socket_icmp.cc:585
+raw_socket_icmp_test:RawSocketICMPv6Test.InitialFilterPassesAll  # skipped at raw_socket_icmp.cc:585
+raw_socket_icmp_test:RawSocketICMPv6Test.MsgTooSmallToFillChecksumFailsSend  # skipped at raw_socket_icmp.cc:585
+raw_socket_icmp_test:RawSocketICMPv6Test.PingSuccessfully  # skipped at raw_socket_icmp.cc:585
+raw_socket_icmp_test:RawSocketICMPv6Test.SetSockOptIPv6ChecksumFails  # skipped at raw_socket_icmp.cc:585

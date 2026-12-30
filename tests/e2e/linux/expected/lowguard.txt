@@ -1,0 +1,10 @@
+guard anywhere = 11
+at hint = yes
+guard at hint = 11
+at hint = yes
+store to read-only = 11
+store to read-only anywhere = 11
+load of unmapped = 11
+read-only image = 11
+execute stack = 11
+exit 0

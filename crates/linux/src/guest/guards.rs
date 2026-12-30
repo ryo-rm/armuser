@@ -1,10 +1,12 @@
 // What the guest may do with its memory, as mmap and mprotect left it. The accesses the layer makes for the guest ask here; those it makes for
-// itself or for the embedder do not.
-use super::{GuestMem, PAGE};
+// itself or for the host do not.
+use super::{GuestAddr, GuestMem, PAGE};
 use crate::report::{PROT_EXEC, PROT_READ, PROT_WRITE};
+use armuser_linux_logic::errno::Errno;
+use armuser_linux_logic::io::byte_count;
 
 const ALL: u8 = PROT_READ | PROT_WRITE | PROT_EXEC;
-// The page lies wholly past the end of the file its private mapping copied: no access reaches it.
+// The page lies wholly past the end of the file its private mapping copied. Only direct instructions can reach its padding.
 const BEYOND: u8 = 8;
 
 // The ranges [start, end) whose bits are not ALL, in address order: disjoint, and neighbours of the same bits are one. A list, which the proofs of
@@ -13,9 +15,6 @@ const BEYOND: u8 = 8;
 pub(crate) struct Guards(Vec<(u64, u64, u8)>);
 
 impl Guards {
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
     fn past(&self, addr: u64) -> usize {
         self.0.partition_point(|r| r.1 <= addr)
     }
@@ -30,7 +29,7 @@ impl Guards {
     // [lo, hi) in pieces of one value each.
     fn pieces(&self, lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64, u8)> + '_ {
         let mut from = lo;
-        std::iter::from_fn(move || {
+        core::iter::from_fn(move || {
             if from >= hi {
                 return None;
             }
@@ -66,7 +65,7 @@ impl Guards {
             return;
         }
         let head = self.0.get(first).filter(|r| r.0 < lo).map(|r| (r.0, lo, r.2));
-        let tail = self.0.get(last - 1).filter(|r| r.1 > hi).map(|r| (hi, r.1, r.2));
+        let tail = self.0.get(last.saturating_sub(1)).filter(|r| r.1 > hi).map(|r| (hi, r.1, r.2));
         self.0.splice(first..last, head.into_iter().chain(tail));
     }
     fn update(&mut self, lo: u64, hi: u64, f: impl Fn(u8) -> u8) {
@@ -87,17 +86,24 @@ fn gives(bits: u8, need: u8) -> bool {
 }
 
 impl GuestMem {
+    #[inline]
     pub(crate) fn user_write(&mut self, addr: u64, data: &[u8]) -> Option<()> {
-        if !self.permits(addr, data.len() as u64, PROT_WRITE) {
-            return None;
+        self.store(GuestAddr::new(addr), data).ok()
+    }
+
+    #[inline]
+    pub(crate) fn store(&mut self, at: GuestAddr, data: &[u8]) -> Result<(), Errno> {
+        if !self.permits(at.get(), byte_count(data.len()), PROT_WRITE) {
+            return Err(Errno::EFAULT);
         }
-        self.embedder_write(addr, data)
+        self.embedder_write(at.get(), data).ok_or(Errno::EFAULT)
     }
     // The AArch64 protection does not apply; the rights of a 32-bit guest do.
+    #[inline]
     pub(crate) fn embedder_write(&mut self, addr: u64, data: &[u8]) -> Option<()> {
         #[cfg(feature = "aarch32")]
         if self.is_arm() {
-            self.permit(addr, data.len() as u64, PROT_WRITE)?;
+            self.permit(addr, byte_count(data.len()), PROT_WRITE)?;
         }
         self.write(addr, data)
     }
@@ -109,7 +115,7 @@ impl GuestMem {
     pub(crate) fn guard_bits(bits: u64) -> bool {
         bits < u64::from(BEYOND | ALL) && bits != u64::from(ALL) || bits == u64::from(BEYOND | ALL)
     }
-    // Gives a range of guarded_ranges its bits again. A page past the end of its file must get no memory afterwards.
+    // Gives a range of guarded_ranges its bits again. A lazy page past the end of its file must get no memory afterwards.
     pub(crate) fn restore_guard(&mut self, lo: u64, hi: u64, bits: u8) {
         if bits & BEYOND != 0 {
             self.guard_beyond(lo, hi);
@@ -135,7 +141,7 @@ impl GuestMem {
     pub(crate) fn unguard(&mut self, lo: u64, hi: u64) {
         self.update_guards(lo, hi, |_| ALL);
     }
-    // The pages of [lo, hi) must have no memory: the page map is not changed.
+    // Lazy pages in [lo, hi) must have no memory. Direct padding stays allocated until the switch to paged.
     pub(crate) fn guard_beyond(&mut self, lo: u64, hi: u64) {
         self.update_guards(lo, hi, |bits| bits | BEYOND);
     }
@@ -145,12 +151,15 @@ impl GuestMem {
         self.reprotect(lo, hi);
     }
     pub(crate) fn guard_copy(&mut self, from: u64, end: u64, to: u64) {
+        self.copy_hidden_guards(from, end, to);
+        self.reprotect(to, to.saturating_add(end.saturating_sub(from)));
+    }
+    pub(crate) fn copy_hidden_guards(&mut self, from: u64, end: u64, to: u64) {
         let Some(g) = self.guards() else { return };
         let pieces: Vec<(u64, u64, u8)> = g.pieces(from, end).collect();
         for (a, b, bits) in pieces {
-            self.update_guards(a - from + to, b - from + to, |_| bits);
+            self.update_guards(a.saturating_sub(from).saturating_add(to), b.saturating_sub(from).saturating_add(to), |_| bits);
         }
-        self.reprotect(to, to.saturating_add(end.saturating_sub(from)));
     }
     pub(crate) fn guard_grown(&mut self, end: u64, grown: u64) {
         let Some(g) = self.guards() else { return };
@@ -158,6 +167,7 @@ impl GuestMem {
         self.update_guards(end, grown, |_| bits);
         self.reprotect(end, grown);
     }
+    #[inline]
     pub(crate) fn permits(&self, addr: u64, n: u64, need: u8) -> bool {
         if n == 0 {
             return true;
@@ -181,6 +191,10 @@ impl GuestMem {
         };
         self.guards().is_none_or(|g| gives(g.at(addr).0 & ALL, need))
     }
+    pub(super) fn padding_in(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        let Some(g) = self.guards() else { return Vec::new() };
+        g.pieces(lo, hi).filter(|p| p.2 & BEYOND != 0).map(|(a, b, _)| (a, b)).collect()
+    }
     // Where the pages past the end of a file that begin with the one at addr may end; None when that page is none.
     pub(crate) fn beyond_until(&self, addr: u64) -> Option<u64> {
         let (bits, until) = self.guards()?.at(addr);
@@ -193,7 +207,9 @@ impl GuestMem {
     }
     // The protection the page map of the engine shows the page at addr with, and where it may end being so.
     pub(super) fn shown_run(&self, addr: u64) -> (u32, u64) {
-        let Some(g) = self.guards().filter(|_| addr >= self.lazy_lo()) else { return (u32::from(ALL), u64::MAX) };
+        let Some(g) = self.guards().filter(|_| addr >= self.lazy_lo()) else {
+            return (u32::from(ALL), u64::MAX);
+        };
         let (bits, until) = g.at(addr);
         // Memory that may be written or executed may be read.
         let prot = if bits & ALL == 0 { 0 } else { bits & ALL | PROT_READ };
@@ -202,34 +218,29 @@ impl GuestMem {
     pub(super) fn shown_prot(&self, addr: u64) -> u32 {
         self.shown_run(addr).0
     }
-    #[allow(unsafe_code)]
     fn reprotect(&mut self, lo: u64, hi: u64) {
         if lo < self.lazy_lo() {
             return;
         }
         let Some(b) = self.book.as_ref().filter(|b| !b.eng.is_null()) else { return };
-        let eng = b.eng;
+
         // Runs of neighbours with one protection, so that the core is asked once for each.
         let mut runs: Vec<(u64, u64, u32)> = Vec::new();
         for (&v, _) in b.lent.range(lo / PAGE..hi.div_ceil(PAGE)) {
-            let prot = self.shown_prot(v * PAGE);
+            let prot = self.shown_prot(v.saturating_mul(PAGE));
             match runs.last_mut() {
-                Some((first, n, p)) if *first + *n == v && *p == prot => *n += 1,
+                Some((first, n, p)) if first.saturating_add(*n) == v && *p == prot => *n = n.saturating_add(1),
                 _ => runs.push((v, 1, prot)),
             }
         }
-        let protect = |v: u64, n: u64, prot: u32| {
-            // SAFETY: eng is the engine of this memory.
-            unsafe { armuser_core::ffi::armu_mem_protect(eng, v * PAGE, n * PAGE, prot) }
-        };
         let mut refused = false;
         for (first, n, prot) in runs {
-            if protect(first, n, prot) == armuser_core::ffi::ARMU_OK {
+            if b.protect_run(first, n, prot) == armuser_core::ffi::ARMU_OK {
                 continue;
             }
             // A page of a run with frames that has none is on no page map, and the core then changes nothing of the run.
-            for v in first..first + n {
-                let r = protect(v, 1, prot);
+            for v in first..first.saturating_add(n) {
+                let r = b.protect_run(v, 1, prot);
                 refused |= r != armuser_core::ffi::ARMU_OK && r != armuser_core::ffi::ARMU_ERR_UNMAPPED;
             }
         }
@@ -239,5 +250,30 @@ impl GuestMem {
             }
         }
         self.share_reprotect(lo, hi);
+    }
+}
+
+impl super::Book {
+    #[allow(unsafe_code)]
+    fn protect_run(&self, first: u64, pages: u64, prot: u32) -> i32 {
+        // SAFETY: the attached engine belongs to this book and is idle while protections change.
+        unsafe { armuser_core::ffi::armu_mem_protect(self.eng, first.saturating_mul(PAGE), pages.saturating_mul(PAGE), prot) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_tail_leaves_the_first_page_untouched() {
+        let lo = crate::GUEST_LO;
+        let mut mem = GuestMem::alloc(lo, 2 * PAGE).unwrap();
+        assert!(mem.take(lo, 2 * PAGE));
+        let last = GuestAddr::new(lo + PAGE - 1);
+        mem.guard(lo + PAGE, lo + 2 * PAGE, PROT_READ);
+        assert_eq!(mem.store(last, &[7, 8]), Err(Errno::EFAULT));
+        assert_eq!(mem.read_u8(last.get()), Some(0));
+        assert_eq!(mem.store(GuestAddr::new(u64::MAX), &[]), Ok(()));
     }
 }

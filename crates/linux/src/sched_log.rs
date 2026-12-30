@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
@@ -8,14 +10,15 @@ fn module(mut out: impl Write, events: &[Event], dropped: u32) -> io::Result<()>
     writeln!(out, "---- MODULE SchedulerLog ----\nEXTENDS Integers\nDropped == {dropped}\nRecords == <<")?;
     let mut dictionary = HashMap::new();
     for e in events {
-        let next = dictionary.len() + 1;
+        let next = dictionary.len().saturating_add(1);
         if let std::collections::hash_map::Entry::Vacant(entry) = dictionary.entry(e) {
             entry.insert(next);
             if next > 1 {
                 writeln!(out, ",")?;
             }
-            write!(out, "[kind |-> {}, args |-> <<", e[0])?;
-            for (i, value) in e[1..].iter().enumerate() {
+            let [kind, args @ ..] = e;
+            write!(out, "[kind |-> {kind}, args |-> <<")?;
+            for (i, value) in args.iter().enumerate() {
                 if i > 0 {
                     write!(out, ",")?;
                 }
@@ -23,7 +26,7 @@ fn module(mut out: impl Write, events: &[Event], dropped: u32) -> io::Result<()>
                 if *value == 0x8000_0000 {
                     write!(out, "(-2147483647-1)")?;
                 } else {
-                    write!(out, "{}", *value as i32)?;
+                    write!(out, "{}", value.cast_signed())?;
                 }
             }
             write!(out, ">>]")?;
@@ -37,17 +40,17 @@ fn module(mut out: impl Write, events: &[Event], dropped: u32) -> io::Result<()>
         if i > 0 && i % 32 == 0 {
             writeln!(out)?;
         }
-        write!(out, "{}", dictionary[e])?;
+        write!(out, "{}", dictionary.get(e).ok_or_else(|| io::Error::other("missing scheduler record"))?)?;
     }
     writeln!(out, "\n>>\n====")?;
     out.flush()
 }
 
-pub(crate) fn write(to: &Path, events: &[Event], dropped: u32, written: bool) -> io::Result<()> {
+pub(crate) fn write(to: Option<&Path>, events: &[Event], dropped: u32) -> io::Result<()> {
     if events.is_empty() {
         return Err(io::Error::other("empty scheduler run"));
     }
-    if written {
+    if let Some(to) = to {
         module(io::BufWriter::new(std::fs::File::create_new(to)?), events, dropped)?;
     }
     Ok(())

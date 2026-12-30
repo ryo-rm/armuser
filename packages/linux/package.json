@@ -1,6 +1,6 @@
 {
   "name": "@armuser/linux",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Run unmodified arm64 and 32-bit Arm Linux programs in Node and in workers: an Arm user-mode emulator with a Linux user-mode layer as WebAssembly, with files, time and randomness from a host you supply",
   "keywords": [
     "aarch64",
@@ -92,7 +92,7 @@
   ],
   "devDependencies": { "@cloudflare/vitest-plugin": "1.10.3" },
   "scripts": {
-    "build": "node ../../tools/build_js.ts",
+    "build": "node ../../tools/build_js.ts && tsc -b --force tsconfig.json tsconfig.host-node.json",
     "test": "tsc -p test --noEmit && vitest run --project unit",
     "lint": "publint --strict && attw --pack . --profile esm-only --exclude-entrypoints ./armuser_ffi_musl.elf"
   },

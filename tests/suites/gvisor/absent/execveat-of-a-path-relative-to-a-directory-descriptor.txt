@@ -1,0 +1,3 @@
+exec_test:ExecveatTest.Basic
+exec_test:ExecveatTest.InterpreterScriptWithCloexecDirFD
+exec_test:ExecveatTest.RelativePathWithEmptyPathFlag

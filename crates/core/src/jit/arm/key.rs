@@ -1,5 +1,9 @@
+#![forbid(unsafe_code)]
+use crate::bits::length;
+
 use super::*;
 use crate::jit::JitCtx;
+use crate::state::PAGE_WORDS;
 
 pub(crate) fn arm_header(features: u64) -> AotHeader {
     use crate::{a32::State, features::arm};
@@ -8,22 +12,22 @@ pub(crate) fn arm_header(features: u64) -> AotHeader {
     const _: () = assert!(VERSION < 1 << 56);
     const _: () = assert!(arm::all() & AOT_RELAXED_MADD == 0);
     let layout = mark([
-        mark(LAYOUT),
-        size_of::<State>() as u64,
-        offset_of!(State, r) as u64,
-        offset_of!(State, d) as u64,
-        crate::a32::APSR_OFFSET as u64,
-        crate::a32::THUMB_OFFSET as u64,
-        crate::a32::IT_OFFSET as u64,
-        offset_of!(JitCtx, arm_event) as u64,
-        offset_of!(JitCtx, arm_rights) as u64,
-        offset_of!(JitCtx, arm_window) as u64,
-        offset_of!(JitCtx, arm_helpers) as u64,
-        size_of::<JitCtx>() as u64,
+        mark(layout_fields()),
+        length(size_of::<State>()),
+        length(offset_of!(State, r)),
+        length(offset_of!(State, d)),
+        u64::from(crate::a32::APSR_OFFSET),
+        u64::from(crate::a32::THUMB_OFFSET),
+        u64::from(crate::a32::IT_OFFSET),
+        length(offset_of!(JitCtx, arm_event)),
+        length(offset_of!(JitCtx, arm_rights)),
+        length(offset_of!(JitCtx, arm_window)),
+        length(offset_of!(JitCtx, arm_helpers)),
+        length(size_of::<JitCtx>()),
     ]);
     AotHeader {
-        pointer_width: size_of::<usize>() as u32,
-        wasm_float: cfg!(feature = "wasm-float") as u32,
+        pointer_width: u32::try_from(size_of::<usize>()).unwrap_or_default(),
+        wasm_float: u32::from(cfg!(feature = "wasm-float")),
         version: ARM_VERSION,
         features: arm::all() & !features,
         layout,
@@ -31,7 +35,7 @@ pub(crate) fn arm_header(features: u64) -> AotHeader {
 }
 
 // One worker slot holds both maps.
-pub(in crate::jit) fn arm_key(words: &[u32; PAGE_WORDS], features: u64, frames: bool) -> (u64, u64) {
+pub(in crate::jit) fn arm_key(words: &[u32; PAGE_WORDS], features: u64, frames: Frames) -> (u64, u64) {
     let h = arm_header(features);
-    page_key(words, h.version, h.features, h.layout, frames)
+    page_key(words, (h.version, h.features, h.layout), frames)
 }

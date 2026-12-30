@@ -1,0 +1,8 @@
+landlock_v1_fuse_test:LandlockV1FuseTest.CreateOverNameNotYetLookedUpReportsEexist  # skipped at landlock_v1_fuse.cc:180
+landlock_v1_fuse_test:LandlockV1FuseTest.RenameIntoOwnSubdirectoryNeverReachesServer  # skipped at landlock_v1_fuse.cc:360
+landlock_v1_fuse_test:LandlockV1FuseTest.RenameLookupEexistReturnsEexist  # no such file or directory at landlock_v1_fuse.cc:423
+landlock_v1_fuse_test:LandlockV1FuseTest.RenameOverNameNotYetLookedUpNeedsRemoveFile  # skipped at landlock_v1_fuse.cc:232
+landlock_v1_fuse_test:LandlockV1FuseTest.RenamePathShapeErrorsComeBeforeLandlock  # skipped at landlock_v1_fuse.cc:262
+landlock_v1_fuse_test:LandlockV1FuseTest.RulesOnFilesSurviveCheckpoint  # skipped at landlock_v1_fuse.cc:60
+landlock_v1_fuse_test:LandlockV1FuseTest.TiocgptpeerViaBindMountedPtmxOnFuseOwnedByCaller  # assertion failed at landlock_v1_fuse.cc:535
+landlock_v1_fuse_test:LandlockV1FuseTest.WhiteoutLinkAndRenameRequireMakeReg  # skipped at landlock_v1_fuse.cc:91

@@ -1,0 +1,5 @@
+too-many-lines-threshold = 40
+too-many-arguments-threshold = 4
+max-fn-params-bools = 0
+allow-unwrap-in-tests = true
+allow-indexing-slicing-in-tests = true

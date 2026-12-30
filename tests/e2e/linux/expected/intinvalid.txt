@@ -1,0 +1,20 @@
+close = EBADF
+same descriptor = EINVAL
+dup3 flags = EINVAL
+fcntl = EINVAL
+lseek = EINVAL
+zero = EINVAL
+negative = EINVAL
+minus one = EINVAL
+fallocate = EOPNOTSUPP
+splice = EINVAL
+kill = EINVAL
+tgkill = EINVAL
+action = EINVAL
+mask = EINVAL
+msgget = ENOENT
+semget = EINVAL
+shmget = EINVAL
+madvise = EINVAL
+mprotect = EINVAL
+exit 0

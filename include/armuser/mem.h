@@ -2,7 +2,8 @@
 
    Two paths. The direct region [lo, lo + size) is the fast path: one range test, and the host address is the guest address plus a constant. An access
    goes to the fast path only if it lies wholly inside the region, so an access that crosses the end falls to the page path and never touches the host memory beyond.
-   Every other address uses the page path, a map of 4 KiB pages. A page map may not overlap the direct region (ARMU_ERR_ARG). Guest memory outside both is unmapped and faults.
+   Every other address uses the page path, a map of 4 KiB pages. A page map may not overlap the direct region (ARMU_ERR_ARG). An engine with no direct or frame region uses the page
+   map for every address. Replacing a direct region with page mappings requires a new engine. Guest memory outside both paths faults.
    To catch null dereferences, place lo above 0: addresses below it take the page path and fault.
    An engine may have a frame region in place of the direct region (armu_mem_map_frames): the same range test, then one load of a pointer from a table of
    the embedder's that names the host memory of each 4 KiB page of the region, or says that the page has none yet. It is for an embedder that keeps
@@ -83,6 +84,7 @@ int32_t armu_mem_map_direct(armu_engine *e, uint64_t lo, uint64_t size, void *ho
    armu_mem_read and armu_mem_write over a page without a frame return ARMU_ERR_NO_FRAME and transfer nothing. The memory hook is not called for
    accesses to the region. */
 /* In a loader callback on this engine (see Sharing), ARMU_ERR_BUSY if another change holds the layout lock. */
+/* The frames table must be aligned for void * or the call returns ARMU_ERR_ARG. */
 int32_t armu_mem_map_frames(armu_engine *e, uint64_t lo, uint64_t size, void *const *frames, uint32_t prot);
 /* Executable ranges of a direct region or a frame region made without ARMU_PROT_X, for an embedder that places code anywhere in the region and must not run its data.
    exec = 1 makes the pages of [addr, addr + size) executable, exec = 0 makes them not executable again; the pages outside the ranges made executable

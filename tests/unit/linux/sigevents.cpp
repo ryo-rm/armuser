@@ -15,18 +15,61 @@ struct SigInfo {
   uint8_t rest[96] = {};
 };
 
+TEST_CASE("process_exit_reports_the_first_queued_siginfo") {
+  Proc g;
+  static armu_host_process_exit event;
+  g.table.process_exit = [](void *, const armu_host_process_exit *e) { event = *e; };
+  Guest c;
+  c.sys(NR_rt_sigprocmask, {0, kBuf, 0, 8})
+      .sys(NR_rt_sigqueueinfo, {100, 40, kBuf + 0x100})
+      .sys(NR_kill, {100, 40})
+      .sys(NR_rt_sigprocmask, {1, kBuf, 0, 8}).finish();
+  g.start(c);
+  const uint64_t mask = 1ull << 39;
+  SigInfo info;
+  info.pid = 345;
+  info.uid = 789;
+  g.put(kBuf, &mask, sizeof mask);
+  g.put(kBuf + 0x100, &info, sizeof info);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(event.wstatus, 40);
+  CHECK_EQ(event.signal_code, -1);
+  CHECK_EQ(event.sender_pid, info.pid);
+  CHECK_EQ(event.sender_uid, info.uid);
+  CHECK_EQ(event.fault_address, 0);
+}
+
+TEST_CASE("process_exit_does_not_report_a_timer_id_as_a_sender") {
+  Proc g;
+  static armu_host_process_exit event;
+  g.table.process_exit = [](void *, const armu_host_process_exit *e) { event = *e; };
+  Guest c;
+  c.sys(NR_timer_create, {1, 0, kBuf})
+      .sys(NR_timer_create, {1, 0, kBuf + 4})
+      .sys(NR_timer_settime, {1, 0, kBuf + 32, 0})
+      .sys(NR_nanosleep, {kBuf + 64, 0}).finish();
+  g.start(c);
+  const uint64_t spec[] = {0, 0, 1, 0}, nap[] = {2, 0};
+  g.put(kBuf + 32, spec, sizeof spec);
+  g.put(kBuf + 64, nap, sizeof nap);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(event.wstatus, 14);
+  CHECK_EQ(event.signal_code, -2);
+  CHECK_EQ(event.sender_pid, 0);
+  CHECK_EQ(event.sender_uid, 0);
+  CHECK_EQ(event.fault_address, 0);
+}
+
 // What the layer does not keep of a siginfo, and the calls that have no source of events, stop the run and name themselves.
 TEST_CASE("test_the_sigqueue_calls_stop_by_name_for_what_they_do_not_keep") {
-  SigInfo errno_set, tail_set, fault_code;
-  errno_set.error = 5;
+  SigInfo tail_set, fault_code;
   tail_set.rest[8] = 1;
   fault_code.code = 7;
-  const char *kept = "with an si_errno or bytes of the siginfo past its value", *layout = "with a positive si_code on a fault, child or I/O signal";
+  const char *kept = "with bytes of the siginfo past its value", *layout = "with a positive si_code on a fault, child or I/O signal";
   const struct { bool thread; uint64_t sig; const SigInfo *info; const char *why; } cases[] = {
-    {false, 40, &errno_set, kept},
     {false, 40, &tail_set, kept},
     {false, 11, &fault_code, layout},
-    {true, 40, &errno_set, kept},
+    {true, 40, &tail_set, kept},
     {true, 17, &fault_code, layout},
   };
   for (const auto &k : cases) {
@@ -149,12 +192,14 @@ TEST_CASE("test_kill_queues_real_time_signals_and_a_pending_standard_signal_keep
   g.start(c);
   SigInfo info;
   info.value = 7;
+  info.error = 5;
   g.put(kBuf, &set, 8);
   g.put(kBuf + 0x100, &info, sizeof info);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(24), 10);
   CHECK_EQ((int32_t) g.get32(kBuf + 0x300 + 8), -1);        // SI_QUEUE: the siginfo of the first sender
+  CHECK_EQ(g.get32(kBuf + 0x300 + 4), 5);
   CHECK_EQ(g.get64(kBuf + 0x300 + 24), 7);
   CHECK_EQ(g.x(25), 40);
   CHECK_EQ(g.get32(kBuf + 0x400 + 8), 0);                   // SI_USER
@@ -281,6 +326,8 @@ TEST_CASE("test_sigreturn_refuses_a_frame_without_its_fpsimd_record_or_at_an_odd
   const uint32_t fpsimd[4] = {0x46508001u, 528, 0, 0};
   for (int k = 0; k < 3; k++) {
     Proc g;
+    static armu_host_process_exit event;
+    g.table.process_exit = [](void *, const armu_host_process_exit *e) { event = *e; };
     Guest c;
     c.mov(0, frame + (k == 1 ? 8 : 0));
     c.raw({0x9100001fu});                     // mov sp, x0
@@ -307,6 +354,7 @@ TEST_CASE("test_sigreturn_refuses_a_frame_without_its_fpsimd_record_or_at_an_odd
     } else {
       CHECK_EQ(g.result, ARMU_LINUX_SIGNAL);
       CHECK_EQ(g.out.signal, 11);
+      CHECK_EQ(event.signal_code, 0x80);
       CHECK_EQ(std::string(armu_linux_message(g.p)), "the program was killed by signal 11");
     }
   }

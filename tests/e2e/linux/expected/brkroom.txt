@@ -1,0 +1,4 @@
+heap MiB = 32
+at hint = yes
+room after hint = yes
+exit 0

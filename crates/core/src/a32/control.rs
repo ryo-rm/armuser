@@ -1,3 +1,7 @@
+//! Each branch carries its decoded displacement or register. The write to PC selects the next instruction set.
+#![forbid(unsafe_code)]
+use crate::bits::{byte, low16, low32, sign_extend};
+
 use super::{
     classes::{Flow, Word},
     Mem, State, Stop,
@@ -59,14 +63,26 @@ pub(crate) enum Cp15 {
 
 impl Cp15 {
     // (opc1, CRn, CRm, opc2) of the registers that user mode reads and writes, and what is allowed on each.
-    fn of(read: bool, key: (u32, u32, u32, u32)) -> Option<Self> {
-        Some(match (read, key) {
+    fn decode(code: u32) -> Option<(Self, bool)> {
+        let read = Word(code).bit(20);
+        let key = (code >> 21 & 7, code >> 16 & 15, code & 15, code >> 5 & 7);
+        let reg = match (read, key) {
             (_, (0, 13, 0, 2)) => Self::ThreadReadWrite,
             (true, (0, 13, 0, 3)) => Self::ThreadReadOnly,
             (true, (0, 14, 0, 0)) => Self::CounterFrequency,
             (true, (0, 9, 14, 0)) => Self::PerformanceEnable,
             _ => return None,
-        })
+        };
+        Some((reg, read))
+    }
+
+    fn read(self, s: &State) -> Result<u32, Stop> {
+        match self {
+            Self::ThreadReadWrite => Ok(s.tpidrurw),
+            Self::ThreadReadOnly => Ok(s.tpidruro),
+            Self::PerformanceEnable => Ok(0),
+            Self::CounterFrequency => Err(Stop::Counter),
+        }
     }
 }
 
@@ -83,7 +99,7 @@ impl Control {
             return Some(Err(Stop::Undefined));
         }
         Some(Ok(if code >> 25 == 5 {
-            let offset = ((code << 8) as i32 >> 6) as u32 | if unconditional { (code >> 23) & 2 } else { 0 };
+            let offset = low32(sign_extend(u64::from(code), 24).cast_unsigned()) << 2 | if unconditional { (code >> 23) & 2 } else { 0 };
             Self::Branch { offset, link: unconditional || w.bit(24), thumb: unconditional }
         } else if w.0 & 0xff70_f000 == 0xf550_f000 {
             Self::Nop // PLD (immediate or literal)
@@ -91,14 +107,20 @@ impl Control {
             return Some(r);
         } else if unconditional {
             return Some(Err(Stop::Undefined));
-        } else if code & 0x0fff_0fff == 0x0e1d_0f70 && w.reg(12) != 15 {
+        } else {
+            return Self::conditional(w, code);
+        }))
+    }
+
+    fn conditional(w: Word, code: u32) -> Option<Result<Self, Stop>> {
+        Some(Ok(if code & 0x0fff_0fff == 0x0e1d_0f70 && w.reg(12) != 15 {
             Self::ReadTls(w.reg(12))
         } else if let Some(r) = Self::coprocessor(code).or_else(|| Self::status(code)) {
             return Some(r);
         } else if code >> 24 == 15 {
             Self::Svc(code & 0xff_ffff)
         } else if code & 0x0fff_0000 == 0x0320_0000 {
-            return Some(super::profile::hint(code as u8));
+            return Some(super::profile::hint(byte(code, 0, 8)));
         } else if code & 0x0fff_ffd0 == 0x012f_ff10 {
             if w.bit(5) && w.reg(0) == 15 {
                 return Some(Err(Stop::Unpredictable));
@@ -108,7 +130,7 @@ impl Control {
             if w.reg(12) == 15 {
                 return Some(Err(Stop::Unpredictable));
             }
-            Self::Wide { rd: w.reg(12), top: w.bit(22), imm: ((code >> 4 & 0xf000) | (code & 0xfff)) as u16 }
+            Self::Wide { rd: w.reg(12), top: w.bit(22), imm: low16(u64::from((code >> 4 & 0xf000) | (code & 0xfff))) }
         } else {
             return None;
         }))
@@ -116,10 +138,9 @@ impl Control {
 
     // MRC, MCR and MRRC of coprocessor 15. A register that user mode does not reach is not decoded here and ends as undefined.
     pub(super) fn coprocessor(code: u32) -> Option<Result<Self, Stop>> {
-        let (rt, rt2) = (((code >> 12) & 15) as u8, ((code >> 16) & 15) as u8);
+        let (rt, rt2) = (Word(code).reg(12), Word(code).reg(16));
         if code & 0x0f00_0f10 == 0x0e00_0f10 {
-            let read = code >> 20 & 1 != 0;
-            let reg = Cp15::of(read, (code >> 21 & 7, code >> 16 & 15, code & 15, code >> 5 & 7))?;
+            let (reg, read) = Cp15::decode(code)?;
             if rt == 15 {
                 return Some(Err(if reg == Cp15::ThreadReadWrite { Stop::Unpredictable } else { Stop::Undefined }));
             }
@@ -133,7 +154,7 @@ impl Control {
 
     // MRS and MSR of the APSR. The banked forms and the SPSR forms are not decoded here.
     fn status(code: u32) -> Option<Result<Self, Stop>> {
-        let (rd, rn, mask) = (((code >> 12) & 15) as u8, (code & 15) as u8, (code >> 16 & 15) as u8);
+        let (rd, rn, mask) = (Word(code).reg(12), Word(code).reg(0), Word(code).reg(16));
         if code & 0x0ff0_02f0 == 0x0100_0000 {
             return Some(if rd == 15 { Err(Stop::Unpredictable) } else { Ok(Self::ReadStatus(rd)) });
         }
@@ -147,54 +168,33 @@ impl Control {
         None
     }
 
+    // Inlining control execution took 0.74x on wasm32 MOVW/MOVT.
+    #[inline(always)]
     pub fn execute(self, _: &mut Mem, s: &mut State) -> Result<Flow, Stop> {
+        let write = |s: &mut State, r, v| {
+            s.set_reg(r, v);
+            Ok(Flow::Next)
+        };
         let pc = s.r[15];
         match self {
             Self::Nop | Self::Esb => Ok(Flow::Next),
-            Self::ReadTls(rd) => {
-                s.set_reg(rd, s.tpidruro);
-                Ok(Flow::Next)
-            }
+            Self::ReadTls(rd) => write(s, rd, s.tpidruro),
             Self::Svc(imm) => Ok(Flow::Svc(imm)),
-            Self::ReadStatus(rd) => {
-                s.set_reg(rd, s.apsr);
-                Ok(Flow::Next)
-            }
-            Self::WriteStatus { mask, source } => {
-                let value = match source {
-                    Source::Register(r) => s.operand(r),
-                    Source::Immediate(v) => v,
-                };
-                // Writing the E bit makes data accesses big-endian, which the engine does not model.
-                if mask & 2 != 0 && value & 0x200 != 0 {
-                    return Err(Stop::Unsupported);
-                }
-                let fields = [(8, 0xf800_0000), (4, 0x008f_0000)];
-                let keep = fields.iter().filter(|f| mask & f.0 != 0).fold(0, |bits, f| bits | f.1);
-                s.apsr = s.apsr & !keep | value & keep;
-                Ok(Flow::Next)
-            }
-            Self::ReadCounter { .. } | Self::Cp15 { reg: Cp15::CounterFrequency, read: true, .. } => Err(Stop::Counter),
-            Self::Cp15 { read, rt, reg } => {
-                if read {
-                    let value = match reg {
-                        Cp15::ThreadReadWrite => s.tpidrurw,
-                        Cp15::ThreadReadOnly => s.tpidruro,
-                        _ => 0,
-                    };
-                    s.set_reg(rt, value);
-                } else {
-                    s.tpidrurw = s.operand(rt);
-                }
+            Self::ReadStatus(rd) => write(s, rd, s.apsr),
+            Self::WriteStatus { mask, source } => source.write_status(mask, s),
+            Self::ReadCounter { .. } => Err(Stop::Counter),
+            Self::Cp15 { read: true, rt, reg } => write(s, rt, reg.read(s)?),
+            Self::Cp15 { read: false, rt, .. } => {
+                s.tpidrurw = s.register(rt);
                 Ok(Flow::Next)
             }
             Self::Wide { rd, top, imm } => {
-                let d = &mut s.r[usize::from(rd & 15)];
-                *d = if top { (*d & 0xffff) | u32::from(imm) << 16 } else { u32::from(imm) };
-                Ok(Flow::Next)
+                let value = if top { (s.register(rd) & 0xffff) | u32::from(imm) << 16 } else { u32::from(imm) };
+                write(s, rd, value)
             }
             Self::Branch { offset, link, thumb } => {
-                let base = if s.thumb && !thumb { s.operand(15) & !3 } else { s.operand(15) };
+                use super::operands::Source::{AlignedPc, Pc};
+                let base = if s.thumb && !thumb { AlignedPc } else { Pc }.read(s);
                 if link {
                     s.r[14] = pc.wrapping_add(4) | u32::from(s.thumb);
                 }
@@ -210,5 +210,22 @@ impl Control {
                 Ok(Flow::Branch(target))
             }
         }
+    }
+}
+
+impl Source {
+    fn write_status(self, mask: u8, s: &mut State) -> Result<Flow, Stop> {
+        let value = match self {
+            Source::Register(r) => s.operand(r),
+            Source::Immediate(v) => v,
+        };
+        // Writing the E bit makes data accesses big-endian, which the engine does not model.
+        if mask & 2 != 0 && value & 0x200 != 0 {
+            return Err(Stop::Unsupported);
+        }
+        let fields = [(8, 0xf800_0000), (4, 0x008f_0000)];
+        let keep = fields.iter().filter(|f| mask & f.0 != 0).fold(0, |bits, f| bits | f.1);
+        s.apsr = s.apsr & !keep | value & keep;
+        Ok(Flow::Next)
     }
 }

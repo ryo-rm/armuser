@@ -1,0 +1,11 @@
+unaligned = EINVAL
+wrap = EINVAL
+discard one byte = 0
+untouched = 99
+updated file = 67
+tail = 0
+discard both = 0
+offset = 65
+shared = 0
+shared byte = 65
+exit 0

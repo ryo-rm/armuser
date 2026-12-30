@@ -273,6 +273,41 @@ static void directory(void) {
 }
 
 int main(int argc, char **argv, char **envp) {
+  int nullfd = open("/dev/null", O_WRONLY, 0);
+  int ep = sys(NR_epoll_create1, 0), pipe[2];
+  u64 event[2] = { 1, 1 };
+  const char *sinks[] = { "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom" };
+  for (int i = 0; i < 5; i++) {
+    int fd = open(sinks[i], O_RDWR, 0);
+    show(sinks[i], sys(NR_epoll_ctl, ep, 1, fd, event));
+    struct { int fd; u16 events, revents; } poll = { fd, 0x3ff, 0 };
+    struct timespec zero = { 0 };
+    sys(NR_ppoll, &poll, 1, &zero);
+    show("poll", poll.revents);
+    if (sys(NR_pipe2, pipe, 0)) return 1;
+    sys(NR_write, pipe[1], "abc", 3);
+    show("splice", sys(76, pipe[0], 0, fd, 0, 3, 2));
+    sys(NR_close, pipe[0]);
+    sys(NR_close, pipe[1]);
+    sys(NR_close, fd);
+  }
+  show("null hole", sys(NR_lseek, nullfd, 0, 4));
+  if (sys(NR_pipe2, pipe, 0)) return 1;
+  sys(NR_write, pipe[1], "x", 1);
+  show("splice to null", sys(76, pipe[0], 0, nullfd, 0, 1, 2));
+  sys(NR_close, pipe[0]);
+  sys(NR_close, pipe[1]);
+  sys(NR_close, nullfd);
+  sys(NR_close, ep);
+  static char block[4 << 20];
+  struct { void *base; u64 size; } vec[512];
+  for (int i = 0; i < 512; i++) {
+    vec[i].base = block;
+    vec[i].size = sizeof block;
+  }
+  int zero = open("/dev/zero", 0, 0);
+  show("readv limit", sys(NR_readv, zero, vec, 512));
+  sys(NR_close, zero);
   directory();
   static const char *const paths[] = { "/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random" };
   for (int i = 0; i < 5; i++) device(paths[i]);

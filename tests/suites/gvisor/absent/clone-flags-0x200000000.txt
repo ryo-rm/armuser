@@ -1,0 +1,3 @@
+cgroup2_test:Cgroup2Test.CloneIntoCgroup
+cgroup2_test:Cgroup2Test.CloneIntoCgroupPermFail
+cgroup2_test:Cgroup2Test.CloneIntoDeletedCgroup

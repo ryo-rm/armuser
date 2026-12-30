@@ -1,303 +1,220 @@
-// The open files of the tree: opening one, and what read, lseek, getdents64 and a write do on it. The text of a file is made at its first read and made
-// again by a read from the start, and is charged to the budget of host memory while the file is open.
-use super::{Link, Node, What, PROC_SUPER_MAGIC, SYSFS_MAGIC};
-use crate::host::*;
-use crate::place::Place;
-use crate::syscall::calls::hooks::Kind;
-use crate::syscall::{err, Tail, IO_MAX, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_TRUNC};
-use crate::{File, Proc, Special};
-use std::cell::RefCell;
-use std::rc::Rc;
+#![forbid(unsafe_code)]
 
-const ENXIO: i32 = 6;
-const ENODEV: i32 = 19;
-const O_CLOEXEC: u64 = 0o2000000;
+mod directory;
+mod open;
+#[cfg(test)]
+mod tests;
+
+use super::{Field, Link, Node, What};
+use crate::answer::{signed_answer, Answer, Halt};
+use crate::host::ArmuHostStat;
+use crate::syscall::calls::hooks::Kind;
+use crate::syscall::IO_MAX;
+use crate::{File, Proc, Special};
+use alloc::rc::Rc;
+use armuser_linux_logic::descriptors::handles::Transfer;
+use armuser_linux_logic::errno::Errno;
+use armuser_linux_logic::io::{byte_count, Buffer};
+use core::cell::Cell;
+
+type Entry = (Vec<u8>, u64, u8);
 
 pub(crate) struct ProcFile {
     pub node: Node,
-    text: RefCell<Option<Vec<u8>>>,
-    // The entries of a directory as its listing began, until a seek to the start.
-    list: RefCell<Option<Vec<(Vec<u8>, Node)>>>,
+    // A read at zero refreshes the text. A seek to zero discards the directory snapshot.
+    text: Cell<Option<Vec<u8>>>,
+    list: Cell<Option<Vec<Entry>>>,
 }
 
-// How openat of a path ends: answered, or left to the host under a path.
 pub(crate) enum Opened {
-    Done(i64),
+    Done(u64),
     Host(Vec<u8>),
 }
 
-impl Proc {
-    // openat of a normalized path: the files of the tree, and the links of the layer's that lead to the host's.
-    pub(crate) fn open_virtual(&mut self, mut path: Vec<u8>, tail: Tail, flags: u64) -> Opened {
-        for _ in 0..40 {
-            let Some(node) = self.node_at(&path) else {
-                // A name of the layer's own that is not there; a name of the host's is the host's to create.
-                return if self.is_missing(&path) { Opened::Done(err(ARMU_ERRNO_ENOENT)) } else { Opened::Host(path) };
-            };
-            let kind = node.kind();
-            let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
-            if kind == 0o120000 {
-                if exclusive {
-                    return Opened::Done(err(ARMU_ERRNO_EEXIST));
-                }
-                if flags & O_NOFOLLOW != 0 && tail == Tail::Name {
-                    if flags & O_PATH != 0 {
-                        return Opened::Done(self.open_node(node, path, flags));
-                    }
-                    return Opened::Done(err(ARMU_ERRNO_ELOOP));
-                }
-                match self.link(node) {
-                    Ok(Link::Path(to)) => {
-                        path = self.link_path(&path, &to);
-                        continue;
-                    }
-                    Ok(Link::Object(_, f)) => return Opened::Done(self.reopen(f, flags)),
-                    Ok(Link::Gone(_)) => return Opened::Done(err(ARMU_ERRNO_ENOENT)),
-                    Err(e) => return Opened::Done(e),
-                }
-            }
-            if tail != Tail::Name && kind != 0o040000 {
-                return Opened::Done(err(ARMU_ERRNO_ENOTDIR));
-            }
-            let write = flags & (O_ACCMODE | O_TRUNC) != 0;
-            // Whether the open asks for an access the mode of the file does not give: a kernel asks no access of an open with O_PATH.
-            let denied = flags & O_PATH == 0
-                && (write && (node.sysfs() || !self.permits_fs(&self.node_stat(node), 2)) || !self.permits_fs(&self.node_stat(node), 4));
-            let refusal = if exclusive {
-                ARMU_ERRNO_EEXIST
-            } else if kind == 0o040000 && (write || flags & O_CREAT != 0) {
-                ARMU_ERRNO_EISDIR
-            } else if kind != 0o040000 && flags & O_DIRECTORY != 0 {
-                ARMU_ERRNO_ENOTDIR
-            } else if denied {
-                ARMU_ERRNO_EACCES
-            } else {
-                return Opened::Done(self.open_node(node, path, flags));
-            };
-            return Opened::Done(err(refusal));
-        }
-        Opened::Done(err(ARMU_ERRNO_ELOOP))
-    }
+enum TextError {
+    File(Errno),
+    Random(i32),
+}
 
-    fn open_node(&mut self, node: Node, path: Vec<u8>, flags: u64) -> i64 {
-        let status = if flags & O_PATH != 0 {
-            O_PATH as u32
-        } else {
-            ((flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)) | crate::abi!(self, flags & O_LARGEFILE, O_LARGEFILE)) as u32
-        };
-        let mut f = File::new(self.h, -1, status);
-        f.dir = node.kind() == 0o040000;
-        let place = Place::new(self.h, path, false, node.kind() == 0o120000);
-        // The path of a file of the tree may go through "self": settled now, it stays the process that opened it.
-        let _ = self.settle_name(&place);
-        f.name = Some(place);
-        f.special = Some(Special::Proc(ProcFile { node, text: RefCell::new(None), list: RefCell::new(None) }));
-        self.install(Rc::new(f), flags & O_CLOEXEC != 0, 0)
+impl TextError {
+    fn answer(self) -> Answer {
+        match self {
+            Self::File(e) => Err(e.into()),
+            Self::Random(r) => signed_answer(i64::from(r)),
+        }
     }
+}
 
-    // An open of the link of a descriptor whose file has no path: a new end of a pipe, a new open file of a memory file, the file itself for a stream.
-    fn reopen(&mut self, f: Rc<File>, flags: u64) -> i64 {
-        if flags & O_DIRECTORY != 0 {
-            return err(ARMU_ERRNO_ENOTDIR);
-        }
-        // A kernel does not open the symbolic link that such a descriptor is.
-        if f.link && flags & O_PATH == 0 {
-            return err(ARMU_ERRNO_ELOOP);
-        }
-        let file = match (&f.pipe, &f.special) {
-            (Some(pipe), _) if flags & O_PATH != 0 => Rc::new(File::pipe_end(self.h, pipe, O_PATH as u32)),
-            (Some(pipe), _) if flags & O_ACCMODE != 2 => Rc::new(File::pipe_end(self.h, pipe, (flags & (O_ACCMODE | O_NONBLOCK)) as u32)),
-            (None, Some(Special::Mem(memfd))) => {
-                let status = if flags & O_PATH != 0 {
-                    O_PATH as u32
-                } else {
-                    (flags & (O_ACCMODE | O_APPEND | O_NONBLOCK)) as u32 | crate::syscall::O_LARGEFILE as u32
-                };
-                let mut again = File::new(self.h, -1, status);
-                again.ino = f.ino;
-                again.special = Some(Special::Mem(memfd.share()));
-                let again = Rc::new(again);
-                if flags & O_TRUNC != 0 && flags & O_PATH == 0 {
-                    let r = memfd.clear(self);
-                    if r != 0 {
-                        return r;
-                    }
-                }
-                again
-            }
-            (Some(_), _) | (None, None) => f,
-            _ => return err(ENXIO),
-        };
-        self.install(file, flags & O_CLOEXEC != 0, 0)
-    }
+struct ReadAt {
+    dst: Buffer,
+    pos: i64,
 }
 
 impl ProcFile {
-    fn magic(&self) -> u64 {
-        if self.node.sysfs() {
-            SYSFS_MAGIC
-        } else {
-            PROC_SUPER_MAGIC
-        }
+    fn new(node: Node) -> Self {
+        Self { node, text: Cell::new(None), list: Cell::new(None) }
     }
 
-    fn make(&self, p: &Proc) -> Result<Vec<u8>, i64> {
-        use What::*;
-        match self.node.what {
-            Auxv | Cgroup | Cmdline | Comm | Environ | FdInfo | GidMap | Limits | Maps | Smaps | Mountinfo | Mounts | PidStat | Statm | Status
-            | UidMap => p.process_text(self.node),
-            _ => p.system_text(self.node),
-        }
+    pub(crate) fn stale(&self, f: &File) -> bool {
+        self.node.pid != 0
+            && self.node.what != What::Text(Field::Unix)
+            && f.name.as_ref().is_some_and(|place| place.state() != crate::place::State::Named)
     }
 
-    // A read of n bytes at pos to addr: a count, or the negated errno.
-    fn read_from(&self, p: &mut Proc, f: &File, addr: u64, n: u64, pos: i64) -> i64 {
-        if n == 0 {
-            return 0;
+    fn make(&self, p: &Proc, charged: u64) -> Result<Vec<u8>, TextError> {
+        if let What::Text(field) = self.node.what {
+            return p.process_text(self.node, field, charged).map_err(TextError::File);
         }
-        if (pos as i128) + (n as i128) > i64::MAX as i128 {
-            return err(ARMU_ERRNO_EINVAL);
+        if let What::System(field) = self.node.what {
+            return p.system_text(self.node, field).map_err(TextError::Random);
         }
-        if pos == 0 || self.text.borrow().is_none() {
-            let text = match self.make(p) {
-                Ok(t) => t,
-                Err(e) => return e,
-            };
-            let more = (text.len() as u64).saturating_sub(f.charged.get());
-            if !p.charge(more) {
-                return err(ARMU_ERRNO_ENOMEM);
-            }
-            f.charged.set(f.charged.get() + more);
-            *self.text.borrow_mut() = Some(text);
-        }
-        let text = self.text.borrow();
-        let rest = text.as_deref().and_then(|t| t.get(usize::try_from(pos).ok()?..)).unwrap_or_default();
-        if rest.is_empty() {
-            return 0;
-        }
-        let n = p.mem.reach_to_write(addr, n.min(IO_MAX).min(rest.len() as u64));
-        match rest.get(..n as usize) {
-            Some(bytes) if n != 0 && p.put(addr, bytes).is_some() => n as i64,
-            _ => err(ARMU_ERRNO_EFAULT),
-        }
+        Err(TextError::File(Errno::EINVAL))
     }
 
-    // The next records of a directory: ".", "..", then its files. Err is EINVAL for a buffer that takes no record.
-    pub(crate) fn dirents(&self, p: &Proc, f: &File, out: &mut [u8], pos: &mut usize, old: bool) -> i64 {
-        let kept = self.list.borrow_mut().take();
-        let list = match kept {
-            Some(list) => list,
+    fn read_from(&self, p: &mut Proc, f: &File, ReadAt { dst, pos }: ReadAt) -> Answer {
+        if dst.len == 0 {
+            return Ok(0);
+        }
+        pos.checked_add_unsigned(dst.len).ok_or(Errno::EINVAL)?;
+        let kept = if pos == 0 { None } else { self.text.take() };
+        let text = match kept {
+            Some(text) => text,
             None => {
-                let list = p.children(self.node);
-                let bytes: usize = list.iter().map(|(name, _)| std::mem::size_of::<(Vec<u8>, Node)>() + name.len()).sum();
-                let more = (bytes as u64).saturating_sub(f.charged.get());
-                if !p.charge(more) {
-                    return err(ARMU_ERRNO_ENOMEM);
+                if self.stale(f) {
+                    return Err(Errno::ESRCH.into());
                 }
-                f.charged.set(f.charged.get() + more);
-                list
+                let text = match self.make(p, f.charged.get()) {
+                    Ok(text) => text,
+                    Err(e) => return e.answer(),
+                };
+                let bytes = byte_count(text.len());
+                if !p.charge(bytes.saturating_sub(f.charged.get())) {
+                    return Err(Errno::ENOMEM.into());
+                }
+                f.charged.set(f.charged.get().max(bytes));
+                text
             }
         };
-        let mut full = false;
-        while f.dots.get() < 2 {
-            let name: &[u8] = if f.dots.get() == 0 { b"." } else { b".." };
-            if !crate::syscall::record(f, out, pos, old, p.ino_of(self.node), 4, name) {
-                full = true;
-                break;
-            }
-            f.dots.set(f.dots.get() + 1);
-        }
-        for (name, node) in list.iter().skip(f.entries.get() as usize).take_while(|_| !full) {
-            let kind = (node.kind() >> 12) as u8;
-            if !crate::syscall::record(f, out, pos, old, p.ino_of(*node), kind, name) {
-                full = true;
-                break;
-            }
-            f.entries.set(f.entries.get() + 1);
-        }
-        *self.list.borrow_mut() = Some(list);
-        if full && *pos == 0 {
-            err(ARMU_ERRNO_EINVAL)
-        } else {
-            *pos as i64
-        }
+        // The snapshot and its charge survive even a fault on the first byte.
+        let rest = usize::try_from(pos).ok().and_then(|i| text.get(i..)).unwrap_or_default();
+        let answer = copy_text(p, dst, rest);
+        self.text.set(Some(text));
+        answer
     }
 
-    // write: only the name of a thread of the caller is written.
-    fn write_to(&self, p: &mut Proc, addr: u64, n: u64) -> i64 {
-        if self.node.what != What::Comm {
-            // What a kernel answers depends on the file: the recording says EINVAL for status and EIO for stat.
-            return err(match self.node.what {
-                What::Status => ARMU_ERRNO_EINVAL,
-                _ => ARMU_ERRNO_EIO,
-            });
+    fn write_to(&self, p: &mut Proc, f: &File, src: Buffer) -> Answer {
+        if self.node.what == What::Text(Field::Status) {
+            return Err(Errno::EINVAL.into());
+        }
+        if self.node.what != What::Text(Field::Comm) {
+            return Err(Errno::EIO.into());
+        }
+        if self.stale(f) {
+            return Err(Errno::ESRCH.into());
         }
         if self.node.pid != p.pid {
-            return err(ARMU_ERRNO_EINVAL);
+            return Err(Errno::EINVAL.into());
         }
-        let Some(bytes) = p.mem.read_vec(addr, n.min(15)) else { return err(ARMU_ERRNO_EFAULT) };
+        let bytes = p.mem.read_vec(src.addr, src.len.min(15)).ok_or(Errno::EFAULT)?;
         let tid = if self.node.tid != 0 { self.node.tid } else { p.pid };
-        let Some(t) = p.each_thread_mut().find(|t| t.tid == tid) else { return err(3) };
+        let t = p.each_thread_mut().find(|t| t.tid == tid).ok_or(Errno::ESRCH)?;
         t.comm = [0; 16];
-        for (d, s) in t.comm.iter_mut().zip(&bytes) {
-            *d = *s;
+        for (d, s) in t.comm.iter_mut().zip(bytes) {
+            *d = s;
         }
-        n.min(IO_MAX) as i64
+        Ok(src.len.min(IO_MAX))
     }
-}
 
-impl Kind for ProcFile {
-    fn read(&self, p: &mut Proc, f: &File, addr: u64, n: u64) -> i64 {
-        let r = self.read_from(p, f, addr, n, f.pos.get());
-        if r > 0 {
-            f.pos.set(f.pos.get() + r);
-        }
-        r
-    }
-    fn write(&self, p: &mut Proc, f: &File, addr: u64, n: u64) -> i64 {
-        let r = self.write_to(p, addr, n);
-        if r > 0 {
-            f.pos.set(f.pos.get().saturating_add(r));
-        }
-        r
-    }
-    fn at(&self, p: &mut Proc, f: &File, is_write: bool, addr: u64, n: u64, offset: i64) -> i64 {
-        if is_write {
-            self.write_to(p, addr, n)
-        } else {
-            self.read_from(p, f, addr, n, offset)
-        }
-    }
-    fn stat(&self, p: &Proc, _f: &File) -> Option<ArmuHostStat> {
-        Some(p.node_stat(self.node))
-    }
-    fn fs_magic(&self) -> u64 {
-        self.magic()
-    }
-    fn seek(&self, p: &mut Proc, f: &File, offset: i64, whence: u64) -> i64 {
-        // A directory is positioned by the number of records before it. A file of /proc has no end to seek from; one of sysfs has the size it reports.
-        let from = match whence {
+    // Directory offsets count records. Only sysfs files have an end to seek from.
+    fn seek_base(&self, p: &Proc, f: &File, whence: u64) -> Option<i64> {
+        match whence {
             0 => Some(0),
             1 if f.dir => i64::try_from(f.cookie.get()).ok(),
             1 => Some(f.pos.get()),
-            2 if self.node.sysfs() && !f.dir => Some(p.node_stat(self.node).size as i64),
+            2 if f.dir => Some(0),
+            2 if self.node.sysfs() => i64::try_from(p.node_stat(self.node).size).ok(),
             _ => None,
-        };
-        let Some(to) = from.and_then(|b| b.checked_add(offset)).filter(|&to| to >= 0) else { return err(ARMU_ERRNO_EINVAL) };
+        }
+    }
+
+    fn set_position(&self, p: &Proc, f: &File, to: i64) {
         if f.dir {
-            f.dots.set(to.min(2) as u32);
-            f.entries.set((to as u64).saturating_sub(2));
-            f.cookie.set(to as u64);
+            f.dots.set(u32::try_from(to.min(2)).unwrap_or(2));
+            f.entries.set(to.cast_unsigned().saturating_sub(2));
+            f.cookie.set(to.cast_unsigned());
             if to == 0 {
-                *self.list.borrow_mut() = None;
+                self.list.set(None);
+                p.h.state().release(f.charged.replace(0));
             }
         } else {
             f.pos.set(to);
         }
-        to
     }
-    fn mmap(&self, _p: &mut Proc, _f: &Rc<File>, _addr: u64, _len: u64, _prot: u64, _flags: u64, _offset: u64) -> i64 {
-        // No operation of these files maps them: a kernel says EIO for the files at the top of /proc, ENODEV for the others (the recording).
-        err(if self.node.pid == 0 && !self.node.sysfs() { ARMU_ERRNO_EIO } else { ENODEV })
+}
+
+fn copy_text(p: &mut Proc, dst: Buffer, rest: &[u8]) -> Answer {
+    if rest.is_empty() {
+        return Ok(0);
+    }
+    let n = p.mem.reach_to_write(dst.addr, dst.len.min(IO_MAX).min(byte_count(rest.len())));
+    if n == 0 {
+        return Err(Errno::EFAULT.into());
+    }
+    let end = usize::try_from(n).map_err(|_| Errno::EFAULT)?;
+    p.put(dst.addr, rest.get(..end).ok_or(Errno::EFAULT)?).ok_or(Errno::EFAULT)?;
+    Ok(n)
+}
+
+fn advance(f: &File, answer: Answer) -> Answer {
+    let n = answer?;
+    if n.cast_signed() > 0 {
+        f.pos.set(f.pos.get().saturating_add_unsigned(n));
+    }
+    Ok(n)
+}
+
+impl Kind for ProcFile {
+    fn read(&self, p: &mut Proc, f: &File, buf: Buffer) -> Answer {
+        let q = ReadAt { dst: buf, pos: f.pos.get() };
+        let answer = self.read_from(p, f, q);
+        advance(f, answer)
+    }
+
+    fn write(&self, p: &mut Proc, f: &File, buf: Buffer) -> Answer {
+        let answer = self.write_to(p, f, buf);
+        advance(f, answer)
+    }
+
+    fn at(&self, p: &mut Proc, f: &File, is_write: bool, Transfer { buf, pos: offset }: Transfer) -> Answer {
+        if is_write {
+            self.write_to(p, f, buf)
+        } else {
+            self.read_from(p, f, ReadAt { dst: buf, pos: offset })
+        }
+    }
+
+    fn stat(&self, p: &Proc, _f: &File) -> Option<ArmuHostStat> {
+        Some(p.node_stat(self.node))
+    }
+
+    fn fs_magic(&self) -> u64 {
+        self.node.magic()
+    }
+
+    fn seek(&self, p: &mut Proc, f: &File, offset: i64, whence: u64) -> Answer {
+        let base = self.seek_base(p, f, whence);
+        let Some(to) = base.and_then(|b| b.checked_add(offset)).filter(|&to| to >= 0) else {
+            return Err(Errno::EINVAL.into());
+        };
+        self.set_position(p, f, to);
+        Ok(to.cast_unsigned())
+    }
+
+    fn mmap(&self, _p: &mut Proc, _f: &File, _q: armuser_linux_logic::mm::map::Map) -> Answer {
+        if self.node.pid == 0 && !self.node.sysfs() {
+            Err(Errno::EIO.into())
+        } else {
+            Err(Errno::ENODEV.into())
+        }
     }
 }

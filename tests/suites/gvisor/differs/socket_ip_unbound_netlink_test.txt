@@ -1,0 +1,4 @@
+socket_ip_unbound_netlink_test:IPUnboundSockets/IPv4UnboundSocketTest.ConnectToBadLocalAddress/0  # operation not permitted at socket_ip_unbound_netlink.cc:99
+socket_ip_unbound_netlink_test:IPUnboundSockets/IPv4UnboundSocketTest.ConnectToBadLocalAddress/1  # operation not permitted at socket_ip_unbound_netlink.cc:99
+socket_ip_unbound_netlink_test:IPUnboundSockets/IPv6UnboundSocketTest.ConnectToBadLocalAddress/0  # operation not permitted at socket_ip_unbound_netlink.cc:63
+socket_ip_unbound_netlink_test:IPUnboundSockets/IPv6UnboundSocketTest.ConnectToBadLocalAddress/1  # operation not permitted at socket_ip_unbound_netlink.cc:63

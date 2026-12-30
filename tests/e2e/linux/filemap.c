@@ -117,6 +117,23 @@ static void linker(void) {
   sys(NR_close, fd);
 }
 
+// A loader reserves the whole span before mapping a file whose last segment will be placed at a different offset.
+static void span(void) {
+  enum { MAP_DENYWRITE = 0x800, SPAN = 192 * PAGE, USED = 3 << 20 };
+  long fd = open("/work/big", 0, 0);
+  char *r = (char *)map(0, SPAN, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE, -1, 0);
+  volatile char *other = (volatile char *)map(0, USED, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  for (long i = 0; i < USED; i += PAGE) other[i] = 1;
+  long at = mapped("map a short file over the reserved span", map((u64)r, SPAN, PROT_READ, MAP_PRIVATE | MAP_FIXED | MAP_DENYWRITE, fd, 0));
+  yes("the file fits at the reserved address", at == (long)r && at > 0 && is_pattern(r, 0, BIG));
+  unsigned char resident = 0;
+  long rc = sys(NR_mincore, r + SPAN - PAGE, PAGE, &resident);
+  show("mincore of the page past the file", rc < 0 ? rc : resident & 1);
+  sys(NR_munmap, r, SPAN);
+  sys(NR_munmap, other, USED);
+  sys(NR_close, fd);
+}
+
 enum { MREMAP_MAYMOVE = 1, MREMAP_FIXED = 2 };
 // mremap to an address of the caller's choice moves a mapping of a file, and several mappings whose size stays.
 static void moved_to(const char *what, char *from, u64 old, u64 new) {
@@ -157,6 +174,7 @@ int main(int argc, char **argv, char **envp) {
   small();
   arguments();
   linker();
+  span();
   moves();
   return 0;
 }

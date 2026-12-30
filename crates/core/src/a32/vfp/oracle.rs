@@ -1,6 +1,7 @@
+#![forbid(unsafe_code)]
+
 // Operand constraints on the independent encoding leaves, for exhaustive classification.
-#[path = "reference.rs"]
-mod reference;
+use super::reference;
 use super::Stop;
 
 // The half-precision VMOV immediate ignores bits 7 and 5 and the comparison with zero ignores Vm.
@@ -27,8 +28,8 @@ fn half(w: u32) -> Option<Result<u32, Stop>> {
             Some(Err(Stop::Undefined))
         };
     }
-    let without_half = [0x0fbf_0fd0, 0x0eb0_0a40, 0x0fbf_0fd0, 0x0eb7_0ac0, 0x0fbe_0f50, 0x0eb2_0a40];
-    let excluded = without_half.chunks(2).any(|pair| single & pair[0] == pair[1]) && !unconditional;
+    let without_half = [(0x0fbf_0fd0, 0x0eb0_0a40), (0x0fbf_0fd0, 0x0eb7_0ac0), (0x0fbe_0f50, 0x0eb2_0a40)];
+    let excluded = without_half.iter().any(|&(mask, value)| single & mask == value) && !unconditional;
     if excluded || !reference::ROWS.iter().any(|&(mask, value)| single & mask == value) {
         return Some(Err(Stop::Undefined));
     }
@@ -41,7 +42,7 @@ pub(crate) fn refused_in_it(w: u32) -> bool {
     w >> 24 == 0xfe && matches!(w >> 8 & 15, 9..=11) || w & 0x0c00_0f00 == 0x0c00_0900 && w >> 24 & 15 == 14 && w >> 28 != 15
 }
 
-pub(crate) fn classify(bits: u32, thumb: bool) -> Option<Result<(), Stop>> {
+pub(crate) fn classify(bits: u32, thumb: impl Into<bool>) -> Option<Result<(), Stop>> {
     let bits = if bits & 0x0c00_0f00 == 0x0c00_0900 && bits >> 24 & 15 != 15 {
         let w = if bits >> 28 == 15 { bits } else { 0xe000_0000 | bits & 0x0fff_ffff };
         match half(w)? {
@@ -59,6 +60,11 @@ pub(crate) fn classify(bits: u32, thumb: bool) -> Option<Result<(), Stop>> {
     if !reference::ROWS.iter().any(|&(mask, value)| w & mask == value) && w & 0xffbf_0f50 != 0xfeb0_0a40 {
         return None;
     }
+    constraints(w, thumb)
+}
+
+fn constraints(w: u32, thumb: impl Into<bool>) -> Option<Result<(), Stop>> {
+    let thumb = thumb.into();
     let rn = w >> 16 & 15;
     let rt = w >> 12 & 15;
     let read = w >> 20 & 1 != 0;

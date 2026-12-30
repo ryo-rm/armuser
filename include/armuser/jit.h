@@ -47,7 +47,8 @@
    writer's: armu_jit_after_restore, called for every engine before any of its cpus runs, makes the engine find or compile its code again and
    forgets that range, and the program then gives the range of the restored instance (armu_jit_slots).
    Relaxed SIMD. A core built with the feature wasm-relaxed-simd (crates/core/Cargo.toml), which no released library has, computes the single-precision
-   FMLA and FMLS (2S and 4S by vector, S, 2S and 4S by element) in compiled code with WebAssembly's f32x4.relaxed_madd and f32x4.relaxed_nmadd. WebAssembly
+   FMLA and FMLS (2S and 4S by vector, S, 2S and 4S by element) and scalar FMADD, FMSUB, FNMADD and FNMSUB in compiled code
+   with WebAssembly's f32x4.relaxed_madd and f32x4.relaxed_nmadd. WebAssembly
    lets an engine round those once or twice, depending on the engine and the CPU, and promises only that one run of a program gets the same results
    throughout; the architecture rounds once. So the module instance first runs a check: both instructions in the running engine, on operands where the
    two roundings differ. Compiled code uses them only after the check found one rounding, and otherwise has the forms of a core built with wasm-float alone;
@@ -144,7 +145,7 @@ typedef struct {
   uint64_t layout;         /* a hash of the layouts of the core's structures that compiled code addresses */
 } armu_aot_build;
 ARMU_STATIC_ASSERT(sizeof(armu_aot_build) == 32, "armu_aot_build layout");
-/* The bit of armu_aot_build.features, not a feature, that says the code of the engine computes FMLA and FMLS with relaxed SIMD (Relaxed SIMD, above): set
+/* The bit of armu_aot_build.features, not a feature, that says the code of the engine uses relaxed SIMD for fused multiply-add (Relaxed SIMD, above): set
    when the core has the feature wasm-relaxed-simd and the check of the instance passed. The key of a page leaves it out. A module whose header has it is
    refused, by the member features, by an engine whose header does not; a module whose header does not have it fits an engine whose header has it, as
    long as the rest of features is the same. */

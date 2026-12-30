@@ -255,7 +255,7 @@ set(ARMU_BUSYBOX busybox-static-1.37.0-r35.apk)
 armu_fetch(busybox_fetched ${ARMU_BUSYBOX} https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/${ARMU_BUSYBOX}
   dccb891593802ade9f50584c5f88f1e7f3899e34bb13b4c5d9c56ee37441b0f8)
 
-# The loader of shared objects is tested on libraries built for AArch64 Linux by tests/so/build.cmake against Alpine's musl, libgcc and libstdc++.
+# The loader of shared objects is tested on libraries built for AArch64 Linux by tests/e2e/linux/CMakeLists.txt against Alpine's musl, libgcc and libstdc++.
 # A native build without Emscripten has no such tests (the test `so` then fails). The libraries are built when the tests run, after the packages are fetched.
 if(NOT EMSCRIPTEN)
   find_program(ARMU_EM_CONFIG NAMES em-config)
@@ -283,12 +283,21 @@ armu_fetch(musl_source_fetched musl-1.2.6.tar.gz https://musl.libc.org/releases/
 if(ARMU_LLVM_BIN AND EXISTS ${ARMU_LLVM_BIN}/clang AND EXISTS ${ARMU_LLVM_BIN}/lld)
   set(ARMU_SO_DIR ${PROJECT_BINARY_DIR}/so)
   # Also the C++ runtime of the C++ program of the e2e tests. libgcc and libstdc++ are GPL-2.0-or-later AND LGPL-2.1-or-later: test inputs.
+  # Static thread attributes test (LGPL-2.1-or-later and GPL-3.0-or-later with the runtime exception).
+  set(debian https://snapshot.debian.org/archive/debian/20261201T023649Z/pool/main)
+  armu_fetch(so_fetched libc6-dev_2.41-12+deb13u5_arm64.deb ${debian}/g/glibc/libc6-dev_2.41-12+deb13u5_arm64.deb
+    ff13ef61799ef4a9526a9e9568a8b91311f25f4211ea2ab1dd63028c000b0451)
+  armu_fetch(so_fetched libgcc-14-dev_14.2.0-19_arm64.deb ${debian}/g/gcc-14/libgcc-14-dev_14.2.0-19_arm64.deb
+    64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba)
+  armu_fetch(so_fetched linux-libc-dev_6.12.117-1_all.deb ${debian}/l/linux/linux-libc-dev_6.12.117-1_all.deb
+    8b4848725a2705e5b1612f2135c44300716690ba762368ab87df127e9a5ed416)
   armu_fetch(so_fetched alpine-musl-dev-1.2.6-r3.apk ${alpine}/musl-dev-1.2.6-r3.apk 45afe0a9f78de3402b6b5d11f5153ed955bf59d59b45344d9c3fed9f4bbf2f66)
   armu_fetch(so_fetched alpine-libgcc-15.2.0-r5.apk ${alpine}/libgcc-15.2.0-r5.apk 369aaa6e9d099a737bad6dd3e6c2fe7bb1547ca26d22b94ee0411228f709b403)
   armu_fetch(so_fetched alpine-libstdcxx-15.2.0-r5.apk ${alpine}/libstdc++-15.2.0-r5.apk 2302e766d4e4926038ec166ecb85837ee884576115236ddb565e3a5fca4a11d7)
   armu_fetch(so_fetched alpine-libstdcxx-dev-15.2.0-r5.apk ${alpine}/libstdc++-dev-15.2.0-r5.apk 8385c811d93b64ee1877005a5473cde8ebabe82d346301f2b153ff8cb6a71510)
-  add_test(NAME so_build COMMAND ${CMAKE_COMMAND} -DLLVM_BIN=${ARMU_LLVM_BIN} -DEXT=${ARMU_EXT} -DSRC=${PROJECT_SOURCE_DIR}/tests/so
-    -DEXAMPLE=${PROJECT_SOURCE_DIR}/examples/core-c -DOUT=${ARMU_SO_DIR} -P ${PROJECT_SOURCE_DIR}/tests/so/build.cmake)
+  set(guest_build ${CMAKE_CTEST_COMMAND} --build-and-test ${PROJECT_SOURCE_DIR}/tests/e2e/linux)
+  set(guest_options --build-generator "Unix Makefiles" --build-options -DLLVM_BIN=${ARMU_LLVM_BIN} -DEXT=${ARMU_EXT})
+  add_test(NAME so_build COMMAND ${guest_build} ${ARMU_SO_DIR} ${guest_options} -DSHARED_OBJECTS=ON)
   set_tests_properties(so_build PROPERTIES FIXTURES_REQUIRED so_fetched FIXTURES_SETUP so_built TIMEOUT 300)
   add_executable(armuser_so_unit tests/unit/test_so.cpp)
   target_link_libraries(armuser_so_unit PRIVATE armuser_linux doctest::doctest)
@@ -448,6 +457,26 @@ if(ARMU_MEMORY64)
   target_link_libraries(armuser_memory64 PRIVATE armuser_linux doctest::doctest)
   target_link_options(armuser_memory64 PRIVATE -sINITIAL_MEMORY=67108864 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=16gb -sEXIT_RUNTIME=1)
   armu_unit_tests(memory64 armuser_memory64)
+endif()
+
+if(NOT EMSCRIPTEN OR ARMUSER_COMPILED_MODULES)
+  set(ARMUSER_A32_DYN_GUESTS "" CACHE PATH "Directory containing dynamic ARM EABI guests, runtime libraries and recordings")
+  if(ARMUSER_A32_DYN_GUESTS STREQUAL "")
+    message(STATUS "ARM EABI dynamic recordings not registered: ARMUSER_A32_DYN_GUESTS is empty")
+  else()
+    add_test(NAME arm_eabi_dynamic_digests COMMAND ${CMAKE_COMMAND}
+      "-DGUESTS=${ARMUSER_A32_DYN_GUESTS}" -P "${PROJECT_SOURCE_DIR}/tests/unit/linux/check-dynamic.cmake")
+    set_tests_properties(arm_eabi_dynamic_digests PROPERTIES FIXTURES_SETUP arm_eabi_dynamic)
+  endif()
+  set(ARMUSER_A32_GUESTS "" CACHE PATH "Directory containing the four static ARM EABI programs and their recorded stdout")
+  if(ARMUSER_A32_GUESTS STREQUAL "")
+    message(STATUS "ARM EABI Pi recordings not registered: ARMUSER_A32_GUESTS is empty")
+  else()
+    add_test(NAME arm_eabi_recording_digests COMMAND ${CMAKE_COMMAND}
+      "-DGUESTS=${ARMUSER_A32_GUESTS}" -DPIN=recordings
+      -P "${PROJECT_SOURCE_DIR}/tests/unit/linux/verify-arm-recordings.cmake")
+    set_tests_properties(arm_eabi_recording_digests PROPERTIES FIXTURES_SETUP arm_eabi_recordings)
+  endif()
 endif()
 
 if(EMSCRIPTEN)
@@ -611,6 +640,27 @@ if(EMSCRIPTEN)
   armu_unit_tests(linux_workers armuser_linux_workers TIMEOUT 300 LABELS threads ARGS --source-file=*workers.cpp)
   if(NOT ARMU_MEMORY64)
     set(ARMU_BUILT_DIR ${PROJECT_SOURCE_DIR}/build/guests)
+    set(bench ${PROJECT_SOURCE_DIR}/bench/jit)
+    set(binaries "")
+    foreach(name a_int b_mem c_fib calls_veneers calls_direct calls_local)
+      set(output ${PROJECT_BINARY_DIR}/bench/${name})
+      if(name MATCHES "^calls_(.*)")
+        string(TOUPPER "${CMAKE_MATCH_1}" variant)
+        set(source ${bench}/calls.S)
+        set(flags -D${variant})
+        set(link ${ARMU_LLVM_BIN}/llvm-objcopy -O binary -j .text ${output}.o ${output}.bin)
+      else()
+        set(source ${bench}/${name}.c)
+        set(flags -O1 -ffreestanding -fno-stack-protector -fno-pic -Wall -Wextra -Werror)
+        set(link ${ARMU_LLVM_BIN}/lld -flavor gnu -static --build-id=none --image-base=0x10000 -Ttext=0x10000 -e _start --oformat=binary -o ${output}.bin ${output}.o)
+      endif()
+      add_custom_command(OUTPUT ${output}.bin
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${PROJECT_BINARY_DIR}/bench
+        COMMAND ${ARMU_LLVM_BIN}/clang --target=aarch64-linux-gnu ${flags} -c ${source} -o ${output}.o
+        COMMAND ${link} DEPENDS ${source} ${bench}/start.h VERBATIM)
+      list(APPEND binaries ${output}.bin)
+    endforeach()
+    add_custom_target(bench_guests DEPENDS ${binaries})
     add_custom_command(TARGET armuser_guests POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory ${ARMU_BUILT_DIR}
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_GUEST_DIR}/threads ${ARMU_GUEST_DIR}/streams ${ARMU_GUEST_DIR}/touch ${ARMU_GUEST_DIR}/libffi_lib.so ${ARMU_GUEST_DIR}/libffi_dep.so
@@ -632,7 +682,7 @@ if(EMSCRIPTEN)
     include(${PROJECT_SOURCE_DIR}/cmake/compiled_modules.cmake)
   endif()
   function(armu_a32_package name pkg core linux jit)
-    add_test(NAME ${name} COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/aarch32.test.mjs
+    add_test(NAME ${name} COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/aarch32.test.ts
       WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/${pkg})
     set_tests_properties(${name} PROPERTIES LABELS javascript FIXTURES_REQUIRED built ENVIRONMENT
       "ARMUSER_CORE_MODULE=${core};ARMUSER_MODULE=${linux};ARMUSER_JIT=${jit}")
@@ -648,33 +698,55 @@ if(EMSCRIPTEN)
     endif()
   endforeach()
   if(ARMUSER_COMPILED_MODULES)
-    add_test(NAME a32_wasi_build COMMAND sh tests/difftest/a32/aot.sh WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    set_tests_properties(a32_wasi_build PROPERTIES LABELS jit TIMEOUT 1800 FIXTURES_SETUP a32_wasi
-      ENVIRONMENT CARGO_TARGET_DIR=${PROJECT_BINARY_DIR}/rust-aot)
-    add_test(NAME a32_aot_pages COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/a32_aot.test.mjs
+    # Cargo passes the selected test executable to its runner before the arguments following --.
+    set(wasi_dir "${PROJECT_BINARY_DIR}/rust-aot")
+    set(wasi_flags "-Clink-arg=--export-table -Clink-arg=--growable-table")
+    foreach(symbol armu_jit_step armu_jit_slots armu_aot_header calloc free)
+      string(APPEND wasi_flags " -Clink-arg=--export=${symbol}")
+    endforeach()
+    set(wasi_test ${ARMU_CARGO_RUN} "RUSTFLAGS=${wasi_flags}" "CARGO_TARGET_WASM32_WASIP1_RUNNER=cmake -E copy"
+      cargo test --offline --locked --release --target wasm32-wasip1 --target-dir "${wasi_dir}" --lib)
+    add_custom_target(a32_wasi_modules
+      COMMAND ${wasi_test} -p armuser-core --features jit -- "${wasi_dir}/producer.wasm"
+      COMMAND ${wasi_test} -p armuser-core --features aot -- "${wasi_dir}/consumer.wasm"
+      COMMAND ${wasi_test} -p armuser-linux --features jit -- "${wasi_dir}/linux.wasm"
+      WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} VERBATIM)
+    add_test(NAME a32_wasi_build COMMAND ${CMAKE_COMMAND} --build ${PROJECT_BINARY_DIR} --target a32_wasi_modules)
+    set_tests_properties(a32_wasi_build PROPERTIES LABELS jit TIMEOUT 1800 FIXTURES_SETUP a32_wasi)
+    add_test(NAME a32_aot_pages COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/a32_aot.test.ts
       WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/core)
-    add_test(NAME a32_linux_wasi COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/a32_wasi.test.mjs
+    add_test(NAME a32_linux_wasi COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/a32_wasi.test.ts
       WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/linux)
     set_tests_properties(a32_aot_pages a32_linux_wasi PROPERTIES LABELS jit FIXTURES_REQUIRED "built;a32_wasi"
-      ENVIRONMENT ARMUSER_A32_WASI=${PROJECT_BINARY_DIR}/rust-aot)
+      ENVIRONMENT ARMUSER_A32_WASI=${wasi_dir})
   endif()
   # The packages the e2e tests unpack beyond those of busybox_fetched and so_fetched, and Arm's feature description: tests/e2e/inputs.cmake.
   include(${PROJECT_SOURCE_DIR}/tests/e2e/inputs.cmake)
-  if(ARMUSER_GVISOR_SYSCALLS)
-    include(${PROJECT_SOURCE_DIR}/tests/e2e/gvisor/tests.cmake)
+  if(NOT ARMU_MEMORY64)
+    get_property(packages DIRECTORY PROPERTY TESTS)
+    list(FILTER packages INCLUDE REGEX "^fetch_(alpine-.*[.]apk|debian-.*[.]deb)$")
+    list(FILTER packages EXCLUDE REGEX "-dev-[0-9]")
+    list(TRANSFORM packages REPLACE "^fetch_" "")
+    file(GENERATE OUTPUT "${ARMU_BUILT_DIR}/packages.txt" CONTENT "$<JOIN:${packages},\n>\n")
   endif()
-  # One test list, run on the Emscripten module and on the plain one, and on each host: packages/linux/src/host-node (files of a directory) and packages/linux/src/host-memory (files in memory).
-  foreach(name e2e e2e_plain e2e_memory)
-    add_test(NAME ${name} COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/linux.test.mjs
+  function(armu_linux_e2e name module host)
+    add_test(NAME ${name} COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/linux.test.ts
       WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/linux)
     set_tests_properties(${name} PROPERTIES TIMEOUT 900 LABELS javascript FIXTURES_REQUIRED "built;e2e_fetched;so_fetched;busybox_fetched"
-      ENVIRONMENT "ARMUSER_LLVM_BIN=${ARMU_LLVM_BIN};ARMUSER_E2E_DIR=${PROJECT_BINARY_DIR}/${name}")
-  endforeach()
+      ENVIRONMENT "ARMUSER_LLVM_BIN=${ARMU_LLVM_BIN};ARMUSER_E2E_DIR=${PROJECT_BINARY_DIR}/${name};ARMUSER_MODULE=${module};ARMUSER_HOST=${host}")
+  endfunction()
+  armu_linux_e2e(e2e $<TARGET_FILE:armuser_linux_emscripten> node)
   set_tests_properties(e2e PROPERTIES TIMEOUT 600)
-  set_property(TEST e2e APPEND PROPERTY ENVIRONMENT "ARMUSER_MODULE=$<TARGET_FILE:armuser_linux_emscripten>")
-  set_property(TEST e2e_plain e2e_memory APPEND PROPERTY ENVIRONMENT "ARMUSER_MODULE=${ARMU_PLAIN}")
-  set_property(TEST e2e_memory APPEND PROPERTY ENVIRONMENT "ARMUSER_HOST=memory")
-  set_property(TEST e2e e2e_plain APPEND PROPERTY ENVIRONMENT "ARMUSER_HOST=node")
+  armu_linux_e2e(e2e_plain ${ARMU_PLAIN} node)
+  armu_linux_e2e(e2e_memory ${ARMU_PLAIN} memory)
+  if(ARMU_PLAIN_THREADS)
+    armu_linux_e2e(e2e_workers ${ARMU_PLAIN_THREADS} node)
+    set_property(TEST e2e_workers APPEND PROPERTY ENVIRONMENT "ARMUSER_WORKERS=1,4")
+  endif()
+  if(ARMUSER_COMPILED_MODULES)
+    armu_linux_e2e(e2e_jit ${ARMU_JIT_DIR}/armuser_linux_jit.wasm node)
+    set_property(TEST e2e_jit APPEND PROPERTY LABELS jit)
+  endif()
   if(NOT ARMU_MEMORY64)
     # The tests that live with what they test: packages/NAME/test of each npm package and the test of each example that is a member of the workspace,
     # written for vitest. turbo runs the `test` script of each after the `build` scripts it needs (turbo.json), all in this one entry; a test takes the
@@ -759,43 +831,64 @@ if(TEST example_load_so)
   set_tests_properties(example_load_so PROPERTIES FIXTURES_REQUIRED "built;so_built")
 endif()
 
-# The system-call programs of tests/e2e/linux on the Linux layer, run from C (tests/e2e/run_linux.c): one entry for each program, which must print what AArch64 Linux
-# printed (tests/e2e/linux/expected) and exit with the same status. The programs are built by tests/e2e/linux/build.cmake with the compiler and the packages of the loader's
-# tests, the same script that tests/e2e/linux/oracle.mjs runs for the JavaScript test and for the recording. A program not listed here is left to the JavaScript run:
+# The system-call programs of tests/e2e/linux on the Linux layer, run from C (tests/e2e/run_linux.c): each worker count must print what AArch64 Linux
+# printed (tests/e2e/linux/expected) and exit with the same status. The programs are built by tests/e2e/linux/CMakeLists.txt with the compiler and the packages of the loader's
+# tests, the same project that tests/e2e/linux/oracle.ts runs for the JavaScript test and for the recording. optsweep supplies the Rust option matrix. JavaScript runs
 # datagram (its peer is another process outside the run: packages/linux/test/resolve.test.ts), sigoutside (its sender is outside the run: packages/linux/test/send_signal.test.ts), and dev (the six
 # devices of /dev are the overlay of packages/linux/src/devices.ts in both JavaScript hosts, which tests/e2e/run_linux.c would have to repeat).
 if(ARMU_SO_DIR AND NOT EMSCRIPTEN)
   set(ARMU_LINUX_PROGRAM_DIR ${PROJECT_SOURCE_DIR}/tests/e2e/linux)
   file(GLOB ARMU_LINUX_PROGRAMS CONFIGURE_DEPENDS RELATIVE ${ARMU_LINUX_PROGRAM_DIR} ${ARMU_LINUX_PROGRAM_DIR}/*.c ${ARMU_LINUX_PROGRAM_DIR}/*.cpp)
   list(TRANSFORM ARMU_LINUX_PROGRAMS REPLACE "\\.(c|cpp)$" "")
-  list(REMOVE_ITEM ARMU_LINUX_PROGRAMS cxxplug datagram sigoutside dev)
-  list(APPEND ARMU_LINUX_PROGRAMS auxv_dyn)
+  list(REMOVE_ITEM ARMU_LINUX_PROGRAMS cxxplug datagram sigoutside dev optsweep)
+  list(APPEND ARMU_LINUX_PROGRAMS auxv_dyn mainattr_static)
   list(SORT ARMU_LINUX_PROGRAMS)
   # The programs whose answers depend on how late a timer is: they run under virtual time (tests/e2e/run_linux.c).
   set(ARMU_LINUX_VIRTUAL_TIME timers)
   string(JOIN "," ARMU_LINUX_PROGRAM_LIST ${ARMU_LINUX_PROGRAMS})
   set(ARMU_LINUX_BUILD_DIR ${PROJECT_BINARY_DIR}/linux-programs)
   add_executable(run_linux tests/e2e/run_linux.c)
-  target_link_libraries(run_linux PRIVATE armuser_linux)
-  add_test(NAME linux_programs_build COMMAND ${CMAKE_COMMAND} -DLLVM_BIN=${ARMU_LLVM_BIN} -DEXT=${ARMU_EXT} -DSRC=${ARMU_LINUX_PROGRAM_DIR} -DOUT=${ARMU_LINUX_BUILD_DIR}
-    -DNAMES=${ARMU_LINUX_PROGRAM_LIST} -P ${ARMU_LINUX_PROGRAM_DIR}/build.cmake)
+  target_link_libraries(run_linux PRIVATE armuser_linux Threads::Threads)
+  add_test(NAME linux_programs_build COMMAND ${guest_build} ${ARMU_LINUX_BUILD_DIR} ${guest_options} -DNAMES=${ARMU_LINUX_PROGRAM_LIST})
   set_tests_properties(linux_programs_build PROPERTIES FIXTURES_REQUIRED so_fetched FIXTURES_SETUP linux_programs_built TIMEOUT 600)
   function(armu_linux_oracle test name)
     set(root ${ARMU_LINUX_BUILD_DIR}/root-${test})
-    add_test(NAME ${test}_setup COMMAND ${CMAKE_COMMAND} -DROOT=${root} -DBUILD=${ARMU_LINUX_BUILD_DIR}
+    set(fixtures linux_programs_built so_fetched)
+    if(name STREQUAL "jobshell")
+      list(APPEND fixtures busybox_fetched)
+    endif()
+    add_test(NAME ${test}_setup COMMAND ${CMAKE_COMMAND} -DROOT=${root} -DBUILD=${ARMU_LINUX_BUILD_DIR} -DPROGRAM=${name}
       -DEXT=${ARMU_EXT} -DPROGRAMS=${ARMU_LINUX_PROGRAM_LIST} -P ${ARMU_LINUX_PROGRAM_DIR}/root.cmake)
-    set_tests_properties(${test}_setup PROPERTIES FIXTURES_REQUIRED "linux_programs_built;so_fetched" FIXTURES_SETUP ${test})
+    set_tests_properties(${test}_setup PROPERTIES FIXTURES_REQUIRED "${fixtures}" FIXTURES_SETUP ${test})
     add_test(NAME ${test} COMMAND run_linux ${root} ${name} ${ARMU_LINUX_PROGRAM_DIR}/expected/${name}.txt ${ARGN})
     set_tests_properties(${test} PROPERTIES LABELS linux_oracle FIXTURES_REQUIRED "built;${test}" TIMEOUT 300)
     add_test(NAME ${test}_cleanup COMMAND ${CMAKE_COMMAND} -E rm -rf ${root})
     set_tests_properties(${test}_cleanup PROPERTIES FIXTURES_CLEANUP ${test})
   endfunction()
+  set(matrix ${ARMU_LINUX_PROGRAM_DIR}/matrix.txt)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${matrix})
+  file(STRINGS ${matrix} entries)
+  foreach(entry IN LISTS entries)
+    if(NOT entry MATCHES "^(red-workers|interleaved)\t([^\t]+)\t[^\t]+$")
+      message(FATAL_ERROR "Invalid Linux matrix entry: ${entry}")
+    endif()
+    list(APPEND ${CMAKE_MATCH_1} ${CMAKE_MATCH_2})
+  endforeach()
   foreach(name IN LISTS ARMU_LINUX_PROGRAMS)
     set(virtual "")
     if(name IN_LIST ARMU_LINUX_VIRTUAL_TIME)
       set(virtual --virtual-time)
     endif()
     armu_linux_oracle(linux_oracle_${name} ${name} ${virtual})
+    if(NOT name IN_LIST interleaved)
+      foreach(workers 1 4)
+        set(test linux_oracle_${name}_w${workers})
+        armu_linux_oracle(${test} ${name} ${virtual} --workers ${workers})
+        if(name IN_LIST red-workers)
+          set_tests_properties(${test} PROPERTIES WILL_FAIL TRUE)
+        endif()
+      endforeach()
+    endif()
   endforeach()
   # The same programs cut every N instructions: at each cut the core file of the program is written and a new run started from it goes on, so the
   # output must still be the recorded one (diagnostics.h, "Starting from a core file"). The programs are those that have no child process, no
@@ -883,21 +976,20 @@ endforeach()
 if(NOT EMSCRIPTEN)
   set(ARMU_RUST_TEST ${ARMU_CARGO_RUN} ${ARMU_CARGO})
   set(ARMU_RUST_TEST_ARGS --offline --target-dir ${PROJECT_BINARY_DIR}/rust-tests)
-  add_test(NAME rust_core_epoch COMMAND ${ARMU_RUST_TEST} test -p armuser-core --lib epoch_tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   include(${CMAKE_CURRENT_LIST_DIR}/tests-a32.cmake)
   add_test(NAME rust_safe_api COMMAND ${ARMU_RUST_TEST} test -p armuser-core --test safe_api ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  add_test(NAME rust_linux_logic COMMAND ${ARMU_RUST_TEST} test -p armuser-linux-logic --lib ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_linux_notify COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --test notify ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  add_test(NAME rust_linux_lock COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib lock:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # The names of working directories and open files through renames and removals, against a tree of directories (crates/linux/src/place.rs).
-  add_test(NAME rust_linux_place COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib place:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # The order of a stop request and the end of a run on the board of the workers (crates/linux/src/board.rs).
-  add_test(NAME rust_linux_board COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib board:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  add_test(NAME rust_linux_report COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib report:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # The ranges of a process that show shared objects (crates/linux/src/shared.rs).
-  add_test(NAME rust_linux_shared COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib shared::tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  add_test(NAME rust_linux_shared_file COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib shared_file::tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  add_test(NAME rust_elf_profile COMMAND ${ARMU_RUST_TEST} test -p armuser-elf --lib profile:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  add_test(NAME rust_elf_loader COMMAND ${ARMU_RUST_TEST} test -p armuser-elf --lib loader_tests:: ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  add_test(NAME rust_linux_lib COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --lib ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  set(rust_lib_tests rust_linux_lib rust_linux_logic)
+  set(groups core_epoch elf_profile elf_loader)
+  set(filters epoch_tests profile loader_tests)
+  foreach(group filter IN ZIP_LISTS groups filters)
+    string(REGEX REPLACE "_.*" "" crate "${group}")
+    add_test(NAME rust_${group} COMMAND ${ARMU_RUST_TEST} test -p armuser-${crate} --lib ${filter}:: ${ARMU_RUST_TEST_ARGS}
+      WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    list(APPEND rust_lib_tests rust_${group})
+  endforeach()
   # The areas of the plain module's allocator on memory of this process (crates/wasm/tests/areas.rs), of its large path (crates/wasm/tests/large.rs) and its lock
   # under threads (crates/wasm/tests/lock.rs).
   add_test(NAME rust_wasm_areas COMMAND ${ARMU_RUST_TEST} test -p armuser-wasm --test areas --test large --test lock ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
@@ -905,9 +997,9 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set(ARMU_EMPTY_CARGO "(^|\n)test result: ok[.] 0 passed")
-  set_tests_properties(rust_core_epoch rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_linux_shared rust_linux_shared_file rust_elf_profile rust_elf_loader
+  set_tests_properties(${rust_lib_tests}
     PROPERTIES FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_CARGO}")
-  set_tests_properties(rust_core_epoch rust_safe_api rust_linux_notify rust_linux_lock rust_linux_place rust_linux_board rust_linux_report rust_linux_shared rust_linux_shared_file rust_elf_profile rust_elf_loader rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
+  set_tests_properties(${rust_lib_tests} rust_safe_api rust_linux_notify rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
 
 if(ARMUSER_BUILD_PROOFS AND NOT EMSCRIPTEN)
@@ -989,6 +1081,8 @@ if(ARMUSER_INSTALL)
     set_tests_properties(consume_shared_jit consume_workers PROPERTIES LABELS "consume;jit" RESOURCE_LOCK shared_jit_cargo)
   endif()
   if(NOT EMSCRIPTEN)
+    # The preinstall target can relink the replay module while Node reads it.
+    set_tests_properties(consume_pack consume_repack PROPERTIES RESOURCE_LOCK replay_wasm)
     set_tests_properties(consume_pack PROPERTIES FIXTURES_SETUP packed)
     set_tests_properties(consume_repack PROPERTIES FIXTURES_REQUIRED "built;consume_clean;packed" FIXTURES_SETUP repacked)
     set_tests_properties(consume_same_bytes PROPERTIES FIXTURES_REQUIRED "built;consume_clean;packed;repacked")

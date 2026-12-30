@@ -1,0 +1,96 @@
+#include "sys.h"
+
+enum {
+  NR_fsetxattr = 7, NR_removexattr = 14, NR_fremovexattr = 16, NR_mknodat = 33, NR_symlinkat = 36, NR_linkat = 37, NR_truncate = 45,
+  NR_fchmod = 52, NR_fchmodat = 53, NR_fchownat = 54, NR_fchown = 55, NR_setuid = 146, NR_bind = 200,
+};
+
+int main(int argc, char **argv, char **envp) {
+  const char *file = "/dir/a.txt", *name = "/dir/new";
+  const char *cpu = "/sys/devices/system/cpu/possible", *new_cpu = "/sys/devices/system/cpu/new";
+  u64 fs[15] = {};
+  yes("sysfs read-only", sys(NR_statfs, cpu, fs) == 0 && (fs[10] & 1));
+  show("sysfs open write as root", sys(NR_openat, AT_FDCWD, cpu, O_WRONLY));
+  show("sysfs truncate as root", sys(NR_truncate, cpu, 0));
+  show("sysfs mkdir as root", sys(NR_mkdirat, AT_FDCWD, "/sys/new", 0755));
+  yes("read-only mount", sys(NR_statfs, file, fs) == 0 && (fs[10] & 1));
+  show("mkdir as root", sys(NR_mkdirat, AT_FDCWD, "/dir/root", 0755));
+  show("open write as root", sys(NR_openat, AT_FDCWD, file, O_WRONLY));
+  show("truncate as root", sys(NR_truncate, file, 0));
+  const char *link = "/work/possible";
+  show("link to sysfs file", sys(NR_symlinkat, cpu, AT_FDCWD, link));
+  show("link to sysfs directory", sys(NR_symlinkat, "/sys/devices/system/cpu", AT_FDCWD, "/work/cpu"));
+  show("rename across read-only mounts", sys(NR_renameat2, AT_FDCWD, file, AT_FDCWD, new_cpu));
+  show("rename to missing parent", sys(NR_renameat2, AT_FDCWD, file, AT_FDCWD, "/missing/new"));
+  show("rename from missing parent", sys(NR_renameat2, AT_FDCWD, "/missing/file", AT_FDCWD, name));
+  show("mkdir through directory link as root", sys(NR_mkdirat, AT_FDCWD, "/work/cpu/new", 0755));
+  show("mkdir existing through directory link as root", sys(NR_mkdirat, AT_FDCWD, "/work/cpu/possible", 0755));
+  show("exclusive open through directory link as root", sys(NR_openat, AT_FDCWD, "/work/cpu/possible", O_CREAT | O_EXCL | O_WRONLY, 0644));
+  show("link from directory link as root", sys(NR_linkat, AT_FDCWD, "/work/cpu/possible", AT_FDCWD, "/work/new"));
+  show("rename to directory link as root", sys(NR_renameat2, AT_FDCWD, file, AT_FDCWD, "/work/cpu/new"));
+  show("setuid", sys(NR_setuid, 1000));
+  show("mkdir existing", sys(NR_mkdirat, AT_FDCWD, file, 0755));
+  show("mkdir missing parent", sys(NR_mkdirat, AT_FDCWD, "/dir/missing/sub", 0755));
+  show("mkdir writable mount", sys(NR_mkdirat, AT_FDCWD, "/work/new", 0755));
+  show("mkdir", sys(NR_mkdirat, AT_FDCWD, name, 0755));
+  show("mknod", sys(NR_mknodat, AT_FDCWD, name, 0100644));
+  show("symlink", sys(NR_symlinkat, file, AT_FDCWD, name));
+  show("link", sys(NR_linkat, AT_FDCWD, file, AT_FDCWD, name));
+  show("link into read-only mount", sys(NR_linkat, AT_FDCWD, "/file.txt", AT_FDCWD, name));
+  show("link out of read-only mount", sys(NR_linkat, AT_FDCWD, file, AT_FDCWD, "/work/hard"));
+  show("unlink missing", sys(NR_unlinkat, AT_FDCWD, name));
+  show("unlink", sys(NR_unlinkat, AT_FDCWD, file));
+  show("rename missing", sys(NR_renameat2, AT_FDCWD, name, AT_FDCWD, file));
+  show("rename noreplace", sys(NR_renameat2, AT_FDCWD, file, AT_FDCWD, "/dir/b.txt", 1));
+  show("rename", sys(NR_renameat2, AT_FDCWD, file, AT_FDCWD, name));
+  show("rename into read-only mount", sys(NR_renameat2, AT_FDCWD, "/file.txt", AT_FDCWD, name));
+  show("rename out of read-only mount", sys(NR_renameat2, AT_FDCWD, file, AT_FDCWD, "/work/moved"));
+  show("open create", sys(NR_openat, AT_FDCWD, name, O_CREAT, 0644));
+  show("open exclusive", sys(NR_openat, AT_FDCWD, file, O_CREAT | O_EXCL | O_WRONLY, 0644));
+  show("open existing", sys(NR_openat, AT_FDCWD, file, O_CREAT, 0644));
+  show("open write", sys(NR_openat, AT_FDCWD, file, O_WRONLY));
+  show("open write create existing", sys(NR_openat, AT_FDCWD, file, O_WRONLY | O_CREAT, 0644));
+  show("open missing", sys(NR_openat, AT_FDCWD, name, O_WRONLY));
+  show("open write truncate", sys(NR_openat, AT_FDCWD, file, O_WRONLY | O_TRUNC));
+  show("open truncate", sys(NR_openat, AT_FDCWD, file, O_TRUNC));
+  show("chmod through link", sys(NR_fchmodat, AT_FDCWD, "/dirlink/a.txt", 0600));
+  show("chmod", sys(NR_fchmodat, AT_FDCWD, file, 0600));
+  show("chown", sys(NR_fchownat, AT_FDCWD, file, 1000, 1000));
+  show("utimens", sys(NR_utimensat, AT_FDCWD, file));
+  show("truncate", sys(NR_truncate, file, 0));
+  show("setxattr", sys(NR_setxattr, file, "user.test", "a", 1));
+  show("removexattr", sys(NR_removexattr, file, "user.test"));
+  show("sysfs mkdir", sys(NR_mkdirat, AT_FDCWD, new_cpu, 0755));
+  show("sysfs mkdir existing", sys(NR_mkdirat, AT_FDCWD, cpu, 0755));
+  show("sysfs mkdir missing parent", sys(NR_mkdirat, AT_FDCWD, "/sys/missing/sub", 0755));
+  show("sysfs open create", sys(NR_openat, AT_FDCWD, new_cpu, O_CREAT, 0644));
+  show("sysfs open write", sys(NR_openat, AT_FDCWD, cpu, O_WRONLY));
+  show("sysfs open read-write", sys(NR_openat, AT_FDCWD, cpu, O_RDWR));
+  show("sysfs open through link", sys(NR_openat, AT_FDCWD, link, O_RDWR));
+  show("sysfs truncate through link", sys(NR_truncate, link, 0));
+  show("sysfs chmod through link", sys(NR_fchmodat, AT_FDCWD, link, 0600));
+  show("sysfs open through directory link", sys(NR_openat, AT_FDCWD, "/work/cpu/possible", O_RDWR));
+  show("rename through directory link", sys(NR_renameat2, AT_FDCWD, file, AT_FDCWD, "/work/cpu/new"));
+  show("link across read-only mounts", sys(NR_linkat, AT_FDCWD, file, AT_FDCWD, new_cpu));
+  struct { u16 family; char path[108]; } taken = {1, "/dir/a.txt"}, free_name = {1, "/dir/new"};
+  long sock = sys(NR_socket, 1, 1, 0);
+  yes("bind existing is EADDRINUSE", sys(NR_bind, sock, &taken, sizeof taken) == -98);
+  show("bind new", sys(NR_bind, sock, &free_name, sizeof free_name));
+  show("sysfs open truncate", sys(NR_openat, AT_FDCWD, cpu, O_TRUNC));
+  show("sysfs truncate", sys(NR_truncate, cpu, 0));
+  show("sysfs unlink", sys(NR_unlinkat, AT_FDCWD, cpu));
+  show("sysfs rename", sys(NR_renameat2, AT_FDCWD, cpu, AT_FDCWD, new_cpu));
+  show("sysfs link", sys(NR_linkat, AT_FDCWD, cpu, AT_FDCWD, new_cpu));
+  show("sysfs chmod", sys(NR_fchmodat, AT_FDCWD, cpu, 0600));
+  show("sysfs setxattr", sys(NR_setxattr, cpu, "user.test", "a", 1));
+  show("sysfs removexattr", sys(NR_removexattr, cpu, "user.test"));
+  show("sysfs rename to another mount", sys(NR_renameat2, AT_FDCWD, cpu, AT_FDCWD, "/work/new"));
+  long fd = sys(NR_openat, AT_FDCWD, cpu, 0);
+  yes("sysfs fd read-only", sys(NR_fstatfs, fd, fs) == 0 && (fs[10] & 1));
+  show("sysfs fd utimens", sys(NR_utimensat, fd, 0));
+  show("sysfs fd chmod", sys(NR_fchmod, fd, 0600));
+  show("sysfs fd chown", sys(NR_fchown, fd, 1000, 1000));
+  show("sysfs fd setxattr", sys(NR_fsetxattr, fd, "user.test", "a", 1));
+  show("sysfs fd removexattr", sys(NR_fremovexattr, fd, "user.test"));
+  return 0;
+}

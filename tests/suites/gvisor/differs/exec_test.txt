@@ -1,0 +1,11 @@
+exec_test:ExecTest.ACLExecuteOnlyBinary  # skipped at exec.cc:1144
+exec_test:ExecTest.ExecuteOnlyBinary  # no such file or directory at exec.cc:1336
+exec_test:ExecTest.ExecuteOnlySpecialFiles  # operation not permitted at exec.cc:1199
+exec_test:ExecTest.FileCapsAlreadyHeldKeptWithNoNewPrivs  # operation not permitted at exec.cc:1423
+exec_test:ExecTest.FileCapsClearAmbient  # operation not permitted at exec.cc:1423
+exec_test:ExecTest.FileCapsClearAmbientWithNoNewPrivs  # operation not permitted at exec.cc:1423
+exec_test:ExecTest.FileCapsNotGainedWithNoNewPrivs  # operation not permitted at exec.cc:1423
+exec_test:ExecTest.ReadProcMemAfterExecFromChild  # assertion failed at exec.cc:185
+exec_test:ExecTest.RunningBinaryOnReadOnlyBindMount  # operation not permitted at exec.cc:1998
+exec_test:ExecTest.Setpgid  # operation not permitted at exec.cc:968
+exec_test:ExecveatTest.InterpreterScriptWithCloexecFD  # assertion failed at exec.cc:865

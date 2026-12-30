@@ -1,0 +1,13 @@
+poll = 0
+timeout = 0
+timeout unchanged = yes
+mask restored = yes
+bad size = EINVAL
+bad timeout = EINVAL
+bad pointer = EFAULT
+too many = EINVAL
+bad fd = EBADF
+ready = 1
+events = 1
+data = 42
+exit 0

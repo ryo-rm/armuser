@@ -1,0 +1,7 @@
+fcntl01 Using /tmp/LTP_fcn[A-Za-z0-9]+ as tmpdir [(]tmpfs filesystem[)]
+fcntl11 Exit block 9
+fcntl16 Exiting block 3
+fcntl19 Exit block 7
+fcntl20 Exit block 7
+fcntl21 Exit block 11
+setfsuid04 Child process returned TPASS

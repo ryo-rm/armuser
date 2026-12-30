@@ -1,0 +1,9 @@
+stop cont 0/0 6/18 6/18
+stop cont stop 5/19 0/0 5/19
+stop waiter = 0x137f
+continue waiter = 0x0
+exit before wait 1/7
+exit = 0x700
+blocked stop waiter = 0x137f
+blocked continue waiter = 0xffff
+exit 0

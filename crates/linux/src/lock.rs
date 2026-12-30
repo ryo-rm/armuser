@@ -1,3 +1,7 @@
+#![forbid(unsafe_code)]
+
+use armuser_linux_logic::flock::Kind;
+use armuser_linux_logic::io::byte_count;
 // Record locks (fcntl F_GETLK, F_SETLK and F_SETLKW). A lock belongs to a process and to a file, which the layer names by the inode number of the host
 // (host.h gives every file one, and no two files the same one): two names of one file, a symbolic link, a hard link, a path through a linked directory, or the
 // name after a rename, meet the same locks. Only a file without a number (a host that reports 0) is named by its guest path. A process does not conflict with
@@ -8,9 +12,9 @@
 // holder waits, and so on back to the caller. The table knows what every waiting thread asked for (Locks::waits), and a thread is in it only while
 // it waits.
 
-use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::rc::Rc;
+use alloc::collections::BTreeMap;
+use alloc::rc::{Rc, Weak};
+use core::cell::Cell;
 
 use crate::place::Place;
 
@@ -25,14 +29,20 @@ pub(crate) const RECORD_BYTES: u64 = 128;
 pub(crate) struct Record {
     pub key: Key,
     pub pid: i64,
-    pub write: bool,
+    pub kind: Kind,
     pub start: u64,
     pub end: u64,
 }
 
 // The budget of the most records one set of a lock can add (it splits one range in two, and adds its own), and of the one an unlock adds (a split).
-pub(crate) fn worst_growth(key: &Key, unlock: bool) -> u64 {
-    (RECORD_BYTES + key.1.len() as u64) * if unlock { 1 } else { 2 }
+impl Record {
+    pub(crate) fn worst_growth(&self) -> u64 {
+        record_size(&self.key).saturating_mul(if self.kind == Kind::Unlock { 1 } else { 2 })
+    }
+}
+
+fn record_size(key: &Key) -> u64 {
+    RECORD_BYTES.saturating_add(byte_count(key.1.len()))
 }
 
 // A thread that waits in F_SETLKW, and the lock it asked for.
@@ -57,27 +67,42 @@ pub(crate) struct Locks {
 impl Locks {
     // The lock of another process that stands in the way of one by pid on start..=end: the first by position, and of two at one position that of the
     // lower pid. A read lock only meets a write lock.
-    pub fn conflict(&self, key: &Key, pid: i64, write: bool, start: u64, end: u64) -> Option<Record> {
+    pub fn conflict(&self, record: &Record) -> Option<Record> {
+        let Record { ref key, pid, kind, start, end } = *record;
+        if end < start {
+            return None;
+        }
         let mut found: Option<Record> = None;
         for (&holder, locks) in self.files.get(key)?.iter().filter(|(&holder, _)| holder != pid) {
             // The lock that begins at or before start reaches it or not; the others in the way begin inside the range.
             let from = locks.range(..=start).next_back().filter(|(_, l)| l.0 >= start).map_or(start, |(&first, _)| first);
-            let Some((&first, &(last, w))) = locks.range(from..=end).inspect(|_| self.work.set(self.work.get() + 1)).find(|(_, l)| write || l.1)
+            let Some((&first, &(last, w))) =
+                locks.range(from..=end).inspect(|_| self.work.set(self.work.get().saturating_add(1))).find(|(_, l)| kind == Kind::Write || l.1)
             else {
                 continue;
             };
             if found.as_ref().is_none_or(|f| first < f.start) {
-                found = Some(Record { key: key.clone(), pid: holder, write: w, start: first, end: last });
+                found = Some(Record { key: key.clone(), pid: holder, kind: if w { Kind::Write } else { Kind::Read }, start: first, end: last });
             }
         }
         found
     }
 
     // The first lock of pid itself on start..=end.
-    pub fn own(&self, key: &Key, pid: i64, start: u64, end: u64) -> Option<Record> {
+    pub fn own(&self, record: &Record) -> Option<Record> {
+        let Record { ref key, pid, start, end, .. } = *record;
+        if end < start {
+            return None;
+        }
         let locks = self.files.get(key)?.get(&pid)?;
         let from = locks.range(..=start).next_back().filter(|(_, l)| l.0 >= start).map_or(start, |(&first, _)| first);
-        locks.range(from..=end).next().map(|(&first, &(last, write))| Record { key: key.clone(), pid, write, start: first, end: last })
+        locks.range(from..=end).next().map(|(&first, &(last, write))| Record {
+            key: key.clone(),
+            pid,
+            kind: if write { Kind::Write } else { Kind::Read },
+            start: first,
+            end: last,
+        })
     }
 
     // The thread tid waits for the lock `wants`, which is its process's to hold.
@@ -101,11 +126,7 @@ impl Locks {
             if at == pid {
                 return true;
             }
-            let next = self
-                .waits
-                .iter()
-                .filter(|w| w.wants.pid == at)
-                .find_map(|w| self.conflict(&w.wants.key, at, w.wants.write, w.wants.start, w.wants.end));
+            let next = self.waits.iter().filter(|w| w.wants.pid == at).find_map(|w| self.conflict(&w.wants));
             match next {
                 Some(r) => at = r.pid,
                 None => return false,
@@ -114,30 +135,34 @@ impl Locks {
         false
     }
 
-    // Sets the lock of pid on start..=end, or clears it when write is None. The ranges pid held before are cut where the new one covers them, and the
+    // Sets the lock of pid on start..=end, or clears it for an unlock. The ranges pid held before are cut where the new one covers them, and the
     // pieces that stay and the new lock are joined with a neighbour of the same kind. Returns the change of the bytes the records take. Only the
     // locks of pid on the file that the range overlaps or touches are looked at.
-    pub fn set(&mut self, key: &Key, pid: i64, write: Option<bool>, start: u64, end: u64) -> i64 {
-        let each = (RECORD_BYTES + key.1.len() as u64) as i64;
+    pub fn set(&mut self, record: &Record) -> i64 {
+        let Record { ref key, pid, kind, start, end } = *record;
+        if end < start {
+            return 0;
+        }
+        let each = i64::try_from(record_size(key)).unwrap_or(i64::MAX);
         let locks = self.files.entry(key.clone()).or_default().entry(pid).or_default();
-        let before = locks.len() as i64;
+        let before = i64::try_from(locks.len()).unwrap_or(i64::MAX);
         // A lock that ends right before start, or begins right after end, touches the range: it may join the new lock. The one before is the last that
         // begins before start (a lock that begins at start is in the range itself, and the lock before it may touch it).
         let from = locks.range(..start).next_back().filter(|(_, l)| l.0 >= start.saturating_sub(1)).map_or(start, |(&first, _)| first);
         let hit: Vec<(u64, u64, bool)> = locks.range(from..=end.saturating_add(1)).map(|(&first, &(last, w))| (first, last, w)).collect();
-        self.work.set(self.work.get() + hit.len() as u64 + 1);
-        let mut pieces: Vec<(u64, u64, bool)> = Vec::with_capacity(hit.len() + 1);
+        self.work.set(self.work.get().saturating_add(byte_count(hit.len())).saturating_add(1));
+        let mut pieces: Vec<(u64, u64, bool)> = Vec::with_capacity(hit.len().saturating_add(1));
         for (first, last, w) in hit {
             locks.remove(&first);
             if first < start {
-                pieces.push((first, last.min(start - 1), w));
+                pieces.push((first, last.min(start.saturating_sub(1)), w));
             }
             if last > end {
-                pieces.push((first.max(end + 1), last, w));
+                pieces.push((first.max(end.saturating_add(1)), last, w));
             }
         }
-        if let Some(w) = write {
-            pieces.push((start, end, w));
+        if kind != Kind::Unlock {
+            pieces.push((start, end, kind == Kind::Write));
         }
         pieces.sort_unstable();
         let mut joined: Vec<(u64, u64, bool)> = Vec::with_capacity(pieces.len());
@@ -150,9 +175,9 @@ impl Locks {
         for (first, last, w) in joined {
             locks.insert(first, (last, w));
         }
-        let after = locks.len() as i64;
+        let after = i64::try_from(locks.len()).unwrap_or(i64::MAX);
         self.prune(key, pid);
-        (after - before).saturating_mul(each)
+        after.saturating_sub(before).saturating_mul(each)
     }
 
     // Drops the entries of a holder and of a file that have no lock left.
@@ -168,10 +193,10 @@ impl Locks {
 
     // The process closed a descriptor of the file, or ended. Both return the bytes the records took, which the caller gives back to the budget.
     pub fn release_file(&mut self, key: &Key, pid: i64) -> u64 {
-        let gone = self.files.get_mut(key).and_then(|holders| holders.remove(&pid)).map_or(0, |l| l.len() as u64);
-        self.work.set(self.work.get() + gone);
+        let gone = self.files.get_mut(key).and_then(|holders| holders.remove(&pid)).map_or(0, |l| byte_count(l.len()));
+        self.work.set(self.work.get().saturating_add(gone));
         self.prune(key, pid);
-        gone.saturating_mul(RECORD_BYTES + key.1.len() as u64)
+        gone.saturating_mul(record_size(key))
     }
     // One pass over the files that have locks.
     pub fn release_process(&mut self, pid: i64) -> u64 {
@@ -179,7 +204,7 @@ impl Locks {
         let mut freed = 0u64;
         self.files.retain(|key, holders| {
             if let Some(l) = holders.remove(&pid) {
-                freed = freed.saturating_add((l.len() as u64).saturating_mul(RECORD_BYTES + key.1.len() as u64));
+                freed = freed.saturating_add((byte_count(l.len())).saturating_mul(record_size(key)));
             }
             !holders.is_empty()
         });
@@ -202,43 +227,54 @@ mod tests {
     // A call costs in proportion to the caller's own records in its range, whatever the other files and the other holders of its file hold: counted in
     // records looked at.
     #[test]
+    fn end_points_do_not_wrap_when_an_unlock_splits_the_range() {
+        let mut locks = Locks::default();
+        let k = key(7);
+        locks.set(&Record { key: k.clone(), pid: 1, kind: Kind::Write, start: 0, end: u64::MAX });
+        locks.set(&Record { key: k.clone(), pid: 1, kind: Kind::Unlock, start: 1, end: u64::MAX - 1 });
+        assert_eq!(ranges(&locks, 7, 1), vec![(true, 0, 0), (true, u64::MAX, u64::MAX)]);
+        assert!(locks.conflict(&Record { key: k.clone(), pid: 2, kind: Kind::Read, start: 1, end: u64::MAX - 1 }).is_none());
+        assert!(locks.own(&Record { key: k, pid: 1, kind: Kind::Unlock, start: u64::MAX, end: u64::MAX }).is_some());
+    }
+
+    #[test]
     fn a_call_looks_only_at_the_own_records_in_its_range() {
         let mut locks = Locks::default();
         for n in 0..20_000u64 {
-            locks.set(&key(n), 1, Some(true), 0, 0);
+            locks.set(&Record { key: key(n), pid: 1, kind: Kind::Write, start: 0, end: 0 });
         }
         // 20000 files with one record each: a lock on another file, its unlock and a close of it touch a record or two, not 20000.
         let at = locks.work.get();
-        locks.set(&key(30_000), 2, Some(false), 10, 20);
-        locks.set(&key(30_000), 2, None, 10, 20);
+        locks.set(&Record { key: key(30_000), pid: 2, kind: Kind::Read, start: 10, end: 20 });
+        locks.set(&Record { key: key(30_000), pid: 2, kind: Kind::Unlock, start: 10, end: 20 });
         locks.release_file(&key(30_000), 2);
         assert!(locks.work.get() - at <= 8, "looked at {} records", locks.work.get() - at);
         // One file with 1000 records of one holder, none of which touch: a lock in the middle of them looks at the records next to it, not at all of them.
         for n in 0..1000u64 {
-            locks.set(&key(40_000), 3, Some(true), 4 * n, 4 * n);
+            locks.set(&Record { key: key(40_000), pid: 3, kind: Kind::Write, start: 4 * n, end: 4 * n });
         }
         let at = locks.work.get();
-        locks.set(&key(40_000), 3, Some(true), 2, 2);
+        locks.set(&Record { key: key(40_000), pid: 3, kind: Kind::Write, start: 2, end: 2 });
         assert!(locks.work.get() - at <= 4, "looked at {} records", locks.work.get() - at);
         // Another holder of that file sets among its own records, and a conflict test meets the lock at the position, not the 1000 before it.
         let at = locks.work.get();
-        locks.set(&key(40_000), 4, Some(true), 100_000, 100_001);
-        assert!(locks.conflict(&key(40_000), 4, true, 3_000, 3_000).is_some_and(|r| r.pid == 3));
+        locks.set(&Record { key: key(40_000), pid: 4, kind: Kind::Write, start: 100_000, end: 100_001 });
+        assert!(locks.conflict(&Record { key: key(40_000), pid: 4, kind: Kind::Write, start: 3_000, end: 3_000 }).is_some_and(|r| r.pid == 3));
         assert!(locks.work.get() - at <= 6, "looked at {} records", locks.work.get() - at);
         // The records of the other files are as they were.
-        assert!(locks.conflict(&key(7), 2, true, 0, 0).is_some());
+        assert!(locks.conflict(&Record { key: key(7), pid: 2, kind: Kind::Write, start: 0, end: 0 }).is_some());
     }
 
     // The ranges of a holder are cut and joined: a lock inside a longer one of the other kind splits it, and neighbours of one kind join.
     #[test]
     fn ranges_are_cut_and_joined() {
         let mut locks = Locks::default();
-        locks.set(&key(1), 1, Some(true), 0, 99);
-        locks.set(&key(1), 1, Some(false), 40, 59);
+        locks.set(&Record { key: key(1), pid: 1, kind: Kind::Write, start: 0, end: 99 });
+        locks.set(&Record { key: key(1), pid: 1, kind: Kind::Read, start: 40, end: 59 });
         assert_eq!(ranges(&locks, 1, 1), vec![(true, 0, 39), (false, 40, 59), (true, 60, 99)]);
-        locks.set(&key(1), 1, Some(true), 40, 59);
+        locks.set(&Record { key: key(1), pid: 1, kind: Kind::Write, start: 40, end: 59 });
         assert_eq!(ranges(&locks, 1, 1), vec![(true, 0, 99)]);
-        locks.set(&key(1), 1, None, 0, u64::MAX);
+        locks.set(&Record { key: key(1), pid: 1, kind: Kind::Unlock, start: 0, end: u64::MAX });
         assert!(locks.files.is_empty());
     }
 
@@ -247,11 +283,11 @@ mod tests {
     fn the_change_in_bytes_balances_on_release() {
         let mut locks = Locks::default();
         let k = (5, b"/a".to_vec());
-        let each = (RECORD_BYTES + 2) as i64;
-        assert_eq!(locks.set(&k, 1, Some(true), 0, 99), each);
-        assert_eq!(locks.set(&k, 1, Some(false), 40, 59), 2 * each);
-        assert_eq!(locks.set(&k, 1, None, 0, 10), 0);
-        assert_eq!(locks.release_file(&k, 1), 3 * each as u64);
+        let each = (RECORD_BYTES + 2).cast_signed();
+        assert_eq!(locks.set(&Record { key: k.clone(), pid: 1, kind: Kind::Write, start: 0, end: 99 }), each);
+        assert_eq!(locks.set(&Record { key: k.clone(), pid: 1, kind: Kind::Read, start: 40, end: 59 }), 2 * each);
+        assert_eq!(locks.set(&Record { key: k.clone(), pid: 1, kind: Kind::Unlock, start: 0, end: 10 }), 0);
+        assert_eq!(locks.release_file(&k, 1), 3 * each.cast_unsigned());
         assert!(locks.files.is_empty());
     }
 }
@@ -272,6 +308,7 @@ struct Mapped {
 }
 
 impl SharedMaps {
+    #[expect(clippy::too_many_arguments, reason = "mmap interface")]
     pub fn add(&mut self, file: &crate::File, pid: i64, lo: u64, hi: u64) {
         let Some(name) = file.name.clone() else { return };
         let mapped = Mapped { name, ino: file.ino, identity: file.file_identity.unwrap_or(0) };
@@ -310,6 +347,10 @@ impl SharedMaps {
         }
         self.maps = kept;
     }
+    pub fn fork_bytes(&self, parent: i64) -> u64 {
+        let count = self.maps.iter().filter(|m| m.1 == parent).count();
+        byte_count(count).saturating_mul(byte_count(size_of::<(Mapped, i64, u64, u64)>()))
+    }
     // A fork: the child holds the mappings of its parent. The process ended or ran another program: its mappings are gone.
     pub fn fork(&mut self, parent: i64, child: i64) {
         let copies: Vec<_> = self.maps.iter().filter(|m| m.1 == parent).map(|m| (m.0.clone(), child, m.2, m.3)).collect();
@@ -325,25 +366,25 @@ impl SharedMaps {
 // file whose token nobody holds is free.
 #[derive(Default)]
 pub(crate) struct Busy {
-    written: std::collections::BTreeMap<u64, std::rc::Weak<()>>,
-    run: std::collections::BTreeMap<(u64, i64), std::rc::Weak<()>>,
+    written: BTreeMap<u64, Weak<()>>,
+    run: BTreeMap<(u64, i64), Weak<()>>,
 }
 
-fn hold<K: Ord>(map: &mut std::collections::BTreeMap<K, std::rc::Weak<()>>, key: K) -> std::rc::Rc<()> {
+fn hold<K: Ord>(map: &mut BTreeMap<K, Weak<()>>, key: K) -> Rc<()> {
     map.retain(|_, token| token.strong_count() != 0);
-    if let Some(token) = map.get(&key).and_then(std::rc::Weak::upgrade) {
+    if let Some(token) = map.get(&key).and_then(Weak::upgrade) {
         return token;
     }
-    let token = std::rc::Rc::new(());
-    map.insert(key, std::rc::Rc::downgrade(&token));
+    let token = Rc::new(());
+    map.insert(key, Rc::downgrade(&token));
     token
 }
 
 impl Busy {
-    pub fn write(&mut self, ino: u64) -> std::rc::Rc<()> {
+    pub fn write(&mut self, ino: u64) -> Rc<()> {
         hold(&mut self.written, ino)
     }
-    pub fn execute(&mut self, ino: u64, mtime_ns: i64) -> std::rc::Rc<()> {
+    pub fn execute(&mut self, ino: u64, mtime_ns: i64) -> Rc<()> {
         hold(&mut self.run, (ino, mtime_ns))
     }
     pub fn written(&self, ino: u64) -> bool {

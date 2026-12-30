@@ -42,23 +42,23 @@ TEST_CASE("a_timed_semaphore_operation_with_sem_undo_stops_by_name") {
   stops_with(c, "unimplemented semtimedop flags 010000 (SEM_UNDO)");
 }
 
-TEST_CASE("msgrcv_with_msg_copy_and_the_info_commands_stop_by_name") {
-  Guest copy, info, sem_info, shm_lock;
-  copy.sys(NR_msgrcv, {0, kBuf, 8, 0, 040000}, 19).finish();
-  stops_with(copy, "unimplemented msgrcv flags 040000 (MSG_COPY)");
-  info.sys(NR_msgctl, {0, 3, kBuf}, 19).finish();
-  stops_with(info, "unimplemented msgctl cmd 3 (IPC_INFO)");
+TEST_CASE("sem_info_and_shm_lock_stop_by_name") {
+  Guest sem_info, shm_lock;
   sem_info.sys(NR_semctl, {0, 0, 19, kBuf}, 19).finish();
   stops_with(sem_info, "unimplemented semctl cmd 19 (SEM_INFO)");
   shm_lock.sys(NR_shmctl, {0, 11, 0}, 19).finish();
   stops_with(shm_lock, "unimplemented shmctl cmd 11 (SHM_LOCK)");
 }
 
-TEST_CASE("shmat_in_the_direct_region_and_with_shm_remap_stops_by_name") {
+TEST_CASE("shmat_accepts_a_low_address_and_shm_remap_stops_by_name") {
   Guest at, remap;
   at.sys(NR_shmget, {0, 4096, kIpcCreat | 0600}, 19);
   sys_on(at, NR_shmat, 19, {0x1000000, 0}, 20).finish();
-  stops_with(at, "unimplemented shmat at an address inside the direct region");
+  Proc g;
+  g.start(at);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 0x1000000);
   remap.sys(NR_shmat, {0, 0, 040000}, 19).finish();
   stops_with(remap, "unimplemented shmat flags 040000 (SHM_REMAP)");
 }

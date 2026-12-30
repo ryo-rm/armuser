@@ -1,6 +1,5 @@
 import { env } from 'cloudflare:workers';
-import { expect } from 'vitest';
-import { base } from '../../../tests/support/base';
+import { expect, test as base } from 'vitest';
 import { drive, restore, start, type CompactSnapshot, type Session } from '@armuser/linux';
 import { COMPACT_FORMAT, compactPageSource, readSnapshotParts, writeSnapshotParts } from '@armuser/linux/snapshot';
 import { memoryHost } from '@armuser/linux/host-memory';

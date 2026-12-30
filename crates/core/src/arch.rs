@@ -1,5 +1,7 @@
-use super::Exit;
+#![forbid(unsafe_code)]
+
 use crate::engine::{Chunk, Cursor, Page, Record, Regs};
+use crate::run::Exit;
 use crate::state::{Flow, RawEvent};
 use crate::vmem::Mem;
 
@@ -21,26 +23,50 @@ pub(crate) trait Isa {
     fn decoded<'c>(st: &Self::State, m: &Mem, page: Page<'c, Self::Insn>, pc: u64) -> Option<Chunk<'c, Self::Insn>>;
 }
 
+pub(crate) struct Machine<'a, 'm, S> {
+    pub(crate) st: &'a mut S,
+    pub(crate) m: &'a mut Mem<'m>,
+}
+
+// A chunk borrows its cursor. A checkpoint needs that cursor exclusively,
+// so the loop must discard both the chunk and its base before reusing it.
+#[derive(Clone, Copy)]
+pub(crate) struct Window<'c, I: Record> {
+    pub(crate) chunk: Chunk<'c, I>,
+    pub(crate) base: u64,
+}
+
+pub(crate) struct Straight<'a> {
+    pub(crate) pc: &'a mut u64,
+    pub(crate) next: &'a mut u64,
+    pub(crate) n: &'a mut u64,
+}
+
+pub(crate) struct Step<'a, 'r> {
+    pub(crate) pc: u64,
+    pub(crate) next: &'a mut u64,
+    pub(crate) shown: Option<&'a mut Regs<'r>>,
+}
+
+pub(crate) struct FetchAt<'c, 'r> {
+    pub(crate) cur: &'c Cursor<'r>,
+    pub(crate) pc: u64,
+    #[cfg(all(armuser_a32_replay, feature = "aot"))]
+    pub(crate) replay_entry: bool,
+}
+
+#[cfg(feature = "aot")]
+pub(crate) struct Entry<'a, 'c, I: Record> {
+    pub(crate) page: Page<'c, I>,
+    pub(crate) base: u64,
+    pub(crate) pc: u64,
+    pub(crate) used: &'a mut u64,
+    pub(crate) limit: u64,
+}
+
 pub(crate) trait Exec: Isa {
-    fn straight<'c>(
-        &mut self,
-        chunk: Chunk<'c, Self::Insn>,
-        cbase: u64,
-        pc: &mut u64,
-        next: &mut u64,
-        st: &mut Self::State,
-        m: &mut Mem,
-        n: &mut u64,
-    ) -> (Option<&'c Self::Insn>, Flow);
-    fn step<const EXACT: bool>(
-        &mut self,
-        ins: &Self::Insn,
-        st: &mut Self::State,
-        m: &mut Mem,
-        pc: u64,
-        next: &mut u64,
-        shown: &mut Option<&mut Regs>,
-    ) -> Flow;
+    fn straight<'c>(&mut self, machine: Machine<Self::State>, window: Window<'c, Self::Insn>, progress: Straight) -> (Option<&'c Self::Insn>, Flow);
+    fn step<const EXACT: bool>(&mut self, ins: &Self::Insn, machine: Machine<Self::State>, step: Step) -> Flow;
 }
 
 #[cfg(feature = "aot")]
@@ -70,19 +96,9 @@ pub(crate) trait Arch: Exec + Default {
     const REPLAY_ENTRY: bool;
     fn bad(i: &Self::Insn) -> Option<u32>;
     fn block_len(page: Page<'_, Self::Insn>, start: usize) -> u32;
-    fn fetch_far<'c>(&mut self, m: &mut Mem, cur: &'c Cursor, pc: u64, st: &Self::State, replay_entry: bool) -> Result<Fetch<'c, Self::Insn>, Exit>;
+    fn fetch_far<'c>(&mut self, m: &mut Mem, st: &Self::State, at: FetchAt<'c, '_>) -> Result<Fetch<'c, Self::Insn>, Exit>;
     fn hostcall(st: &mut Self::State, m: &mut Mem, pc: u64, ran: u64) -> RawEvent;
-    fn finish(self, st: &mut Self::State, m: &mut Mem, pc: u64, exit: Exit) -> RawEvent;
+    fn finish(self, machine: Machine<Self::State>, pc: u64, exit: Exit) -> RawEvent;
     #[cfg(feature = "aot")]
-    fn compiled(
-        &mut self,
-        st: &mut Self::State,
-        m: &mut Mem,
-        page: Page<'_, Self::Insn>,
-        base: u64,
-        pc: u64,
-        used: &mut u64,
-        limit: u64,
-        cache: &mut crate::jit::ContextCache,
-    ) -> Entered;
+    fn compiled(&mut self, machine: Machine<Self::State>, entry: Entry<Self::Insn>, cache: &mut crate::jit::ContextCache) -> Entered;
 }

@@ -220,17 +220,19 @@ export async function readSnapshotParts(fetchFile: (name: string) => Promise<Uin
 // The snapshot with its zero pages left out: the size, then the 4096-byte pages that are not all zero with their numbers. A restore of it is the
 // same memory, since the pages that are left out are zero.
 export function sparse(snapshot: Snapshot): SparseSnapshot {
+  const { memory, ...state } = snapshot;
   const page = 4096, pages: [number, Uint8Array][] = [];
-  for (let at = 0; at < snapshot.memory.length; at += page) {
-    const bytes = snapshot.memory.subarray(at, at + page);
+  for (let at = 0; at < memory.length; at += page) {
+    const bytes = memory.subarray(at, at + page);
     // A copy, not the view: a view would keep the whole memory alive through the pages that are kept.
-    if (!isZero(snapshot.memory, at, page)) pages.push([at / page, bytes.slice()]);
+    if (!isZero(memory, at, page)) pages.push([at / page, bytes.slice()]);
   }
-  return { format: snapshot.format, fingerprint: snapshot.fingerprint, globals: snapshot.globals, handle: snapshot.handle, size: snapshot.memory.length, pages, bytes: pages.length * page };
+  return { ...state, size: memory.length, pages, bytes: pages.length * page };
 }
 /** The inverse of `sparse`. */
 export function dense(sparse: SparseSnapshot): Snapshot {
-  const memory = new Uint8Array(sparse.size);
-  for (const [n, bytes] of sparse.pages) memory.set(bytes, n * 4096);
-  return { format: sparse.format, fingerprint: sparse.fingerprint, memory, globals: sparse.globals, handle: sparse.handle };
+  const { size, pages, bytes: _, ...state } = sparse;
+  const memory = new Uint8Array(size);
+  for (const [n, bytes] of pages) memory.set(bytes, n * 4096);
+  return { ...state, memory };
 }

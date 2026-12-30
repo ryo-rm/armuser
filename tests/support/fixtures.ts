@@ -2,13 +2,17 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { base } from './base.ts';
-import { inject } from 'vitest';
+import { inject, test as base } from 'vitest';
 import { loadCore } from '@armuser/core';
 import { childRunner } from './child.ts';
 import type {} from './projects.ts';
 
 export const test = base
+  .extend('resources', ({}, { onCleanup }) => {
+    const resources = new DisposableStack();
+    onCleanup(() => resources.dispose());
+    return resources;
+  })
   .extend('compiled', { scope: 'worker' }, () => inject('compiled'))
   .extend('jit', { scope: 'worker' }, () => inject('jit'))
   .extend('modulePath', { scope: 'worker' }, () => inject('modulePath'))

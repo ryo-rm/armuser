@@ -11,15 +11,22 @@ enum Stop {
     Fault { address: u32, access: Access, cause: Cause },
     Svc(u32),
 }
-include!("../../../tests/unit/classes/a32_event.rs");
+#[path = "../../../tests/unit/classes/a32_event.rs"]
+mod event;
+use event::{observed, TestResult};
 #[path = "a32_replay/readings.rs"]
 mod readings;
+#[path = "../src/a32/vfp/reference.rs"]
+mod reference;
 #[path = "../src/a32/thumb/simd_it.rs"]
 mod simd_it;
 #[path = "../src/a32/vfp/oracle.rs"]
 mod vfp_oracle;
 use armuser_core::{
-    __private::a32::{Access, Cause, Engine, GuestCpu, State},
+    __private::{
+        a32::{Access, Cause, Engine, GuestCpu, State},
+        index,
+    },
     Prot,
 };
 use std::{collections::BTreeMap, env, fs, path::PathBuf};
@@ -184,7 +191,7 @@ fn witness(witnesses: &mut Witnesses, input: &[u32], retired: bool) -> bool {
     let w = input[0];
     let (isa, word) = if input[17] & 32 == 0 {
         ("A32", w)
-    } else if w as u16 >= 0xe800 {
+    } else if w & 0xffff >= 0xe800 {
         ("T32", w.rotate_left(16))
     } else {
         ("T16", w & 65535)
@@ -221,7 +228,7 @@ fn check_inventory(witnesses: &Witnesses, format: Format) {
 }
 
 #[test]
-fn generated_coverage() {
+fn generated_coverage() -> TestResult {
     use std::process::Command;
     let dir = env::temp_dir().join(format!("armuser-a32-coverage-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -229,9 +236,9 @@ fn generated_coverage() {
     let status = Command::new("node").arg(generator).arg(&dir).arg("--v16").status().expect("run the corpus generator");
     assert!(status.success());
     assert_eq!(fs::read_to_string(dir.join("corpus.inputs")).unwrap(), include_str!("../../../tests/difftest/a32/inputs-v16.sha256"));
-    replay(&dir, Format::V16, Oracle::Coverage);
-    fs::remove_dir_all(dir).unwrap();
-    assert!(Command::new("node").arg(generator.replace("gen.ts", "test-vfp.ts")).status().unwrap().success());
+    let result = replay(&dir, Format::V16, Oracle::Coverage);
+    fs::remove_dir_all(dir)?;
+    result
 }
 
 #[test]
@@ -240,16 +247,15 @@ fn rejects_reduced_coverage() {
     check_coverage("nop/e320f000\n", Format::V6);
 }
 
-#[cfg(armuser_a32_replay)]
-fn main() {
-    pi_vectors();
-}
+#[cfg(all(target_os = "wasi", feature = "jit", not(armuser_a32_replay)))]
+#[path = "a32_replay/differential.rs"]
+mod differential;
 
-#[cfg_attr(test, test)]
-#[cfg_attr(test, ignore = "requires the ARM host recording")]
-fn pi_vectors() {
+#[test]
+#[ignore = "requires the ARM host recording"]
+fn pi_vectors() -> TestResult {
     let dir = PathBuf::from(env::var_os("ARMUSER_A32_RECORDING").expect("set ARMUSER_A32_RECORDING to the Pi recording directory"));
-    let inputs = PathBuf::from(env::var_os("ARMUSER_A32_CORPUS").expect("run replay.sh to verify the input manifest"));
+    let inputs = PathBuf::from(env::var_os("ARMUSER_A32_CORPUS").expect("use the CTest replay fixture"));
     let format = match env::var("ARMUSER_A32_FORMAT").unwrap().as_str() {
         "v4" => Format::V4,
         "v5" => Format::V5,
@@ -266,12 +272,12 @@ fn pi_vectors() {
         other => panic!("unknown format {other}"),
     };
     let result = fs::read(dir.join("vectors.bin")).expect("missing A32 Pi recording");
-    replay(&inputs, format, Oracle::Compare(&result));
+    replay(&inputs, format, Oracle::Compare(&result))
 }
 
 #[test]
 #[ignore = "emulator-generated smoke only"]
-fn emulator_smoke() {
+fn emulator_smoke() -> TestResult {
     let inputs = PathBuf::from(env::var_os("ARMUSER_A32_CORPUS").unwrap());
     let manifest = fs::read_to_string(inputs.join("corpus.inputs")).unwrap();
     let format = if manifest == include_str!("../../../tests/difftest/a32/inputs-v16.sha256") {
@@ -298,8 +304,8 @@ fn emulator_smoke() {
         Format::V6
     };
     let mut frames = Vec::new();
-    replay(&inputs, format, Oracle::Generate(&mut frames));
-    replay(&inputs, format, Oracle::Compare(&frames));
+    replay(&inputs, format, Oracle::Generate(&mut frames))?;
+    replay(&inputs, format, Oracle::Compare(&frames))
 }
 
 #[cfg_attr(armuser_a32_replay, allow(dead_code))]
@@ -309,7 +315,7 @@ enum Oracle<'a> {
     Compare(&'a [u8]),
 }
 
-fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
+fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) -> TestResult {
     let result = match source {
         Oracle::Compare(bytes) => bytes,
         _ => &[],
@@ -329,7 +335,7 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
     m.map(u64::from((PC & !4095) - 4096), 12288, Prot::R | Prot::X).unwrap();
     m.map(u64::from(FETCH & !4095), 4096, Prot::R | Prot::X).unwrap();
     m.map(u64::from(DATA & !4095), 4096, Prot::R | Prot::W).unwrap();
-    #[cfg(armuser_a32_replay)]
+    #[cfg(all(armuser_a32_replay, feature = "jit"))]
     {
         let mut config = armuser_core::JitConfig::default();
         config.threshold = 0;
@@ -337,7 +343,7 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
     }
     let diagnose = env::var_os("ARMUSER_A32_DIAGNOSE").is_some();
     let mut readings = readings::Readings::default();
-    #[cfg(armuser_a32_replay)]
+    #[cfg(all(armuser_a32_replay, feature = "jit"))]
     let mut coverage = BTreeMap::new();
     let mut mismatches = BTreeMap::new();
     m.write(u64::from(PC + 8), &[3, 0, 7, 0, 5, 0, 11, 0]).unwrap();
@@ -349,7 +355,7 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
             format,
             Format::V6 | Format::V7 | Format::V8 | Format::V10 | Format::V11 | Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16
         ) {
-            &input[117..117 + input[116] as usize]
+            &input[117..117 + index(input[116])]
         } else {
             &[]
         };
@@ -404,10 +410,11 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
                 }
             }
             let expected = if step == 0 { expected_stop(name, &input, format) } else { Stop::Budget };
-            #[cfg(armuser_a32_replay)]
+            #[cfg(all(armuser_a32_replay, feature = "jit"))]
             let before = m.jit_stats();
-            let stop = observed(&mut cpu, if uninterrupted { 1 + successors.len() as u64 } else { 1 });
-            #[cfg(armuser_a32_replay)]
+            let budget = if uninterrupted { 1 + u64::try_from(successors.len())? } else { 1 };
+            let stop = observed(&mut cpu, budget)?;
+            #[cfg(all(armuser_a32_replay, feature = "jit"))]
             {
                 let after = m.jit_stats();
                 let (calls, helpers, first) = armuser_core::__private::a32::replay::take();
@@ -423,7 +430,7 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
                 row[5] += u64::from(calls);
                 assert!(after.entries > before.entries, "{id} case {i} step {step}");
                 let retired = match stop {
-                    Stop::Budget if uninterrupted => 1 + successors.len() as u64,
+                    Stop::Budget if uninterrupted => budget,
                     Stop::Budget | Stop::Svc(_) => 1,
                     _ => 0,
                 };
@@ -526,16 +533,16 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
         }
         if matches!(format, Format::V13 | Format::V14 | Format::V15 | Format::V16) && form.contains("-seq-") {
             // The same instructions in one run, against the state the last single step recorded.
-            let count = 1 + successors.len() as u64;
+            let count = 1 + u64::try_from(successors.len())?;
             m.write(u64::from(DATA), &src[72..200]).unwrap();
             cpu.restore(input[1..17].try_into().unwrap(), input[17]).unwrap();
             if let Some((bank, fpscr)) = vfp_regset(format.bank(src, INTEGER_INPUT)) {
                 cpu.restore_vfp(bank, fpscr).unwrap();
             }
-            #[cfg(armuser_a32_replay)]
+            #[cfg(all(armuser_a32_replay, feature = "jit"))]
             let before = m.jit_stats();
-            let stop = observed(&mut cpu, count);
-            #[cfg(armuser_a32_replay)]
+            let stop = observed(&mut cpu, count)?;
+            #[cfg(all(armuser_a32_replay, feature = "jit"))]
             {
                 let after = m.jit_stats();
                 armuser_core::__private::a32::replay::take();
@@ -561,11 +568,11 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
         }
     }
     assert!(frames.next().is_none(), "extra recorded step");
-    #[cfg(armuser_a32_replay)]
+    #[cfg(all(armuser_a32_replay, feature = "jit"))]
     for (form, [cases, inline, passed, helper, instructions, calls]) in &coverage {
         println!("inline {form} {cases} {inline} {passed} {helper} {instructions} {calls}");
     }
-    #[cfg(armuser_a32_replay)]
+    #[cfg(all(armuser_a32_replay, feature = "jit"))]
     if matches!(format, Format::V11 | Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16) {
         let pins = fs::read_to_string(inputs.join("inline.txt")).unwrap();
         assert!(!pins.is_empty());
@@ -592,6 +599,7 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) {
     if matches!(source, Oracle::Compare(_)) {
         eprintln!("{} cases, zero mismatches", corpus.len() / stride);
     }
+    Ok(())
 }
 
 fn expected_stop(name: &str, input: &[u32], format: Format) -> Stop {
@@ -683,7 +691,7 @@ fn expected_stop(name: &str, input: &[u32], format: Format) -> Stop {
             Stop::Fault { address: DATA + 128, access, cause: if input[50] == 5 { Cause::Permission } else { Cause::Translation } }
         }
         "v-unaligned-list" | "v-unaligned-scalar" => {
-            let base = input[1 + ((bits >> 16) & 15) as usize];
+            let base = input[1 + index(bits >> 16 & 15)];
             let db = bits >> 24 & 1 != 0 && bits >> 23 & 1 == 0;
             Stop::Fault { address: base - if db { (bits & 255) * 4 } else { 0 }, access, cause: Cause::Alignment }
         }
@@ -721,7 +729,7 @@ fn writes_endianness(input: &[u32]) -> bool {
     let word = if input[17] & 32 != 0 { input[0].rotate_left(16) } else { input[0] };
     let (mask, register) = if input[17] & 32 != 0 { (word >> 8 & 15, word >> 16 & 15) } else { (word >> 16 & 15, word & 15) };
     let register_form = input[17] & 32 != 0 || word & 0x0200_0000 == 0;
-    register_form && mask & 2 != 0 && input[1 + register as usize] & 0x200 != 0
+    register_form && mask & 2 != 0 && input[1 + index(register)] & 0x200 != 0
 }
 
 fn difference(
@@ -772,7 +780,7 @@ fn difference(
         if (cpu.r[7], cpu.r[0]) != (6, u32::MAX) {
             return Some("expected close(-1)".into());
         }
-        cpu.r[0] = (-9i32) as u32;
+        cpu.r[0] = (-9i32).cast_unsigned();
     }
     for (r, &value) in cpu.r.iter().enumerate() {
         // The loaded non-base destinations are UNKNOWN on Data Abort. Check our retry policy locally.
@@ -791,11 +799,10 @@ fn difference(
     let mut memory = [0; 128];
     m.read(u64::from(DATA), &mut memory).unwrap();
     let unknown = unknown_stm_word(input);
-    if let Some(i) = (0..128).find(|&i| {
-        let addr = DATA + i as u32;
-        memory[i] != recorded_memory[i] && unknown.is_none_or(|word| addr.wrapping_sub(word) >= 4)
-    }) {
-        return Some(format!("memory at {:#x}: {:#04x}, Pi {:#04x}", DATA + i as u32, memory[i], recorded_memory[i]));
+    if let Some((addr, i)) =
+        (DATA..).zip(0..128).find(|&(addr, i)| memory[i] != recorded_memory[i] && unknown.is_none_or(|word| addr.wrapping_sub(word) >= 4))
+    {
+        return Some(format!("memory at {:#x}: {:#04x}, Pi {:#04x}", addr, memory[i], recorded_memory[i]));
     }
     None
 }
@@ -808,7 +815,7 @@ fn unknown_stm_word(input: &[u32]) -> Option<u32> {
     }
     let rn = h >> 8 & 7;
     let lower = h & ((1 << rn) - 1);
-    (lower != 0 && h & (1 << rn) != 0).then(|| input[1 + rn as usize].wrapping_add(lower.count_ones() * 4))
+    (lower != 0 && h & (1 << rn) != 0).then(|| input[1 + index(rn)].wrapping_add(lower.count_ones() * 4))
 }
 
 #[test]
@@ -884,9 +891,9 @@ fn install_code(m: &Engine, input: &[u32], next: &[u32]) {
         let target = if word >> 23 & 1 != 0 { base + off } else { base - off };
         for j in 0..4 {
             let addr = target - 4 + 4 * j;
-            let bytes = input[18 + j as usize].to_le_bytes();
+            let bytes = input[18 + index(j)].to_le_bytes();
             if (start..start + 24).contains(&addr) {
-                let i = (addr - start) as usize;
+                let i = index(addr - start);
                 code[i..i + 4].copy_from_slice(&bytes);
             } else {
                 m.write(u64::from(addr), &bytes).unwrap();
@@ -899,9 +906,9 @@ fn install_code(m: &Engine, input: &[u32], next: &[u32]) {
         4 => Some(0xee732ba4),
         _ => None,
     };
-    let mut i = (pc - start) as usize;
+    let mut i = index(pc - start);
     for w in [input[0]].iter().chain(next).copied().chain(implicit) {
-        let len = if thumb && (w as u16) < 0xe800 { 2 } else { 4 };
+        let len = if thumb && w & 0xffff < 0xe800 { 2 } else { 4 };
         code[i..i + len].copy_from_slice(&w.to_le_bytes()[..len]);
         i += len;
     }
@@ -930,7 +937,7 @@ fn smoke_frame(out: &mut Vec<u8>, cpu: &GuestCpu<'_>, m: &Engine, stop: Stop, re
         Stop::Fault { address, cause: Cause::Permission, .. } => (11, address, 2),
         Stop::Fault { address, .. } => (11, address, 1),
         Stop::Svc(_) => {
-            row[1] = (-9i32) as u32;
+            row[1] = (-9i32).cast_unsigned();
             (5, 0, 0)
         }
         _ if uninterrupted => (5, 0, 1),
@@ -940,9 +947,9 @@ fn smoke_frame(out: &mut Vec<u8>, cpu: &GuestCpu<'_>, m: &Engine, stop: Stop, re
     let mut mem = [0; 128];
     m.read(u64::from(DATA), &mut mem).unwrap();
     row[18..50].copy_from_slice(&words(&mem));
-    for (i, d) in cpu.d.iter().enumerate() {
-        row[53 + 2 * i] = *d as u32;
-        row[54 + 2 * i] = (d >> 32) as u32;
+    for (pair, d) in row[53..117].as_chunks_mut::<2>().0.iter_mut().zip(cpu.d) {
+        let [a, b, c, d, e, f, g, h] = d.to_le_bytes();
+        *pair = [u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])];
     }
     row[117] = cpu.fpscr() & NT_ARM_VFP_MASK;
     if repaired {

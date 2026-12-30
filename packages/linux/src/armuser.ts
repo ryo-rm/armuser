@@ -2,13 +2,14 @@
 // (include/armuser/host.h). It uses no Node API and no DOM API: only WebAssembly, TextEncoder, TextDecoder, setTimeout, setImmediate or MessageChannel where there is one, performance.now, AbortController, the
 // ReadableStream and WritableStream of a connection from outside and, to fingerprint a build, crypto.subtle. The contract of the snapshot is in include/armuser/linux.h.
 
+import { configured } from './stdio.js';
 import type { CpuState, JitStats } from '@armuser/core';
 import { Compiled, checkCompiledOptions, compiledFeatures, type CompiledCodeOptions } from './compiled.js';
 export type { AotHeader, AotPage, JitStats } from '@armuser/core';
 export type { CompiledCodeOptions } from './compiled.js';
 import type { DriveHooks, Host, IoctlCall } from './host.js';
 import type { ArmuserErrorCode } from './error.js';
-export type { DriveHooks, Host, IoctlCall } from './host.js';
+export type { DriveHooks, Host, IoctlCall, KillCall, ProcessExit } from './host.js';
 /** The plain module (`armuser_linux.wasm`) as the loader takes it: its bytes, a URL to fetch (a string or a URL), a Response, or a compiled module. */
 export type ModuleSource = ArrayBuffer | ArrayBufferView | string | URL | Response | WebAssembly.Module;
 
@@ -53,6 +54,14 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
   host: Host & DriveHooks;
   /** Guest memory each process may hold, in bytes, a multiple of 1048576 from 1048576 to 1099511627776 (1 TiB): the limit of the pages it touches, not of what it maps (linux.h, "Memory"); any other value is a RangeError. Default 67108864. */
   memoryBytes?: number;
+  /** Total bytes reported by sysinfo and /proc/meminfo, a nonnegative safe integer. Free and available memory subtract the calling process's
+   * held bytes, down to zero. Zero (default) reports the process memory size and its free bytes. Does not change any limit. */
+  reportedMemoryBytes?: number;
+  /** Give CLOCK_MONOTONIC, CLOCK_BOOTTIME and uptime the host monotonic reading unchanged, including after snapshot restore or a core restart.
+   * Changing this option at core restart preserves the remaining time of interval timers. When true at both save and restart,
+   * ITIMER_REAL keeps its absolute host deadline. Use the same host time base across restores in that case.
+   * Default false counts from start and resumes the saved time. CLOCK_REALTIME is unaffected. */
+  monotonicPassthrough?: boolean;
   /**
    * armu_linux_config.code_chunk_insns (linux.h): the instructions the engine of each process decodes together, 32, 64, 128, 256 or 512, or 1024 for
    * whole pages. Default 0, the layer's choice, 32: the least memory for decoded code. 1024 is for a guest that spends its time in calls. Any other
@@ -110,6 +119,8 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
    * (ERR_ARMUSER_UNIMPL). A restore keeps the processors of the snapshot.
    */
   processors?: number;
+  /** Install one controlling terminal on descriptors 0, 1 and 2. Both dimensions are integers from 1 through 65535. Only for start of a program. */
+  stdioPty?: { rows: number; columns: number };
 }
 
 /**
@@ -122,7 +133,7 @@ export interface CoreFile {
   read(offset: bigint, length: number): Uint8Array;
 }
 /** What `start` takes to start from a core file instead of a program: `core` in place of `elf`, `argv` and `env`, which the core holds. */
-export interface CoreStartOptions extends Omit<StartOptions, 'elf' | 'path' | 'argv' | 'env' | 'cwd'> {
+export interface CoreStartOptions extends Omit<StartOptions, 'elf' | 'path' | 'argv' | 'env' | 'cwd' | 'stdioPty'> {
   core: CoreFile;
 }
 
@@ -171,7 +182,7 @@ export interface ProfileOptions {
   clear?: boolean;
 }
 
-export interface RunOptions extends StartOptions, DriveOptions {
+export interface RunOptions extends Omit<StartOptions, 'stdioPty'>, DriveOptions {
   /**
    * Called once the run is over and before the session is freed, with the session and the result: the initial process is still there with the memory it
    * had, so `memoryReport()` and `firstTouch()` see the run as it ended.
@@ -323,8 +334,8 @@ export type FetchPages = (block: number, page: number, count: number, signal: Ab
  * is every byte the Linux layer allocates from, the values of the mutable globals the module exports, the handle of the run, and the
  * fingerprint of the build. It does not hold what the host holds: files, their contents and the host's handles. A restore needs an instance of the same
  * build (same fingerprint, refused by name otherwise) and a host over the same files, which reopens the files the run held at the position it kept.
- * A snapshot is trusted as the module is: `restore` checks its shape and the fingerprint it declares, not its contents, which become the state
- * of the layer itself. Restore only snapshots that came from `snapshot` or `save` and were kept where nobody else writes.
+ * A snapshot is trusted as the module is. The checks of its shape, fingerprint and process tree cannot validate arbitrary linear memory.
+ * Restore only snapshots that came from `snapshot` or `save` and were kept where nobody else writes.
  */
 export interface Snapshot {
   format: 1;
@@ -334,6 +345,8 @@ export interface Snapshot {
   globals: [name: string, value: number | bigint][];
   /** The handle of the run, opaque; a bigint in a memory64 module. */
   handle: number | bigint;
+  /** A host stop returned by `drive` itself. Its diagnostic lives outside the module. */
+  driverStop?: { message: string; pid: number };
 }
 
 /** What `snapshot` and `save` take. */
@@ -343,11 +356,7 @@ export interface SnapshotOptions {
 }
 
 /** A snapshot without its all-zero 4096-byte pages: `pages` holds each other page by number. `dense` is its inverse. */
-export interface SparseSnapshot {
-  format: 1;
-  fingerprint: string;
-  globals: [name: string, value: number | bigint][];
-  handle: number | bigint;
+export interface SparseSnapshot extends Omit<Snapshot, 'memory'> {
   /** The size of the memory in bytes. */
   size: number;
   pages: [number, Uint8Array][];
@@ -458,6 +467,20 @@ export interface AttachWorkersOptions {
   timeoutMs?: number;
 }
 
+/** The master of the guest's controlling terminal. Calls run between steps. */
+export interface PtyMaster {
+  /** Accepts a prefix of at most 4096 bytes. Keep the suffix and retry it after ready() if the count is zero. */
+  write(bytes: Uint8Array): number;
+  /** Resolves when input fits. Rejects on close, run end or session failure. */
+  ready(): Promise<void>;
+  /** Echo and guest output, copied on demand through the last visible byte. Cancellation closes the master. */
+  readonly readable: ReadableStream<Uint8Array>;
+  /** Changes the window size in cells and signals the foreground group on change. */
+  resize(rows: number, columns: number): void;
+  /** Hangs up the terminal and discards any unread bytes. */
+  close(): void;
+}
+
 /** A run in progress. A program receives a session and does not implement or subclass it; a later release adds members. */
 export interface Session extends Disposable {
   /**
@@ -473,7 +496,8 @@ export interface Session extends Disposable {
   /**
    * One step: runs the guest until its charges reach `budget` (default 0: no limit) and returns the outcome. It returns within the budget whatever the
    * guest does: instructions are charged, and 1024 for each system call and each turn of a waiting thread. After an exit, a signal or a stop every later
-   * step returns the same outcome. Throws an ArmuserError (ERR_ARMUSER_STATE) if the session is not running, one (ERR_ARMUSER_INTERNAL) when an attached
+   * step returns the same outcome. This includes a stop from `drive`, even after restore.
+   * Throws an ArmuserError (ERR_ARMUSER_STATE) if the session is not running, one (ERR_ARMUSER_INTERNAL) when an attached
    * worker overflowed its stack (`attachWorkers`), which fails the session, and a RangeError unless `budget` is a whole number from 0 to 4294967295.
    * A later release may take an options object in place of the number.
    */
@@ -504,8 +528,8 @@ export interface Session extends Disposable {
    * The guest acts on it in the next step, before the target's next instruction; a drive that waits for the host steps again. It ends no wait that blocks
    * inside a step (a host whose sleep blocks, and a `hostcall` function of `drive` whose promise has not settled).
    * Between two steps. Throws a RangeError for a signal that is no whole number from 0 to 64, a pid or tid that is no whole
-   * number from 0 to 2147483647 and a pgid that is none from 1 to 2147483647, a TypeError for a name that is none or a value of another type, and for a pgid with a pid or tid, and an ArmuserError: ERR_ARMUSER_STATE when the session is not running, ERR_ARMUSER_UNIMPL for a signal that would stop
-   * the process (SIGSTOP, and SIGTSTP, SIGTTIN and SIGTTOU while their action is the default) and for a module without the entry.
+   * number from 0 to 2147483647 and a pgid that is none from 1 to 2147483647, a TypeError for a name that is none or a value of another type, and for a pgid with a pid or tid, and an ArmuserError: ERR_ARMUSER_STATE when the session is not running, ERR_ARMUSER_UNIMPL for a module without the entry.
+   * SIGSTOP stops the process. SIGCONT resumes it even when blocked or ignored. SIGKILL ends a stopped process.
    */
   sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number; pgid?: number }): boolean;
   /**
@@ -623,7 +647,7 @@ export interface Session extends Disposable {
    * and gets a page when the run first touches it. Only a session of the plain module started with `compactReserveBytes`. The decoded code is dropped.
    * The session goes on afterwards as a restore of the snapshot does, reading its pages from the returned snapshot, which must be kept for as long
    * as the session steps; it has no second compact snapshot. Throws an ArmuserError by name, the session running as it was except for ERR_ARMUSER_INTERNAL: ERR_ARMUSER_STATE for a session that is not running, a run
-   * without the reserve, one that has a page source already, or one that workers are attached to; ERR_ARMUSER_NOMEM when the kept memory outgrew the reserve or there is no memory;
+   * that has ended, one without the reserve, one that has a page source already, or one that workers are attached to; ERR_ARMUSER_NOMEM when the kept memory outgrew the reserve or there is no memory;
    * ERR_ARMUSER_UNIMPL for a build without a compact snapshot, a module that exports a mutable global (`armuser_linux_threads.wasm` does), or a run
    * that records first touches; ERR_ARMUSER_INTERNAL when a worker that left is found with its stack canary changed, which fails the session.
    */
@@ -657,6 +681,8 @@ export interface Session extends Disposable {
   fetchRequests(): FetchRequest[];
   /** armu_linux_device_mappings: the mappings of devices of the host that the processes hold, in the order of the process list and by address within a process. Between two steps; read the pages with `memRead` and change them with `memWrite`. Throws an ArmuserError (ERR_ARMUSER_UNIMPL) where the module has no devices of the host. */
   deviceMappings(): DeviceMapping[];
+  /** The master installed by stdioPty or restored with the session, otherwise null. */
+  readonly ptyMaster: PtyMaster | null;
 }
 
 
@@ -672,6 +698,8 @@ interface Exports {
   armu_version(): number;
   // processors is a parameter of the module over a shared memory alone; another module drops it, as WebAssembly drops an argument a function does not declare.
   armu_wasm_linux_new(memMib: number, codeChunkInsns: number, firstTouchFrames: number, exactBudget: number, hostcallRegionSize: bigint, profilePeriod: bigint, profileLimit: bigint, hostDevices: number, uid: number, gid: number, cwd: Pointer, groups: Pointer, groupsLen: number, processors: number): Pointer;
+  armu_wasm_linux_new_with_reported_memory?(...args: [...Parameters<Exports['armu_wasm_linux_new']>, bigint]): Pointer;
+  armu_wasm_linux_new_with_options?(...args: [...Parameters<Exports['armu_wasm_linux_new']>, bigint, number]): Pointer;
   armu_wasm_linux_exec_source(p: Pointer, size: bigint, strings: Pointer, argc: number, envc: number): number;
   armu_wasm_linux_exec_path(p: Pointer, path: Pointer, strings: Pointer, argc: number, envc: number): number;
   armu_wasm_linux_step(p: Pointer, budget: number, out: Pointer): number;
@@ -692,6 +720,13 @@ interface Exports {
   armu_wasm_linux_page_source_totals(p: Pointer, out: Pointer): number;
   armu_wasm_linux_set_direct_mmap?(p: Pointer, enabled: number): number;
   armu_wasm_linux_message(p: Pointer): Pointer;
+  armu_wasm_linux_pty_master_open_stdio(p: Pointer, rows: number, columns: number): number;
+  armu_wasm_linux_pty_master_write(p: Pointer, master: number, buf: Pointer, n: Pointer): number;
+  armu_wasm_linux_pty_master_read(p: Pointer, master: number, buf: Pointer, n: Pointer): number;
+  armu_wasm_linux_pty_master_poll(p: Pointer, master: number, events: number): number;
+  armu_wasm_linux_pty_master_resize(p: Pointer, master: number, rows: number, columns: number): number;
+  armu_wasm_linux_pty_master_close(p: Pointer, master: number): number;
+  armu_wasm_linux_pty_master_ended?(p: Pointer, master: number, stop: number): number;
   armu_wasm_linux_conn_open(p: Pointer, port: number): number;
   armu_wasm_linux_conn_read(p: Pointer, conn: number, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_conn_write(p: Pointer, conn: number, buf: Pointer, n: Pointer): number;
@@ -916,6 +951,41 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
     // The devices of the host: -25 is ARMU_ERRNO_ENOTTY and -19 ARMU_ERRNO_ENODEV, what the layer answers for a table without the function.
     armu_host_ioctl: (fd: number, call: Pointer) => (host.ioctl && m.ioctlCall ? host.ioctl(fd, m.ioctlCall(view(call, 48))) : -25),
     armu_host_mappable: (fd: number, offset: bigint, len: bigint, prot: number) => (host.mappable ? host.mappable(fd, offset, len, prot) : -19),
+    armu_host_kill: (call: Pointer): number => {
+      if (!host.kill) return -3;
+      const v = new DataView(memory.buffer, address(call));
+      if (v.getUint32(0, true) < 28) return -5;
+      const result = host.kill({
+        pid: v.getInt32(4, true),
+        sig: v.getUint32(8, true),
+        senderPid: v.getInt32(12, true),
+        senderUid: v.getUint32(16, true),
+        senderEuid: v.getUint32(20, true),
+        senderCapKill: v.getUint32(24, true) !== 0,
+      });
+      return Number.isInteger(result) && result >= -4095 && result <= 0 ? result : -5;
+    },
+    armu_host_job_change: (pid: number, pgid: number, wstatus: number): number => {
+      host.jobChange?.(pid, pgid, wstatus >>> 0);
+      return 0;
+    },
+    armu_host_process_exit: (event: Pointer): number => {
+      if (!host.processExit) return 0;
+      const at = address(event), v = new DataView(memory.buffer, at);
+      const size = v.getUint32(0, true);
+      if (size < 72) return 0;
+      const name = (offset: number): string => {
+        const bytes = new Uint8Array(v.buffer, at + offset, 16);
+        const end = bytes.indexOf(0);
+        return decodeText(bytes, 0, end < 0 ? bytes.length : end);
+      };
+      host.processExit({
+        size, pid: v.getInt32(4, true), tid: v.getInt32(8, true), wstatus: v.getUint32(12, true),
+        signalCode: v.getInt32(16, true), faultAddress: v.getBigUint64(24, true),
+        senderPid: v.getInt32(32, true), senderUid: v.getUint32(36, true), comm: name(40), threadComm: name(56),
+      });
+      return 0;
+    },
     // Not of the host table: the page source of a run that has one (linux.h, "Compact snapshot and the page source"; armu_page_source_fn without its
     // user argument). The pages [page, page + count) of the block go to dst. A session without a page source answers a failure, which stops the run
     // by name; a source that throws ends the step as a host function that throws does, and one that returns another number of bytes is a TypeError.
@@ -1026,8 +1096,8 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       return decodeText(heap, ptr, end);
     },
   } as PlainMod;
-  for (const name of ['new', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
-  for (const name of [...INBOUND, ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of ['new', 'new_with_reported_memory', 'new_with_options', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of [...INBOUND, ...PTY, 'pty_master_ended', ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of PAGE_SOURCE) (m as PlainMod & Dyn)[`_armu_wasm_${name}`] = x[`armu_wasm_${name}`];
   for (const name of FETCH) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   return m;
@@ -1074,14 +1144,183 @@ const ERR_CODES: Record<string, ArmuserErrorCode> = { '-4097': 'ERR_ARMUSER_STAT
 // What an entry of the module refuses with: the code of its status; a status without a code is a defect.
 const refused = (entry: string, r: number, more = ''): ArmuserError => new ArmuserError(ERR_CODES[r] ?? 'ERR_ARMUSER_INTERNAL', `${entry}: ${ERR_WORDS[r] ?? 'failed'} (${ERR_NAMES[r] ?? r})${more}`);
 const HOSTCALL = ['hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'ioctl_read', 'ioctl_write', 'device_mappings', 'core_write', 'exec_core', 'profile_write', 'profile_clear'];
+const PTY = ['pty_master_open_stdio', 'pty_master_write', 'pty_master_read', 'pty_master_poll', 'pty_master_resize', 'pty_master_close'] as const;
 const INBOUND = ['conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close'];
 const EAGAIN = 11, EIO = 5, SHUT_RD = 0, SHUT_WR = 1, SHUT_RESET = 3;
-const ERRNO: Record<number, string> = { 9: 'EBADF', 12: 'ENOMEM', 24: 'EMFILE', 32: 'EPIPE', 104: 'ECONNRESET', 111: 'ECONNREFUSED' };
+const ERRNO: Record<number, string> = { 1: 'EPERM', 5: 'EIO', 9: 'EBADF', 12: 'ENOMEM', 17: 'EEXIST', 22: 'EINVAL', 24: 'EMFILE', 28: 'ENOSPC', 32: 'EPIPE', 104: 'ECONNRESET', 111: 'ECONNREFUSED' };
 const CHUNK = 65536;   // what one direction of a connection holds, and the most one call moves
 const failure = (r: number, what: string): ArmuserError & { errno: number } => {
   const code = ERRNO[-r] ?? `errno ${-r}`;
   return Object.assign(new ArmuserError(code, `${code}: ${what}`), { errno: -r });
 };
+
+function checkWindow(rows: unknown, columns: unknown): void {
+  for (const n of [rows, columns]) {
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 65535) throw new RangeError('stdioPty rows and columns are integers from 1 to 65535');
+  }
+}
+
+function checkStreams(host: Host): void {
+  const names = configured(host);
+  if (names.length) throw new TypeError('stdioPty conflicts with ' + names.join(', '));
+}
+
+function checkPtyExports(m: Mod): void {
+  for (const name of PTY) {
+    if (typeof m[`_armu_wasm_linux_${name}`] !== 'function') throw new ArmuserError('ERR_ARMUSER_UNIMPL', `stdioPty requires armu_wasm_linux_${name}`);
+  }
+}
+
+const PTY_BYTES = 4096, POLL_IN = 1, POLL_OUT = 4, POLL_HUP = 16, EBADF = 9;
+
+class Master implements PtyMaster {
+  readonly session: SessionImpl;
+  readonly handle: number;
+  readonly readable: ReadableStream<Uint8Array>;
+  controller!: ReadableStreamDefaultController<Uint8Array>;
+  private requested = false;
+  private readOver = false;
+  private closed = false;
+  private cancelled = false;
+  private waiting: { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void } | null = null;
+
+  constructor(session: SessionImpl, handle: number) {
+    this.session = session;
+    this.handle = handle;
+    this.readable = new ReadableStream<Uint8Array>({
+      start: (controller) => { this.controller = controller; },
+      pull: () => {
+        this.requested = true;
+        session.pump();
+      },
+      cancel: () => {
+        this.readOver = this.cancelled = true;
+        session.pump();
+      },
+    }, { highWaterMark: 0 });
+  }
+
+  get live(): boolean { return !this.closed && !this.session.ended; }
+
+  private check(): void {
+    this.session.idle('ptyMaster');
+    if (this.session.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.session.state}`);
+    if (this.closed) throw failure(-EBADF, 'ptyMaster is closed');
+  }
+
+  private checkLive(): void {
+    if (this.session.ended) throw failure(-EIO, 'the guest ended');
+  }
+
+  private poll(events: number): number {
+    const { m, p } = this.session;
+    const r = m._armu_wasm_linux_pty_master_poll(p, this.handle, events);
+    if (r < 0) throw failure(r, 'ptyMaster poll');
+    return r;
+  }
+
+  hasOutput(): boolean { return !this.readOver && (this.poll(POLL_IN) & POLL_IN) !== 0; }
+
+  write(bytes: Uint8Array): number {
+    this.check();
+    if (!(bytes instanceof Uint8Array)) throw new TypeError('ptyMaster.write takes a Uint8Array');
+    const n = Math.min(bytes.length, PTY_BYTES);
+    if (!n) return 0;
+    this.checkLive();
+    const s = this.session, { m, p } = s, big = m.wide ? BigInt : Number;
+    const at = allocate(m, n);
+    let r: number;
+    try {
+      m.HEAPU8.set(bytes.subarray(0, n), at);
+      r = s.guarded(() => m._armu_wasm_linux_pty_master_write(p, this.handle, big(at), big(n)));
+    } finally {
+      if (!s.hostFailed) m._free(at);
+    }
+    if (r === -EAGAIN) return 0;
+    if (r < 0) throw failure(r, 'ptyMaster write');
+    if (r) s.wake();
+    return r;
+  }
+
+  async ready(): Promise<void> {
+    this.check();
+    this.checkLive();
+    if (this.poll(POLL_OUT) & POLL_OUT) return;
+    this.waiting ??= Promise.withResolvers<void>();
+    return this.waiting.promise;
+  }
+
+  resize(rows: number, columns: number): void {
+    this.check();
+    checkWindow(rows, columns);
+    this.checkLive();
+    const { m, p } = this.session;
+    const r = m._armu_wasm_linux_pty_master_resize(p, this.handle, rows, columns);
+    if (r < 0) throw failure(r, 'ptyMaster resize');
+    this.session.wake();
+  }
+
+  close(): void {
+    this.check();
+    const { m, p } = this.session;
+    const r = m._armu_wasm_linux_pty_master_close(p, this.handle);
+    if (r < 0) throw failure(r, 'ptyMaster close');
+    this.closed = true;
+    this.waiting?.reject(failure(-EBADF, 'ptyMaster is closed'));
+    this.waiting = null;
+    this.finish();
+    this.session.wake();
+  }
+
+  private finish(): void {
+    if (!this.readOver) this.controller.close();
+    this.readOver = true;
+  }
+
+  fail(error: unknown): void {
+    this.closed = true;
+    this.waiting?.reject(error);
+    this.waiting = null;
+    if (!this.readOver) this.controller.error(error);
+    this.readOver = true;
+  }
+
+  pump(): void {
+    if (this.closed) return;
+    if (this.cancelled) return this.close();
+    const { ended } = this.session;
+    if (this.waiting && ended) {
+      this.waiting.reject(failure(-EIO, 'the guest ended'));
+      this.waiting = null;
+    } else if (this.waiting && (this.poll(POLL_OUT) & POLL_OUT)) {
+      this.waiting.resolve();
+      this.waiting = null;
+    }
+    if (this.readOver || (!this.requested && !ended)) return;
+    // HUP can mean a temporary gap between slave opens. Only a final outcome ends the stream.
+    if (!this.hasOutput()) {
+      if (ended) this.finish();
+      return;
+    }
+    if (!this.requested) return;
+    const s = this.session, { m, p } = s, big = m.wide ? BigInt : Number;
+    const at = allocate(m, PTY_BYTES);
+    try {
+      const r = s.guarded(() => m._armu_wasm_linux_pty_master_read(p, this.handle, big(at), big(PTY_BYTES)));
+      if (r < 0) throw failure(r, 'ptyMaster read');
+      this.requested = false;
+      this.controller.enqueue(m.HEAPU8.slice(at, at + r));
+    } finally {
+      if (!s.hostFailed) m._free(at);
+    }
+    if (ended) {
+      if (!this.hasOutput()) this.finish();
+    } else {
+      // This can run just after a WAIT, before drive subscribes.
+      s.wake();
+    }
+  }
+}
 
 // One connection from outside: the number the layer gave it once the connect was made (-1 before), the chunks the embedder wrote that the layer has
 // not taken yet, and the two streams. The streams only note what the embedder asks; Session.pump does it, between two steps.
@@ -1179,7 +1418,10 @@ class SessionImpl implements Session {
   why: string | undefined;
   hostFailed: boolean;
   state: Session['state'];
+  // The module remembers its own final outcome. A stop between steps belongs to the driver.
+  ended: 'module' | Snapshot['driverStop'];
   inbound: Set<Inbound>;
+  ptyMaster: Master | null = null;
   wakers: Set<() => void>;
   stepping: boolean;
   pumping: boolean;
@@ -1236,14 +1478,16 @@ class SessionImpl implements Session {
       keepSharedRun(this, { module: m.module, memory: m.memory, handle: p as number, exports: m.instance.exports as unknown as SharedExports, state: () => this.state, fail });
     }
   }
-  // A connection from outside is open and its reading end is not finished: what the guest wrote in this step is not in its stream yet (waitForHost pumps it).
+  // A master or connection can wake the guest during a deadline wait. Leave the sleep to waitForHost.
   holdsConnection(): boolean {
+    if (this.ptyMaster?.live) return true;
     for (const c of this.inbound) if (c.conn >= 0 && !c.readOver) return true;
     return false;
   }
   // The embedder has not taken what the guest wrote to an open connection (the stream holds a chunk nobody has read): the guest may be waiting for room in
   // its socket, so the virtual clock of the host must not pass before the embedder has read (waitForHost). A connection that is read as it fills does not hold it.
   holdsReader(): boolean {
+    if (this.ptyMaster?.hasOutput()) return true;
     for (const c of this.inbound) if (c.conn >= 0 && !c.readOver && c.controller.desiredSize! <= 0) return true;
     return false;
   }
@@ -1460,11 +1704,16 @@ class SessionImpl implements Session {
   idle(what: string): void {
     if (this.stepping) throw new ArmuserError('ERR_ARMUSER_BUSY', `a step of the session is running: ${what} is for between two steps`);
   }
+  get driverStop(): Extract<Outcome, { kind: 'stop' }> | undefined {
+    return this.ended && this.ended !== 'module' ? stopOutcome('host', this.ended.message, this.ended.pid) : undefined;
+  }
   step(budget = 0): Outcome {
     // The module takes a u32: a larger number would wrap, and 2^32 would become 0, which is no limit.
     if (!Number.isInteger(budget) || budget < 0 || budget > 0xffffffff) throw new RangeError('a budget is a whole number from 0 to 4294967295');
     this.idle('step');
     if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: it does not run`);
+    const stopped = this.driverStop;
+    if (stopped) return stopped;
     this.pump();
     if (this.host.ioctl) this.scratch();
     const m = this.m, big = typeof this.p === 'bigint' ? BigInt : Number, ptr = allocate(m, OUTCOME_BYTES);
@@ -1490,8 +1739,10 @@ class SessionImpl implements Session {
       if (r === 3) throw new TypeError('the module took no outcome to write');
       if (r !== 0) throw new ArmuserError(r === 1 ? 'ERR_ARMUSER_STATE' : 'ERR_ARMUSER_BUSY', 'the module did not step the run');
       if (m.shared) checkStacks(this);
+      const outcome = this.outcomeAt(ptr);
+      if (outcome.kind === 'exit' || outcome.kind === 'signal' || outcome.kind === 'stop') this.ended = 'module';
       this.pump();
-      return this.outcomeAt(ptr);
+      return outcome;
     } finally {
       if (this.state !== 'failed') m._free(ptr);
     }
@@ -1528,6 +1779,7 @@ class SessionImpl implements Session {
   // connection from outside has something new. Rejects with the reason of the signal when it aborts.
   async wait(signal?: AbortSignal): Promise<void> {
     this.idle('wait');
+    if (this.ended) return;
     if (typeof this.host?.wait !== 'function') throw new ArmuserError('ERR_ARMUSER_HOST', 'the host has no wait()');
     if (signal?.aborted) throw signal.reason;
     // What came since the step began may have no wake of its own left (a host function gave a connection bytes, which moved after the step): step again.
@@ -1567,13 +1819,14 @@ class SessionImpl implements Session {
   // next call. The buffer inside the module lives for the call, so that a snapshot holds none.
   pump(): void {
     if (this.pumping) { this.again = true; return; }
-    if (this.stepping || this.inbound.size === 0 || this.state !== 'running') return;
+    if (this.stepping || (!this.ptyMaster && this.inbound.size === 0) || this.state !== 'running') return;
     this.pumping = true;
     try {
       do {
         this.again = false;
-        this.pumpOnce();
-      } while (this.again && !this.stepping && this.inbound.size !== 0 && this.state === 'running');
+        this.ptyMaster?.pump();
+        if (this.inbound.size) this.pumpOnce();
+      } while (this.again && !this.stepping && this.state === 'running');
     } finally {
       this.pumping = false;
     }
@@ -1649,6 +1902,8 @@ class SessionImpl implements Session {
   }
   // The session runs no more: its connections end with an error that says so.
   dropInbound(why: string): void {
+    this.ptyMaster?.fail(new ArmuserError('ERR_ARMUSER_STATE', why));
+    for (const wake of [...this.wakers]) wake();
     for (const c of this.inbound) {
       const error = new ArmuserError('ECONNRESET', why);
       c.fail(error);
@@ -1678,6 +1933,7 @@ class SessionImpl implements Session {
     const pid = target?.pgid === undefined ? idNumber(target?.pid, 'pid') : -groupNumber(target.pgid);
     this.idle('sendSignal');
     if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: it takes no signal`);
+    if (this.ended) return false;
     if (!this.m._armu_wasm_linux_send_signal) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module cannot send a signal from outside');
     const r = this.m._armu_wasm_linux_send_signal(this.p, pid, tid, sig);
     if (r === 0) {
@@ -1794,7 +2050,9 @@ class SessionImpl implements Session {
       try { value.value = value.value; } catch { continue; }   // an immutable global throws on a write
       globals.push([name, value.value]);
     }
-    return { format: SNAPSHOT_FORMAT, fingerprint: this.fingerprint, memory: new Uint8Array(this.m.memory.buffer).slice(), globals, handle: this.p };
+    const snapshot: Snapshot = { format: SNAPSHOT_FORMAT, fingerprint: this.fingerprint, memory: new Uint8Array(this.m.memory.buffer).slice(), globals, handle: this.p };
+    if (this.ended && this.ended !== 'module') snapshot.driverStop = { ...this.ended };
+    return snapshot;
   }
   // A compact snapshot of the run (linux.h, "Compact snapshot and the page source"): the memory the module keeps, without the guest pages and the decoded
   // code, and the guest pages apart, in groups, for a restore that brings in only the pages the restored run touches. Only a session of the plain
@@ -1845,6 +2103,7 @@ class SessionImpl implements Session {
     if (!m.instance) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only the plain module has a compact snapshot: the Emscripten module keeps state in JavaScript');
     if (!m._armu_wasm_linux_set_page_source) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module has no compact snapshot');
     if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: take the snapshot before save() or after it failed`);
+    if (this.ended) throw new ArmuserError('ERR_ARMUSER_STATE', 'an ended run has no compact snapshot');
     if (this.fingerprint === null) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', this.why ?? 'the build of this module is not known: give the fingerprint option with the module');
     if (!GROUP_PAGES.includes(groupPages)) throw new RangeError('groupPages is 1, 2, 4, 8 or 16');
     if ((deflate !== undefined && typeof deflate !== 'function') || (inflate !== undefined && typeof inflate !== 'function')) throw new TypeError('deflate and inflate are functions');
@@ -2086,12 +2345,15 @@ class SessionImpl implements Session {
     try {
       await store(snapshot);
     } catch (e) {
-      if (this.state === 'saving') this.state = 'running';
+      if (this.state === 'saving') {
+        this.state = 'running';
+        this.pump();
+      }
       throw e;
     }
     if (this.state === 'saving') {
       this.state = 'saved';
-      this.dropInbound('the session was saved: a connection from outside is not in a snapshot');
+      this.dropInbound('the session was saved');
     }
   }
 }
@@ -2107,10 +2369,19 @@ class SessionImpl implements Session {
  */
 export function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session>;
 export async function start(options: Starting<StartOptions> | Starting<CoreStartOptions>): Promise<Session> {
-  const { module, glue, fingerprint: given, host, memoryBytes = 64 * 1048576, codeChunkInsns = 0, firstTouchFrames = 0, profilePeriod = 0, profileLimitBytes = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, processors = 1, jit, aot, aotRecord, compile } = options;
+  const { module, glue, fingerprint: given, host, memoryBytes = 64 * 1048576, reportedMemoryBytes = 0, codeChunkInsns = 0, firstTouchFrames = 0, profilePeriod = 0, profileLimitBytes = 0, exactBudget = false, compactReserveBytes = 0, hostcallRegionSize = 0, processors = 1, jit, aot, aotRecord, compile } = options;
+  const { monotonicPassthrough = false } = options;
+  if (typeof monotonicPassthrough !== 'boolean') throw new TypeError('monotonicPassthrough is a boolean');
   if (options.directMmap !== undefined && typeof options.directMmap !== 'boolean') throw new TypeError('directMmap is a boolean');
   if (options.waitForSignal !== undefined && typeof options.waitForSignal !== 'boolean') throw new TypeError('waitForSignal is a boolean');
   const core = 'core' in options ? options.core : undefined;
+  const size = 'stdioPty' in options ? options.stdioPty : undefined;
+  const rows = size?.rows, columns = size?.columns;
+  if (size !== undefined) {
+    if ('core' in options) throw new TypeError('stdioPty cannot be used with core');
+    checkWindow(rows, columns);
+    checkStreams(host);
+  }
   const { elf = new Uint8Array(0), path, argv = [], env = [], cwd } = 'core' in options ? {} : options;
   if (core === undefined && ((options as StartOptions).elf === undefined) === (path === undefined)) throw new TypeError('a start takes elf or path, one of them');
   const { uid = 0, gid = 0, groups = [] } = options;
@@ -2130,11 +2401,15 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (profilePeriod !== 0 && profileLimitBytes > 0 && profileLimitBytes < 864) throw new RangeError('profileLimitBytes must be 0 or at least 864 for the sample types');
   // The module takes the size as a u32 of MiB, which the call would wrap: ARMU_LINUX_MEMORY_BYTES_MIN and ARMU_LINUX_MEMORY_BYTES_MAX of linux.h bound it here.
   const memoryMiB = wholeMiB('memoryBytes', memoryBytes, 1048576, 1099511627776);
+  if (!Number.isSafeInteger(reportedMemoryBytes) || reportedMemoryBytes < 0) throw new RangeError('reportedMemoryBytes must be a nonnegative safe integer');
   if (!Number.isInteger(hostcallRegionSize) || hostcallRegionSize < 0 || hostcallRegionSize > HOSTCALL_REGION_LO) throw new RangeError('hostcallRegionSize is a whole number of bytes from 0 to 2^47');
   if (!Number.isInteger(processors) || processors < 1 || processors > PROCESSORS_MAX) throw new RangeError(`processors is a whole number from 1 to ${PROCESSORS_MAX}`);
   const code = { jit, aot, aotRecord, compile };
   checkCompiledOptions(code);
   const { m, fingerprint: print, why } = await load({ module, glue, fingerprint: given }, host, compactReserveMiB);
+  if (size !== undefined) checkPtyExports(m);
+  if (monotonicPassthrough && !m._armu_wasm_linux_new_with_options) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this module cannot set monotonicPassthrough');
+  if (reportedMemoryBytes && !m._armu_wasm_linux_new_with_reported_memory) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this module cannot set reportedMemoryBytes');
   if (!m.wide && profileLimitBytes > 0xffffffff) throw new RangeError('profileLimitBytes exceeds 4 GiB - 1 on wasm32');
   if (processors !== 1 && !m.shared) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only the plain module over a shared memory (armuser_linux_threads.wasm) tells the guest of more than one processor');
   // The entry points of the Linux layer take and return pointers and sizes as BigInt in a memory64 module and as Number in a wasm32 module. Emscripten's own
@@ -2150,7 +2425,9 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   const cwdBytes = new TextEncoder().encode(cwd === undefined ? '' : `${cwd}\0`), groupBytes = new Uint8Array(Uint32Array.from(groups).buffer);
   const cwdPtr = copied(cwdBytes), groupsPtr = copied(groupBytes);
   if ((!cwdPtr && cwdBytes.length !== 0) || (!groupsPtr && groupBytes.length !== 0)) throw new ArmuserError('ERR_ARMUSER_NOMEM', 'the module has no memory for the directory and the groups');
-  const p = m._armu_wasm_linux_new(memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), BigInt(profilePeriod), BigInt(profileLimitBytes), host.ioctl ? 1 : 0, uid, gid, big(cwdPtr), big(groupsPtr), groups.length, processors);
+  const args: Parameters<Exports['armu_wasm_linux_new']> = [memoryMiB, codeChunkInsns, firstTouchFrames, exactBudget ? 1 : 0, BigInt(hostcallRegionSize), BigInt(profilePeriod), BigInt(profileLimitBytes), host.ioctl ? 1 : 0, uid, gid, big(cwdPtr), big(groupsPtr), groups.length, processors];
+  const p = monotonicPassthrough ? m._armu_wasm_linux_new_with_options!(...args, BigInt(reportedMemoryBytes), 1)
+    : reportedMemoryBytes ? m._armu_wasm_linux_new_with_reported_memory!(...args, BigInt(reportedMemoryBytes)) : m._armu_wasm_linux_new(...args);
   if (cwdPtr) m._free(cwdPtr);
   if (groupsPtr) m._free(groupsPtr);
   const s = new SessionImpl(m, p, print, why, host);
@@ -2221,6 +2498,15 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (loaded === 6) throw new TypeError(messageOf(s));
   if (loaded !== 0) throw refuse(EXEC_CODES[loaded] ?? 'ERR_ARMUSER_HOST', messageOf(s));
   applyCompiled(s, code);
+  if (size !== undefined) {
+    const handle = s.guarded(() => m._armu_wasm_linux_pty_master_open_stdio(p, rows!, columns!));
+    if (handle < 0) {
+      const error = failure(handle, 'stdioPty ' + (messageOf(s) || 'open failed'));
+      s.free();
+      throw error;
+    }
+    s.ptyMaster = new Master(s, handle);
+  }
   return s;
 }
 
@@ -2307,6 +2593,8 @@ export async function restore(options: {
   // The shape is checked before anything of the snapshot is used, so that one that was cut or built wrongly is refused by name and not by whatever
   // exception its first use raises. The checks say nothing of its contents: those are trusted as the module is (Snapshot above).
   const malformed = (what: string): ArmuserError => new ArmuserError('ERR_ARMUSER_FORMAT', `the snapshot is malformed: ${what}`);
+  const stop = snapshot.driverStop;
+  if (stop !== undefined && (typeof stop?.message !== 'string' || !Number.isSafeInteger(stop.pid) || stop.pid < 0)) throw malformed('invalid driver stop');
   if (sparse ? !arriving && !Array.isArray((snapshot as SparseSnapshot).pages) : !((snapshot as Snapshot).memory instanceof Uint8Array)) throw malformed(sparse ? 'its pages are no list' : 'its memory is no Uint8Array');
   const have = m.memory.buffer.byteLength, want = sparse ? (snapshot as SparseSnapshot).size : (snapshot as Snapshot).memory.length;
   if (!Number.isSafeInteger(want) || want % 65536 !== 0) throw malformed('its size is no whole number of 65536-byte pages');
@@ -2355,10 +2643,12 @@ export async function restore(options: {
     throw malformed('a global does not take its value');
   }
   m.pageSource = pageSource ?? null;
-  if (m._armu_wasm_linux_after_restore(snapshot.handle) !== 0) throw new ArmuserError('ERR_ARMUSER_INTERNAL', 'armu_wasm_linux_after_restore failed');
+  afterRestore(m, snapshot.handle);
   // The memory holds the range of slots of compiled code of the instance that wrote it: the core gets this instance's (compiled.ts).
   m.compiled?.giveSlots();
-  return finishRestore(new SessionImpl(m, snapshot.handle, print, why, host), residentLimitBytes, swapOut, waitForSignal, code);
+  const session = new SessionImpl(m, snapshot.handle, print, why, host);
+  if (stop) session.ended = { message: stop.message, pid: stop.pid };
+  return finishRestore(session, residentLimitBytes, swapOut, waitForSignal, code);
 }
 
 // The options of compiled code given to a run before it runs (compiled.ts). A module without compiled code takes none: the Emscripten module has none.
@@ -2383,6 +2673,26 @@ function finishRestore(session: SessionImpl, residentLimitBytes: number | undefi
       const status = session.m._armu_wasm_linux_set_wait_for_signal?.(session.p, waitForSignal ? 1 : 0) ?? ARMU_ERR_UNIMPL;
       if (status < 0) throw refused('armu_wasm_linux_set_wait_for_signal', status);
     }
+    const master = session.m._armu_wasm_linux_pty_master_poll?.(session.p, 0, 0) ?? -EBADF;
+    if (master !== -EBADF) {
+      if (master < 0) throw failure(master, 'stdioPty restore');
+      checkPtyExports(session.m);
+      checkStreams(session.host);
+      session.ptyMaster = new Master(session, 0);
+      if (!session.ended && (master & POLL_HUP)) {
+        // Signal zero distinguishes a temporary slave close from a final outcome. Older snapshots
+        // could also record an ended master while the module still accepted signals.
+        const ended = session.m._armu_wasm_linux_pty_master_ended?.(session.p, 0, 0);
+        if (ended !== undefined && ended < 0) throw failure(ended, 'stdioPty restore');
+        if (ended === undefined) {
+          if (!session.sendSignal(0)) session.ended = 'module';
+        } else if (ended) {
+          session.ended = session.m._armu_wasm_linux_send_signal?.(session.p, 0, 0, 0) === 0
+            ? { message: 'the driver stopped the run', pid: 0 } : 'module';
+        }
+      }
+      if (session.ended) session.pump();
+    }
     applyCompiled(session, code);
     if (swapOut !== undefined) session.setSwapOut(swapOut);
     if (residentLimitBytes !== undefined) session.setResidentLimit(residentLimitBytes);
@@ -2391,6 +2701,12 @@ function finishRestore(session: SessionImpl, residentLimitBytes: number | undefi
     throw e;
   }
   return session;
+}
+
+function afterRestore(m: PlainMod, handle: Pointer): void {
+  const result = m._armu_wasm_linux_after_restore(handle);
+  if (result === 1) throw new ArmuserError('ERR_ARMUSER_FORMAT', 'the snapshot has invalid task ids, parent links or task names');
+  if (result !== 0) throw new ArmuserError('ERR_ARMUSER_INTERNAL', 'armu_wasm_linux_after_restore failed');
 }
 
 // The restore of a compact snapshot: the instance begins with the kept memory alone, grown to keptBytes, and the guest pages come from pageSource.
@@ -2410,7 +2726,7 @@ function restoreCompact({ m, print, why, host, parsed, head, pageSource, residen
   for (let i = 0; i < parsed!.kept.length; i++) heap.set(head.subarray(parsed!.keptAt + i * PAGE, parsed!.keptAt + (i + 1) * PAGE), parsed!.kept[i] * PAGE);
   m.pageSource = pageSource ?? null;
   const handle = m.wide ? BigInt(parsed!.handle) : parsed!.handle;
-  if (m._armu_wasm_linux_after_restore(handle) !== 0) throw new ArmuserError('ERR_ARMUSER_INTERNAL', 'armu_wasm_linux_after_restore failed');
+  afterRestore(m, handle);
   m.compiled?.giveSlots();
   return finishRestore(new SessionImpl(m, handle, print, why, host), residentLimitBytes, swapOut, waitForSignal, code);
 }
@@ -2421,6 +2737,7 @@ function restoreCompact({ m, print, why, host, parsed, head, pageSource, residen
 // (a system call, a flag or an instruction that is not implemented, a deadlock, a host failure with no errno), or a yield when the budget ends it. An abort
 // rejects with the reason of the signal, and a program that cannot be loaded with an ArmuserError (start).
 export async function run(options: Starting<RunOptions> | Starting<CoreStartOptions & DriveOptions & Pick<RunOptions, 'ended'>>): Promise<RunOutcome> {
+  if ('stdioPty' in options && options.stdioPty !== undefined) throw new TypeError('stdioPty requires start and cannot be used with run');
   const { budget, signal, hostcall, ended, ...rest } = options;
   const session = (await start(rest)) as SessionImpl;
   try {
@@ -2503,7 +2820,8 @@ const clock = (): number => (typeof performance === 'object' && typeof performan
  * the files through `DriveHooks.supplyFile`, all requests of a round together, and steps again; a request nobody can fetch (no `fetchPages`, a host without
  * `supplyFile`) stops the run by name, and so does a run that asks again, after eight rounds in a row, for what they brought. A fetch that fails ends `drive` with its error, after the others of the round were told to let go. Between steps the event loop gets a turn (timers, connections and promises of the embedder, the signal) at least
  * every 4 ms of run time, by a task that no timer clamp slows; after a step that took longer, every time. A HostError of the host is thrown from here, and
- * the session is then "failed"; `run` turns it into a stop.
+ * the session is then "failed"; `run` turns it into a stop. A stop returned by `drive` is final.
+ * Later calls to `drive` or `step` return it immediately, including after a snapshot and restore.
  */
 // Steps a session to the end of the run, or until budget ends it (the outcome is then a yield, and the session still runs) or the signal rejects it. Every
 // step returns within its budget, so the limit and the signal are looked at however the guest spends its time. The event loop gets a turn (embedder's
@@ -2515,19 +2833,31 @@ const clock = (): number => (typeof performance === 'object' && typeof performan
 // name. A host call is charged as a system call is. A second drive of a session that is being driven rejects with ERR_ARMUSER_BUSY.
 export async function drive(session: Session, options: DriveOptions = {}): Promise<RunOutcome> {
   const { budget, signal, hostcall } = options;
-  if ((session as SessionImpl).driving) throw new ArmuserError('ERR_ARMUSER_BUSY', 'the session is being driven: a second drive would take outcomes of the first');
-  (session as SessionImpl).driving = true;
+  const run = session as SessionImpl;
+  if (run.driving) throw new ArmuserError('ERR_ARMUSER_BUSY', 'the session is being driven: a second drive would take outcomes of the first');
+  const stopped = run.driverStop;
+  if (stopped && run.state === 'running') return stopped;
+  run.driving = true;
   const turn = turns();
   try {
-    return await driveSteps(session as SessionImpl, { budget, signal, hostcall }, turn);
+    return await driveSteps(run, { budget, signal, hostcall }, turn);
   } finally {
-    (session as SessionImpl).driving = false;
+    run.driving = false;
     turn.close();
-    (session as SessionImpl).m.fetched = null;   // what a round brought is for the step that asked: a run that ends holds none of it
+    run.m.fetched = null;   // what a round brought is for the step that asked: a run that ends holds none of it
   }
 }
 
 async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: DriveOptions, turn: { next(): Promise<void> }): Promise<RunOutcome> {
+  const stop = (message: string, pid = 0): RunOutcome => {
+    if (session.ptyMaster?.live) {
+      const r = session.m._armu_wasm_linux_pty_master_ended?.(session.p, session.ptyMaster.handle, 1);
+      if (r !== undefined && r < 0) throw failure(r, 'ptyMaster end');
+    }
+    session.ended = { message, pid };
+    session.pump();
+    return stopOutcome('host', message, pid);
+  };
   let executed = 0, asked: string | null = null, repeats = 0;
   session.turned ??= clock();
   for (;;) {
@@ -2542,7 +2872,7 @@ async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: Dr
       // turn of a waiting thread, so that a guest that waits in a loop meets the limit too.
       executed += Math.max(session.charged(), Math.min(slice, CALL_COST));
       if (typeof session.host?.wait !== 'function') {
-        return stopOutcome('host', `the guest waits ${outcome.timeoutNs === null ? 'for the host' : `${outcome.timeoutNs} ns`} and the host has no wait()`);
+        return stop(`the guest waits ${outcome.timeoutNs === null ? 'for the host' : `${outcome.timeoutNs} ns`} and the host has no wait()`);
       }
       await session.wait(signal);
       await turnIfDue(session, turn);
@@ -2557,15 +2887,15 @@ async function driveSteps(session: SessionImpl, { budget, signal, hostcall }: Dr
       if (session.m.fetchedUsed) asked = null;
       repeats = key === asked ? repeats + 1 : 0;
       asked = key;
-      if (repeats >= FETCH_REPEATS_MAX) return stopOutcome('host', `the run asks again for what ${repeats} rounds in a row brought it: ${describe(requests[0])}`);
+      if (repeats >= FETCH_REPEATS_MAX) return stop(`the run asks again for what ${repeats} rounds in a row brought it: ${describe(requests[0])}`);
       const why = await fetchRound(session, requests, signal);
-      if (why !== null) return stopOutcome('host', why);
+      if (why !== null) return stop(why);
       session.turned = clock();
       continue;
     }
     if (outcome.kind === 'hostcall') {
       const event = session.hostcall();
-      if (typeof hostcall !== 'function') return stopOutcome('host', `the guest called the host at 0x${outcome.addr.toString(16)} and the run has no hostcall function`, outcome.pid);
+      if (typeof hostcall !== 'function') return stop(`the guest called the host at 0x${outcome.addr.toString(16)} and the run has no hostcall function`, outcome.pid);
       // The guest ran up to the call, which may be most of the slice: the step is charged what the layer charged it, the call's cost included.
       executed += session.charged();
       await hostcall(event!, session);

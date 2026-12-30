@@ -1,0 +1,42 @@
+proc_test:Proc.GetdentsEnoent  # assertion failed at proc.cc:4538
+proc_test:Proc.PidTidIOAccounting  # no such file or directory at proc.cc:4600
+proc_test:ProcPid.AccessDeny  # assertion failed at proc.cc:4576
+proc_test:ProcPidFdInfo.DifferentUser  # assertion failed at proc.cc:1655
+proc_test:ProcPidFile.SubprocessExited  # no such process at proc.cc:3131
+proc_test:ProcPidFile.SubprocessRunning  # no such file or directory at proc.cc:348
+proc_test:ProcPidFile.SubprocessZombie  # no such process at proc.cc:3061
+proc_test:ProcPidMem.AfterExit  # no such file or directory at proc.cc:925
+proc_test:ProcPidMem.DifferentUser  # no such file or directory at proc.cc:1093
+proc_test:ProcPidMem.DifferentUserAttached  # operation not permitted at proc.cc:1003
+proc_test:ProcPidMem.PWrite  # no such file or directory at proc.cc:748
+proc_test:ProcPidMem.PartialRead  # assertion failed at proc.cc:874
+proc_test:ProcPidMem.Read  # no such file or directory at proc.cc:738
+proc_test:ProcPidMem.RepeatedRead  # no such file or directory at proc.cc:804
+proc_test:ProcPidMem.RepeatedSeek  # no such file or directory at proc.cc:821
+proc_test:ProcPidMem.SameUser  # no such file or directory at proc.cc:1155
+proc_test:ProcPidMem.Unmapped  # no such file or directory at proc.cc:771
+proc_test:ProcPidMem.Write  # no such file or directory at proc.cc:758
+proc_test:ProcPidStatTest.ReapedTaskNeverReportsPIDZero  # resource temporarily unavailable at proc.cc:2721
+proc_test:ProcPidStatTest.VmStats  # assertion failed at proc.cc:2669
+proc_test:ProcPidStatusTest.ExitedLeaderOmitsVmLines  # assertion failed at proc.cc:2827
+proc_test:ProcPidStatusTest.VmHWM  # assertion failed at proc.cc:2799
+proc_test:ProcPidSymlink.SubprocessExited  # no such file or directory at proc.cc:2968
+proc_test:ProcPidSymlink.SubprocessRunning  # no such file or directory at proc.cc:2915
+proc_test:ProcSelfAuxv.EntryPresence  # assertion failed at proc.cc:696
+proc_test:ProcSelfStat.PopulateWriteRSS  # assertion failed at proc.cc:2279
+proc_test:ProcSysKernelDomainname.EpollNotifiesOnChange  # no such file or directory at proc.cc:3805
+proc_test:ProcSysKernelDomainname.Exists  # no such file or directory at proc.cc:3789
+proc_test:ProcSysKernelDomainname.MatchesUname  # no such file or directory at proc.cc:3797
+proc_test:ProcSysKernelHostname.EpollLatchesAndWakesAllSubscribers  # operation not permitted at proc.cc:3770
+proc_test:ProcSysKernelHostname.EpollNotifiesOnChange  # operation not permitted at proc.cc:3747
+proc_test:ProcTask.ChildTaskDir  # no such file or directory at proc.cc:3340
+proc_test:ProcTask.ImmutableTaskDirectories  # permission denied at proc.cc:3528
+proc_test:ProcTask.ProcRootNeverListsZeroTID  # resource temporarily unavailable at proc.cc:3498
+proc_test:ProcTask.VerifyTaskChildren  # no such file or directory at proc.cc:3369
+proc_test:ProcTask.VerifyTaskChildrenNeverReportsZeroTID  # resource temporarily unavailable at proc.cc:3437
+proc_test:ProcTask.VerifyTaskDir  # no such file or directory at proc.cc:3349
+proc_test:ProcTaskNs.AccessOnNsNodeSucceeds  # no such file or directory at proc.cc:3706
+proc_test:ProcTaskNs.NsDirExistsAndHasCorrectMetadata  # no such file or directory at proc.cc:3694
+proc_test:ProcTaskNs.NsNodeIsImmutable  # no such file or directory at proc.cc:3714
+proc_test:ProcTest.CreateReadOnly  # operation not permitted at proc.cc:578
+proc_test:ProcTest.LinkAndRenameMissing  # permission denied at proc.cc:557

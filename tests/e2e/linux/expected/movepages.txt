@@ -1,0 +1,44 @@
+unmap
+direct to lazy
+contents = yes
+source = ENOMEM
+contents = yes
+source = ENOMEM
+lazy to direct
+contents = yes
+source = ENOMEM
+contents = yes
+source = ENOMEM
+direct to direct
+contents = yes
+source = ENOMEM
+contents = yes
+source = ENOMEM
+lazy to lazy
+contents = yes
+source = ENOMEM
+contents = yes
+source = ENOMEM
+keep
+direct to lazy
+contents = yes
+zeros = yes
+contents = yes
+zeros = yes
+lazy to direct
+contents = yes
+zeros = yes
+contents = yes
+zeros = yes
+direct to direct
+contents = yes
+zeros = yes
+contents = yes
+zeros = yes
+lazy to lazy
+contents = yes
+zeros = yes
+contents = yes
+zeros = yes
+other pages = yes
+exit 0

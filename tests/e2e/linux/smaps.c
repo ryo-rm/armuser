@@ -12,7 +12,7 @@ enum { PROT_NONE = 0, PROT_R = 1, PROT_RW = 3, MAP_PRIVATE = 2, MAP_ANONYMOUS = 
 struct region {
   const char *name;
   u64 lo, hi;
-  int rss;   // 0: the Rss of the area is not told; 1: it is; 2: it is told of the records that cannot be used (---p), which the layer holds nothing for
+  int rss;
 };
 static struct region regions[12];
 static int count;
@@ -96,7 +96,7 @@ static void describe(const char *label, const struct record *m, int size, int rs
     say(" ");
     bytes(m->name, m->name_len);
   }
-  if (rss == 1 || (rss == 2 && m->perms[0] == '-' && m->perms[1] == '-' && m->perms[2] == '-')) {
+  if (rss) {
     say(" rss=");
     num((long)m->rss_kb);
     say("kB");
@@ -121,16 +121,14 @@ int main(int argc, char **argv, char **envp) {
   char *reserved = (char *)sys(NR_mmap, 0, 4 * PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   sys(NR_mprotect, reserved, PG, PROT_RW);
   add("reserved", (u64)reserved, (u64)reserved + 4 * PG, 0);
-  // Reservations in the direct region of the layer (a kernel puts them there as anywhere): one that is never touched, as Ruby's code generator reserves
-  // its code region, which a kernel shows with Rss 0 and the layer takes nothing for; one opened in part and touched in part, whose usable pages the layer holds
-  // whole, so that only the rest says its Rss.
+  // Opening a reservation makes it writable. Only the two pages written below should be resident.
   char *idle = (char *)sys(NR_mmap, 0x2900000, 1024 * PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
   add("idle", (u64)idle, (u64)idle + 1024 * PG, 1);
   char *opened = (char *)sys(NR_mmap, 0x3000000, 1024 * PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
   sys(NR_mprotect, opened, 8 * PG, PROT_RW);
   opened[PG] = 1;
   opened[6 * PG] = 1;
-  add("opened", (u64)opened, (u64)opened + 1024 * PG, 2);
+  add("opened", (u64)opened, (u64)opened + 1024 * PG, 1);
   // Between two areas of one protection, so that a kernel does not hold them as one; the second has no reserve and holds what is touched.
   sys(NR_mmap, 0, 768 * PG, PROT_R, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   char *spare = (char *)sys(NR_mmap, 0, 512 * PG, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -149,7 +147,7 @@ int main(int argc, char **argv, char **envp) {
       hex(regions[i].lo);
       say(" ");
       hex(regions[i].hi);
-      say(regions[i].rss == 2 ? " rss0" : regions[i].rss ? " rss" : "");
+      say(regions[i].rss ? " rss" : "");
       end();
     }
     return 0;
@@ -164,7 +162,7 @@ int main(int argc, char **argv, char **envp) {
     for (int k = 0; k < nrecords; k++)
       if (records[k].lo >= regions[i].lo && records[k].hi <= regions[i].hi) describe(regions[i].name, &records[k], 1, regions[i].rss);
   for (int k = 0; k < nrecords; k++) {
-    if (named(&records[k], "[heap]")) describe("heap", &records[k], 1, 0);
+    if (named(&records[k], "[heap]")) describe("heap", &records[k], 1, 1);
     if (named(&records[k], "[stack]")) describe("stack", &records[k], 0, 0);
   }
   return 0;

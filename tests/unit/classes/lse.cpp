@@ -263,6 +263,33 @@ TEST_CASE("test_hook_sees_the_read_and_then_the_write_of_an_atomic_instruction")
   fx_free(&f);
 }
 
+TEST_CASE("test_word_pair_hook") {
+  for (bool casp : {false, true}) {
+    Fx f; fx_new(&f);
+    Seen w{};
+    REQUIRE_EQ(armu_mem_map(f.e, kPg, 4096, ARMU_PROT_R | ARMU_PROT_W, NULL), ARMU_OK);
+    REQUIRE_EQ(armu_mem_set_hook(f.e, seen_cb, &w), ARMU_OK);
+    f.st->x[3] = kPg;
+    f.st->x[6] = 0xffffffff00000005ull;
+    f.st->x[7] = 0x1234567800000006ull;
+    if (casp) {
+      put(&f, kBase, 0x08247c66);  // casp w4, w5, w6, w7, [x3]
+    } else {
+      put(&f, kBase, 0x887f0861);      // ldxp w1, w2, [x3]
+      put(&f, kBase + 4, 0x88241c66);  // stxp w4, w6, w7, [x3]
+    }
+    REQUIRE_EQ(armu_cpu_run(f.c, casp ? 1 : 2, ARMU_RUN_MEM_HOOK | ARMU_RUN_EXACT, &f.ev), ARMU_OK);
+    REQUIRE_EQ(w.calls, 2);
+    CHECK_EQ(w.kind[1], ARMU_MEM_HOOK_WRITE);
+    CHECK_EQ(w.size[1], 8);
+    uint64_t stored = 0;
+    REQUIRE_EQ(armu_mem_read(f.e, kPg, &stored, 8), ARMU_OK);
+    CHECK_EQ(stored, 0x600000005ull);
+    CHECK_EQ(w.value[1], stored);
+    fx_free(&f);
+  }
+}
+
 TEST_CASE("test_an_atomic_instruction_ends_a_block") {
   Fx f; fx_new(&f);
   put(&f, kBase, 0x91000400);      // add x0, x0, #1

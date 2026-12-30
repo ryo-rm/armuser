@@ -1,0 +1,2 @@
+link_test:LinkTest.LinkDoesNotFollowSymlinks
+link_test:LinkTest.LinkatDoesNotFollowSymlinkByDefault

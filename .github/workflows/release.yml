@@ -80,12 +80,16 @@ jobs:
               ($tag == "v1.0.0" and .verified == false and .reason == "unsigned" and has("signature") and .signature == null))
           ' > /dev/null || { echo "$TAG must point directly to $commit and have a verified signature unless it is the unsigned v1.0.0 tag" >&2; exit 1; }
 
+      - uses: ./.github/actions/toolchain
+        with:
+          tools: node
+
       - name: Verify release pull request CI on the tagged tree
         shell: bash
         env:
           COMMIT: ${{ steps.check.outputs.commit }}
           GH_TOKEN: ${{ github.token }}
-        run: node .github/release-ci.cjs
+        run: npm run release:ci
 
   prebuilt:
     needs: [check]
@@ -229,7 +233,7 @@ jobs:
         env:
           COMMIT: ${{ needs.check.outputs.commit }}
           GH_TOKEN: ${{ github.token }}
-        run: node .github/release-ci.cjs
+        run: npm run release:ci
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         if: github.event_name == 'push'

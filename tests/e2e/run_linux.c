@@ -1,10 +1,9 @@
 /* The runner of the system-call test programs on the Linux layer from C (the native CTest entries of tests/e2e/linux).
 
-   Usage: run_linux ROOT PROGRAM EXPECTED [--virtual-time] [--core-every N | --stop-at N CORE | --from-core CORE]
+   Usage: run_linux ROOT PROGRAM EXPECTED [--virtual-time] [--workers N | --core-every N | --stop-at N CORE | --from-core CORE]
    ROOT is a directory the guest sees as "/" (root.cmake makes one); PROGRAM is the name of a program in its bin/, run as /bin/PROGRAM with no environment
    and an empty standard input; EXPECTED is the file recorded from a Linux kernel (tests/e2e/linux/expected): what the program printed on the standard output
-   and the standard error, then "exit STATUS". The exit status of the runner is 0 when the layer printed the same, 1 when it did not (the first difference
-   goes to the standard error), and 2 for a wrong use.
+   and the standard error, then "exit STATUS". The exit status of the runner is 0 when the layer printed the same, 1 when it did not, and 2 for a wrong use.
 
    The host table serves the files of ROOT, which the run changes: it is a copy that the test makes and removes. The host keeps no owner of its own, so
    the owners that chown gives are kept in memory, and the files that belong to the user of this process are root's. With --virtual-time a reading of
@@ -17,6 +16,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +36,7 @@
 #define MAX_OWNERS 4096
 
 static const char *root;
-static int virtual_time;
+static int virtual_time, rofs;
 static uint64_t cut_every;   /* not 0 for a run that a core file cuts or starts: its files are opened again by their paths */
 static int64_t elapsed_ns;
 static char *output;
@@ -221,6 +222,8 @@ static int32_t host_stat(void *user, const char *path, size_t len, uint32_t flag
   struct stat st;
   if ((flags & ARMU_HOST_AT_SYMLINK_NOFOLLOW ? lstat : stat)(full, &st) < 0) return lx();
   describe(&st, out);
+  const char *guest = full + strlen(root);
+  if (rofs && (!strcmp(guest, "/dir") || !strncmp(guest, "/dir/", 5))) out->reserved[0] = ARMU_HOST_ST_RDONLY;
   return 0;
 }
 static int32_t host_fstat(void *user, int32_t fd, armu_host_stat *out) {
@@ -433,6 +436,7 @@ static const armu_host host = {
   host_connect, host_connect_status, host_shutdown,
   NULL, NULL, NULL,   /* no datagrams */
   NULL, NULL,         /* no devices of the host */
+  NULL, NULL, NULL, NULL,
 };
 
 static unsigned char *slurp(const char *file, size_t *size) {
@@ -504,19 +508,34 @@ static int put_file(const char *path, const void *bytes, size_t n) {
   return fclose(f) == 0 && ok;
 }
 
+static void *worker(void *run) {
+  const int32_t result = armu_linux_worker_run(run);
+  if (result != ARMU_OK) { fprintf(stderr, "armu_linux_worker_run: %d\n", result); exit(2); }
+  return NULL;
+}
+
 int main(int argc, char **argv) {
   uint64_t every = 0;
+  pthread_t threads[64];
+  unsigned workers = 0;
   const char *stop_core = NULL, *from_core = NULL;
   int bad_use = argc < 4;
   for (int i = 4; i < argc; i++) {
     if (!strcmp(argv[i], "--virtual-time")) virtual_time = 1;
+    else if (!strcmp(argv[i], "--workers") && i + 1 < argc) {
+      char *end;
+      const unsigned long n = strtoul(argv[++i], &end, 10);
+      if (end == argv[i] || *end || n > 64) bad_use = 1;
+      else workers = (unsigned) n;
+    }
     else if (!strcmp(argv[i], "--core-every") && i + 1 < argc) every = cut_every = strtoull(argv[++i], NULL, 10);
     else if (!strcmp(argv[i], "--stop-at") && i + 2 < argc) { every = cut_every = strtoull(argv[++i], NULL, 10); stop_core = argv[++i]; }
     else if (!strcmp(argv[i], "--from-core") && i + 1 < argc) { from_core = argv[++i]; cut_every = 1; }
     else bad_use = 1;
   }
-  if (bad_use) { fprintf(stderr, "usage: %s ROOT PROGRAM EXPECTED [--virtual-time] [--core-every N | --stop-at N CORE | --from-core CORE]\n", argv[0]); return 2; }
+  if (bad_use || (workers && cut_every)) { fprintf(stderr, "usage: %s ROOT PROGRAM EXPECTED [--virtual-time] [--workers N | --core-every N | --stop-at N CORE | --from-core CORE]\n", argv[0]); return 2; }
   root = argv[1];
+  rofs = !strcmp(argv[2], "rofs");
   umask(0);   /* the layer applies the umask of the guest: the host makes what it is told to */
   char file[4096], name[4096];
   snprintf(file, sizeof file, "%s/bin/%s", root, argv[2]);
@@ -548,6 +567,11 @@ int main(int argc, char **argv) {
     if (armu_linux_exec_core(run, kept->len, core_read, kept) != 0) { fprintf(stderr, "%s\n", armu_linux_message(run)); return 2; }
   } else if (armu_linux_exec(run, program, size, args, envp) != 0) { fprintf(stderr, "%s\n", armu_linux_message(run)); return 2; }
 
+  for (unsigned i = 0; i < workers; i++) {
+    const int err = pthread_create(&threads[i], NULL, worker, run);
+    if (err) { fprintf(stderr, "pthread_create: %s\n", strerror(err)); return 2; }
+  }
+  while (armu_linux_workers_attached(run) != workers) sched_yield();
   armu_linux_outcome outcome;
   char ending[512];
   uint64_t cuts = 0;
@@ -580,6 +604,11 @@ int main(int argc, char **argv) {
     break;
   }
   emit(ending, strlen(ending));
+  if (workers) {
+    armu_linux_workers_stop(run);
+    while (armu_linux_workers_attached(run)) sched_yield();
+    for (unsigned i = 0; i < workers; i++) pthread_join(threads[i], NULL);
+  }
   armu_linux_free(run);
   free(kept);
   if (every && !stop_core) fprintf(stderr, "%s: %llu cuts\n", argv[2], (unsigned long long) cuts);
@@ -589,16 +618,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  size_t at = 0;
-  while (at < output_len && at < want_size && output[at] == (char) want[at]) at++;
-  if (at == output_len && at == want_size) return 0;
-  /* the line where the output and the recorded file part, each side */
-  size_t line = at, oline = at;
-  while (line > 0 && want[line - 1] != '\n') line--;
-  while (oline > 0 && output[oline - 1] != '\n') oline--;
-  size_t end = at, oend = at;
-  while (end < want_size && want[end] != '\n') end++;
-  while (oend < output_len && output[oend] != '\n') oend++;
-  fprintf(stderr, "%s: the output differs from the recorded one at byte %zu\nrecorded: %.*s\nlayer:    %.*s\n", argv[2], at, (int) (end - line), want + line, (int) (oend - oline), output + oline);
+  if (output_len == want_size && !memcmp(output, want, want_size)) return 0;
+  fprintf(stderr, "%s: output differs from %s\n", argv[2], argv[3]);
   return 1;
 }

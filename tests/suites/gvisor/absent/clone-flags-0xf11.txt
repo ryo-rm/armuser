@@ -1,0 +1,8 @@
+wait_test:Waiters/WaitAnyChildTest.CloneSIGCHLD/0
+wait_test:Waiters/WaitAnyChildTest.CloneSIGCHLD/1
+wait_test:Waiters/WaitAnyChildTest.ForkAndClone/0
+wait_test:Waiters/WaitAnyChildTest.ForkAndClone/1
+wait_test:Waiters/WaitSpecificChildTest.CloneAfterExit/0
+wait_test:Waiters/WaitSpecificChildTest.CloneAfterExit/1
+wait_test:Waiters/WaitSpecificChildTest.CloneSIGCHLD/0
+wait_test:Waiters/WaitSpecificChildTest.CloneSIGCHLD/1

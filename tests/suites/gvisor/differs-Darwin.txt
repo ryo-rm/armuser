@@ -1,0 +1,2 @@
+stat_test:StatTest.LinkCountsWithRegularFileChild  # assertion failed at stat.cc:463
+stat_test:StatTest.Nlinks  # assertion failed at stat.cc:130

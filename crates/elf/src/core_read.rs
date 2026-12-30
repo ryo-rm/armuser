@@ -123,8 +123,8 @@ struct Phdr {
 impl CoreReader {
     /// Checks the core file of `size` bytes that `f` reads. `Err` is `ARMU_ERR_UNIMPL` for an ELF file that is no little-endian AArch64 ELF64 core,
     /// `ARMU_ERR_FORMAT` for a file that is not one or whose structure is broken (a header, a segment or a note outside the file, segments out of
-    /// order, overlapping or not page aligned, more than [`CORE_SEGMENTS_MAX`] program headers or [`CORE_NOTES_MAX`] notes, no thread, a
-    /// `NT_PRSTATUS` of another size), or the code of `f`.
+    /// order, overlapping or not page aligned, contents of more bytes together than the file, more than [`CORE_SEGMENTS_MAX`] program headers or
+    /// [`CORE_NOTES_MAX`] notes, no thread, a `NT_PRSTATUS` of another size), or the code of `f`.
     pub fn open(f: &mut dyn CoreFile, size: u64) -> Result<CoreReader, i32> {
         if size < EHDR_SIZE as u64 {
             return Err(ARMU_ERR_FORMAT);
@@ -160,7 +160,12 @@ impl CoreReader {
         let mut r = CoreReader { size, phoff, phnum, segments: 0, notes: 0, threads: 0 };
         let mut end = 0u64;
         let (mut segments, mut notes, mut threads) = (0u64, 0u64, 0u64);
+        // Contents that share bytes would let the work of a reader pass the size of the file.
+        let mut left = size;
         r.phdrs(f, &mut |f, ph| {
+            if matches!(ph.kind, PT_LOAD | PT_NOTE) {
+                left = left.checked_sub(ph.filesz).ok_or(ARMU_ERR_FORMAT)?;
+            }
             match ph.kind {
                 PT_LOAD => {
                     let last = ph.vaddr.checked_add(ph.memsz).ok_or(ARMU_ERR_FORMAT)?;

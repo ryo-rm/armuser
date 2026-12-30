@@ -1,0 +1,12 @@
+mmap_test:MMapDeathTest.TruncateAfterCOWBreak  # assertion failed at mmap.cc:1902
+mmap_test:MMapFileTest.InternalSigBus  # assertion failed at mmap.cc:1724
+mmap_test:MMapFileTest.MapOffsetBeyondEnd  # assertion failed at mmap.cc:1095
+mmap_test:MMapNoFixtureTest.UnmappedIsMapErr  # assertion failed at mmap.cc:730
+mmap_test:MMapNoFixtureTest.WriteReadOnlyIsAccErr  # assertion failed at mmap.cc:741
+mmap_test:MMapTest.MprotectProtNone  # assertion failed at mmap.cc:686
+mmap_test:MMapTest.MprotectReadOnlyDeath  # assertion failed at mmap.cc:652
+mmap_test:MMapTest.NoProtExecDeath  # assertion failed at mmap.cc:810
+mmap_test:MMapTest.ReadOnlyDeath  # assertion failed at mmap.cc:631
+mmap_test:ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/1  # assertion failed at mmap.cc:1644
+mmap_test:ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/3  # assertion failed at mmap.cc:1639
+mmap_test:ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/5  # assertion failed at mmap.cc:1639

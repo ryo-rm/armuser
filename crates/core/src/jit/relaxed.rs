@@ -1,5 +1,5 @@
 // The outcome of the check of the feature wasm-relaxed-simd (fp/float.rs, relaxed_fused) in this module instance: whether the engine that runs it computes
-// f32x4.relaxed_madd and relaxed_nmadd with one rounding. Compiled code emits them for FMLA and FMLS only then (fp.rs, vfp), and the header of every
+// f32x4.relaxed_madd and relaxed_nmadd with one rounding. Compiled code emits them for scalar and vector multiply-add only then (fp.rs, vfp), and the header of every
 // engine says so (key.rs, AOT_RELAXED_MADD), so that code made ahead of time with them is installed only where the check passed. The check runs the
 // first time the outcome is asked; WebAssembly promises the same results for the whole run of a program, so it runs once. A snapshot of the module's
 // memory may be written back into an instance on another engine or another CPU: armu_jit_after_restore and armu_jit_forget_slots forget the outcome, and it
@@ -13,7 +13,7 @@ const FUSED: u8 = 1;
 const NOT_FUSED: u8 = 2;
 static OUTCOME: AtomicU8 = AtomicU8::new(UNKNOWN);
 
-// Whether compiled code may compute FMLA and FMLS with the relaxed instructions.
+// Whether compiled code may compute scalar and vector multiply-add with the relaxed instructions.
 pub(crate) fn fused() -> bool {
     match OUTCOME.load(Relaxed) {
         FUSED => true,

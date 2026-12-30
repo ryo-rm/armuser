@@ -1,0 +1,5 @@
+close_range_test:CloseRangeTest.CloexecAndUnshareFlagTest
+close_range_test:CloseRangeTest.ConcurrentCalls
+close_range_test:CloseRangeTest.UnshareFlagAndCloseRangeAtEnd
+close_range_test:CloseRangeTest.UnshareFlagAndCloseRangeAtStart
+close_range_test:CloseRangeTest.UnshareFlagTest

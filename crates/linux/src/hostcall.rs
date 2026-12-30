@@ -1,10 +1,12 @@
 // Host calls (linux.h, "Host calls"): a thread that enters the hostcall region of its process is parked and the step returns, the embedder reads and
 // writes its registers in place and the thread goes on at the next step, or stays while the embedder holds it. This file holds the two steps of the
 // scheduler (proofs/sched models them under the names of the functions) and the C entry points, with the copy of guest memory by address.
+use crate::inbound::Inbound;
 use crate::thread::{Thread, Wait};
-use crate::{shared_of, ArmuLinux, Proc, CALLS_PER_TURN, PAGE};
+use crate::{shared_of, ArmuLinux, Proc, PAGE};
 use armuser_core::ffi::{ARMU_ERR_ARG, ARMU_ERR_BUSY, ARMU_ERR_UNIMPL, ARMU_OK};
 use armuser_core::CpuState;
+use armuser_linux_logic::io::byte_count;
 
 // The most a region holds: it begins where the lazy areas end, at 2^47, and ends with the addresses of 48 bits.
 pub(crate) const REGION_MAX: u64 = 1 << 47;
@@ -26,27 +28,21 @@ impl ArmuLinux {
     // the event at once, so no second entry can come before this one is reported. A host call counts as a system call does for the turn: a thread
     // that calls the host in a loop gives way to the others.
     pub(crate) fn enter_hostcall(&mut self, addr: u64) {
-        self.waiting = 0;
-        let many = self.threads() > 1;
         let Some(p) = self.procs.get_mut(self.cur) else { return };
         p.th.wait = Wait::Hostcall { held: false };
         self.hostcall = Some(ArmuLinuxHostcallEvent { pid: p.pid, tid: p.th.tid, addr });
-        self.calls = self.calls.saturating_add(1);
-        if many && self.calls >= CALLS_PER_TURN {
-            // The core keeps the exclusive monitor over a host call; a thread that loses its turn loses it, as at the end of a slice.
-            p.core.clear_exclusive();
-            self.next();
-        }
     }
 
-    // The turn of a thread the embedder holds. A signal that ends the process ends it, as a kernel ends a process that is blocked; any other signal
-    // waits for the thread to go on, since a handler would run on registers that are the embedder's. Otherwise the turn passes as that of a
-    // waiting thread, and when every thread waits the run waits for the embedder (ArmuLinux::idle).
+    // A held thread takes fatal signals and default stops. A handler must wait for the host's answer.
     pub(crate) fn held_turn(&mut self) {
         if let Some(sig) = self.procs.get(self.cur).and_then(|p| p.fatal_pending()) {
-            return self.exit(self.cur, sig as i32);
+            return self.exit(self.cur, crate::proc::Exit::Pending(sig));
         }
-        self.pass(false);
+        if let Some(stop) = self.held_stop() {
+            self.handle_signal(crate::event::Delivery::Stop(stop));
+        } else {
+            self.pass();
+        }
     }
 
     // The thread tid, if it is parked in a host call. A run that has ended keeps the initial process as it was, but nothing of it runs again: it has
@@ -57,46 +53,75 @@ impl ArmuLinux {
         }
         self.procs.iter_mut().flat_map(|p| p.each_thread_mut()).find(|t| t.tid == tid && t.in_hostcall())
     }
+
+    pub(crate) fn hold_hostcall(&mut self, tid: i64) -> i32 {
+        let Some(t) = self.parked(tid) else { return ARMU_ERR_ARG };
+        t.wait = Wait::Hostcall { held: true };
+        // The other threads of its process run meanwhile: it loses its exclusive monitor, as a thread that loses its turn does.
+        t.core.clear_exclusive();
+        ARMU_OK
+    }
+
+    pub(crate) fn resume_hostcall(&mut self, tid: i64) -> i32 {
+        let Some(t) = self.parked(tid) else { return ARMU_ERR_ARG };
+        t.wait = Wait::None;
+        // A thread can run again: the turns that ended waiting count again from none, as after armu_linux_notify.
+        self.waiting = 0;
+        ARMU_OK
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Access {
+    Host,
+    Guest,
+}
+
+fn page_end(addr: u64, done: usize, len: usize) -> Option<(u64, usize)> {
+    if done >= len {
+        return None;
+    }
+    let at = addr.checked_add(byte_count(done))?;
+    let step = usize::try_from(PAGE.abs_diff(at % PAGE)).ok()?;
+    Some((at, done.saturating_add(step).min(len)))
 }
 
 impl Proc {
     // Copies guest memory to out and returns how many bytes there were: all of them, or those up to the first page that is not memory of the process.
-    fn copy_out_pages(&self, addr: u64, out: &mut [u8], embedder: bool) -> usize {
-        let read = |at: u64, part: &mut [u8]| if embedder { self.mem.read_raw(at, part) } else { self.mem.read(at, part) };
+    fn copy_out_pages(&self, addr: u64, out: &mut [u8], access: Access) -> usize {
+        let read = |at: u64, part: &mut [u8]| if matches!(access, Access::Host) { self.mem.read_raw(at, part) } else { self.mem.read(at, part) };
         if read(addr, out).is_some() {
             return out.len();
         }
         let mut done = 0;
-        while let Some(at) = addr.checked_add(done as u64) {
-            let step = (PAGE - at % PAGE).min((out.len() - done) as u64) as usize;
-            let Some(part) = out.get_mut(done..done + step).filter(|part| !part.is_empty()) else { break };
+        while let Some((at, end)) = page_end(addr, done, out.len()) {
+            let Some(part) = out.get_mut(done..end) else { break };
             if read(at, part).is_none() {
                 break;
             }
-            done += step;
+            done = end;
         }
         done
     }
 
     // The same into guest memory. A page of a lazy area gets memory as a store of the guest gives it; when none is free the copy ends before that
     // page, and the mark that would end the process after a system call (GuestMem::take_short) is taken back: the embedder's write kills nothing.
-    fn copy_in_pages(&mut self, addr: u64, data: &[u8], embedder: bool) -> usize {
+    fn copy_in_pages(&mut self, addr: u64, data: &[u8], access: Access) -> usize {
         let mut done = 0;
-        let put = if embedder { Proc::put_for_embedder } else { Proc::put };
+        let put = if matches!(access, Access::Host) { Proc::put_for_embedder } else { Proc::put };
         if put(self, addr, data).is_some() {
             done = data.len();
         } else {
-            while let Some(at) = addr.checked_add(done as u64) {
-                let step = (PAGE - at % PAGE).min((data.len() - done) as u64) as usize;
-                let Some(part) = data.get(done..done + step).filter(|part| !part.is_empty()) else { break };
+            while let Some((at, end)) = page_end(addr, done, data.len()) {
+                let Some(part) = data.get(done..end) else { break };
                 if put(self, at, part).is_none() {
                     break;
                 }
-                done += step;
+                done = end;
             }
         }
         // A system call that asks for the copy keeps the mark: the process that asked is to be ended, as when a handler's own store came up short.
-        if embedder {
+        if matches!(access, Access::Host) {
             self.mem.take_short();
             // With first touches recorded, the pages are those of no thread of the guest, as the loader's are.
             self.record_loader_touches();
@@ -107,48 +132,49 @@ impl Proc {
     // In a run with a page source a page the copy reaches may be in the source. The source is called as from a lenient call (fetch.rs): it
     // gives the page at once, or the copy is refused whole (ARMU_ERR_UNIMPL), since a short count would say that the page is no memory of the
     // process and the layer makes up no page. A failure of the source is recorded as in a step, and the run stops at its next step.
-    pub(crate) fn copy_out(&self, addr: u64, out: &mut [u8], embedder: bool) -> i64 {
+    pub(crate) fn copy_out(&self, addr: u64, out: &mut [u8], access: Access) -> Result<usize, i32> {
         if !self.mem.framed() {
-            return self.copy_out_pages(addr, out, embedder) as i64;
+            return Ok(self.copy_out_pages(addr, out, access));
         }
         let source = &self.h.state().source;
-        let (n, met) = source.fetch.lenient_for(|| self.copy_out_pages(addr, out, embedder));
+        let (n, met) = source.fetch.lenient_for(|| self.copy_out_pages(addr, out, access));
         if met || source.failure().is_some() {
-            return ARMU_ERR_UNIMPL as i64;
+            return Err(ARMU_ERR_UNIMPL);
         }
-        n as i64
+        Ok(n)
     }
 
     // The write brings the pages it reaches in before it writes a byte, so that a page the source does not give leaves nothing written.
-    pub(crate) fn copy_in(&mut self, addr: u64, data: &[u8], embedder: bool) -> i64 {
+    pub(crate) fn copy_in(&mut self, addr: u64, data: &[u8], access: Access) -> Result<usize, i32> {
         if !self.mem.framed() {
-            return self.copy_in_pages(addr, data, embedder) as i64;
+            return Ok(self.copy_in_pages(addr, data, access));
         }
         let source = &self.h.state().source;
         let (_, met) = source.fetch.lenient_for(|| {
             let mut byte = [0u8; 1];
             let mut done = 0u64;
-            while let Some(at) = addr.checked_add(done).filter(|_| done < data.len() as u64) {
+            while let Some(at) = addr.checked_add(done).filter(|_| done < byte_count(data.len())) {
                 if crate::abi!(self, self.mem.probe_write(at), self.mem.read_raw(at, &mut byte)).is_none() {
                     break;
                 }
-                done = done.saturating_add(PAGE - at % PAGE);
+                done = done.saturating_add(PAGE.abs_diff(at % PAGE));
             }
         });
         if met || source.failure().is_some() {
-            return ARMU_ERR_UNIMPL as i64;
+            return Err(ARMU_ERR_UNIMPL);
         }
         let h = self.h;
-        let (n, met) = h.state().source.fetch.lenient_for(|| self.copy_in_pages(addr, data, embedder));
+        let (n, met) = h.state().source.fetch.lenient_for(|| self.copy_in_pages(addr, data, access));
         if met || h.state().source.failure().is_some() {
-            return ARMU_ERR_UNIMPL as i64;
+            return Err(ARMU_ERR_UNIMPL);
         }
-        n as i64
+        Ok(n)
     }
 }
 
 #[cfg(feature = "aarch32")]
-pub use crate::a32::HOSTCALL_LO as ARMU_LINUX_HOSTCALL_REGION_LO32;
+/// The first address after the kuser page.
+pub const ARMU_LINUX_HOSTCALL_REGION_LO32: u64 = crate::a32::HOSTCALL_LO;
 
 // Every entry point below is for between two calls of armu_linux_step: from a function of the host table or of the page source the run is taken.
 #[allow(unsafe_code)]
@@ -187,13 +213,19 @@ pub unsafe extern "C" fn armu_linux_hostcall(p: *const ArmuLinux, out: *mut Armu
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn armu_linux_hostcall_state_ptr(p: *mut ArmuLinux, tid: i64) -> *mut CpuState {
-    idle_run(p).ok().and_then(|run| run.parked(tid)).map_or(core::ptr::null_mut(), |t| {
+    let Ok(run) = idle_run(p) else { return core::ptr::null_mut() };
+    let ptr = run.parked(tid).map_or(core::ptr::null_mut(), |t| {
         #[cfg(feature = "aarch32")]
         if !t.core.native() {
             return t.arm_hostcall_view();
         }
         t.core.state_ptr()
-    })
+    });
+    // A held thread can receive an answer between a budget yield and the next step.
+    if !ptr.is_null() {
+        run.step_after.get_or_insert(crate::inbound::StepEnd::Yield);
+    }
+    ptr
 }
 
 /// `armu_linux_hostcall_hold`: keeps a thread parked in its host call over the steps that follow.
@@ -207,11 +239,7 @@ pub unsafe extern "C" fn armu_linux_hostcall_hold(p: *mut ArmuLinux, tid: i64) -
         Ok(run) => run,
         Err(r) => return r,
     };
-    let Some(t) = run.parked(tid) else { return ARMU_ERR_ARG };
-    t.wait = Wait::Hostcall { held: true };
-    // The other threads of its process run meanwhile: it loses its exclusive monitor, as a thread that loses its turn does.
-    t.core.clear_exclusive();
-    ARMU_OK
+    run.inbound(Inbound::HostcallHold { tid })
 }
 
 /// `armu_linux_hostcall_resume`: returns a parked thread to the guest at its next turn.
@@ -225,24 +253,17 @@ pub unsafe extern "C" fn armu_linux_hostcall_resume(p: *mut ArmuLinux, tid: i64)
         Ok(run) => run,
         Err(r) => return r,
     };
-    let Some(t) = run.parked(tid) else { return ARMU_ERR_ARG };
-    #[cfg(feature = "aarch32")]
-    t.finish_arm_hostcall();
-    t.wait = Wait::None;
-    // A thread can run again: the turns that ended waiting count again from none, as after armu_linux_notify.
-    run.waiting = 0;
-    ARMU_OK
+    run.inbound(Inbound::HostcallResume { tid })
 }
 
 // The result of copy_out and copy_in: a count of bytes, stored in *len, or a negative ARMU_ERR_* code, which leaves *len as it was.
-#[allow(unsafe_code)]
-unsafe fn store_count(r: i64, len: *mut usize) -> i32 {
-    match usize::try_from(r) {
+pub(crate) fn count(result: Result<usize, i32>, len: &mut usize) -> i32 {
+    match result {
         Ok(n) => {
-            len.write(n);
+            *len = n;
             ARMU_OK
         }
-        Err(_) => i32::try_from(r).unwrap_or(ARMU_ERR_UNIMPL),
+        Err(error) => error,
     }
 }
 
@@ -260,12 +281,15 @@ pub unsafe extern "C" fn armu_linux_mem_read(p: *mut ArmuLinux, pid: i64, addr: 
     if buf.is_null() || len.is_null() {
         return ARMU_ERR_ARG;
     }
-    let Some(q) = run.procs.iter().find(|q| q.pid == pid) else { return ARMU_ERR_ARG };
-    // The page source may be called: a function of it that calls the layer on this run finds the run taken, as inside a step.
+    // The copy may call a page source, which must find the run busy.
+    let mut copied = 0;
     shared_of(p).running.set(true);
-    let r = q.copy_out(addr, core::slice::from_raw_parts_mut(buf as *mut u8, n), true);
+    let r = run.inbound(Inbound::MemRead { pid, addr, buf: core::slice::from_raw_parts_mut(buf.cast(), n), copied: &mut copied });
     shared_of(p).running.set(false);
-    store_count(r, len)
+    if r == ARMU_OK {
+        len.write(copied);
+    }
+    r
 }
 
 /// `armu_linux_mem_write`: copies bytes into guest memory of a process, and stores the bytes copied in `*len`.
@@ -289,9 +313,21 @@ pub unsafe extern "C" fn armu_linux_mem_write(
     if buf.is_null() || len.is_null() {
         return ARMU_ERR_ARG;
     }
-    let Some(q) = run.procs.iter_mut().find(|q| q.pid == pid) else { return ARMU_ERR_ARG };
+    // The copy may call a page source, which must find the run busy.
+    let mut copied = 0;
     shared_of(p).running.set(true);
-    let r = q.copy_in(addr, core::slice::from_raw_parts(buf as *const u8, n), true);
+    let r = run.inbound(Inbound::MemWrite { pid, addr, data: core::slice::from_raw_parts(buf.cast(), n), copied: &mut copied });
     shared_of(p).running.set(false);
-    store_count(r, len)
+    if r == ARMU_OK {
+        len.write(copied);
+    }
+    r
+}
+
+#[test]
+fn copy_stops_at_the_first_unaddressable_byte() {
+    assert_eq!(page_end(u64::MAX, 0, 2), Some((u64::MAX, 1)));
+    assert_eq!(page_end(u64::MAX, 1, 2), None);
+    assert_eq!(page_end(PAGE - 1, 1, 3), Some((PAGE, 3)));
+    assert_eq!(page_end(PAGE - 1, 3, 3), None);
 }

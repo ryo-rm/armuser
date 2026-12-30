@@ -1,0 +1,2 @@
+each thread returned from every queued signal with its mask restored = yes
+exit 0

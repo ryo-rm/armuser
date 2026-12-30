@@ -1,0 +1,11 @@
+shared = at hint
+alias = at hint
+second view = 73
+regular file = at hint
+fixed = at hint
+first view = 29
+unmap = 0
+private = at hint
+fresh = 0
+independent = 29
+exit 0

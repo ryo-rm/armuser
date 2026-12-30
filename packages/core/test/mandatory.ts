@@ -3,7 +3,12 @@
 // mandatory at that version, as does each feature of the right side of a constraint of that form with a conjunction on the right (v9.0 and FEAT_FHM).
 // A version implies the versions its own constraints name ("v9Ap1 ==> (v9Ap0 && v8Ap6)"). A constraint with another feature on the left (FEAT_FHM with
 // FEAT_FP16 from v8.4) makes nothing mandatory: the core has no such feature in a set of a level.
-import { conjuncts, id, isVersion, type Node } from '../../../tools/features_ast.ts';
+export type Node = { _type: string; value?: string; op?: string; left?: Node; right?: Node; expr?: Node };
+
+const id = (n: Node): string | null => (n._type === 'AST.Identifier' ? n.value! : null);
+const conjuncts = (n: Node): Node[] => (n._type === 'AST.BinaryOp' && n.op === '&&' ? [...conjuncts(n.left!), ...conjuncts(n.right!)] : [n]);
+const isVersion = (s: string | null | undefined): boolean => /^v[89]Ap\d+$/.test(s ?? '');
+export const implications = (parameters: { constraints: Node[] }[]): Node[] => parameters.flatMap((p) => p.constraints).filter((c) => c._type === 'AST.BinaryOp' && c.op === '==>');
 
 export const BASE = ['FEAT_FP', 'FEAT_AdvSIMD'];
 
@@ -14,7 +19,7 @@ export interface Mandatory {
   at(feature: string, level: string): boolean;
 }
 
-/** The mandatory features of the constraints: the implications of the file (tools/features_ast.ts, `implications`). */
+/** The mandatory features of the constraints: the implications of the file. */
 export function mandatory(constraints: Node[]): Mandatory {
   // version -> the versions it implies (itself included)
   const implied = (version: string): Set<string> => {

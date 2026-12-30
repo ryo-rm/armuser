@@ -1,0 +1,5 @@
+move with hole = EFAULT
+fixed with hole = 8
+data page = 7
+vfork parent = xxxxxxxxxxxx
+exit 0

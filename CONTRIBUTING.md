@@ -44,17 +44,71 @@ Set `-DARMUSER_WASMTIME=/path/to/wasmtime` to use a local executable for the sta
 
 ## How correctness is established
 
-- For 32-bit Arm, `tests/difftest/a32/replay.sh` compares ARM and Thumb results with Raspberry Pi 5 recordings. Pass `--compiled` to check compiled code.
+- For a release that changes the 32-bit core or its compiler, the only local check is ARM and Thumb replay on both engines. Set `ARMUSER_A32_RECORDING` to the [recording directory](#recording-arm-and-thumb-instructions), configure with `cmake --preset native -DARMUSER_A32_REPLAY=ON -DARMUSER_A32_RECORDING="$ARMUSER_A32_RECORDING"` and run `ctest --preset native -L a32-replay --no-tests=error`. The replay option makes configuration fail without a recognized recording.
 - The [hardware comparison](#full-hardware-comparison) runs instructions on an AArch64 CPU and the core and compares registers, flags and memory. The native preset includes the smoke tests on macOS arm64 and Linux arm64.
-- Kernel: `tests/e2e/linux/` holds system-call programs whose output on the layer must equal the output recorded on a Linux kernel booted under qemu (`tests/e2e/linux/expected/`, recorded again by `oracle.mjs`). The ID registers a program can read are recorded the same way.
-- System calls of gVisor, on request: `emcmake cmake --preset wasm32 -DARMUSER_GVISOR_SYSCALLS=ON`, then `ctest --preset wasm32 -L gvisor-syscalls -j 8`. The cases of `tests/e2e/gvisor/passing.txt` and of `passing-linux.txt` or `passing-darwin.txt`, by the host, pass and no other one does, but for those of `unstable.txt`; what passed in a run is in `build/wasm32/gvisor/passed/`.
+- Kernel: `tests/e2e/linux/` holds system-call programs whose output on the layer must equal the output recorded on a Linux kernel booted under qemu (`tests/e2e/linux/expected/`, recorded with `pnpm record:linux WORKDIR [PROGRAM...]` from the repository root). The ID registers a program can read are recorded the same way.
+- The [third-party syscall suites](#third-party-syscall-suites) compare the Linux layer with a recorded kernel run of gVisor and the Linux Test Project.
 - Real programs: the programs listed under "What is supported" in packages/linux/README.md check their own results.
 - Compiled code: the tests of label `jit` run their guests interpreted, compiled and from installed bundles, and compare the results, the floating-point forms with an interpreter built with integer arithmetic only.
-- Checks beyond the tests: TLA+ models of the core (the page map with the decoded pages, the lock of doubleword pairs and shared compiled code), of the scheduler's count of waiting turns, and of shared memory and the shared mappings of files, written from the code and kept in step with it by review, with prefixes of twelve wasm32 worker recordings checked against the compiled-code model, nine native worker recordings checked against the scheduler model and nine native recordings against the models of shared memory; Kani harnesses for the guest-memory accessors, the page and frame bookkeeping, the floating-point fast paths, and, for a start from a core file, the walk of its notes, the reads of the note of armuser and the order of the memory runs its check accepts, each within a stated bound; the safe API of the core under Miri; and a test of all 2^32 instruction words through the decoder (`proofs/` with `ctest --preset proofs`, and the `rust-proofs` job of `.github/workflows/ci.yml`).
+- Checks beyond the tests: TLA+ models of the core (the page map with the decoded pages, the lock of doubleword pairs and shared compiled code), of the scheduler's count of waiting turns, and of shared memory and the shared mappings of files, written from the code and kept in step with it by review, with prefixes of twelve wasm32 worker recordings checked against the compiled-code model, eleven native worker recordings checked against the scheduler model and nine native recordings against the models of shared memory; Kani harnesses for the guest-memory accessors, the page and frame bookkeeping, the floating-point fast paths, and, for a start from a core file, the walk of its notes, the reads of the note of armuser and the order of the memory runs its check accepts, each within a stated bound; the safe API of the core under Miri; and a test of all 2^32 instruction words through the decoder (`proofs/` with `ctest --preset proofs`, and the `rust-proofs` job of `.github/workflows/ci.yml`).
+
+### Third-party syscall suites
+
+After [checkout setup](#set-up-a-checkout), activate the Emscripten SDK and put the Node from mise first on `PATH`. Use an SDK whose clang supports AArch64, GNU Make and CMake 4 or later. Build the wasm32 command from the repository root, then work in the separate [suites project](tests/suites/).
+
+```sh
+emcmake cmake --preset wasm32
+cmake --build --preset wasm32 --target armuser_package
+cd tests/suites
+cmake --preset suites
+cmake --build --preset suites -j 4
+ctest --preset suites -L '^ltp$' -j 4
+ctest --preset suites -L '^gvisor$' -I 3,,8 -j 4
+ctest --preset suites -R '^ltp:access01$' -V
+```
+
+The first run selects the Linux Test Project (LTP) syscall suite. The second selects shard 3 of 8 for gVisor. The last runs one case. Omit the filters for both suites, use `-N` to list names or add `--output-junit results.xml` to save results. CTest starts each case in a private copy of its guest file system. Use a volume that supports file clones for `build/suites` when possible.
+
+Each suite's `kernel.txt` records the result of each case on the pinned Linux kernel. Tests with the `listing` label compare the recorded names with each gVisor program's enabled cases and the LTP syscall runtest file.
+
+| Class | gVisor output and exit status | LTP output and exit status |
+| --- | --- | --- |
+| Kernel skip or fail | Disabled | Disabled, including partial skips |
+| Kernel pass | Named OK without FAILED or SKIPPED, 0 | TPASS without TFAIL, TBROK, TWARN or TCONF, 0 |
+| `absent/<stop>.txt` | Named unimplemented stop, 125 | Named unimplemented stop, 125 |
+| `differs/<program>.txt` or `differs.txt` | Named FAILED, 1 or named SKIPPED, 0 | TFAIL, TBROK, TWARN or TCONF, 0–7 or 32–39 |
+| `stops.txt` | Named RUN, listed `abort` (guest SIGABRT, 134) or `deadlock` (125), with the expected diagnostic | — |
+| `unstable.txt` | Named OK, 0 or either differs pair | TPASS, 0 or any differs pair |
+| Host-specific `differs-<host>.txt` or `absent/<host>/<stop>.txt` | Corresponding pair on that host, kernel pass elsewhere | Corresponding pair on that host, kernel pass elsewhere |
+
+`FaultTest.InRange` exits in its signal handler. Its RUN line must be the last line before exit 0. The older LTP programs in `ltp/completion.txt` report success by exit 0 after their specific final TINFO line. The same checks apply when recording the kernel. For `ioctl02`, the guest provides a numbered pseudo-terminal when there is no virtual console.
+
+gVisor verdicts must name the filtered case. LTP verdicts start with a source location or a test name and number. The LTP status combines the result bits 1, 2, 4 and 32. A partial skip can exit 0. A timeout, kill, cleanup failure or zero-test run fails the test. Ordinary verdicts reject armuser diagnostics.
+
+An absent case must end with `armuser: unimplemented` and the listed stop name, optionally followed by detail, immediately before the exit marker. In the file name, replace spaces with hyphens and double literal hyphens. Use `ctest --preset suites --print-labels` to see the names.
+
+When a feature lands, remove the cases it fixes from the list or delete the whole file if it fixes them all. Reconfigure and rerun the affected cases with `-R`. A listed case that starts passing fails its old expectation. If the next stop names another feature, move the case to that feature's file. Keep LTP lists to case names only.
+
+After changing a suite pin, the kernel pin or the build recipe, re-record the affected suites on an AArch64 host with QEMU and HVF or KVM, plus bsdtar. From `tests/suites`, leave out either target for an unchanged suite.
+
+```sh
+cmake --preset suites -DBUILD_TESTING=OFF
+cmake --build --preset suites --target record_gvisor record_ltp
+cmake --preset suites -DBUILD_TESTING=ON
+```
+
+The first configure lets the recording targets build with an outdated record. Review the generated `kernel.txt` changes, update the lists and rerun the suites. Only the recorder writes kernel verdicts.
+
+### Recording ARM and Thumb instructions
+
+Regenerate the encoding tables from the pinned instruction data with `pnpm encodings:a32`. Generate the inputs with `pnpm corpus:a32 build/a32-inputs --v16`. In a fresh directory on the Pi, place `corpus.bin` and `forms.txt` from that directory, `inputs-v16.sha256` as `corpus.inputs`, and `record.c`, `record.sh` and `stop-check.h` from `tests/difftest/a32`. Add `hello.S`, `thumb-hello.S` and `hello.ld` from `tests/e2e/a32`. Run `sh record.sh` and keep the directory intact for replay.
 
 ### Recording ARM EABI guests
 
+With compiled modules enabled, the wasm32 and wasm64 JIT tests also replay the static and dynamic recordings configured with `ARMUSER_A32_GUESTS` and `ARMUSER_A32_DYN_GUESTS`.
+
 On a Debian arm64 Raspberry Pi 5, install the dependencies listed in each record script. Copy each of `tests/e2e/a32/dyn` and `tests/e2e/a32/syscalls` to a fresh directory and run `sh record.sh` there as an ordinary user.
+For outside signals, copy the `outside-arm` and `outside-thumb` binaries from the `arm_linux_guests` target beside the syscall recorder and run `sh record.sh outside`. The sender uses sudo to create a PID namespace. Review the results, copy `a32-outside-recording/recording.sha256` to `tests/unit/linux/arm-eabi-outside.sha256` and set `ARMUSER_A32_OUTSIDE_GUESTS` to the recording directory.
 Keep each output directory intact, including `recording.sha256`. Review all outputs and exit statuses before copying the syscall manifest to `tests/unit/linux/arm-eabi-syscalls.sha256` or writing the SHA-256 digest of the dynamic manifest to `tests/unit/linux/arm-eabi-dynamic.sha256`.
 When configuring the native preset, pass `-DARMUSER_A32_DYN_GUESTS=/absolute/path/to/a32-dyn-recording` and `-DARMUSER_A32_SYSCALL_GUESTS=/absolute/path/to/a32-syscall-recording`. Then run `ctest --preset native -R 'arm_eabi_(dynamic|syscall)'`.
 
@@ -72,19 +126,19 @@ This compares every form the host can run and replays the recorded vectors throu
 
 ### Release comparison
 
-A release requires every baseline GREEN form and both replays. List the optional features directly from the baseline before choosing a host. The harness treats CLRBHB as a comparable hint and probes LOR and XS where no OS flag exists.
+Open the release pull request from a `release/*` branch of this repository against `main`. Keep it up to date with `main` so its head and the merge tested by [CI](.github/workflows/ci.yml) have the same tree. Wait for all jobs to pass. The last job, `release gate`, checks the jobs and steps against [release-ci.ts](.github/release-ci.ts). Change that list together with `ci.yml`.
+
+CI runs the full push matrix, the complete `proofs` preset, the Rust proofs, syscall suites and the AArch64 hardware comparison. Four shards check the standalone TLC models. The debug assertions job runs the trace checks and their controls. A manual dispatch also runs the hardware comparison.
+
+The AArch64 jobs enable `ARMUSER_DIFFTEST_FULL` and `ARMUSER_DIFFTEST_REQUIRE_ALL`. CTest generates one seed-1 corpus from the revision and SHA-256 pins in [CMake](tests/difftest/CMakeLists.txt) and [the instruction data](cmake/generated.cmake). Each of the 16 shards checks the corpus against its manifest before comparing disjoint sets of forms. The report requires identical feature probes across shards, checks every baseline GREEN form and replays the merged vectors on native and wasm32.
+
+The optional features come from the baseline. The harness treats CLRBHB as a comparable hint and probes LOR and XS where no OS flag exists.
 
 ```sh
 awk -F '\t' '$1 == "GREEN" && $9 != "-" { print $9 }' tests/difftest/gate_baseline.tsv | tr ' ' '\n' | LC_ALL=C sort -u
 ```
 
-After [checkout setup](#set-up-a-checkout) with the SDK active, run the following on macOS arm64 or Linux arm64. The release comparison including generation and both replays took about 22 minutes on an Apple M4 Pro.
-
-```sh
-cmake --preset native -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=ON -DARMUSER_DIFFTEST_NATIVE_ONLY=OFF && cmake --build --preset native && ctest --preset native -L "difftest-full|difftest-wasm" --no-tests=error -j 2 -V
-```
-
-Configure again with `-DARMUSER_DIFFTEST_FULL=OFF -DARMUSER_DIFFTEST_REQUIRE_ALL=OFF` to return to smoke only.
+### Coverage and recordings
 
 The generator matches each word against the A64 encodings for the core's feature set in Arm's AARCHMRS JSON. It intersects fixed bits and conditions down the group tree, skips aliases and picks the matching cube with the most fixed bits, breaking ties by encoding name in ASCII order. It samples every in-scope leaf before applying the harness restrictions in `gen.ts`, including reserved harness registers, unsafe control flow and host-specific system state. The random sweep, library code, fixed examples and Remill test bodies add candidates. The C compiler assembles the bodies as AArch64 ELF. The generator emits scalar FMOV hexadecimal immediates as instruction words to preserve the Clang encodings across assemblers. Assembly failures stop generation and identify the body. The generation log lists forms unique to Remill. A baseline GREEN form missing from the corpus fails the gate even on a host without its feature.
 
@@ -92,11 +146,13 @@ Form names include variable fields for width and mode (`Q`, `size`, `sz`, `b5`, 
 
 A host SIGILL must occur at the first instruction word the decoder refuses. The generator also samples 256 unallocated words from a reserved major opcode, checking that no encoding matches even with all features enabled. Both sides must refuse those words. The shard results count matching SIGILL trials separately. Other native faults provide no comparison. In the build directory, see `tests/difftest/full/gate_forms.tsv` for the results and `fail*.txt` for mismatches.
 
-The gate uses one baseline on every host. The harness writes a separate `host.tsv` with one host property and a 0 or 1 per line. When the host stores FPSR[31:28] (`FPSR_NZCV_WRITABLE=1`), the harness clears just those four oracle bits before comparison and recording. The core and both replays must still read zero there. A baseline GREEN form is uncovered only if every sample in `corpus.tsv` requires at least one feature marked 0. The coverage line counts each such form once and once per applicable absent feature. See `gate_uncovered.tsv` for the names. A green run with uncovered forms does not certify a release. `ARMUSER_DIFFTEST_REQUIRE_ALL` makes any uncovered form fail.
+The gate uses one baseline on every host. The harness writes a separate `host.tsv` with one host property and a 0 or 1 per line. When the host stores FPSR[31:28] (`FPSR_NZCV_WRITABLE=1`), the harness clears just those four oracle bits before comparison and recording. The core and both replays must still read zero there. A baseline GREEN form is uncovered only if every sample in `corpus.tsv` requires at least one feature marked 0. The coverage line counts each such form once and once per applicable absent feature. See `gate_uncovered.tsv` for the names. Strict coverage fails if any form lacks a hardware comparison.
+
+For release CI, the printed live coverage gap and `gate_uncovered.tsv` must match [the recorded forms](tests/difftest/coverage/recorded.tsv) in count, name and absent feature. These are six DIT forms, two WFxT forms and one XS form. Any other NOTCOMPARABLE form fails the check, including a form outside the baseline. With `ARMUSER_DIFFTEST_RECORDED` enabled, CTest verifies the [SHA-256 pin](tests/difftest/recorded.cmake) before extraction. Native and wasm32 must each pass all 240 [recorded hardware trials](tests/difftest/coverage/recorded.tar.xz) per form.
+
+To refresh these vectors on hardware with all the listed features, take the distinct words of each listed form from the full corpus in corpus order. Group forms by the number of distinct words (1, 4 or 12). For each group, run `armuser_difftest` with seed 1, 12 cases per form and 240 divided by the word count for both single trials and vectors per case. Merge the groups in that order with `merge_vectors.ts` and clear the unused thread pointer at bytes 32 through 39. Pack the result as `recorded.bin` in `recorded.tar.xz` and update the SHA-256 pin.
 
 Missing results still fail. If even one sample can run, the form must remain GREEN. A failed trial or a NOTCOMPARABLE result cannot establish feature absence.
-
-Open the release pull request from a `release/*` branch of this repository against `main`. [CI](.github/workflows/ci.yml) runs the full push matrix and the Rust proofs on that pull request. Keep the branch up to date with `main` so its head and the merge tested by CI have the same tree. The last job, `release gate`, compares the jobs and steps of the run with the list in [release-ci.cjs](.github/release-ci.cjs); change that list together with `ci.yml`.
 
 Once all checks pass, squash merge and put an annotated version tag on the resulting commit on `main`. GitHub must verify its signature except for `v1.0.0`, which may also be unsigned. The [release workflow](.github/workflows/release.yml) checks the tagged tree against the successful pull request run before building and before publishing. Push CI on `main` runs independently.
 
@@ -117,7 +173,7 @@ The title of an issue or a pull request is in English. Its body is in the natura
 - A change that removes, renames or alters something published: a name, a value, a signature or a layout of the headers of `include/armuser/`, a key of an exports map or a declaration of a package. From 1.0.0 on the interface only grows, and the headers and the `.d.ts` say how.
   The Rust feature `aarch32` is on by default in core, ELF and Linux. The same `jit` and `aot` features serve both architectures. AArch32 preserves the published C layouts, including `armu_cpu_state` and `armu_event`. The size of the opaque engine implementation can vary by build. Its A32 constructors and register access live under `armuser_core::__private`. The A64 feature query returns an empty set for an internal A32 handle. Linux HWCAP uses the separate A32 catalogue. On a fault, the bytes committed by a partial VSTn store follow Cortex-A76 behaviour.
 - Unimplemented behaviour that returns a guess. It stops by name, or returns the errno a kernel returns.
-- Expected output in `tests/e2e/linux/expected/` that was written by hand. It is recorded from a Linux kernel with `tests/e2e/linux/oracle.mjs`, on an AArch64 host under hvf or KVM (the script says why).
+- Expected output in `tests/e2e/linux/expected/` that was written by hand. It is recorded from a Linux kernel with `pnpm record:linux WORKDIR [PROGRAM...]`, on an AArch64 host under hvf or KVM (the script says why).
 - An instruction change that fails the [full hardware comparison](#full-hardware-comparison) on a form the host can run. Review permits uncovered forms due to absent host features. A [release](#release-comparison) requires every baseline form and both replays.
 
 ## Reporting a wrong result

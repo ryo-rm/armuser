@@ -4,7 +4,7 @@
   // CMake and CI call turbo once for a task (package.json: build:js, test:js, lint:js); the order of the packages is the order of their dependencies.
   "tasks": {
     // dist/ of a package also holds what the wasm32 build of CMake writes there (the modules, the fingerprint), so turbo neither stores nor restores it:
-    // the script runs each time and writes only what changed (tools/build_js.ts).
+    // each package rebuilds its TypeScript outputs even if only a file in dist/ is missing.
     "build": {
       "dependsOn": ["^build"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/tools/build_js.ts", "$TURBO_ROOT$/packages/tsconfig.base.json"],
@@ -14,7 +14,7 @@
     // and the modules CMake built. A pinned download of build/ext (cmake/fetch.cmake checks its SHA-256) is named in the test that reads it, with its version.
     "test": {
       "dependsOn": ["build"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/*/dist/**", "$TURBO_ROOT$/tests/support/**", "$TURBO_ROOT$/tools/features_ast.ts", "$TURBO_ROOT$/packages/tsconfig.test.json"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/*/dist/**", "$TURBO_ROOT$/tests/support/**", "$TURBO_ROOT$/tests/difftest/a32/gen-vfp.ts", "$TURBO_ROOT$/tests/e2e/inputs.cmake", "$TURBO_ROOT$/packages/tsconfig.test.json"],
       // Whether dist/ has the modules with compiled code, and where the build that packed them left its own (packages/node-api/test/packed.test.ts).
       "env": ["ARMUSER_WASM_FLOAT", "ARMUSER_COMPILED_MODULES", "ARMUSER_JIT_DIR"]
     },

@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { describe, expect, vi } from 'vitest';
-import { linuxTest as base } from './fixtures.ts';
+import { kernelOutput, linuxTest as base } from './fixtures.ts';
+import { RETIMED_FILE } from './step_guests.ts';
+import { transcript } from './transcript.ts';
 import { HostError, nodeHost } from '@armuser/linux/host-node';
 
 const O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_CREAT = 0o100, O_DIRECTORY = 0o40000;
@@ -19,6 +21,40 @@ const descriptors = () => fs.readdirSync('/dev/fd').length;
 
 describe('the Node host', () => {
   const test = base;
+
+  const shared = test.extend('sharedFile', async ({ program, hostRoot }) => {
+    const elf = await program('sharedfile');
+    fs.mkdirSync(path.join(hostRoot, 'work'));
+    fs.mkdirSync(path.join(hostRoot, 'bin'));
+    fs.writeFileSync(path.join(hostRoot, 'bin', 'sharedfile'), elf, { mode: 0o755 });
+    return elf;
+  });
+
+  shared('a guest shares writes with its children through file mappings by default', async ({ module, hostRoot, sharedFile }) => {
+    const output = await transcript(module, io => nodeHost({ root: hostRoot, ...io }), sharedFile, ['/bin/sharedfile']);
+    expect(output).toBe(kernelOutput('sharedfile'));
+  });
+
+  test('shared mappings still alias after utimensat sets a time before birth', async ({ module, hostRoot }) => {
+    const file = path.join(hostRoot, 'f');
+    fs.writeFileSync(file, 'x');
+    const output = await transcript(module, io => nodeHost({ root: hostRoot, ...io }), RETIMED_FILE, ['/guest']);
+    expect(output).toBe('ABexit 0\n');
+    expect(fs.readFileSync(file, 'utf8')).toBe('B');
+  });
+
+  shared('a guest mapping a writable file with an unknown identity stops with its path', async ({ module, hostRoot, sharedFile }) => {
+    const output = await transcript(module, io => nodeHost({ root: hostRoot, ...io, fileIdentity: () => undefined }), sharedFile, ['/bin/sharedfile']);
+    expect(output).toMatch(/stopped: unimplemented mmap .*\/work\/results/);
+  });
+
+  test('a guest can replace a reservation when only the file pages fit', async ({ module, hostRoot, program }) => {
+    fs.mkdirSync(path.join(hostRoot, 'work'));
+    fs.mkdirSync(path.join(hostRoot, 'dir'));
+    fs.writeFileSync(path.join(hostRoot, 'file.txt'), 'one\ntwo\nthree\nfour\n');
+    const output = await transcript(module, io => nodeHost({ root: hostRoot, ...io }), await program('filemap'), ['/bin/filemap'], 4);
+    expect(output).toBe(kernelOutput('filemap'));
+  });
 
   test('fileIdentity receives the open OS descriptor and leaves the native inode unchanged', ({ hostRoot }) => {
     const file = path.join(hostRoot, 'f');
@@ -40,7 +76,7 @@ describe('the Node host', () => {
     expect(fileIdentity).toHaveBeenCalledTimes(1);
   });
 
-  test('an absent or unknown identity is zero and reserved provider values are refused', ({ hostRoot }) => {
+  test('an unknown identity is zero and reserved provider values are refused', ({ hostRoot }) => {
     fs.writeFileSync(path.join(hostRoot, 'f'), 'contents');
     for (const value of [undefined, 0n, -1n, 0xffff_ffff_ffff_ffffn, 1n << 64n]) {
       using h = nodeHost({ root: hostRoot, fileIdentity: () => value });

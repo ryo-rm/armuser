@@ -2,6 +2,7 @@
 // fixture of linux_fixture.h.
 #include "../linux_fixture.h"
 #include "memory.h"
+#include "report.h"
 #include "threads.h"
 
 
@@ -150,6 +151,52 @@ TEST_CASE("test_a_touch_beyond_the_memory_of_the_process_kills_it") {
   CHECK_EQ(std::string(armu_linux_message(g.p)), kKilled);
 }
 
+TEST_CASE("a_signal_frame_on_an_untouched_alternate_stack_reports_why_it_failed") {
+  constexpr uint64_t len = 64 * kMiB, base = kLazyHi - len;
+  Proc probe;
+  Guest query;
+  query.sys(NR_mmap, {0, len, 3, 0x22, ~0ull, 0}).sys(NR_sysinfo, {kBuf}).finish();
+  probe.start(query, kSmallMem);
+  probe.run();
+  const uint64_t pages = free_ram(probe, kBuf) / kPage;
+  REQUIRE_GT(pages, 0u);
+  for (bool fault : {false, true}) {
+    for (bool exhausted : {false, true}) {
+      CAPTURE(fault);
+      CAPTURE(exhausted);
+      Proc g;
+      static armu_host_process_exit event;
+      event = {};
+      g.table.process_exit = [](void *, const armu_host_process_exit *e) { event = *e; };
+      Guest c;
+      c.sys(NR_mmap, {0, len, 3, 0x22, ~0ull, 0}, 19)
+          .sys(NR_sigaltstack, {kBuf, 0}, 20)
+          .sys(NR_rt_sigaction, {11, kBuf + 32, 0, 8}, 21);
+      if (exhausted) touch_pages(c, base, pages);
+      c.mov(22, 1);
+      if (fault) peek(c, 0x10, 23);
+      else c.sys(NR_kill, {100, 11});
+      c.finish();
+      const auto act = add_fault_handler(c, kSaOnstack);
+      g.start(c, kSmallMem);
+      const uint64_t stack[] = {exhausted ? kLazyHi - 65536 : 0x1000, 0, 65536};
+      g.put(kBuf, stack, sizeof stack);
+      g.put(kBuf + 32, act.data(), 32);
+      g.run();
+      CHECK_EQ(g.x(19), base);
+      CHECK_EQ(g.x(20), 0);
+      CHECK_EQ(g.x(21), 0);
+      CHECK_EQ(g.x(22), 1);
+      CHECK_EQ(g.result, ARMU_LINUX_SIGNAL);
+      CHECK_EQ(g.out.signal, exhausted ? 9 : 11);
+      if (exhausted) CHECK_EQ(std::string(armu_linux_message(g.p)), kKilled);
+      CHECK_EQ(event.wstatus, exhausted ? 9 : 11);
+      CHECK_EQ(event.signal_code, 0x80);
+      CHECK_EQ(event.fault_address, 0u);
+    }
+  }
+}
+
 // A child that touches too much dies by SIGKILL, and its parent goes on.
 TEST_CASE("test_a_child_that_touches_too_much_is_killed_and_its_parent_waits_for_it") {
   Proc g;
@@ -272,6 +319,63 @@ TEST_CASE("test_mremap_moves_shrinks_and_grows_a_lazy_area") {
   CHECK_EQ(g.x(18), -kEfault);
 }
 
+TEST_CASE("test_fixed_moves_do_not_raise_the_peak_even_when_the_source_stays_mapped") {
+  for (const uint64_t from : {12 * kMiB, kLazyHi - 8 * kMiB}) {
+    for (const uint64_t to : {16 * kMiB, kLazyHi - 16 * kMiB}) {
+      for (const int flags : {3, 7}) {
+        Guest c;
+        c.sys(NR_mmap, {from, kMiB, 3, 0x32, ~0ull, 0});
+        touch_pages(c, from, kMiB / kPage);
+        c.sys(NR_mremap, {from, kMiB, kMiB, (uint64_t) flags, to}, 19);
+        peek(c, to + kPage, 20);
+        c.finish();
+        Proc g;
+        g.start(c);
+        armu_memory_process before = {}, after = {};
+        REQUIRE_EQ(armu_linux_memory_process(g.p, 0, &before), ARMU_OK);
+        g.run();
+        REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+        CHECK_EQ(g.x(19), to);
+        CHECK_EQ(g.x(20), 1);
+        REQUIRE_EQ(armu_linux_memory_process(g.p, 0, &after), ARMU_OK);
+        CHECK_EQ(after.held_bytes, before.held_bytes + kMiB);
+        CHECK_EQ(after.peak_bytes, after.held_bytes);
+      }
+    }
+  }
+}
+
+TEST_CASE("test_a_refused_fixed_move_preserves_both_mappings_and_the_page_count") {
+  const uint64_t from = kLazyHi - 8 * kMiB, to = 16 * kMiB;
+  Guest c;
+  c.sys(NR_mmap, {from, kPage, 3, 0x32, ~0ull, 0});
+  c.sys(NR_mmap, {to, kPage, 3, 0x32, ~0ull, 0});
+  poke(c, from, 41);
+  poke(c, to, 42);
+  c.sys(NR_mremap, {from, kPage, kPage, 7, to}, 19);
+  peek(c, from, 20);
+  peek(c, to, 21);
+  c.sys(NR_mremap, {from, kPage, kPage, 7, to}, 22);
+  peek(c, to, 23);
+  c.finish();
+  Proc g;
+  g.start(c);
+  armu_memory_process before = {}, after = {};
+  REQUIRE_EQ(armu_linux_memory_process(g.p, 0, &before), ARMU_OK);
+  armu_linux_test_refuse(1, 0);
+  g.run();
+  armu_linux_test_refuse(0, 0);
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEnomem);
+  CHECK_EQ(g.x(20), 41);
+  CHECK_EQ(g.x(21), 42);
+  CHECK_EQ(g.x(22), to);
+  CHECK_EQ(g.x(23), 41);
+  REQUIRE_EQ(armu_linux_memory_process(g.p, 0, &after), ARMU_OK);
+  CHECK_EQ(after.held_bytes, before.held_bytes + kPage);
+  CHECK_EQ(after.peak_bytes, before.held_bytes + 2 * kPage);
+}
+
 TEST_CASE("test_mremap_fixed_moves_a_lazy_area_over_what_is_at_the_address") {
   Proc g;
   Guest c;
@@ -284,12 +388,14 @@ TEST_CASE("test_mremap_fixed_moves_a_lazy_area_over_what_is_at_the_address") {
   c.sys(NR_mremap, {to, 4 * kMiB, kPage, 3, a}, 22);
   peek(c, a, 23);
   c.sys(NR_mremap, {to, kPage, kPage, 1}, 24)
-      .sys(NR_mremap, {a, kPage, kPage, 3, kBuf & ~(kPage - 1)}, 25)  // the direct region
-      .finish();
+      .sys(NR_mremap, {a, kPage, kPage, 3, kStackLo - kPage}, 25);  // the direct region
+  peek(c, kStackLo - kPage, 26);
+  c.finish();
   g.start(c);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mremap to a fixed address across the direct region and the lazy areas");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(25), kStackLo - kPage);
+  CHECK_EQ(g.x(26), 0x5a);
   CHECK_EQ(g.x(20), to);
   CHECK_EQ(g.x(21), 0x5a);
   CHECK_EQ(g.x(22), a);
@@ -636,6 +742,7 @@ TEST_CASE("test_a_call_whose_buffer_no_mapping_holds_fails_with_efault_and_chang
         .sys(NR_openat, {kAtFdcwd, at + 4 * kPage, 0, 0}, r + 4);
     r += 5;
   }
+  for (unsigned i = 0; i < 5; ++i) peek(c, kGap + i * kPage, 10);   // Back the gap before inspecting it through the engine.
   c.sys(NR_write, {1, kBase - kPage - 8, 16}, 30)          // the last 8 bytes of the heap, then a page that is not the heap's: a short write
       .sys(NR_lseek, {3, 0, 1}, 19)                        // the file was not read
       .finish();
@@ -670,6 +777,7 @@ TEST_CASE("test_a_call_reaches_the_pages_of_a_reservation_that_mprotect_opened")
       .sys(NR_read, {3, kOpen + 4 * kPage, kPage}, 27)     // the page above
       .finish();
   g.start(c);
+  g.host.now_ns += 5000000000ll;
   g.put_str(kPath, "/f");
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
@@ -684,7 +792,7 @@ TEST_CASE("test_a_call_reaches_the_pages_of_a_reservation_that_mprotect_opened")
   CHECK_EQ(std::string(g.host.out.c_str()), "ffffffffffffffff");       // then the 8 zeros of the short write
   CHECK_EQ(g.host.out.size(), 24);
   CHECK_EQ(g.get(kOpen + kPage, 1)[0], 'f');
-  CHECK_EQ(g.get64(kOpen + 2 * kPage), 5);                 // the seconds of the clock of the host of these tests
+  CHECK_EQ(g.get64(kOpen + 2 * kPage), 5);                 // seconds since the run began
   CHECK_EQ(damaged_pages(g, kArea), 0);
 }
 
@@ -801,6 +909,76 @@ TEST_CASE("test_madv_wipeonfork_goes_with_a_mapping_that_mremap_moved") {
   CHECK_EQ(g.host.out == std::string("\0\0AB", 4), true);
 }
 
+TEST_CASE("test_mremap_tail_stop_still_moves_the_surviving_page") {
+  Proc g;
+  Guest c;
+  const uint64_t from = kLazyHi - kPage, to = kLazyHi - kMiB;
+  c.sys(NR_mmap, {from, kPage, 3, 0x32, ~0ull, 0});
+  poke(c, from, 0x41);
+  c.sys(NR_mremap, {from, 2 * kPage, kPage, 3, to}).finish();
+  g.start(c);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.out.reason, ARMU_STOP_UNIMPLEMENTED);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented munmap of [0x800000000000, 0x800000001000): outside the mmap areas");
+  const auto all = mappings_of(g.p, 0);
+  CHECK_EQ(at(all, from).m.end, 0);
+  REQUIRE_EQ(at(all, to).m.end, to + kPage);
+  CHECK_EQ(g.get32(to), 0x41);
+}
+
+TEST_CASE("test_mremap_refill_stop_keeps_the_memfd_destination") {
+  Proc g;
+  Guest c;
+  const uint64_t from = kLazyHi - 3 * kPage, to = kLazyHi - kMiB;
+  c.sys(NR_memfd_create, {kPath, 0}).sys(NR_ftruncate, {3, kPage}).sys(NR_mmap, {from, kPage, 3, 0x12, 3, 0});
+  poke(c, from, 0x42);
+  constexpr uint64_t flags = 7;  // MAYMOVE | FIXED | DONTUNMAP
+  SUBCASE("one page") {
+    c.sys(NR_mremap, {from, kPage, kPage, flags, to});
+  }
+  SUBCASE("the stop prevents moving another page beyond a hole") {
+    c.sys(NR_mmap, {from + 2 * kPage, kPage, 3, 0x32, ~0ull, 0});
+    c.sys(NR_mremap, {from, 3 * kPage, 3 * kPage, flags, to});
+  }
+  c.finish();
+  g.start(c);
+  g.put_str(kPath, "m");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.out.reason, ARMU_STOP_UNIMPLEMENTED);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented madvise MADV_DONTNEED of a mapping of a file, of the program or of its interpreter");
+  const auto all = mappings_of(g.p, 0);
+  CHECK_EQ(at(all, from).m.end, from + kPage);
+  CHECK_EQ(at(all, from).m.rss_bytes, 0);
+  REQUIRE_EQ(at(all, to).m.end, to + kPage);
+  CHECK_EQ(at(all, to + 2 * kPage).m.end, 0);
+  CHECK_EQ(g.get32(to), 0x42);
+}
+
+TEST_CASE("test_madvise_restore_stop_spares_the_anonymous_page") {
+  Proc g;
+  Guest c;
+  const uint64_t file = kStackLo - 2 * kPage, anon = file + kPage;
+  g.host.add("/f", false, "x");
+  // Both mmap and the refill read the byte and then EOF. Fail the seek back after the second EOF.
+  g.host.during_read = [&] { if (g.host.file_reads == 4) g.host.seek_fails = true; };
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0})
+      .sys(NR_mmap, {file, kPage, 3, 0x12, 3, 0})
+      .sys(NR_mmap, {anon, kPage, 3, 0x32, ~0ull, 0});
+  poke(c, file, 'y');
+  poke(c, anon, 'z');
+  c.sys(NR_madvise, {file, 2 * kPage, kMadvDontneed}).finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.out.reason, ARMU_STOP_HOST);
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "mmap: the host did not move the file back to its position");
+  CHECK_EQ(g.get32(file), 'x');
+  CHECK_EQ(g.get32(anon), 'z');
+}
+
 // The pages a mapping of a file grows by would be the next pages of the file, which the layer no longer has a descriptor for: the run stops by
 // name where zeros would be a wrong answer.
 TEST_CASE("test_mremap_that_grows_a_mapping_of_a_file_stops_by_name") {
@@ -913,26 +1091,67 @@ TEST_CASE("test_mremap_grows_a_mapping_of_dev_zero_with_zeros") {
   CHECK_EQ(g.x(22), 0);
 }
 
-// A fixed address that is in neither the direct region nor the range of the lazy areas is address space a kernel has and the layer has not: the
-// run stops by name, where an errno would be an answer no kernel gives.
+TEST_CASE("test_fixed_private_file_mapping_past_eof_stays_direct_when_it_fits") {
+  Proc g;
+  Guest c;
+  g.host.add("/f", false, "x");
+  const uint64_t at = kStackLo - 2 * kPage;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19)
+      .sys(NR_mmap, {0, 2 * kPage, 0, 0x822, ~0ull, 0}, 20)   // MAP_DENYWRITE keeps the reservation direct
+      .sys(NR_mmap, {at, 2 * kPage, 1, 0x812, 3, 0}, 21)
+      .sys(NR_mmap, {0, kPage, 3, 0x22, ~0ull, 0}, 22)
+      .sys(NR_mincore, {at, 2 * kPage, kBuf}, 23);
+  peek(c, at + kPage, 24);
+  c.sys(NR_mmap, {kTop, kPage, 3, 0x32, ~0ull, 0}, 25);
+  peek(c, at + kPage, 26);
+  c.finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 7);   // SIGBUS once the mapping at kTop switches the process to paged
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.x(20), at);
+  CHECK_EQ(g.x(21), at);
+  CHECK_EQ(g.get32(at), 'x');
+  CHECK_EQ(g.x(22), at - kPage);
+  CHECK_EQ(g.x(23), 0);
+  CHECK_EQ(memcmp(g.get(kBuf, 2).data(), "\1\0", 2), 0);
+  CHECK_EQ(g.x(24), 0);
+  CHECK_EQ(g.x(25), kTop);
+}
+
+TEST_CASE("test_mmap_at_the_direct_end_switches_the_stack_and_future_mappings") {
+  Proc g;
+  Guest c;
+  const uint64_t across = (1ull << 30) - kPage;
+  c.sys(NR_mmap, {kTop, kPage, 3, 0x32, ~0ull, 0}, 19)
+      .sys(NR_mmap, {across, 2 * kPage, 3, 0x100022, ~0ull, 0}, 20)
+      .sys(NR_mmap, {kTop - kPage, 2 * kPage, 3, 0x100022, ~0ull, 0}, 21)
+      .sys(NR_mmap, {kTop - kPage, 2 * kPage, 3, 0x22, ~0ull, 0}, 22)
+      .sys(kNrMsync, {kTop - kPage, 2 * kPage, 1}, 23)
+      .finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), kTop);
+  CHECK_EQ(g.x(20), across);
+  CHECK_EQ(g.x(21), (uint64_t)-17);   // MAP_FIXED_NOREPLACE meets the stack
+  CHECK_EQ(g.x(22), kLazyHi - 2 * kPage);
+  CHECK_EQ(g.x(23), 0);              // the stack and the adjacent page are both paged
+}
+
 TEST_CASE("test_mmap_at_a_fixed_address_the_layer_has_no_place_for_stops_by_name") {
-  const struct { uint64_t addr, len, flags; const char *range; } cases[] = {
-      {1ull << 36, kMiB, 0x32, "[0x1000000000, 0x1000100000)"},
-      {1ull << 36, kMiB, 0x100022, "[0x1000000000, 0x1000100000)"},                  // MAP_FIXED_NOREPLACE
-      {kTop, kPage, 0x32, "[0x4010000, 0x4011000)"},                                // right above the direct region
-      {kTop - kPage, 2 * kPage, 0x32, "[0x400f000, 0x4011000)"},                    // out of the direct region
-      {(1ull << 40) - kPage, 2 * kPage, 0x32, "[0xfffffff000, 0x10000001000)"},     // into the range of the lazy areas
-      {1ull << 47, kPage, 0x32, "[0x800000000000, 0x800000001000)"},                // above the lazy areas
-  };
-  for (const auto &k : cases) {
+  for (const bool stack : {false, true}) {
     Proc g;
     Guest c;
-    c.sys(NR_mmap, {k.addr, k.len, 3, k.flags, ~0ull, 0}, 19).finish();
+    c.sys(NR_mmap, {stack ? kTop - kPage : 1ull << 47, stack ? 2 * kPage : kPage, 3, 0x32, ~0ull, 0}, 19).finish();
     g.start(c);
     g.run();
     CHECK_EQ(g.result, ARMU_LINUX_STOP);
-    const std::string reason = std::string("unimplemented mmap MAP_FIXED at ") + k.range + ": at a fixed address outside the direct region and the lazy areas";
-    CHECK_EQ(std::string(armu_linux_message(g.p)), reason.c_str());
+    const char *reason = stack ? "unimplemented mmap over the heap or stack"
+                               : "unimplemented mmap MAP_FIXED at [0x800000000000, 0x800000001000): at a fixed address outside the direct region and the lazy areas";
+    CHECK_EQ(std::string(armu_linux_message(g.p)), reason);
   }
 }
 
@@ -966,7 +1185,10 @@ TEST_CASE("test_mincore_reports_no_page_of_an_unopened_reservation") {
   c.sys(NR_mmap, {a, 16 * kPage, 0, 0x32, ~0ull, 0}, 19)
       .sys(NR_mincore, {a, 16 * kPage, kBuf}, 20)
       .sys(NR_mprotect, {a + 4 * kPage, 2 * kPage, 3}, 21)
-      .sys(NR_mincore, {a, 16 * kPage, kBuf + 0x100}, 22)
+      .sys(NR_mincore, {a, 16 * kPage, kBuf + 0x200}, 23);
+  poke(c, a + 4 * kPage, 1);
+  poke(c, a + 5 * kPage, 2);
+  c.sys(NR_mincore, {a, 16 * kPage, kBuf + 0x100}, 22)
       .finish();
   g.start(c);
   g.run();
@@ -975,6 +1197,8 @@ TEST_CASE("test_mincore_reports_no_page_of_an_unopened_reservation") {
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.x(22), 0);
   CHECK_EQ(g.get(kBuf, 16) == std::vector<uint8_t>(16, 0), true);
+  CHECK_EQ(g.x(23), 0);
+  CHECK_EQ(g.get(kBuf + 0x200, 16) == std::vector<uint8_t>(16, 0), true);
   CHECK_EQ(memcmp(g.get(kBuf + 0x100, 16).data(), "\0\0\0\0\1\1\0\0\0\0\0\0\0\0\0\0", 16), 0);
 }
 
@@ -1154,7 +1378,7 @@ TEST_CASE("test_the_direct_region_holds_at_most_65530_areas") {
   c.raw({0xaa1303e0u});   // mov x0, x19
   c.mov(1, 0x1000);
   c.mov(2, 0);
-  c.mov(3, 0x32);
+  c.mov(3, 0x832);   // MAP_DENYWRITE keeps the reservations direct
   c.mov(4, ~0ull);
   c.mov(5, 0);
   c.mov(8, NR_mmap);
@@ -1162,9 +1386,9 @@ TEST_CASE("test_the_direct_region_holds_at_most_65530_areas") {
   c.raw({0x54000001u | ((uint32_t) (top - c.code.size()) & 0x7ffff) << 5});   // b.ne top
   c.raw({0xaa0003f5u});                             // mov x21, x0: the last one that fits
   const uint64_t last = base + 2 * (most - 1) * kPage;
-  c.sys(NR_mmap, {last + 2 * kPage, kPage, 0, 0x32, ~0ull, 0}, 22)   // one more area
-      .sys(NR_mmap, {last + kPage, kPage, 0, 0x32, ~0ull, 0}, 23)    // touches the last one: no new area
-      .sys(NR_mmap, {last + 2 * kPage, kPage, 0, 0x32, ~0ull, 0}, 24)
+  c.sys(NR_mmap, {last + 2 * kPage, kPage, 0, 0x832, ~0ull, 0}, 22)   // one more area
+      .sys(NR_mmap, {last + kPage, kPage, 0, 0x832, ~0ull, 0}, 23)    // touches the last one: no new area
+      .sys(NR_mmap, {last + 2 * kPage, kPage, 0, 0x832, ~0ull, 0}, 24)
       .sys(NR_munmap, {last + kPage, kPage}, 25)                     // would cut the last area in two
       .sys(NR_munmap, {base, kPage}, 26)                             // one area fewer
       .sys(NR_munmap, {last + kPage, kPage}, 27)

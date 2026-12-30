@@ -1,0 +1,16 @@
+keep half = yes
+write buffer = 32768
+fstat across = 0
+read buffer = 32768
+child = 0
+moved = yes
+write across = 16
+write whole = 8192
+read across = 16
+uname across = 0
+getrandom across = 16
+mincore = 0
+open across = 1
+first = 1
+second = 2
+exit 0

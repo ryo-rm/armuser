@@ -89,8 +89,7 @@ export interface Child {
    * Sends `signal` (a whole number from 0 to 64, or a name such as 'SIGTERM'; default 'SIGTERM') to the command, as `Session.sendSignal` does to its initial process. Returns true when it was
    * sent, and false once the command has ended or its guest is gone. Signal 0 only tells whether the command can still be signalled. Before the program is loaded, the command is a process
    * before exec with the default actions: a signal that ends a process ends it there, one that is ignored by default is ignored, and a stop signal throws.
-   * A command that is not ended by the signal goes on. A RangeError or a TypeError for a signal that is none of these; an ArmuserError with the code ERR_ARMUSER_UNIMPL for SIGSTOP,
-   * and for SIGTSTP, SIGTTIN and SIGTTOU while they have their default action.
+   * Once loaded, a stopped command waits for SIGCONT or SIGKILL. A RangeError or a TypeError for a signal that is none of these; an ArmuserError with the code ERR_ARMUSER_UNIMPL for a stop signal before the program loads.
    */
   kill(signal?: number | SignalName): boolean;
   /**
@@ -227,7 +226,7 @@ export function spawn(options: SpawnOptions): Child {
       return live.sendSignal(signo);
     }
     if (signo === 0 || IGNORED_BY_DEFAULT.has(signo)) return true;
-    if (STOPPING_BY_DEFAULT.has(signo)) throw new ArmuserError('ERR_ARMUSER_UNIMPL', `${signalName(signo)} would stop the process, which the layer does not do`);
+    if (STOPPING_BY_DEFAULT.has(signo)) throw new ArmuserError('ERR_ARMUSER_UNIMPL', `${signalName(signo)} cannot stop a command before the program loads`);
     remembered ??= signo;
     gone.abort();   // lets go of a fetch the start waits for
     return true;

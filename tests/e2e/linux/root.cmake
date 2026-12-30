@@ -1,6 +1,6 @@
 # Makes the directory tree a system-call test program sees as "/": a few files, a directory, symbolic links, an empty directory to write in, and the programs.
-# `node tests/e2e/linux/oracle.mjs` (the JavaScript test and the recording) and the CTest entries of the native preset both run this script.
-# Arguments: -DROOT=<the directory to make> -DBUILD=<the output directory of build.cmake> -DEXT=<directory of the pinned downloads> -DPROGRAMS=<program,...>
+# `pnpm record:linux` (the JavaScript test and the recording) and the CTest entries of the native preset both run this script.
+# Arguments: -DROOT=<the directory to make> -DBUILD=<the output directory of the guest project> -DEXT=<directory of the pinned downloads> -DPROGRAMS=<program,...>
 string(REPLACE "," ";" PROGRAMS "${PROGRAMS}")
 file(REMOVE_RECURSE ${ROOT})
 set(RX OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
@@ -36,15 +36,14 @@ foreach(name IN LISTS PROGRAMS)
   file(CHMOD ${ROOT}/bin/${name} PERMISSIONS ${RX})
 endforeach()
 # The interpreter and the C library of musl, as the package has them: ld-musl-aarch64.so.1 is the library, and libc.musl-aarch64.so.1 links to it.
-execute_process(COMMAND tar -xzf ${EXT}/alpine-musl-1.2.6-r3.apk -C ${ROOT} lib/ld-musl-aarch64.so.1 lib/libc.musl-aarch64.so.1 RESULT_VARIABLE rc)
-if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "cannot unpack musl")
-endif()
+execute_process(COMMAND tar -xzf ${EXT}/alpine-musl-1.2.6-r3.apk -C ${ROOT} lib/ld-musl-aarch64.so.1 lib/libc.musl-aarch64.so.1 COMMAND_ERROR_IS_FATAL ANY)
 # The libraries the C++ program is linked against, and the one it loads.
-execute_process(COMMAND tar -xzf ${EXT}/alpine-libgcc-15.2.0-r5.apk -C ${ROOT} usr/lib/libgcc_s.so.1 RESULT_VARIABLE rc)
-execute_process(COMMAND tar -xzf ${EXT}/alpine-libstdcxx-15.2.0-r5.apk -C ${ROOT} usr/lib/libstdc++.so.6 usr/lib/libstdc++.so.6.0.34 RESULT_VARIABLE rc2)
-if(NOT rc EQUAL 0 OR NOT rc2 EQUAL 0)
-  message(FATAL_ERROR "cannot unpack libgcc and libstdc++")
-endif()
+execute_process(COMMAND tar -xzf ${EXT}/alpine-libgcc-15.2.0-r5.apk -C ${ROOT} usr/lib/libgcc_s.so.1 COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND tar -xzf ${EXT}/alpine-libstdcxx-15.2.0-r5.apk -C ${ROOT} usr/lib/libstdc++.so.6 usr/lib/libstdc++.so.6.0.34 COMMAND_ERROR_IS_FATAL ANY)
 file(COPY_FILE ${BUILD}/libcxxplug.so ${ROOT}/lib/libcxxplug.so)
 file(CHMOD ${ROOT}/lib/libcxxplug.so PERMISSIONS ${RX})
+if(PROGRAM STREQUAL "jobshell")
+  execute_process(COMMAND tar -xzf ${EXT}/busybox-static-1.37.0-r35.apk -C ${ROOT} bin/busybox.static COMMAND_ERROR_IS_FATAL ANY)
+  file(RENAME ${ROOT}/bin/busybox.static ${ROOT}/bin/busybox)
+  file(CREATE_LINK busybox ${ROOT}/bin/cat SYMBOLIC)
+endif()

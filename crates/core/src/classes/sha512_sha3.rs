@@ -1,53 +1,101 @@
-// FEAT_SHA512 and FEAT_SHA3: the SHA-512 hash steps (SHA512H, SHA512H2, SHA512SU0, SHA512SU1) and the Keccak helpers EOR3, BCAX, RAX1 and XAR (FIPS 180-4, FIPS 202).
-// All of them work on whole 128-bit registers as two 64-bit lanes and touch no flags, memory or FPSR, so none can fault.
-use crate::vmem::Mem;
-use crate::decode::{Insn, Op, EMPTY};
+//! SHA-512 hash steps and Keccak helpers (FIPS 180-4 and FIPS 202).
+//! Each instruction updates two 64-bit lanes without affecting flags or FPSR.
+#![forbid(unsafe_code)]
+
+use crate::bits::{byte, field, low32, Reg};
+use crate::decode::{Insn, Op};
 use crate::features::Feat;
-use crate::state::*;
+use crate::simd_lanes::W;
+use crate::simd_operands::Registers;
+use crate::state::{CpuState, Flow};
+use crate::vmem::Mem;
 
 pub const REPORTS: &[Feat] = &[Feat::SHA512, Feat::SHA3];
 pub const ENDS_BLOCK: bool = false;
 pub const TOP: u32 = super::top(&[0x0e]);
 
-// Insn: b = the kind below, rd = Vd, rn = Vn, rm = Vm, ra = Va (EOR3, BCAX), imm = the rotate of XAR.
-const SHA512H: u8 = 0;
-const SHA512H2: u8 = 1;
-const SHA512SU0: u8 = 2;
-const SHA512SU1: u8 = 3;
+// The emitter also reads these stored codes.
 pub(crate) const EOR3: u8 = 4;
 pub(crate) const BCAX: u8 = 5;
 pub(crate) const RAX1: u8 = 6;
 pub(crate) const XAR: u8 = 7;
 
-pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
-    let mut i = Insn { op: Op::SHA512_SHA3, rd: (w & 31) as u8, rn: ((w >> 5) & 31) as u8, rm: ((w >> 16) & 31) as u8, ..EMPTY };
-    if (w & 0xff000000) != 0xce000000 {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Hash,
+    Hash2,
+    Schedule0,
+    Schedule1,
+    Eor3(Reg),
+    Bcax(Reg),
+    Rax1,
+    Xar(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sha512Sha3 {
+    pub(crate) regs: Registers,
+    pub(crate) kind: Kind,
+}
+
+impl Sha512Sha3 {
+    fn decode(word: u32) -> Option<Self> {
+        let kind = match word & 0xffe0_fc00 {
+            0xce60_8000 => Kind::Hash,
+            0xce60_8400 => Kind::Hash2,
+            0xce60_8800 => Kind::Schedule1,
+            0xce60_8c00 => Kind::Rax1,
+            _ if word & 0xffff_fc00 == 0xcec0_8000 => Kind::Schedule0,
+            _ if word & 0xffe0_8000 == 0xce00_0000 => Kind::Eor3(Reg::new(byte(word, 10, 5))),
+            _ if word & 0xffe0_8000 == 0xce20_0000 => Kind::Bcax(Reg::new(byte(word, 10, 5))),
+            _ if word & 0xffe0_0000 == 0xce80_0000 => Kind::Xar(field(word, 10, 6)),
+            _ => return None,
+        };
+        Some(Self { regs: Registers::decode(word), kind })
     }
-    let kind = if (w & 0xffe08000) == 0xce000000 {
-        i.ra = ((w >> 10) & 31) as u8;
-        EOR3
-    } else if (w & 0xffe08000) == 0xce200000 {
-        i.ra = ((w >> 10) & 31) as u8;
-        BCAX
-    } else if (w & 0xffe00000) == 0xce800000 {
-        i.imm = ((w >> 10) & 63) as i64;
-        XAR
-    } else if (w & 0xffe0fc00) == 0xce608000 {
-        SHA512H
-    } else if (w & 0xffe0fc00) == 0xce608400 {
-        SHA512H2
-    } else if (w & 0xffe0fc00) == 0xce608800 {
-        SHA512SU1
-    } else if (w & 0xffe0fc00) == 0xce608c00 {
-        RAX1
-    } else if (w & 0xfffffc00) == 0xcec08000 {
-        SHA512SU0
-    } else {
-        return None;
-    };
-    i.b = kind;
-    Some(Ok(i))
+
+    fn store(self) -> Insn {
+        let mut i = self.regs.store(Op::SHA512_SHA3);
+        i.b = match self.kind {
+            Kind::Hash => 0,
+            Kind::Hash2 => 1,
+            Kind::Schedule0 => 2,
+            Kind::Schedule1 => 3,
+            Kind::Rax1 => RAX1,
+            Kind::Xar(r) => {
+                i.imm = i64::from(r);
+                XAR
+            }
+            Kind::Eor3(ra) => {
+                i.ra = ra.number();
+                EOR3
+            }
+            Kind::Bcax(ra) => {
+                i.ra = ra.number();
+                BCAX
+            }
+        };
+        i
+    }
+
+    #[inline]
+    pub(crate) fn of(i: &Insn) -> Self {
+        let kind = match i.b {
+            0 => Kind::Hash,
+            1 => Kind::Hash2,
+            2 => Kind::Schedule0,
+            3 => Kind::Schedule1,
+            RAX1 => Kind::Rax1,
+            XAR => Kind::Xar(low32(i.imm.cast_unsigned())),
+            EOR3 => Kind::Eor3(Reg::new(i.ra)),
+            _ => Kind::Bcax(Reg::new(i.ra)),
+        };
+        Self { regs: Registers::of(i), kind }
+    }
+}
+
+pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
+    Sha512Sha3::decode(w).map(|x| Ok(x.store()))
 }
 
 #[inline(always)]
@@ -68,39 +116,78 @@ fn small_sigma1(x: u64) -> u64 {
 }
 
 #[inline(always)]
+fn hash((m0, m1): W, (n0, n1): W, (d0, d1): W) -> W {
+    let t1 = ((m1 & n0) ^ (!m1 & n1)).wrapping_add(big_sigma1(m1)).wrapping_add(d1);
+    let t = t1.wrapping_add(m0);
+    let t0 = ((t & m1) ^ (!t & n0)).wrapping_add(big_sigma1(t)).wrapping_add(d0);
+    (t0, t1)
+}
+
+#[inline(always)]
+fn hash2((m0, m1): W, (n0, _): W, (d0, d1): W) -> W {
+    let t1 = ((n0 & m1) ^ (n0 & m0) ^ (m1 & m0)).wrapping_add(big_sigma0(m0)).wrapping_add(d1);
+    let t0 = ((t1 & m0) ^ (t1 & m1) ^ (m1 & m0)).wrapping_add(big_sigma0(t1)).wrapping_add(d0);
+    (t0, t1)
+}
+
+impl Sha512Sha3 {
+    #[inline(always)]
+    fn result(self, st: &CpuState) -> W {
+        let regs = self.regs;
+        let n = || st.v_pair(regs.rn);
+        let m = || st.v_pair(regs.rm);
+        let d = || st.v_pair(regs.rd);
+
+        match self.kind {
+            Kind::Hash => hash(m(), n(), d()),
+            Kind::Hash2 => hash2(m(), n(), d()),
+            Kind::Schedule0 => {
+                let (d0, d1) = d();
+                (d0.wrapping_add(small_sigma0(d1)), d1.wrapping_add(small_sigma0(n().0)))
+            }
+            Kind::Schedule1 => {
+                let (n0, n1) = n();
+                let (d0, d1) = d();
+                let (m0, m1) = m();
+                (d0.wrapping_add(small_sigma1(n0)).wrapping_add(m0), d1.wrapping_add(small_sigma1(n1)).wrapping_add(m1))
+            }
+            Kind::Rax1 => {
+                let (n0, n1) = n();
+                let (m0, m1) = m();
+                (n0 ^ m0.rotate_left(1), n1 ^ m1.rotate_left(1))
+            }
+            Kind::Xar(r) => {
+                let (n0, n1) = n();
+                let (m0, m1) = m();
+                ((n0 ^ m0).rotate_right(r), (n1 ^ m1).rotate_right(r))
+            }
+            Kind::Eor3(ra) => {
+                let (n0, n1) = n();
+                let (m0, m1) = m();
+                let (a0, a1) = st.v_pair(ra);
+                (n0 ^ m0 ^ a0, n1 ^ m1 ^ a1)
+            }
+            Kind::Bcax(ra) => {
+                let (n0, n1) = n();
+                let (m0, m1) = m();
+                let (a0, a1) = st.v_pair(ra);
+                (n0 ^ (m0 & !a0), n1 ^ (m1 & !a1))
+            }
+        }
+    }
+}
+#[inline(always)]
 pub fn exec(i: &Insn, st: &mut CpuState, _m: &mut Mem) -> Flow {
-    let (d0, d1) = vr2(st, i.rd);
-    let (n0, n1) = vr2(st, i.rn);
-    let (m0, m1) = vr2(st, i.rm);
-    let (r0, r1) = match i.b {
-        // Two rounds of SHA-512 (SHA512H, with the sum of the round constant and message word in Vd) and the matching new state (SHA512H2).
-        SHA512H => {
-            let t1 = ((m1 & n0) ^ (!m1 & n1)).wrapping_add(big_sigma1(m1)).wrapping_add(d1);
-            let t = t1.wrapping_add(m0);
-            let t0 = ((t & m1) ^ (!t & n0)).wrapping_add(big_sigma1(t)).wrapping_add(d0);
-            (t0, t1)
-        }
-        SHA512H2 => {
-            let t1 = ((n0 & m1) ^ (n0 & m0) ^ (m1 & m0)).wrapping_add(big_sigma0(m0)).wrapping_add(d1);
-            let t0 = ((t1 & m0) ^ (t1 & m1) ^ (m1 & m0)).wrapping_add(big_sigma0(t1)).wrapping_add(d0);
-            (t0, t1)
-        }
-        SHA512SU0 => (d0.wrapping_add(small_sigma0(d1)), d1.wrapping_add(small_sigma0(n0))),
-        SHA512SU1 => (d0.wrapping_add(small_sigma1(n0)).wrapping_add(m0), d1.wrapping_add(small_sigma1(n1)).wrapping_add(m1)),
-        RAX1 => (n0 ^ m0.rotate_left(1), n1 ^ m1.rotate_left(1)),
-        XAR => {
-            let r = (i.imm & 63) as u32;
-            ((n0 ^ m0).rotate_right(r), (n1 ^ m1).rotate_right(r))
-        }
-        EOR3 => {
-            let (a0, a1) = vr2(st, i.ra);
-            (n0 ^ m0 ^ a0, n1 ^ m1 ^ a1)
-        }
-        _ => {
-            let (a0, a1) = vr2(st, i.ra);
-            (n0 ^ (m0 & !a0), n1 ^ (m1 & !a1))
-        }
-    };
-    vw2(st, i.rd, r0, r1);
+    let op = Sha512Sha3::of(i);
+    st.set_v_pair(op.regs.rd, op.result(st));
     Flow::Next
+}
+
+#[test]
+fn operands_round_trip() -> Result<(), &'static str> {
+    for word in [0xce62_8020, 0xce62_8420, 0xcec0_8020, 0xce62_8820, 0xce1f_7fff, 0xce3f_7fff, 0xce62_8c20, 0xce82_fc20] {
+        let x = Sha512Sha3::decode(word).ok_or("valid SHA512/SHA3 form")?;
+        assert_eq!(Sha512Sha3::of(&x.store()), x);
+    }
+    Ok(())
 }

@@ -1,4 +1,4 @@
-// Regenerate with node tests/difftest/a32/encoding-table.ts build/ext/aarchmrs-Instructions.json
+// Regenerate with pnpm encodings:a32
 import fs from 'node:fs';
 import { load } from '../../../tools/a64spec.ts';
 import type { Cube, Leaf } from '../../../tools/a64spec.ts';
@@ -108,6 +108,8 @@ for (const wide of [false, true]) {
   }
   // Reserved hints execute as NOP in the frontend's ARMv8-A profile.
   groups.set('Hint', wide ? [[0xffffff00, 0xf3af8000]] : [[0xff0f, 0xbf00]]);
+  // The exhaustive check rejects the reserved CRC size separately.
+  if (wide) groups.set('Crc', [[0xffe0f0c0, 0xfac0f080]]);
   let reference = header + 'use super::Family;\n#[rustfmt::skip]\npub(super) const ROWS: &[(u32,u32,Family)] = &[\n';
   for (const [kind, raw] of groups) {
     if (kind === 'Outside' || kind === 'Undefined') continue;

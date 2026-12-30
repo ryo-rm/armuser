@@ -3,6 +3,7 @@
 // Devices are served as the Node host does (../devices.ts): the same ones, the same answers.
 // Time is virtual, so a run is reproducible: the monotonic clock ticks 1 microsecond at each reading, and sleep moves it forward at once.
 // Standard input is bytes given at the start, or a ReadableStream the embedder fills while the guest runs: the guest then waits for it.
+import { streamChoices } from '../stdio.js';
 import * as dev from '../devices.js';
 import { ArmuserError, HostError } from '../error.js';
 import type { DriveHooks, Host } from '../host.js';
@@ -443,7 +444,8 @@ export type PipedHostOptions = Omit<MemoryHostOptions, 'stdout' | 'stderr'> & { 
  */
 export function memoryHost(options: MemoryHostOptions & { fetchFile: NonNullable<MemoryHostOptions['fetchFile']> }): Host & Required<DriveHooks>;
 export function memoryHost(options?: MemoryHostOptions): Host & Required<Pick<DriveHooks, 'wait'>>;
-export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), stdout = () => {}, stderr = () => {}, realtimeNs = 1735689600000000000n, random, sleep = true, udp, unixSockets = {}, fetchFile, fetchedFilesBytes }: PipedHostOptions = {}): Host & Required<Pick<DriveHooks, 'wait'>> & Pick<DriveHooks, 'supplyFile'> {
+export function memoryHost(options: PipedHostOptions = {}): Host & Required<Pick<DriveHooks, 'wait'>> & Pick<DriveHooks, 'supplyFile'> {
+  const { fs = new MemoryFs(), stdin = new Uint8Array(0), stdout = () => {}, stderr = () => {}, realtimeNs = 1735689600000000000n, random, sleep = true, udp, unixSockets = {}, fetchFile, fetchedFilesBytes } = options;
   if (fetchFile !== undefined && typeof fetchFile !== 'function') throw new TypeError('fetchFile is a function (path, signal) => Promise<Uint8Array | AsyncIterable<Uint8Array>>');
   if (fetchedFilesBytes !== undefined && !(Number.isFinite(fetchedFilesBytes) && fetchedFilesBytes >= 0)) throw new RangeError('fetchedFilesBytes is a number of bytes, 0 or more');
   if (!(stdin instanceof Uint8Array) && typeof stdin?.getReader !== 'function') throw new TypeError('stdin is a Uint8Array or a ReadableStream');
@@ -736,6 +738,7 @@ export function memoryHost({ fs = new MemoryFs(), stdin = new Uint8Array(0), std
   const isEmptyDir = (n: FsNode): boolean => n.kind === 'dir' && n.entries.size === 0;
 
   return {
+    ...streamChoices(options),
     read: (fd, bytes) => guarded(() => {
       const h = handles.get(fd);
       if (!h || h.sink || h.arrived) fail('EBADF');

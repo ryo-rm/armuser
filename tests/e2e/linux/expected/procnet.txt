@@ -1,0 +1,28 @@
+self/net
+read after thread exit = 3
+bind path = 0
+bind abstract = 0
+listen = 0
+connect = 0
+rows before accept = 3
+Num       RefCount Protocol Flags    Type St Inode Path
+ADDRESS: 00000003 00000000 00000000 0001 02 0 /work/procnet
+rows after accept = 4
+ADDRESS: 00000002 00000000 00010000 0001 01 INODE /work/procnet
+ADDRESS: 00000003 00000000 00000000 0001 03 INODE @procnet@client
+ADDRESS: 00000003 00000000 00000000 0001 03 INODE /work/procnet
+ADDRESS: 00000002 00000000 00000000 0002 01 INODE
+bind datagram = 0
+connect datagram = 0
+rows connected = 5
+ADDRESS: 00000003 00000000 00000000 0002 03 INODE @procnet-dgram
+ADDRESS: 00000002 00000000 00000000 0002 03 INODE
+rows after close = 4
+ADDRESS: 00000002 00000000 00000000 0002 03 INODE @procnet-dgram
+privileged write = EACCES
+missing = ENOENT
+below unix = ENOTDIR
+directory = ENOTDIR
+setuid = 0
+write = EACCES
+exit 0

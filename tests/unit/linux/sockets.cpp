@@ -86,14 +86,14 @@ TEST_CASE("every_loopback_address_is_of_the_run") {
   CHECK_EQ(g.x(22), -111);   // ECONNREFUSED: the socket at the address does not listen
 }
 
-TEST_CASE("the_options_the_layer_does_not_take_are_enoprotoopt") {
+TEST_CASE("invalid_multicast_requests_are_checked_before_option_support") {
   Guest membership, options, group;
   membership.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 35, kBuf, 8}, 19).finish();   // IP_ADD_MEMBERSHIP
-  CHECK_EQ(socket_answer(membership), -92);
+  CHECK_EQ(socket_answer(membership), -22);
   options.sys(kSocket, {kInet, kStream, 0}).sys(kSetsockopt, {3, 0, 4, kBuf, 4}, 19).finish();      // IP_OPTIONS
   CHECK_EQ(socket_answer(options), -92);
   group.sys(kSocket, {kInet6, kStream, 0}).sys(kSetsockopt, {3, 41, 20, kBuf, 20}, 19).finish();    // IPV6_JOIN_GROUP
-  CHECK_EQ(socket_answer(group), -92);
+  CHECK_EQ(socket_answer(group), -71);
 }
 
 TEST_CASE("a_receive_that_faults_keeps_the_write_it_could_not_finish") {
@@ -143,7 +143,7 @@ TEST_CASE("the_ends_of_sends_a_queue_keeps_are_bounded") {
 }
 
 TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {
-  Guest ancillary, timed, whole;
+  Guest ancillary;
   // A control message of the IP level on an internet socket, which a kernel may act on.
   ancillary.sys(kSocket, {kInet, kDatagram, 0}).sys(kSendmsg, {3, kMessage, 0}).finish();
   {
@@ -155,10 +155,6 @@ TEST_CASE("the_uses_of_a_socket_the_layer_does_not_have_stop_by_name") {
     CHECK_EQ(g.result, ARMU_LINUX_STOP);
     CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented sendmsg with ancillary data");
   }
-  timed.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvmmsg, {3, kMessage, 1, 0, kBuf + 0x800}).finish();
-  socket_stops_with(timed, "unimplemented recvmmsg with a timeout that waits");
-  whole.sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300}).sys(kRecvfrom, {3, kBuf, 4, 0x100, 0, 0}).finish();
-  socket_stops_with(whole, "unimplemented recvfrom with MSG_WAITALL that waits for all the bytes");
 }
 
 // MSG_WAITALL asks nothing of a receive that need not wait: the bytes are there, or the peer sends no more.
@@ -179,6 +175,54 @@ TEST_CASE("a_receive_with_msg_waitall_that_need_not_wait_gives_what_is_there") {
   CHECK_EQ(g.x(19), 4);
   CHECK_EQ(g.x(20), 4);
   CHECK_EQ(g.x(21), 0);
+}
+
+TEST_CASE("a_parked_vectored_waitall_keeps_its_socket_and_checks_the_remaining_destination") {
+  Proc g;
+  Guest c;
+  constexpr uint64_t second = 0xa00000, tid = kBuf + 0x80;
+  c.sys(NR_mmap, {second, 4096, 3, 0x32, ~0ull, 0}, 21)
+      .sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x300})
+      .sys(kSocketpair, {kUnix, kStream, 0, kBuf + 0x308})
+      .sys(NR_write, {4, kBuf, 1});
+  thread(c, 0, kStacks, tid);
+  c.mov(9, kIn);
+  c.raw({ldrw(10, 9, 0), 0x34ffffeau});  // cbz w10, .-4: wait for the first byte
+  uint64_t peer = 4;
+  SUBCASE("replace the descriptor") {
+    c.sys(NR_dup3, {5, 3, 0});  // dup2(5, 3)
+    c.sys(NR_write, {4, kBuf + 1, 3});  // Complete the pending receive on its original socket.
+    peer = 6;
+  }
+  SUBCASE("unmap the second buffer") { c.sys(NR_munmap, {second, 4096}); }
+  SUBCASE("redirect the second buffer") {
+    c.mov(10, kIn + 8);
+    store(c, 10, kIov + 16);
+  }
+  SUBCASE("invalidate the vector") { c.sys(NR_mprotect, {kIov, 4096, 0}); }
+  c.sys(NR_write, {peer, kBuf + 1, 4}).sys(NR_exit, {0});
+  c.parent().sys(kRecvmsg, {3, kMessage, 0x100}, 19)
+      .sys(NR_futex, {tid, kFutexWait, 101, 0})
+      .sys(kRecvfrom, {3, kIn + 16, 4, 0x40}, 20).finish();
+  g.start(c);
+  g.put(kBuf, "abcde", 5);
+  const uint64_t ranges[] = {kIn, 2, second, 2}, header[] = {0, 0, kIov, 2, 0, 0, 0};
+  g.put(kIov, ranges, sizeof ranges);
+  g.put(kMessage, header, sizeof header);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  REQUIRE_EQ(g.x(21), second);
+  if (peer == 6) {
+    CHECK_EQ(g.x(19), 4);
+    CHECK_EQ(g.get32(kIn), 'a' | ('b' << 8));
+    CHECK_EQ(g.get32(second), 'c' | ('d' << 8));
+  } else {
+    CHECK_EQ(g.x(19), 1);
+    CHECK_EQ(g.get32(kIn), 'a');
+  }
+  CHECK_EQ(g.get32(kIn + 8), 0);
+  CHECK_EQ(g.x(20), 4);
+  CHECK_EQ(g.get32(kIn + 16), g.get32(kBuf + 1));
 }
 
 TEST_CASE("a_peek_leaves_the_bytes_of_a_stream_for_the_next_receive") {
@@ -386,6 +430,79 @@ TEST_CASE("a_peek_of_an_outside_connection_leaves_the_bytes_for_the_next_receive
   CHECK_EQ(memcmp(g.get(kIn + 0x30, 3).data(), "ong", 3), 0);
   CHECK_EQ(g.x(27), 0);
   CHECK_EQ(g.x(28), 0);
+}
+
+TEST_CASE("an_outside_stream_waits_for_the_requested_peek_and_low_water") {
+  for (unsigned flags : {0x102u, 2u, 0u}) {
+    Net g;
+    Guest c;
+    c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16});
+    if (flags != 0x102) c.sys(kSetsockopt, {3, 1, 18, kOne, 4});
+    c.sys(kRecvfrom, {3, kIn, 5, flags, 0, 0}, 20);
+    if (flags) c.sys(NR_read, {3, kIn + 16, 5}, 21);
+    c.finish();
+    g.start(c);
+    put_addresses(g);
+    const int low = 5;
+    g.put(kOne, &low, 4);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    g.w.only().in = "ab";
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    g.w.only().in += "cde";
+    REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(20), 5);
+    CHECK_EQ(text(g, kIn, 5), "abcde");
+    if (flags) CHECK_EQ(text(g, kIn + 16, 5), "abcde");
+  }
+}
+
+TEST_CASE("poll_and_epoll_wait_for_low_water_on_an_outside_stream") {
+  for (bool epoll : {false, true}) {
+    Net g;
+    Guest c;
+    c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16}).sys(kSetsockopt, {3, 1, 18, kOne, 4});
+    if (epoll) c.sys(NR_epoll_create1, {0}).sys(NR_epoll_ctl, {4, 1, 3, kMessage}).sys(NR_epoll_pwait, {4, kIn, 1, ~0ull, 0, 8}, 20);
+    else c.sys(NR_ppoll, {kPollfd, 1, 0, 0, 8}, 20);
+    c.sys(NR_read, {3, kIn + 32, 5}, 21).finish();
+    g.start(c);
+    put_addresses(g);
+    const int low = 5, pollfd[] = {3, 1};
+    const uint64_t event[] = {1, 1};
+    g.put(kMessage, event, sizeof event);
+    g.put(kPollfd, pollfd, sizeof pollfd);
+    g.put(kOne, &low, 4);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    g.w.only().in = "ab";
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    CHECK_EQ(g.x(20), 0);
+    g.w.only().in += "cde";
+    REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(20), 1);
+    CHECK_EQ(g.x(21), 5);
+  }
+}
+
+TEST_CASE("an_outside_stream_with_a_large_low_water_mark_reports_the_end") {
+  for (bool eof : {false, true}) {
+    Net g;
+    Guest c;
+    c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16}).sys(kSetsockopt, {3, 1, 18, kOne, 4})
+        .sys(NR_ppoll, {kPollfd, 1, 0, 0, 8}, 20).sys(kRecvfrom, {3, kIn, 1, 2, 0, 0}, 21).finish();
+    g.start(c);
+    put_addresses(g);
+    const int low = 65537, pollfd[] = {3, 1};
+    g.put(kOne, &low, 4);
+    g.put(kPollfd, pollfd, sizeof pollfd);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    g.w.only().in.assign(low - 1, 'x');
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    if (eof) g.w.only().in_end = true;
+    else g.w.only().in = "y";
+    REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(20), 1);
+    CHECK_EQ(g.x(21), 1);
+    CHECK_EQ(text(g, kIn, 1), "x");
+  }
 }
 
 TEST_CASE("a_close_with_peeked_bytes_nobody_read_asks_the_host_for_a_reset") {
@@ -749,6 +866,24 @@ TEST_CASE("a_reset_is_told_once_to_a_read_and_then_the_connection_is_over") {
   CHECK_EQ(g.w.only().closed, true);
 }
 
+TEST_CASE("a_reset_after_a_partial_waitall_is_told_on_the_next_read") {
+  Net g;
+  Guest c;
+  c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16}).sys(kRecvfrom, {3, kIn, 4, 0x100}, 19)
+      .sys(NR_read, {3, kIn, 4}, 20).sys(NR_read, {3, kIn, 4}, 21).finish();
+  g.go(c);
+  REQUIRE_EQ(g.result, ARMU_LINUX_WAIT);
+  g.w.only().in = "ab";
+  g.again();
+  REQUIRE_EQ(g.result, ARMU_LINUX_WAIT);
+  g.w.only().state = -ARMU_ERRNO_ECONNRESET;
+  g.again();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 2);
+  CHECK_EQ(g.x(20), -kEconnreset);
+  CHECK_EQ(g.x(21), 0);
+}
+
 TEST_CASE("a_reset_is_told_once_to_a_write_that_waited_for_room") {
   Net g;
   g.w.first_full = true;
@@ -887,6 +1022,25 @@ struct Unix : Net {
     run();
   }
 };
+
+TEST_CASE("a_host_unix_stream_reports_a_timeout_once_after_the_waitall_prefix") {
+  Unix g;
+  Guest c;
+  c.sys(kSocket, {kUnix, kStream, 0}).sys(kConnect, {3, kSun, 10}).sys(kRecvfrom, {3, kIn, 4, 0x100}, 19)
+      .sys(NR_read, {3, kIn + 4, 4}, 20).sys(NR_read, {3, kIn + 4, 4}, 21).finish();
+  g.go(c);
+  REQUIRE_EQ(g.result, ARMU_LINUX_WAIT);
+  g.w.only().in = "ab";
+  g.again();
+  REQUIRE_EQ(g.result, ARMU_LINUX_WAIT);
+  g.w.only().state = -110;   // ETIMEDOUT
+  g.again();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 2);
+  CHECK_EQ(g.get32(kIn) & 0xffff, 0x6261u);
+  CHECK_EQ(g.x(20), -110);
+  CHECK_EQ(g.x(21), 0);
+}
 
 TEST_CASE("a_connect_to_a_path_no_file_answers_for_goes_to_the_host_as_a_local_stream_named_by_the_path") {
   Unix g;
@@ -1565,9 +1719,9 @@ TEST_CASE("the_ioctl_requests_that_name_an_interface_answer_for_lo_and_say_no_de
   CHECK_EQ(g.x(27), -25);                                     // ENOTTY
   CHECK_EQ(g.x(28), -9);
   CHECK_EQ(g.x(29), -14);
-  Guest set;                                                  // a request that changes the interface needs a privilege
+  Guest set;                                                  // the empty name names no interface
   set.sys(kSocket, {kInet, kDatagram, 0}).sys(NR_ioctl, {3, 0x8914, kIfr}, 19).finish();
-  CHECK_EQ(socket_answer(set), -1);
+  CHECK_EQ(socket_answer(set), -19);
 }
 
 // The file a bind makes for a name belongs to the process that binds, as the socket of a kernel does.

@@ -18,7 +18,10 @@ interface Allocator {
   armu_wasm_linux_new(mib: number, chunk: number, frames: number, exact: number, hostcall: bigint, period: bigint, limit: bigint, devices: number, uid: number, gid: number, cwd: number, groups: number, groupsLength: number, processors: number): number;
   armu_wasm_linux_set_direct_mmap(p: number, enabled: number): number;
   armu_wasm_linux_exec(p: number, elf: number, length: number, strings: number, argc: number, envc: number): number;
+  armu_wasm_linux_message(p: number): number;
   armu_wasm_linux_step(p: number, budget: number, out: number): number;
+  armu_wasm_linux_pty_master_open_stdio(p: number, rows: number, columns: number): number;
+  armu_wasm_linux_pty_master_ended(p: number, master: number, stop: number): number;
   armu_wasm_linux_after_restore(p: number): number;
   armu_wasm_linux_free(p: number): void;
 }
@@ -72,17 +75,35 @@ function restorePages(x: Allocator, y: Allocator, p: number): void {
 describe('the shape of the module', () => {
   test('it imports only the host table, the page source of a compact snapshot and its place to write pages to, and the sink and the source of a core file', ({ module }) => {
     const names = WebAssembly.Module.imports(module).map((i) => `${i.module}.${i.name}:${i.kind}`).sort();
-    expect(names).toEqual(['close', 'clock', 'fstat', 'mkdir', 'open', 'random', 'read', 'readdir', 'readlink', 'rename', 'seek', 'sleep', 'stat_path', 'unlink', 'utimens', 'write', 'chmod', 'fchmod', 'chown', 'fchown', 'symlink', 'link', 'ftruncate', 'statfs', 'poll', 'connect', 'connect_status', 'shutdown', 'open_datagram', 'sendto', 'recvfrom', 'ioctl', 'mappable']
+    expect(names).toEqual(['close', 'clock', 'fstat', 'mkdir', 'open', 'random', 'read', 'readdir', 'readlink', 'rename', 'seek', 'sleep', 'stat_path', 'unlink', 'utimens', 'write', 'chmod', 'fchmod', 'chown', 'fchown', 'symlink', 'link', 'ftruncate', 'statfs', 'poll', 'connect', 'connect_status', 'shutdown', 'open_datagram', 'sendto', 'recvfrom', 'ioctl', 'mappable', 'kill', 'job_change', 'process_exit']
       .map((f) => `armuser_host.armu_host_${f}:function`).concat('armuser_host.armu_page_source:function', 'armuser_host.armu_swap_out:function', 'armuser_host.armu_core_sink:function', 'armuser_host.armu_core_source:function', 'armuser_host.armu_program_source:function').sort());
   });
 
-  test('it exports the stepped entry, the connections from outside, the host calls, the compact snapshot, its memory and its allocator, and no global', ({ module }) => {
+  test('it exports the stepped entry, the connections from outside, the PTY master, the host calls, the compact snapshot, its memory and its allocator, and no global', ({ module }) => {
     const names = WebAssembly.Module.exports(module).map((e) => `${e.name}:${e.kind}`).sort();
     expect(names).toEqual(['memory:memory', 'calloc:function', 'armu_version:function', 'free:function', 'armu_wasm_compact_reserve:function', 'armu_wasm_kept_end:function',
-      ...['set_direct_mmap', 'block_read', 'set_page_source', 'set_resident_limit', 'set_swap_out', 'page_source_totals'].map((f) => `armu_wasm_linux_${f}:function`), ...['new', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'memory_run', 'memory_process', 'memory_mappings', 'memory_mapping_name', 'first_touch_totals', 'first_touch_chain', 'fetch_requests', 'fetch_path',
+      ...['set_direct_mmap', 'block_read', 'set_page_source', 'set_resident_limit', 'set_swap_out', 'page_source_totals'].map((f) => `armu_wasm_linux_${f}:function`), ...['new', 'new_with_reported_memory', 'new_with_options', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'memory_run', 'memory_process', 'memory_mappings', 'memory_mapping_name', 'first_touch_totals', 'first_touch_chain', 'fetch_requests', 'fetch_path',
         'conn_open', 'conn_read', 'conn_write', 'conn_shutdown', 'conn_close',
+        'pty_master_open_stdio', 'pty_master_write', 'pty_master_read', 'pty_master_poll', 'pty_master_resize', 'pty_master_close', 'pty_master_ended',
         'hostcall', 'hostcall_state_ptr', 'hostcall_hold', 'hostcall_resume', 'mem_read', 'mem_write', 'ioctl_read', 'ioctl_write', 'device_mappings', 'core_write', 'exec_core', 'profile_write', 'profile_clear'].map((f) => `armu_wasm_linux_${f}:function`)].sort());
   });
+});
+
+test('a valid driver stop ends the run and its master', ({ instance }) => {
+  const x = instance(), p = begin(x);
+  const out = load(x, p, tinyElf([B_SELF]));
+  expect(x.armu_wasm_linux_pty_master_open_stdio(p, 24, 80)).toBe(0);
+  expect(x.armu_wasm_linux_pty_master_ended(0, 0, 1)).toBe(-22);
+  expect(x.armu_wasm_linux_pty_master_ended(p, 1, 1)).toBe(-9);
+  expect(x.armu_wasm_linux_pty_master_ended(p, 0, 2)).toBe(-22);
+  expect(x.armu_wasm_linux_pty_master_ended(p, 0, 0)).toBe(0);
+  expect(x.armu_wasm_linux_pty_master_ended(p, 0, 1)).toBe(1);
+  expect(x.armu_wasm_linux_pty_master_ended(p, 0, 0)).toBe(1);
+  expect(x.armu_wasm_linux_step(p, 1000, out)).toBe(0);
+  const outcome = new DataView(x.memory.buffer, out);
+  expect([outcome.getUint32(0, true), outcome.getUint32(4, true)]).toEqual([3, 3]); // ARMU_LINUX_STOP, ARMU_STOP_HOST
+  x.free(out);
+  x.armu_wasm_linux_free(p);
 });
 
 test('a run reserves space in linear memory only for the part of its budget it uses', ({ instance }) => {
@@ -90,6 +111,37 @@ test('a run reserves space in linear memory only for the part of its budget it u
   const before = x.memory.buffer.byteLength;
   const p = begin(x, 256);
   expect(x.memory.buffer.byteLength - before).toBeLessThan(16 * MiB);
+  x.armu_wasm_linux_free(p);
+});
+
+test.for([false, true])('a syscall writing untouched stack pieces with memory growth denied = %s', (full, { threadsModule }) => {
+  const maximum = 512;
+  const memory = new WebAssembly.Memory({ initial: 64, maximum, shared: true });
+  const host = Object.fromEntries(WebAssembly.Module.imports(threadsModule).map(i => [i.name, () => -1]));
+  const instance = new WebAssembly.Instance(threadsModule, {
+    env: { memory }, armuser_host: { ...host, armu_host_clock: () => 0n, armu_host_random: () => 0 },
+  });
+  const x = { ...instance.exports, memory } as unknown as Allocator;
+  expect(x.armu_wasm_compact_reserve(16)).toBe(0);
+  const p = begin(x);
+  // uname on successive 64 KiB pieces of the stack (the top 4 MiB) exhausts any spares left by the loader.
+  const calls = Array.from({ length: 16 }, (_, i) => [movz(0, 0), movk(0, 480 + i, 1), movz(8, 160), SVC]);
+  const out = load(x, p, tinyElf([movz(8, 172), SVC, ...calls.flat(), movz(8, 94), SVC]));
+  // Decode the code page before denying growth to the guest.
+  expect(x.armu_wasm_linux_step(p, 1, out)).toBe(0);
+  expect(new DataView(memory.buffer, out).getUint32(0, true)).toBe(4);
+  if (!full) {
+    expectExit(x, p, out);
+    x.armu_wasm_linux_free(p);
+    return;
+  }
+  memory.grow(maximum - memory.buffer.byteLength / 65536);
+  expect(x.armu_wasm_linux_step(p, 0, out)).toBe(0);
+  const outcome = new DataView(memory.buffer, out);
+  expect([outcome.getUint32(0, true), outcome.getInt32(12, true)]).toEqual([2, 9]); // ARMU_LINUX_SIGNAL, SIGKILL
+  const message = Buffer.from(memory.buffer, x.armu_wasm_linux_message(p));
+  expect(message.subarray(0, message.indexOf(0)).toString()).toContain('out of memory');
+  x.free(out);
   x.armu_wasm_linux_free(p);
 });
 
