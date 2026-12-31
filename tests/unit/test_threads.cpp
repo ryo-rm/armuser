@@ -710,6 +710,38 @@ TEST_CASE("test_cpus_on_threads_run_on_while_the_page_map_changes_beside_them") 
   }
 }
 
+TEST_CASE("test_repeated_mapped_access_faults_at_the_same_instruction_after_unmap_or_protect") {
+  Bed b;
+  bed_new(&b, 1);
+  const uint32_t program[] = {0x14000001, 0xf9400001, 0xf9000041, kSvc0};  // b next; ldr x1, [x0]; str x1, [x2]; svc #0
+  put_words(&b, kBase, program, 4);
+  REQUIRE_EQ(armu_mem_map(b.e, kPm, 2 * kP, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+  auto run = [&] {
+    armu_cpu_state *st = start_at(b.cpus[0], kBase);
+    st->x[0] = kPm;
+    st->x[2] = kPm + kP;
+    armu_event ev{};
+    REQUIRE_EQ(armu_cpu_run(b.cpus[0], 0, 0, &ev), ARMU_OK);
+    return ev;
+  };
+  REQUIRE_EQ(run().kind, ARMU_EV_SYSCALL);
+  int result = ARMU_OK;
+  std::thread([&] { result = armu_mem_protect(b.e, kPm + kP, kP, ARMU_PROT_R); }).join();
+  REQUIRE_EQ(result, ARMU_OK);
+  const auto store = run();
+  REQUIRE_EQ(store.kind, ARMU_EV_FAULT);
+  CHECK_EQ(store.code, ARMU_FAULT_WRITE | ARMU_FAULT_PROT);
+  CHECK_EQ(store.addr, kPm + kP);
+  CHECK_EQ(store.ran, 2);
+  std::thread([&] { result = armu_mem_unmap(b.e, kPm, kP); }).join();
+  REQUIRE_EQ(result, ARMU_OK);
+  const auto load = run();
+  REQUIRE_EQ(load.kind, ARMU_EV_FAULT);
+  CHECK_EQ(load.code, ARMU_FAULT_READ);
+  CHECK_EQ(load.addr, kPm);
+  CHECK_EQ(load.ran, 1);
+}
+
 // ---- (c) one cpu stores over an instruction that the others execute in a loop ----
 
 // The readers' loop, in a page of the page map. Its first word is replaced by kNew. An iteration counts the instruction it executed (x1 old,

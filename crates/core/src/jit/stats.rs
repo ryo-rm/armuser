@@ -49,6 +49,8 @@ pub struct EngineJit {
     pub(super) spans: AtomicUsize,
     #[cfg(not(armuser_shared_memory))]
     pub(super) span_mask: AtomicUsize,
+    #[cfg(not(armuser_shared_memory))]
+    pub(crate) operand_epoch: AtomicU64,
     pub(crate) on: AtomicBool,
     #[cfg(feature = "jit")]
     pub(super) compile: AtomicBool,
@@ -98,6 +100,8 @@ impl EngineJit {
             spans: AtomicUsize::new(0),
             #[cfg(not(armuser_shared_memory))]
             span_mask: AtomicUsize::new(0),
+            #[cfg(not(armuser_shared_memory))]
+            operand_epoch: AtomicU64::new(0),
             #[cfg(feature = "jit")]
             compile: AtomicBool::new(false),
             #[cfg(feature = "jit")]

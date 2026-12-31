@@ -14,7 +14,7 @@ use crate::state::*;
 // returns MISS. A page with a word in the hostcall region has no key (memory.rs, fill_whole). Two pages with the same key run the same
 // code: a guest that finds two pages with the same key gets the compiled code of the other page's words, which it could have written
 // itself.
-pub const VERSION: u64 = 24;
+pub const VERSION: u64 = 26;
 const P1: u64 = 0x9e37_79b9_7f4a_7c15;
 const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
 const P3: u64 = 0x1656_67b1_9e37_79f9;
@@ -142,7 +142,7 @@ fn arm_feature_bits() {
 #[cfg(all(test, target_arch = "wasm32", not(armuser_shared_memory), not(feature = "wasm-float")))]
 #[test]
 fn a64_page_key() {
-    assert_eq!(key(&[0xd503_201f; PAGE_WORDS], 0, Frames(false)), (10_042_530_968_280_756_662, 3_087_941_591_788_016_208));
+    assert_eq!(key(&[0xd503_201f; PAGE_WORDS], 0, Frames(false)), (7_866_624_367_345_749_101, 2_226_094_893_002_458_816));
 }
 
 #[cfg(all(test, feature = "aarch32", target_arch = "wasm32", not(armuser_shared_memory), not(feature = "wasm-float")))]
