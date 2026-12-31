@@ -91,8 +91,8 @@ impl ArmuLinux {
                 return done;
             }
         }
-        // An address with bit 55 clear ignores its top byte (cpu.h), and Linux reports it without the tag.
-        let addr = if ev.addr >> 55 & 1 == 0 { ev.addr & 0x00ff_ffff_ffff_ffff } else { ev.addr };
+        // Linux reports the address without its tag.
+        let addr = armuser_linux_logic::addr::untagged(ev.addr);
 
         let fault = Fault {
             ev,

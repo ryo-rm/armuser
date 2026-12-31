@@ -11,9 +11,6 @@ proc_net_test:ProcNetSnmp.TcpEstab  # no such file or directory at proc_net.cc:5
 proc_net_test:ProcNetSnmp.TcpReset  # no such file or directory at proc_net.cc:478
 proc_net_test:ProcNetSnmp.UdpIn  # no such file or directory at proc_net.cc:673
 proc_net_test:ProcNetSnmp.UdpNoPorts  # no such file or directory at proc_net.cc:630
-proc_net_test:ProcNetSymlink.Contents  # no such file or directory at proc_net.cc:94
-proc_net_test:ProcNetSymlink.FileMode  # no such file or directory at proc_net.cc:86
-proc_net_test:ProcNetSymlinkTarget.FileMode  # no such file or directory at proc_net.cc:79
 proc_net_test:ProcSysNetIpv4IpForward.CanReadAndWrite  # no such file or directory at proc_net.cc:877
 proc_net_test:ProcSysNetIpv4IpForward.Exists  # no such file or directory at proc_net.cc:830
 proc_net_test:ProcSysNetIpv4Recovery.CanReadAndWrite  # no such file or directory at proc_net.cc:803

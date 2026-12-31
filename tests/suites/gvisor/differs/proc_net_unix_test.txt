@@ -1,9 +1,0 @@
-proc_net_unix_test:ProcNetUnix.AbstractBindAcceptConnect  # no such file or directory at proc_net_unix.cc:255
-proc_net_unix_test:ProcNetUnix.DgramSocketStateConnectingOnConnect  # no such file or directory at proc_net_unix.cc:387
-proc_net_unix_test:ProcNetUnix.DgramSocketStateDisconnectingOnBind  # no such file or directory at proc_net_unix.cc:371
-proc_net_unix_test:ProcNetUnix.Exists  # no such file or directory at proc_net_unix.cc:218
-proc_net_unix_test:ProcNetUnix.FilesystemBindAcceptConnect  # no such file or directory at proc_net_unix.cc:234
-proc_net_unix_test:ProcNetUnix.SocketPair  # no such file or directory at proc_net_unix.cc:271
-proc_net_unix_test:ProcNetUnix.StreamSocketStateStateConnectedOnAccept  # no such file or directory at proc_net_unix.cc:328
-proc_net_unix_test:ProcNetUnix.StreamSocketStateStateUnconnectedOnListen  # no such file or directory at proc_net_unix.cc:301
-proc_net_unix_test:ProcNetUnix.StreamSocketStateUnconnectedOnBind  # no such file or directory at proc_net_unix.cc:284

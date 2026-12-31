@@ -21,7 +21,7 @@ foreach(lang C CXX)
   set(CMAKE_${lang}_CREATE_SHARED_LIBRARY "${ld}")
 endforeach()
 add_compile_options(-O1 -Wall -Wextra -Werror)
-set(bare -ffreestanding -fno-stack-protector)
+set(bare -ffreestanding -fno-stack-protector -mno-outline-atomics)
 set(pie -pie --dynamic-linker /lib/ld-musl-aarch64.so.1)
 
 if(SHARED_OBJECTS OR cxx IN_LIST names OR pshared IN_LIST names OR mainattr IN_LIST names)

@@ -130,9 +130,9 @@ Open the release pull request from a `release/*` branch of this repository again
 
 CI runs the full push matrix, the complete `proofs` preset, the Rust proofs, syscall suites and the AArch64 hardware comparison. Four shards check the standalone TLC models. The debug assertions job runs the trace checks and their controls. A manual dispatch also runs the hardware comparison.
 
-The AArch64 jobs enable `ARMUSER_DIFFTEST_FULL` and `ARMUSER_DIFFTEST_REQUIRE_ALL`. CTest generates one seed-1 corpus from the revision and SHA-256 pins in [CMake](tests/difftest/CMakeLists.txt) and [the instruction data](cmake/generated.cmake). Each of the 16 shards checks the corpus against its manifest before comparing disjoint sets of forms. The report requires identical feature probes across shards, checks every baseline GREEN form and replays the merged vectors on native and wasm32.
+The AArch64 jobs enable `ARMUSER_DIFFTEST_FULL` and `ARMUSER_DIFFTEST_REQUIRE_ALL`. CTest generates one seed-1 corpus from the revision and SHA-256 pins in [CMake](tests/difftest/CMakeLists.txt) and [the instruction data](cmake/generated.cmake). Each of the 16 shards checks the corpus against its manifest before comparing disjoint sets of forms. The report requires the `host.tsv` files of all shards to be identical, checks every baseline GREEN form and replays the merged vectors on native and wasm32.
 
-The optional features come from the baseline. The harness treats CLRBHB as a comparable hint and probes LOR and XS where no OS flag exists.
+The optional features come from the baseline. The harness treats CLRBHB as a comparable hint and probes LOR, and on macOS XS, where no OS flag exists. On Linux it always reports XS absent because runners may differ in it, so the recorded trials cover the XS form.
 
 ```sh
 awk -F '\t' '$1 == "GREEN" && $9 != "-" { print $9 }' tests/difftest/gate_baseline.tsv | tr ' ' '\n' | LC_ALL=C sort -u
@@ -150,7 +150,7 @@ The gate uses one baseline on every host. The harness writes a separate `host.ts
 
 For release CI, the printed live coverage gap and `gate_uncovered.tsv` must match [the recorded forms](tests/difftest/coverage/recorded.tsv) in count, name and absent feature. These are six DIT forms, two WFxT forms and one XS form. Any other NOTCOMPARABLE form fails the check, including a form outside the baseline. With `ARMUSER_DIFFTEST_RECORDED` enabled, CTest verifies the [SHA-256 pin](tests/difftest/recorded.cmake) before extraction. Native and wasm32 must each pass all 240 [recorded hardware trials](tests/difftest/coverage/recorded.tar.xz) per form.
 
-To refresh these vectors on hardware with all the listed features, take the distinct words of each listed form from the full corpus in corpus order. Group forms by the number of distinct words (1, 4 or 12). For each group, run `armuser_difftest` with seed 1, 12 cases per form and 240 divided by the word count for both single trials and vectors per case. Merge the groups in that order with `merge_vectors.ts` and clear the unused thread pointer at bytes 32 through 39. Pack the result as `recorded.bin` in `recorded.tar.xz` and update the SHA-256 pin.
+To refresh these vectors on a macOS host with all the listed features, take the distinct words of each listed form from the full corpus in corpus order. Group forms by the number of distinct words (1, 4 or 12). For each group, run `armuser_difftest` with seed 1, 12 cases per form and 240 divided by the word count for both single trials and vectors per case. Merge the groups in that order with `merge_vectors.ts` and clear the unused thread pointer at bytes 32 through 39. Pack the result as `recorded.bin` in `recorded.tar.xz` and update the SHA-256 pin.
 
 Missing results still fail. If even one sample can run, the form must remain GREEN. A failed trial or a NOTCOMPARABLE result cannot establish feature absence.
 

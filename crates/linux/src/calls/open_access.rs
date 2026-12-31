@@ -95,9 +95,10 @@ impl ArmuHostStat {
         self.reserved[0] & ARMU_HOST_ST_RDONLY
     }
 
-    // The last word identifies virtual mounts independently of the host's mount ids.
+    // The last word names a mount of the layer. Host files there can differ in flags and mount id from the layer's own.
     pub(crate) fn same_mount(&self, other: &Self) -> Result<(), Errno> {
-        if self.reserved[2] != other.reserved[2] || self.reserved[1] != other.reserved[1] || self.mount_flags() != other.mount_flags() {
+        let host = |s: &Self| (s.reserved[1], s.mount_flags());
+        if self.reserved[2] != other.reserved[2] || self.reserved[2] == 0 && host(self) != host(other) {
             return Err(Errno::EXDEV);
         }
         Ok(())

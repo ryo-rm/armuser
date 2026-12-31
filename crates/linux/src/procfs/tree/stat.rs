@@ -1,9 +1,20 @@
 use super::*;
 use crate::syscall::calls::identity_state::creds;
 use armuser_linux_logic::args::int;
+use armuser_linux_logic::descriptors::procfs::{PROC_SUPER_MAGIC, SYSFS_MAGIC};
 
 const SYSFS_SIZE: u64 = 4096;
 const NODE_INOS_KEPT: usize = 1 << 16;
+
+// A host file below /proc or /sys is on the layer's mount there, as mountinfo lists it.
+fn mark_mount(path: &[u8], out: &mut ArmuHostStat) {
+    let on = |mount: &[u8]| path.strip_prefix(mount).is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'/'));
+    if on(b"/proc") {
+        out.reserved[2] = PROC_SUPER_MAGIC;
+    } else if on(b"/sys") {
+        out.reserved[2] = SYSFS_MAGIC;
+    }
+}
 
 impl Proc {
     // armu_host.stat without following a link at the end, over the tree of the layer and the host's.
@@ -33,7 +44,10 @@ impl Proc {
                         *out = self.node_stat(node);
                         0
                     }
-                    None => r,
+                    None => {
+                        mark_mount(path, out);
+                        r
+                    }
                 }
             }
         }
@@ -52,6 +66,7 @@ impl Proc {
                 None => {
                     let r = self.h.stat(&at, flags, out);
                     if r != Errno::ENOENT.get().wrapping_neg() {
+                        mark_mount(&at, out);
                         return r;
                     }
                     match self.fallback_node(&at) {

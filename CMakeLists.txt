@@ -221,6 +221,8 @@ if(EMSCRIPTEN)
   if(NOT ARMU_EM_CONFIG_RESULT EQUAL 0 OR ARMU_SDK_LLVM_BIN STREQUAL "")
     message(FATAL_ERROR "em-config LLVM_ROOT failed: Emscripten 7.0.3 must be on the PATH (cmake/drop_builtin_mem.ts needs its llvm-nm)")
   endif()
+  # The full path: the SDK's own directory on the PATH holds a directory named node, which GNU Make takes for the program.
+  find_program(ARMU_NODE NAMES node REQUIRED)
   # Cargo restores its own archive if it is edited. Only publish the checked copy when its contents differ.
   function(armu_wasm_archive target input output)
     get_filename_component(dir "${input}" DIRECTORY)
@@ -230,7 +232,7 @@ if(EMSCRIPTEN)
     add_custom_command(OUTPUT ${file}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}/stripped
       COMMAND ${CMAKE_COMMAND} -E copy ${input} ${file}.tmp
-      COMMAND node ${script} ${ARMU_SDK_LLVM_BIN} ${file}.tmp
+      COMMAND ${ARMU_NODE} ${script} ${ARMU_SDK_LLVM_BIN} ${file}.tmp
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${file}.tmp ${file}
       COMMAND ${CMAKE_COMMAND} -E rm -f ${file}.tmp
       DEPENDS ${target} ${input} ${script} VERBATIM)

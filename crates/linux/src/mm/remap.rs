@@ -7,7 +7,7 @@ use crate::report::{Seg, PROT_EXEC};
 use crate::syscall::calls::identity_state;
 use crate::{Proc, PAGE};
 use alloc::rc::Rc;
-use armuser_linux_logic::addr::{PageAddr, PageRange};
+use armuser_linux_logic::addr::{untagged, PageAddr, PageRange};
 use armuser_linux_logic::args::Args;
 use armuser_linux_logic::errno::Errno;
 use armuser_linux_logic::mm::remap::{Place, Remap, Request, Source};
@@ -28,9 +28,10 @@ enum Pages {
 }
 
 impl Proc {
-    pub(crate) fn mremap(&mut self, args: Args) -> Answer {
+    pub(crate) fn mremap(&mut self, [addr, old, new, flags, target, last]: Args) -> Answer {
         let limit = crate::abi!(self, crate::a32::USER_TOP, TASK_SIZE);
-        match Remap::parse(args, limit)? {
+        // The target can alias a mapping of its own, so Linux takes no tag there (tagged-address-abi).
+        match Remap::parse([untagged(addr), old, new, flags, target, last], limit)? {
             Request::Duplicate(first) => self.duplicate(first),
             Request::Resize(q) => self.remap(q),
         }

@@ -1,2 +1,3 @@
 stat_test:StatTest.LinkCountsWithRegularFileChild  # assertion failed at stat.cc:463
 stat_test:StatTest.Nlinks  # assertion failed at stat.cc:130
+symlink_test:SymlinkTest.FollowUpdatesATime  # APFS keeps the access time of a followed link at symlink.cc:364

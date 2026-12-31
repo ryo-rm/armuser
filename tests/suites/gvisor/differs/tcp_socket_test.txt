@@ -22,10 +22,6 @@ tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownReadWriteConnectingSock
 tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownReadWriteConnectingSocket/1  # transport endpoint is not connected at tcp_socket.cc:2731
 tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownWriteConnectingSocket/0  # transport endpoint is not connected at tcp_socket.cc:2731
 tcp_socket_test:AllInetTests/SimpleTcpSocketTest.ShutdownWriteConnectingSocket/1  # transport endpoint is not connected at tcp_socket.cc:2731
-tcp_socket_test:AllInetTests/TcpSocketTest.ClosedReadBlockingSocket/0  # bad file descriptor at tcp_socket.cc:624
-tcp_socket_test:AllInetTests/TcpSocketTest.ClosedReadBlockingSocket/1  # bad file descriptor at tcp_socket.cc:624
-tcp_socket_test:AllInetTests/TcpSocketTest.ClosedWriteBlockingSocket/0  # bad file descriptor at tcp_socket.cc:592
-tcp_socket_test:AllInetTests/TcpSocketTest.ClosedWriteBlockingSocket/1  # bad file descriptor at tcp_socket.cc:592
 tcp_socket_test:AllInetTests/TcpSocketTest.LargeSendDontWait/0  # assertion failed at tcp_socket.cc:477
 tcp_socket_test:AllInetTests/TcpSocketTest.LargeSendDontWait/1  # assertion failed at tcp_socket.cc:477
 tcp_socket_test:AllInetTests/TcpSocketTest.NonblockingLargeSend/0  # assertion failed at tcp_socket.cc:501

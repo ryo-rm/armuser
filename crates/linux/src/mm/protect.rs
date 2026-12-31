@@ -3,7 +3,7 @@
 use crate::answer::{Answer, Halt};
 use crate::mm::MAPPINGS_MOST;
 use crate::{Proc, GUEST_LO};
-use armuser_linux_logic::addr::PageRange;
+use armuser_linux_logic::addr::{untagged, PageRange};
 use armuser_linux_logic::args::Args;
 use armuser_linux_logic::errno::Errno;
 use armuser_linux_logic::mm::{Prot, Protect, Reach};
@@ -19,7 +19,7 @@ impl Proc {
     }
 
     pub(crate) fn mprotect(&mut self, [addr, len, prot, ..]: Args) -> Answer {
-        let Some(Protect { range, prot, reach }) = Protect::parse(addr, len, prot)? else { return Ok(0) };
+        let Some(Protect { range, prot, reach }) = Protect::parse(untagged(addr), len, prot)? else { return Ok(0) };
         let range = match reach {
             Reach::AsGiven => range,
             Reach::DownToStart => self.down_to_start(range)?,

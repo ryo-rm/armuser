@@ -3,17 +3,22 @@
 use crate::answer::Answer;
 use crate::syscall::*;
 use crate::{Proc, PAGE};
+use armuser_linux_logic::addr::untagged;
 use armuser_linux_logic::args::{int, Args};
 use armuser_linux_logic::errno::Errno;
 use armuser_linux_logic::io::Buffer;
 use armuser_linux_logic::mm::lock::{lock_all, sync_range, Lock, Operation};
 use armuser_linux_logic::mm::remap::MREMAP_FIXED;
 
+fn untagged_first([addr, len, flags, a, b, c]: Args) -> Args {
+    [untagged(addr), len, flags, a, b, c]
+}
+
 impl Proc {
     // Memory stays resident, but locks are not tracked across calls. MS_INVALIDATE
     // therefore cannot report EBUSY for a page locked by an earlier call.
     fn lock_range(&self, args: Args, op: Operation) -> Answer {
-        let Some(lock) = Lock::parse(args, op)? else { return Ok(0) };
+        let Some(lock) = Lock::parse(untagged_first(args), op)? else { return Ok(0) };
         if op != Operation::Unlock
             && !identity_state::capable(self, identity_state::CAP_IPC_LOCK)
             && lock.bytes > identity_state::limit(self, identity_state::RLIMIT_MEMLOCK).0
@@ -25,7 +30,7 @@ impl Proc {
     }
 
     fn msync(&mut self, args: Args) -> Answer {
-        let Some(range) = sync_range(args)? else { return Ok(0) };
+        let Some(range) = sync_range(untagged_first(args))? else { return Ok(0) };
         let (lo, hi) = range.bounds();
         if !self.mapped(lo, hi) {
             return Err(Errno::ENOMEM.into());
@@ -65,7 +70,7 @@ pub(crate) const ROWS: &[Call] = &[
         Proc::madvise,
     ),
     typed("mincore", "", &[], &[], &[Named::By(|p, &[_, len, vec, ..]| p.mem.name(vec, len.div_ceil(PAGE)))], |p, [addr, len, vec, ..]| {
-        p.mincore(Buffer { addr, len }, vec)
+        p.mincore(Buffer { addr: untagged(addr), len }, vec)
     }),
     typed("brk", "", &[], &[], &[Named::By(Proc::name_brk)], Proc::brk),
     typed("munmap", "", &[], &["outside the mmap areas", "over the heap or stack"], &[], Proc::munmap),
@@ -84,6 +89,7 @@ pub(crate) const ROWS: &[Call] = &[
         ],
         &[
             Named::By(|p, &[addr, len, _, flags, ..]| {
+                let addr = untagged(addr);
                 if flags & MREMAP_FIXED == 0 && addr < p.mem.lazy_lo() || p.filed.overlaps(addr, addr.saturating_add(len)) {
                     p.mem.name(addr, len)
                 }
@@ -180,6 +186,44 @@ mod tests {
             assert_eq!(p.test_call(MREMAP, [AT, PAGE, PAGE, 3, AT, 0]), Errno::EINVAL.negated());
             assert_eq!(p.test_call(MUNMAP, [AT, 0, 0, 0, 0, 0]), Errno::EINVAL.negated());
             assert_eq!(p.mem.read_array(AT), Some([7]));
+        });
+    }
+
+    #[test]
+    fn address_management_ignores_the_tag_of_an_existing_mapping() {
+        process(|p| {
+            for (at, tag) in [(AT, 1 << 57), (AT + 8 * PAGE, 0xff << 56)] {
+                let tagged = at | tag;
+                assert_eq!(p.test_call(MMAP, [at, 2 * PAGE, 3, ANON, 0, 0]), at.cast_signed());
+                for (call, args) in [
+                    (226, [tagged, PAGE, 1, 0, 0, 0]),
+                    (288, [tagged, PAGE, 3, u64::MAX, 0, 0]),
+                    (227, [tagged, PAGE, 4, 0, 0, 0]),
+                    (228, [tagged, PAGE, 0, 0, 0, 0]),
+                    (284, [tagged, PAGE, 0, 0, 0, 0]),
+                    (229, [tagged, PAGE, 0, 0, 0, 0]),
+                    (232, [tagged, PAGE, at, 0, 0, 0]),
+                    (MADVISE, [tagged, PAGE, 4, 0, 0, 0]),
+                ] {
+                    assert_eq!(p.test_call(call, args), 0, "call {call}");
+                }
+                assert_eq!(p.test_call(MREMAP, [tagged, 2 * PAGE, PAGE, 0, 0, 0]), at.cast_signed());
+                assert_eq!(p.test_call(MUNMAP, [tagged, PAGE, 0, 0, 0, 0]), 0);
+                assert!(!p.vm.holds(at));
+            }
+        });
+    }
+
+    #[test]
+    fn a_tag_stays_where_an_address_can_name_a_new_mapping() {
+        const TAG: u64 = 1 << 57;
+        process(|p| {
+            assert_eq!(p.test_call(MMAP, [AT, PAGE, 3, ANON, 0, 0]), AT.cast_signed());
+            assert_eq!(p.test_call(MMAP, [AT | TAG, PAGE, 3, ANON, 0, 0]), Errno::ENOMEM.negated());
+            assert_eq!(p.test_call(MREMAP, [AT, PAGE, PAGE, 3, (AT + PAGE) | TAG, 0]), Errno::EINVAL.negated());
+            assert_eq!(p.test_call(BRK, [(GUEST_LO + PAGE) | TAG, 0, 0, 0, 0, 0]), GUEST_LO.cast_signed());
+            assert_eq!(p.test_call(MUNMAP, [AT | 3 << 55, PAGE, 0, 0, 0, 0]), Errno::EINVAL.negated());
+            assert!(p.vm.holds(AT));
         });
     }
 

@@ -80,10 +80,8 @@ fgetxattr03
 flistxattr01
 flistxattr02
 flistxattr03
-fork07
 fork13
 fsync03
-futex_cmp_requeue01
 futex_waitv01
 futex_waitv02
 futex_waitv03
@@ -233,7 +231,6 @@ pidfd_getfd01
 pidfd_send_signal01
 pidfd_send_signal02
 pidfd_send_signal03
-pipe13
 pipe15
 pipe2_04
 pipeio_1

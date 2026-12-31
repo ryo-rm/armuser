@@ -6,14 +6,14 @@ use crate::answer::{signed_answer, Answer, Halt};
 use crate::guest::MAX_AREAS;
 use crate::report::Seg;
 use crate::{page_up, File, Proc, PAGE};
-use armuser_linux_logic::addr::{PageAddr, PageRange};
+use armuser_linux_logic::addr::{untagged, PageAddr, PageRange};
 use armuser_linux_logic::args::Args;
 use armuser_linux_logic::errno::Errno;
 use armuser_linux_logic::mm::{Advice, Advise};
 
 impl Proc {
     pub(crate) fn madvise(&mut self, [addr, len, raw, ..]: Args) -> Answer {
-        let Some(Advise { range, advice }) = Advise::parse(addr, len, raw)? else { return Ok(0) };
+        let Some(Advise { range, advice }) = Advise::parse(untagged(addr), len, raw)? else { return Ok(0) };
         let (lo, hi) = range.bounds();
         if matches!(advice, Advice::Free | Advice::WipeOnFork) && self.mem.any_shared(lo, hi) {
             return Err(Errno::EINVAL.into());

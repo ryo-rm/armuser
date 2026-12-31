@@ -101,28 +101,31 @@ impl Proc {
     pub(super) fn move_entry(&mut self, q: Pair) -> Answer {
         let (mut from, from_tail, from_rel) = self.resolve_named_entry(q.from.dir, q.from.path).map_err(Halt::from_error)?;
         let (mut to, tail, to_rel) = self.resolve_named_entry(q.to.dir, q.to.path).map_err(Halt::from_error)?;
-        if self.devpts_child(&from) != self.devpts_child(&to) {
-            return Err(Errno::EXDEV.into());
-        }
         // Settle both names together so a tracked entry keeps its new location.
         if self.may_be_tracked(&from) || self.may_be_tracked(&to) {
             from = self.real_name(q.from.dir, &from_rel, from);
             to = self.real_name(q.to.dir, &to_rel, to);
         }
+        let flags = q.flags;
+        let from_dir = self.named_parent(q.from.dir, &from_rel, &from).map_err(Halt::from_error)?;
+        let to_dir = self.named_parent(q.to.dir, &to_rel, &to).map_err(Halt::from_error)?;
+        // Different mounts precede a refused last component, which precedes a read-only mount.
+        if let (Some(a), Some(b)) = (&from_dir, &to_dir) {
+            a.same_mount(b)?;
+        }
         if let Some(e) = self.entry_refusal(&from, from_tail, Entry::Move) {
             return Err(Halt::from_error(e));
         }
-        let from_dir = self.entry_parent(&from).map_err(Halt::from_error)?;
-        let to_dir = self.entry_parent(&to).map_err(Halt::from_error)?;
-        Mutation::Rename(from_dir.as_ref()).check(to_dir.as_ref())?;
-        let flags = q.flags;
+        if matches!(tail, Tail::Dot | Tail::DotDot | Tail::Root) {
+            return Err(if flags & RENAME_NOREPLACE != 0 { Errno::EEXIST } else { Errno::EBUSY }.into());
+        }
+        for dir in [&from_dir, &to_dir].into_iter().flatten() {
+            dir.writable_mount()?;
+        }
         let names = Rename { from: &from, to: &to, tail, flags };
         let mut moved = ArmuHostStat::default();
         if flags != 0 && matches!(self.rename_flags(&names, &mut moved)?, Change::Same) {
             return Ok(0);
-        }
-        if let Some(e) = self.entry_refusal(&to, tail, Entry::Move).filter(|_| tail != Tail::Slash) {
-            return Err(Halt::from_error(e));
         }
         self.may_remove(&from, from_dir, Removal::Source)?;
         self.may_remove(&to, to_dir, Removal::Replacement)?;

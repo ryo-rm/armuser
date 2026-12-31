@@ -1,5 +1,15 @@
 pub const PAGE: u64 = 4096;
 
+/// The address that an AArch64 pointer names: with bit 55 clear, the top byte is a tag.
+#[inline]
+pub fn untagged(addr: u64) -> u64 {
+    if addr >> 55 & 1 == 0 {
+        addr & 0x00ff_ffff_ffff_ffff
+    } else {
+        addr
+    }
+}
+
 /// A guest address aligned to PAGE.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(transparent)]
@@ -87,6 +97,13 @@ impl PageRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_goes_only_from_an_address_with_bit_55_clear() {
+        assert_eq!(untagged(0xff7f_ffff_ffff_ffff), 0x007f_ffff_ffff_ffff);
+        assert_eq!(untagged(0xff80_0000_0000_1000), 0xff80_0000_0000_1000);
+        assert_eq!(untagged(PAGE), PAGE);
+    }
 
     #[test]
     fn aligned_bounds() {

@@ -1,0 +1,6 @@
+memfd_test:MemfdTest.TmpfsFilesHaveSealSeal  # the host file system is not tmpfs: skipped at memfd.cc:546
+posix_acl_test:All/PosixACLTest.GetAccessACLNoData/Tmpfs  # the host file system is not tmpfs: skipped at posix_acl.cc:155
+posix_acl_test:All/PosixACLTest.SetACLWrongVersion/Tmpfs  # the host file system is not tmpfs: skipped at posix_acl.cc:155
+rename_test:RenameTest.DirectoryDoesNotOverwriteNonemptyDirectory  # XFS answers EEXIST at rename.cc:306
+statfs_test:FstatfsTest.InternalDevShm  # the host file system is not tmpfs: assertion failed at statfs.cc:117
+statfs_test:StatfsTest.InternalDevShm  # the host file system is not tmpfs: assertion failed at statfs.cc:64

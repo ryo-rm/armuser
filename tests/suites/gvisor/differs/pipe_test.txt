@@ -23,10 +23,6 @@ pipe_test:Pipes/PipeTest.ProcFDReleasesFile/namedblocking  # skipped at pipe.cc:
 pipe_test:Pipes/PipeTest.ProcFDReleasesFile/namednonblocking  # skipped at pipe.cc:783
 pipe_test:Pipes/PipeTest.ReadFromClosedFd/namedblocking  # skipped at pipe.cc:800
 pipe_test:Pipes/PipeTest.ReadFromClosedFd/namednonblocking  # skipped at pipe.cc:783
-pipe_test:Pipes/PipeTest.ReadFromClosedFd/pipe  # broken pipe at pipe.cc:517
-pipe_test:Pipes/PipeTest.ReadFromClosedFd/pipe2blocking  # broken pipe at pipe.cc:517
-pipe_test:Pipes/PipeTest.ReadFromClosedFd/pipe2nonblocking  # broken pipe at pipe.cc:517
-pipe_test:Pipes/PipeTest.ReadFromClosedFd/smallbuffer  # broken pipe at pipe.cc:517
 pipe_test:Pipes/PipeTest.ReaderSideCloses/namedblocking  # skipped at pipe.cc:800
 pipe_test:Pipes/PipeTest.ReaderSideCloses/namednonblocking  # skipped at pipe.cc:783
 pipe_test:Pipes/PipeTest.Seek/namedblocking  # skipped at pipe.cc:800

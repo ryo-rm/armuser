@@ -150,7 +150,6 @@ function(expect_stop name program stop)
   set(abort_cgroup2_test "errno=1 Operation not permitted[)] mount failed.*Check failed: [^\n]+")
   set(abort_mount_test "Check failed: .*mount[(].*[(]errno 1[)]")
   set(abort_openat2_test "errno=38 Function not implemented[)] openat2[(].*Check failed: [^\n]+")
-  set(abort_processes_test "Check failed: pthread_create.*thread creation failed [(]errno 11[)]")
   set(wait "armuser: deadlock: every thread waits in a system call that nothing in the run can end:")
   # The child ignores EPERM from PTRACE_TRACEME. Its SIGSTOP is a group stop, invisible to wait4 without WUNTRACED.
   set(deadlock_exec_binary_test "${wait} wait4")

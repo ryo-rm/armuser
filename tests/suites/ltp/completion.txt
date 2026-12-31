@@ -1,4 +1,4 @@
-fcntl01 Using /tmp/LTP_fcn[A-Za-z0-9]+ as tmpdir [(]tmpfs filesystem[)]
+fcntl01 Using /tmp/LTP_fcn[A-Za-z0-9]+ as tmpdir [(][a-z0-9/]+ filesystem[)]
 fcntl11 Exit block 9
 fcntl16 Exiting block 3
 fcntl19 Exit block 7

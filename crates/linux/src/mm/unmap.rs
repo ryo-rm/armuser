@@ -4,7 +4,7 @@ use super::TASK_SIZE;
 use crate::answer::{Answer, Halt};
 use crate::guest::MAX_AREAS;
 use crate::{Proc, GUEST_LO};
-use armuser_linux_logic::addr::PageRange;
+use armuser_linux_logic::addr::{untagged, PageRange};
 use armuser_linux_logic::args::Args;
 use armuser_linux_logic::errno::Errno;
 use armuser_linux_logic::mm::unmap_range;
@@ -12,7 +12,7 @@ use armuser_linux_logic::mm::unmap_range;
 impl Proc {
     pub(crate) fn munmap(&mut self, [addr, len, ..]: Args) -> Answer {
         let limit = crate::abi!(self, crate::a32::USER_TOP, TASK_SIZE);
-        self.unmap(unmap_range(addr, len, limit)?)?;
+        self.unmap(unmap_range(untagged(addr), len, limit)?)?;
         Ok(0)
     }
 

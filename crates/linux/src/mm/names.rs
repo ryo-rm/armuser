@@ -2,6 +2,7 @@
 
 use super::LAZY_MIN;
 use crate::{page_up, Proc};
+use armuser_linux_logic::addr::untagged;
 use armuser_linux_logic::args::Args;
 use armuser_linux_logic::mm::map::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_SHARED, USER_SPACE};
 use armuser_linux_logic::mm::remap::{MREMAP_DONTUNMAP, MREMAP_FIXED};
@@ -43,12 +44,14 @@ impl Proc {
     }
 
     pub(crate) fn name_mprotect(&self, &[addr, len, prot, ..]: &Args) {
+        let addr = untagged(addr);
         if !self.mem.paged() && prot & 7 != 0 && addr < self.mem.lazy_lo() {
             self.mem.name_lent(addr, page_up(len.min(USER_SPACE)));
         }
     }
 
     pub(crate) fn name_mremap(&self, &[addr, old, new, flags, target, _]: &Args) {
+        let addr = untagged(addr);
         if self.mem.paged() {
             return;
         }

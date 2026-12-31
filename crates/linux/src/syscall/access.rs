@@ -71,12 +71,25 @@ impl Proc {
     }
 
     pub(super) fn entry_parent(&self, path: &[u8]) -> Result<Option<ArmuHostStat>, i64> {
-        let parent = Self::parent_of(path);
+        self.directory_stat(&Self::parent_of(path))
+    }
+
+    // The directory that holds the last component of rel, which names path. A final "." is in the directory path names, and
+    // a final ".." in the one before it.
+    pub(super) fn named_parent(&self, dirfd: i64, rel: &[u8], path: &[u8]) -> Result<Option<ArmuHostStat>, i64> {
+        match tail_of(rel) {
+            Tail::Name | Tail::Slash | Tail::Root => self.entry_parent(path),
+            Tail::Dot => self.directory_stat(path),
+            Tail::DotDot => self.directory_stat(&self.before_dot_dot(dirfd, rel)?),
+        }
+    }
+
+    fn directory_stat(&self, path: &[u8]) -> Result<Option<ArmuHostStat>, i64> {
         let mut dir = ArmuHostStat::default();
-        let r = self.stat_path(&parent, 0, &mut dir);
+        let r = self.stat_path(path, 0, &mut dir);
         if r < 0 {
             // A minimal host may omit stat or leave the root implicit.
-            return if i64::from(r) == Errno::ENOSYS.negated() || (i64::from(r) == Errno::ENOENT.negated() && parent == b"/") {
+            return if i64::from(r) == Errno::ENOSYS.negated() || (i64::from(r) == Errno::ENOENT.negated() && path == b"/") {
                 Ok(None)
             } else {
                 Err(i64::from(r))
@@ -172,29 +185,20 @@ impl Proc {
     }
 }
 
-// Parent lookup precedes this check and mode checks follow it. Rename compares mounts before
-// taking write access. Link takes write access to the destination before comparing mounts.
+// Parent lookup precedes this check and mode checks follow it.
+// Link takes write access to the destination before comparing mounts.
 pub(super) enum Mutation<'a> {
     Remove,
     Create(Option<&'a ArmuHostStat>),
-    Rename(Option<&'a ArmuHostStat>),
 }
 
 impl Mutation<'_> {
     pub(super) fn check(self, target: Option<&ArmuHostStat>) -> Result<(), Errno> {
-        let mount = match self {
-            Self::Rename(source) => {
-                if let (Some(from), Some(to)) = (source, target) {
-                    from.same_mount(to)?;
-                }
-                source.or(target)
-            }
-            Self::Create(_) | Self::Remove => target,
-        };
-        if let Some(dir) = mount {
+        if let Some(dir) = target {
             dir.writable_mount()?;
             if let Self::Create(Some(source)) = self {
                 source.same_mount(dir)?;
+                source.writable_mount()?;
             }
         }
         Ok(())
@@ -206,13 +210,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cross_mount_rename_and_a_hard_link_disagree_on_read_only_targets() {
+    fn a_read_only_target_precedes_the_mount_of_a_hard_link() {
         let source = ArmuHostStat::default();
         let mut target = ArmuHostStat::default();
         target.reserved[0] = ARMU_HOST_ST_RDONLY;
-        assert_eq!(Mutation::Rename(Some(&source)).check(Some(&target)), Err(Errno::EXDEV));
         assert_eq!(Mutation::Create(Some(&source)).check(Some(&target)), Err(Errno::EROFS));
-        assert_eq!(Mutation::Rename(Some(&target)).check(None), Err(Errno::EROFS));
+        target.reserved[0] = 0;
+        target.reserved[1] = 1;
+        assert_eq!(Mutation::Create(Some(&source)).check(Some(&target)), Err(Errno::EXDEV));
+        target.reserved[0] = ARMU_HOST_ST_RDONLY;
         assert_eq!(Mutation::Remove.check(Some(&target)), Err(Errno::EROFS));
     }
 }

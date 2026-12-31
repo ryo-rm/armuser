@@ -50,8 +50,7 @@ impl<'a> Quiet<'a> {
         {
             return false;
         }
-        // An address with bit 55 clear ignores its top byte (cpu.h).
-        let addr = if ev.addr >> 55 & 1 == 0 { ev.addr & 0x00ff_ffff_ffff_ffff } else { ev.addr };
+        let addr = armuser_linux_logic::addr::untagged(ev.addr);
         self.0.procs.get(self.0.cur).is_some_and(|p| p.mem.touched(addr, u64::from(ev.size)))
     }
 

@@ -69,6 +69,12 @@ impl Proc {
         let tail = tail_of(&rel);
         Ok((path, tail, rel))
     }
+    // The path of what rel names without its final "..".
+    pub(super) fn before_dot_dot(&self, dirfd: i64, rel: &[u8]) -> Result<Vec<u8>, i64> {
+        let end = rel.iter().rposition(|&c| c == b'.').unwrap_or(0).saturating_sub(1);
+        let before = rel.get(..end).filter(|b| !b.is_empty()).unwrap_or(b".");
+        self.walk(Path::parse(dirfd.cast_unsigned(), before).map_err(Errno::negated)?, Lookup::Normal)
+    }
     // Whether a rename or a removal of the entry at path can be one of a name the layer keeps: its last component, which no walk resolves, is in
     // one of them (or is the root of a tree of the layer's). Any other needs no walk of its directories.
     pub(super) fn may_be_tracked(&self, path: &[u8]) -> bool {
