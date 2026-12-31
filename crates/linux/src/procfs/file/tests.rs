@@ -177,9 +177,9 @@ fn host_rows_stop_at_the_remaining_budget_before_growing_the_table() {
             name: [0; 108],
         };
         let first = emit(rows, Some(&socket));
-        let before = rows.text.len();
+        let before = rows.bytes.len();
         let second = emit(rows, Some(&socket));
-        STOPPED.store(first == 0 && i64::from(second) == Errno::ENOMEM.negated() && rows.text.len() == before, Ordering::Relaxed);
+        STOPPED.store(first == 0 && i64::from(second) == Errno::ENOMEM.negated() && rows.bytes.len() == before, Ordering::Relaxed);
         0
     }
     let table = ArmuHost { sock_diag: Some(list), ..Default::default() };

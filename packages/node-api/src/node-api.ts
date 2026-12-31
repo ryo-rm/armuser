@@ -222,8 +222,8 @@ export async function start({ trace = null, onUncaught = null, selfDriving = fal
 }
 
 /** Goes on from a snapshot in a new instance of the same build of the module. Rejects with an ArmuserError (ERR_ARMUSER_FORMAT) for what `NodeApiGuest.snapshot()` did not return. */
-export function restore(options: Omit<StartOptions, 'elf'> & { snapshot: NodeApiSnapshot }): Promise<NodeApiGuest>;
-export async function restore({ snapshot, trace = null, onUncaught = null, ...options }: Omit<StartOptions, 'elf'> & { snapshot: NodeApiSnapshot }): Promise<NodeApiGuest> {
+export function restore(options: Omit<StartOptions, 'elf' | 'stdioPty' | 'fds'> & { snapshot: NodeApiSnapshot }): Promise<NodeApiGuest>;
+export async function restore({ snapshot, trace = null, onUncaught = null, ...options }: Omit<StartOptions, 'elf' | 'stdioPty' | 'fds'> & { snapshot: NodeApiSnapshot }): Promise<NodeApiGuest> {
   if (snapshot?.format !== SNAPSHOT_FORMAT) throw new ArmuserError('ERR_ARMUSER_FORMAT', `restore(): not a snapshot of @armuser/node-api (format ${snapshot?.format})`);
   return open(await ffi.restore({ ...options, snapshot: snapshot.guest as GuestSnapshot }), { snapshot, trace, onUncaught });
 }

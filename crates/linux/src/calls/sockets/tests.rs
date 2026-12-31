@@ -1,4 +1,4 @@
-use crate::host::{ArmuHost, HostState, Shared};
+use crate::host::{ArmuHost, ArmuHostSockDiag, ArmuHostSockEmit, ArmuHostSockRows, HostState, Shared};
 use crate::{Proc, ARMU_STOP_UNIMPLEMENTED, GUEST_LO, PAGE};
 use armuser_linux_logic::errno::Errno;
 use core::ffi::c_void;
@@ -326,5 +326,105 @@ fn a_send_wakes_the_file_named_by_the_low_descriptor_word() {
         assert_eq!(p.test_call(206, [1 << 32 | fd, DATA, 1, 0, NAME, 16]), 1);
         assert_eq!(p.test_call(22, wait), 1);
         assert_eq!(p.test_call(22, wait), 0);
+    });
+}
+
+extern "C" fn diagnostic_listener(_: *mut c_void, family: u8, rows: &mut ArmuHostSockRows, emit: ArmuHostSockEmit) -> i32 {
+    let mut row = ArmuHostSockDiag {
+        size: u32::try_from(size_of::<ArmuHostSockDiag>()).unwrap_or_default(),
+        family,
+        kind: 1,
+        state: 10,
+        inode: 12345,
+        name_len: 4,
+        name: [0; 108],
+    };
+    row.name[..4].copy_from_slice(b"\0a\0b");
+    emit(rows, Some(&row))
+}
+
+fn diag_reply(p: &mut Proc, q: &[u32]) -> i64 {
+    p.put(NAME, &q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    assert_eq!(p.test_call(206, [0, NAME, 40, 0, 0, 0]), 40);
+    p.test_call(207, [0, DATA, PAGE, 64, 0, 0])
+}
+
+#[test]
+fn unix_diag_dumps_guest_and_host_names_and_refuses_other_requests() {
+    for kind in [2, 3] {
+        process(ArmuHost { sock_diag: Some(diagnostic_listener), ..Default::default() }, |p| {
+            let fd = p.test_call(198, [16, kind, 4, 0, 0, 0]);
+            assert_eq!(fd, 0);
+            let guest = socket(p, 1, 2);
+            p.put(NAME, b"\x01\0\0xyz").unwrap();
+            assert_eq!(p.test_call(200, [guest, NAME, 6, 0, 0, 0]), 0);
+            let mut query = [40u32, 0x3010014, 42, 0, 1, u32::MAX, 0, 1, u32::MAX, u32::MAX];
+            assert_eq!(diag_reply(p, &query), 80);
+            assert_eq!(p.mem.read_u32(DATA + 4), Some(0x20014));
+            assert_eq!(p.mem.read_u32(DATA + 8), Some(42));
+            assert_eq!(p.mem.read_u32(DATA + 16), Some(0x070201));
+            assert_ne!(p.mem.read_u32(DATA + 20), Some(0));
+            assert_eq!(p.mem.read_u32(DATA + 32), Some(8));
+            assert_eq!(p.mem.read_vec(DATA + 36, 4).unwrap(), b"\0xyz");
+            assert_eq!(p.mem.read_u32(DATA + 56), Some(0x0a0101));
+            assert_eq!(p.mem.read_u32(DATA + 60), Some(12345));
+            assert_eq!(p.mem.read_vec(DATA + 76, 4).unwrap(), b"\0a\0b");
+            assert_eq!(p.test_call(207, [0, DATA, PAGE, 64, 0, 0]), 20);
+            assert_eq!(p.mem.read_u32(DATA + 4), Some(0x20003));
+            query[5] = 1 << 10;
+            query[7] = 0;
+            assert_eq!(diag_reply(p, &query), 32);
+            assert_eq!(p.mem.read_u32(DATA + 20), Some(12345));
+            assert_eq!(p.test_call(207, [0, DATA, PAGE, 64, 0, 0]), 20);
+            for (kind, family) in [(20, 2), (18, 1)] {
+                query[1] = 0x3010000 | kind;
+                query[4] = family;
+                assert_eq!(diag_reply(p, &query), 60);
+                assert_eq!(p.mem.read_u32(DATA + 4), Some(2));
+                assert_eq!(p.mem.read_u32(DATA + 8), Some(42));
+            }
+        });
+    }
+}
+
+#[test]
+fn unix_diag_receives_whole_records_across_datagrams() {
+    extern "C" fn list(_: *mut c_void, family: u8, rows: &mut ArmuHostSockRows, emit: ArmuHostSockEmit) -> i32 {
+        for inode in 1..=300 {
+            let row = ArmuHostSockDiag {
+                size: u32::try_from(size_of::<ArmuHostSockDiag>()).unwrap_or_default(),
+                family,
+                kind: 1,
+                state: 7,
+                inode,
+                name_len: 0,
+                name: [0; 108],
+            };
+            let result = emit(rows, Some(&row));
+            if result != 0 {
+                return result;
+            }
+        }
+        0
+    }
+    process(ArmuHost { sock_diag: Some(list), ..Default::default() }, |p| {
+        assert_eq!(p.test_call(198, [16, 3, 4, 0, 0, 0]), 0);
+        let query = [40u32, 0x3010014, 42, 0, 1, u32::MAX, 0, 0, u32::MAX, u32::MAX];
+        p.put(NAME, &query.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(p.test_call(206, [0, NAME, 40, 0, 0, 0]), 40);
+        let mut inodes = Vec::new();
+        loop {
+            let n = u64::try_from(p.test_call(207, [0, DATA, 8192, 64, 0, 0])).unwrap();
+            if n == 20 {
+                assert_eq!(p.mem.read_u32(DATA + 4), Some(0x20003));
+                break;
+            }
+            assert!(n > 0 && n.is_multiple_of(32));
+            for at in (0..n).step_by(32) {
+                inodes.push(p.mem.read_u32(DATA + at + 20).unwrap());
+            }
+        }
+        inodes.sort_unstable();
+        assert_eq!(inodes, (1..=300).collect::<Vec<_>>());
     });
 }

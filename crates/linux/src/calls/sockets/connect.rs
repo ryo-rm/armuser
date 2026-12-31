@@ -50,7 +50,8 @@ impl Proc {
             return self.connect_local_name(s, Local::parse(&raw)?, mode);
         }
         if raw.starts_with(&[0, 0]) {
-            return Err(self.limit_halt("connect", "to the family AF_UNSPEC", ""));
+            s.disconnect_tcp(&self.h);
+            return Ok(0);
         }
         let to = Inet::parse(s.family, &raw)?;
         if let Some(result) = self.connect_phase(s, mode) {

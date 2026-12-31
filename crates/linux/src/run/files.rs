@@ -6,7 +6,7 @@ use armuser_linux_logic::open::OpenFlags;
 // One open file: a host file, or one end of a pipe. Guest fds made by dup and the fds a child inherits at fork share it, with its position and its
 // status flags. The host fd closes, and the pipe loses the end, when the last guest fd goes away.
 // A host file keeps what it takes to open it again: its path, its open flags and its position, so that the host fd is only a cache. A restore bumps
-// the epoch of the host state (host.rs), and a file whose epoch is older opens again at its first use (handle). The standard streams are the host's
+// the epoch of the host state (host.rs), and a file whose epoch is older opens again at its first use (handle). The inherited streams are the host's
 // own and are never opened again.
 pub(crate) const RESTORE_FILE_CHANGED: &str =
     "unimplemented restore of a file that was removed, renamed or replaced since the snapshot (the host cannot reopen it by its path)";
@@ -18,7 +18,7 @@ pub(crate) struct File {
     pub host: Host,
     pub hfd: Cell<i32>, // the host fd, valid while epoch is the epoch of the host state; -1 for a pipe end
     pub epoch: Cell<u32>,
-    pub reopen: bool,            // a host file the layer opened, as opposed to a standard stream or a pipe end
+    pub reopen: bool,            // a host file the layer opened, as opposed to an inherited stream or a pipe end
     pub hflags: Cell<u32>,       // the ARMU_HOST_O_* flags of an open again: the flags of the first open without O_CREAT, O_EXCL and O_TRUNC
     pub pos: Cell<i64>,          // the position of a file, as the host has it. The layer follows every call that moves it.
     pub entries: Cell<u64>,      // the host records a directory has returned: its position
@@ -338,4 +338,17 @@ impl Drop for File {
 pub(crate) struct Fd {
     pub file: Option<Rc<File>>,
     pub cloexec: bool,
+}
+
+impl Fd {
+    pub(crate) fn inherited(host: Host, source: i32, table: &[Fd]) -> Self {
+        let existing = table.iter().filter_map(|e| e.file.as_ref()).find(|f| f.hfd.get() == source);
+        let mode = match source {
+            0 => 0,
+            1 | 2 => 1,
+            _ => 2,
+        };
+        let file = existing.cloned().unwrap_or_else(|| Rc::new(File::new(host, source, mode)));
+        Self { file: Some(file), cloexec: false }
+    }
 }

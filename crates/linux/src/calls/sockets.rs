@@ -145,9 +145,9 @@ pub(crate) const ROWS: &[Call] = &[
     // OUTSIDE is the stop of a host table without streams; with them the host makes the connection.
     typed(
         "connect",
-        "stat readlink connect status close clock",
+        "stat readlink connect status shutdown close clock",
         &[],
-        &[TO_HOST_SOCKET, OUTSIDE, BOUND_OUTSIDE, "to the family AF_UNSPEC", FAST_OPEN_CONNECT],
+        &[TO_HOST_SOCKET, OUTSIDE, BOUND_OUTSIDE, FAST_OPEN_CONNECT],
         &[Named::Sized(1, 2, 1)],
         Proc::connect_call,
     ),

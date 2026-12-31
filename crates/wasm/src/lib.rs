@@ -674,6 +674,11 @@ pub unsafe extern "C" fn armu_wasm_linux_conn_close(p: *mut ArmuLinux, conn: i32
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_install_fd(p: *mut ArmuLinux, fd: i32, host_fd: i32) -> i32 {
+    armuser_linux::armu_linux_install_fd(p, fd, host_fd)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_pty_master_open_stdio(p: *mut ArmuLinux, rows: u32, columns: u32) -> i32 {
     armuser_linux::armu_linux_pty_master_open_stdio(p, rows, columns)
 }
@@ -692,6 +697,14 @@ pub unsafe extern "C" fn armu_wasm_linux_pty_master_poll(p: *mut ArmuLinux, mast
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_pty_master_resize(p: *mut ArmuLinux, master: i32, rows: u32, columns: u32) -> i32 {
     armuser_linux::armu_linux_pty_master_resize(p, master, rows, columns)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_getattr(p: *mut ArmuLinux, master: i32, out: *mut [u8; 44]) -> i32 {
+    armuser_linux::armu_linux_pty_master_getattr(p, master, out)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_setattr(p: *mut ArmuLinux, master: i32, input: *const [u8; 44]) -> i32 {
+    armuser_linux::armu_linux_pty_master_setattr(p, master, input)
 }
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_pty_master_close(p: *mut ArmuLinux, master: i32) -> i32 {

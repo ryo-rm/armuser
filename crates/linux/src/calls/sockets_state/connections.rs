@@ -158,6 +158,31 @@ impl Sock {
             client.refuse(state);
         }
     }
+    pub(crate) fn disconnect_tcp(&self, h: &Host) {
+        self.stop_listening(h.state());
+        if let Some(fd) = self.stream(h.state()) {
+            h.shutdown(fd, ARMU_HOST_SHUT_RESET);
+            h.close(fd);
+        }
+        let (peer, unread, prepaid) = self.with(|st| {
+            st.phase = Phase::Fresh;
+            st.stream = None;
+            st.local = st.bound.clone();
+            st.remote = Addr::None;
+            st.peer_cred = None;
+            st.err = 0;
+            (st.rd_shut, st.wr_shut, st.peer_rd_shut, st.fin) = (false, false, false, false);
+            (st.gone, st.broken, st.refused, st.told) = (false, false, false, false);
+            (core::mem::take(&mut st.peer).upgrade(), core::mem::take(&mut st.rx), core::mem::take(&mut st.prepaid))
+        });
+        h.state().release(unread.cost().saturating_add(if prepaid { SOCKET_COST } else { 0 }));
+        if let Some(peer) = peer {
+            // A later close of the old peer must not affect the next connection.
+            peer.with(|st| st.peer = Weak::new());
+            peer.peer_closed(Close::Reset);
+        }
+    }
+
     // The socket goes away: its open file closed, or accept took it out of the queue and failed, or its listener closed before any accept took it.
     // What it holds returns to the budget, a peer learns that it closed, the connections of a listener that nobody accepted are reset and the
     // connects in progress to it are refused.

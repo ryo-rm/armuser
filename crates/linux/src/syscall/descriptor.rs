@@ -90,6 +90,18 @@ impl Proc {
         calls::identity_state::nofile(self).min(MAX_FDS)
     }
 
+    pub(crate) fn install_host_fd(&mut self, fd: i32, source: i32) -> Result<i32, Errno> {
+        let at = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
+        if at >= self.max_fds() || source < 0 {
+            return Err(Errno::EBADF);
+        }
+        if self.fds.get(at).is_some_and(|entry| entry.file.is_some()) {
+            return Err(Errno::EEXIST);
+        }
+        self.put_fd(at, Fd::inherited(self.h, source, &self.fds))?;
+        Ok(0)
+    }
+
     fn vacancy(&self, from: usize) -> Option<usize> {
         (from..self.max_fds()).find(|&fd| self.fds.get(fd).is_none_or(|e| e.file.is_none()))
     }

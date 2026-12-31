@@ -17,14 +17,14 @@
  */
 export interface Host {
   /**
-   * armu_host.read: reads at most `buf.length` bytes at the position of `fd` and advances it. Returns the bytes read, 0 at the end of the file. From fd 0, and from a device of the host (see `ioctl`),
+   * armu_host.read: reads at most `buf.length` bytes at the position of `fd` and advances it. Returns the bytes read, 0 at the end of the file. From an inherited stream or a device of the host (see `ioctl`),
    * -11 (EAGAIN) is "not now": the guest waits and the step returns a wait outcome when nothing else can run. From a file opened by its path, -65536
    * (FETCH_FIRST) is "fetch first" (host.h): nothing moved, the step returns a fetch outcome, and the call is made again after `DriveHooks.supplyFile`. `write`
    * and `ftruncate` may answer it too, and no other function.
    */
   read(fd: number, buf: Uint8Array): number;
   /**
-   * Writes `buf` at the position of `fd` and advances it. Returns the bytes written. From fd 1 or 2, and to a device of the host, -11 (EAGAIN) is "not now", as for read.
+   * Writes `buf` at the position of `fd` and advances it. Returns the bytes written. To an inherited stream or a device of the host, -11 (EAGAIN) is "not now", as for read.
    * Returning -32 (EPIPE) sends SIGPIPE to the writing guest thread. If the system call returns, it reports the bytes already written by that call, or EPIPE if none were written.
    */
   write(fd: number, buf: Uint8Array): number;
@@ -78,7 +78,7 @@ export interface Host {
   /** armu_host.statfs: `out` is the 96 bytes of armu_host_statfs: a host writes the first 64 and leaves the rest alone. */
   statfs(path: Uint8Array, out: Uint8Array): number;
   /**
-   * armu_host.poll: which of `events` (1 readable, 4 writable) the standard stream or device `fd` is ready for now, with 16 when the other side is gone and 8 for
+   * armu_host.poll: which of `events` (1 readable, 4 writable) the inherited stream or device `fd` is ready for now, with 16 when the other side is gone and 8 for
    * a stream that failed. A host whose streams never answer EAGAIN returns `events`, and so does the loader for a host without the function.
    */
   poll?(fd: number, events: number): number;
@@ -111,7 +111,7 @@ export interface Host {
    */
   recvfrom?(fd: number, name: Uint8Array, bytes: Uint8Array): number;
   /**
-   * armu_host.ioctl: the ioctl of a guest on `fd`, a standard stream or a character device the host opened by path (host.h and linux.h, "Devices of the host"). A host that has it
+   * armu_host.ioctl: the ioctl of a guest on `fd`, an inherited stream or a character device the host opened by path (host.h and linux.h, "Devices of the host"). A host that has it
    * gets every request but FIOCLEX, FIONCLEX and FIONBIO, which the layer keeps; a host without it leaves the requests as they are for any file. Returns the result of the ioctl (>= 0), a negated errno (-25, ENOTTY, for a request the device does not
    * know), `NOT_NOW` (-65537) or -65536 (FETCH_FIRST) as `call.read` and `call.write` returned it. Any other value stops the run.
    * Whether the run has devices of the host is chosen by the host given to `start` or `run`, and a restore keeps that choice whatever its host has.

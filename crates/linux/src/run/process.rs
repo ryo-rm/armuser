@@ -155,7 +155,7 @@ impl Proc {
     // A process with empty guest memory, no program, and the host's standard streams as fds 0, 1 and 2. Err is the ARMU_ERR_* code.
     #[expect(clippy::too_many_arguments, reason = "process creation and restore interface")]
     pub(crate) fn new(h: Host, size: u64, uid: u32, gid: u32, code_chunk_insns: u32) -> Result<Box<Proc>, i32> {
-        let fds = (0..3).map(|fd| Fd { file: Some(Rc::new(File::new(h, fd, if fd == 0 { 0 } else { 1 }))), cloexec: false }).collect();
+        let fds = (0..3).map(|fd| Fd::inherited(h, fd, &[])).collect();
         let mut p = Self::bare(h, size, uid, gid, code_chunk_insns)?;
         p.fds = fds;
         Ok(p)

@@ -69,6 +69,7 @@ pub(crate) struct HostState {
     pub(crate) flight: crate::syscall::calls::passing_state::Flight,
     // The names of the sockets (calls/sockets_state.rs).
     pub(crate) sockets: RefCell<crate::syscall::calls::sockets_state::Global>,
+    pub(crate) startup: Cell<crate::Startup>,
     pub(crate) terminals: RefCell<crate::syscall::calls::terminals_state::Global>,
     pub(crate) charged: Cell<u64>,         // the bytes charged to the budget of host memory (calls/hooks.rs)
     pub(crate) timerfds: Cell<u64>,        // the timerfds that are open, in all processes (calls/timers_state.rs, armed)

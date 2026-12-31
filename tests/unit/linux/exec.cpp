@@ -55,6 +55,37 @@ void start_caller(Proc &g, const Guest &c) {
   g.put_str(kPath, "/big");
 }
 
+TEST_CASE("installed_host_descriptors_survive_stdio_fork_exec_and_dup") {
+  Guest child;
+  child.sys(NR_read, {9, kBuf, 3}).sys(NR_write, {9, kBuf, 3}).finish();
+  Guest c;
+  c.sys(NR_fcntl, {9, 1}, 20).sys(NR_dup, {9}, 21)
+      .fork().sys(NR_execve, {kPath, 0, 0}).finish().parent()
+      .sys(NR_close, {9}).sys(NR_wait4, {101, kBuf, 0, 0})
+      .sys(NR_write, {3, kPath, 1}, 22).sys(NR_close, {3}).finish();
+  Proc g;
+  add_program(g, "/child", elf_of(child.code));
+  g.host.add("/data", false);
+  g.host.files["/data"].data = "abc";
+  g.host.opens[77] = {"/data"};
+  g.start(c);
+  g.put_str(kPath, "/child");
+  CHECK_EQ(armu_linux_install_fd(g.p, -1, 77), -kEbadf);
+  CHECK_EQ(armu_linux_install_fd(g.p, INT32_MAX, 77), -kEbadf);
+  CHECK_EQ(armu_linux_install_fd(g.p, 1, 77), -kEexist);
+  REQUIRE_EQ(armu_linux_install_fd(g.p, 9, 77), 0);
+  CHECK_EQ(armu_linux_install_fd(g.p, 9, 78), -kEexist);
+  REQUIRE_EQ(armu_linux_pty_master_open_stdio(g.p, 24, 80), 0);
+  REQUIRE_EQ(armu_linux_install_fd(g.p, 10, 78), 0);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), 3);
+  CHECK_EQ(g.x(22), 1);
+  CHECK_EQ(g.host.files["/data"].data, "abcabc/");
+  CHECK_EQ(std::count(g.host.closed.begin(), g.host.closed.end(), 77), 1);
+  CHECK_EQ(armu_linux_install_fd(g.p, 5, 79), -kEperm);
+}
+
 TEST_CASE("process_exit_reports_each_wait_status_once_across_exec") {
   static armu_linux *run;
   static std::vector<uint32_t> words;

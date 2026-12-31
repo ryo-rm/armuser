@@ -10,7 +10,7 @@
 import { isElf32 } from './elf32.js';
 import { start as startSession, restore as restoreSession, HOSTCALL_REGION_LO, ArmuserError } from './armuser.js';
 import { sparse } from './snapshot.js';
-import type { DriveHooks, Host, HostcallEvent, LoadOptions, MemoryReport, Outcome, Session, SnapshotOptions, SparseSnapshot } from './armuser.js';
+import type { DriveHooks, Host, HostcallEvent, LoadOptions, MemoryReport, Outcome, PtyMaster, Session, StartOptions as SessionOptions, SnapshotOptions, SparseSnapshot } from './armuser.js';
 
 /**
  * A type of a parameter or a result, and the JavaScript value it is.
@@ -136,6 +136,8 @@ export interface GuestSnapshot {
  * a failed dlopen and a missing symbol throw and leave the guest usable.
  */
 export interface GuestProcess extends Disposable {
+  /** The controlling terminal installed by stdioPty, or null. */
+  readonly ptyMaster: PtyMaster | null;
   readonly pid: number;
   /** The thread that runs the calls. */
   readonly tid: number;
@@ -188,6 +190,10 @@ export interface GuestProcess extends Disposable {
 }
 
 export interface StartOptions extends LoadOptions {
+  /** Replace the three standard streams with a controlling terminal. */
+  stdioPty?: SessionOptions['stdioPty'];
+  /** Inherited guest and host descriptor pairs. */
+  fds?: SessionOptions['fds'];
   /** The stand-in program for the C library of the root: the bytes of @armuser/linux/armuser_ffi_musl.elf for a root with musl. */
   elf: Uint8Array;
   /** The files of the host are the root: the dynamic linker and the C library the stand-in names, and the libraries. */
@@ -567,6 +573,7 @@ const LIBC: Record<string, Definition> = {
 
 /** The process of the guest that holds the libraries. */
 class GuestProcessImpl implements GuestProcess {
+  get ptyMaster(): PtyMaster | null { return this.session.ptyMaster; }
   declare session: Session;
   declare host: Host & DriveHooks;
   declare budget: number | undefined;

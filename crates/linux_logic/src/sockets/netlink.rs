@@ -1,5 +1,6 @@
 use crate::errno::Errno;
 use crate::io::byte_count;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 mod dump;
@@ -25,6 +26,29 @@ pub struct Waiting {
 }
 
 impl Waiting {
+    // Keep each diagnostic record whole within a conventional netlink receive buffer.
+    pub fn enqueue(mut self, queue: &mut VecDeque<Self>) {
+        if self.then.is_some() && self.bytes.len() > 8192 {
+            let mut rest = self.bytes.as_slice();
+            let mut chunk = Vec::new();
+            while let Some(len) = rest.first_chunk::<4>() {
+                let Ok(size) = usize::try_from(u32::from_le_bytes(*len)) else { break };
+                if size < 16 || size > rest.len() {
+                    break;
+                }
+                let Some((record, tail)) = rest.split_at_checked(size) else { break };
+                if chunk.len().saturating_add(size) > 8192 {
+                    queue.push_back(Self { bytes: core::mem::take(&mut chunk), then: None });
+                }
+                chunk.extend_from_slice(record);
+                rest = tail;
+            }
+            chunk.extend_from_slice(rest);
+            self.bytes = chunk;
+        }
+        queue.push_back(self);
+    }
+
     pub fn cost(&self) -> u64 {
         byte_count(self.bytes.len()).saturating_add(self.then.as_ref().map_or(0, |b| byte_count(b.len())))
     }
@@ -70,7 +94,54 @@ pub enum Dump {
     Busy,
 }
 
+const SOCK_DIAG_BY_FAMILY: u16 = 20;
+const AF_UNIX: u8 = 1;
+
+pub struct UnixDiag<'a> {
+    pub kind: u8,
+    pub state: u8,
+    pub inode: u32,
+    pub name: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub struct UnixDump {
+    seq: u32,
+    port: u32,
+    states: u32,
+    names: bool,
+}
+
 impl Request<'_> {
+    pub fn diagnostic(self, state: Dump, port: u32, rows: impl FnOnce(UnixDump) -> Result<Vec<u8>, Errno>) -> Waiting {
+        let seq = self.seq;
+        let result = self.unix_dump(state, port).and_then(rows);
+        match result {
+            Ok(bytes) if bytes.is_empty() => Waiting { bytes: done_message(seq, port), then: None },
+            Ok(bytes) => Waiting { bytes, then: Some(done_message(seq, port)) },
+            Err(e) => Waiting { bytes: error_message(e, self.raw, seq, port), then: None },
+        }
+    }
+
+    fn unix_dump(&self, state: Dump, port: u32) -> Result<UnixDump, Errno> {
+        if self.kind != SOCK_DIAG_BY_FAMILY {
+            return Err(Errno::EINVAL);
+        }
+        if self.family != AF_UNIX {
+            return Err(Errno::ENOENT);
+        }
+        let Some([_, _, _, _, _, states, _, show, _, _]) = self.raw.first_chunk::<40>().map(|b| b.as_chunks::<4>().0) else {
+            return Err(Errno::EINVAL);
+        };
+        if self.flags & NLM_F_DUMP != NLM_F_DUMP {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if state == Dump::Busy {
+            return Err(Errno::EBUSY);
+        }
+        Ok(UnixDump { seq: self.seq, port, states: u32::from_le_bytes(*states), names: u32::from_le_bytes(*show) & 1 != 0 })
+    }
+
     fn refusal(&self, state: Dump) -> Option<Errno> {
         if self.kind % 4 != 2 {
             return Some(Errno::EPERM);

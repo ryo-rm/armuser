@@ -6,7 +6,7 @@ use crate::program::{self, ProgramFile};
 use crate::syscall::calls::{handles_state, hooks, identity_state, sigevents_state};
 use crate::syscall::{AT_FDCWD, E2BIG};
 use crate::table;
-use crate::thread::{Wait, SS_DISABLE, SS_ONSTACK};
+use crate::thread::Wait;
 use crate::{After, ArmuLinux, Fd, File, Proc, Vforked, Zombie, ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL, CALLS_PER_TURN, GUEST_LO};
 use crate::{ARMU_ERR_NOMEM, ARMU_STOP_MEMORY, ARMU_STOP_UNIMPLEMENTED};
 use alloc::rc::Rc;

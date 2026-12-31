@@ -3,6 +3,14 @@ use crate::event::{CallEnd, Delivery, Entry, Faulted, Handled};
 use crate::inbound::{DuringCall, Inbound, StepEnd};
 use crate::workers::{Company, Origin, Quiet};
 
+#[derive(Default, Clone, Copy)]
+pub(crate) enum Startup {
+    #[default]
+    Unavailable,
+    Ready,
+    PtyOpened,
+}
+
 mod api;
 mod call;
 mod fault;

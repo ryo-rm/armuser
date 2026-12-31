@@ -218,7 +218,8 @@ pub struct ArmuHostSockDiag {
 /// Opaque destination of a host's rows, borrowed only during `sock_diag`.
 pub struct ArmuHostSockRows {
     pub(crate) family: u8,
-    pub(crate) text: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) dump: Option<armuser_linux_logic::sockets::netlink::UnixDump>,
     pub(crate) limit: u64,
     pub(crate) error: Option<Errno>,
 }

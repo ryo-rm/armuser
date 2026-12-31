@@ -468,4 +468,84 @@ TEST_CASE("pty_master_guards_host_callbacks_and_nonblocking_writes") {
   CHECK_EQ(g.x(20), -kEagain);
 }
 
+TEST_CASE("terminal_sendfile_accepts_memory_files_and_can_supply_a_pipe") {
+  Guest c;
+  c.sys(NR_memfd_create, {kPath, 0}).sys(NR_write, {3, kBuf, 3})
+      .sys(NR_sendfile, {1, 3, kSize, 3}, 19)
+      .sys(NR_pipe2, {kIov, 0}).sys(NR_sendfile, {5, 0, 0, 8}, 20)
+      .sys(NR_read, {4, kBuf, 8}, 21).finish();
+  Terminal g;
+  g.load(c);
+  g.put_str(kBuf, "ab\n");
+  REQUIRE_EQ(g.send("x\r"), 2);
+  CHECK_EQ(g.take(), "x\r\n");
+  REQUIRE_EQ(g.step(100000), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.get64(kSize), 3);
+  CHECK_EQ(g.x(20), 2);
+  CHECK_EQ(g.x(21), 2);
+  CHECK_EQ(text(g, kBuf, 2), "x\n");
+  CHECK_EQ(g.take(), "ab\r\n");
+}
+
+TEST_CASE("terminal_sendfile_and_splice_use_the_line_discipline") {
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0}).sys(NR_pipe2, {kIov, 0})
+      .sys(NR_sendfile, {1, 3, 0, 3}, 19)
+      .sys(NR_splice, {0, 0, 5, 0, 8, 0}, 20)
+      .sys(NR_splice, {4, 0, 1, 0, 8, 2}, 21)
+      .sys(NR_sendfile, {1, 0, 0, 3}, 22)
+      .sys(NR_sendfile, {1, 0, kSize, 3}, 23).finish();
+  Terminal g;
+  g.host.add("/data", false);
+  g.host.files["/data"].data = "ab\n";
+  g.load(c);
+  g.put_str(kPath, "/data");
+  REQUIRE_EQ(g.send("xy\r"), 3);
+  CHECK_EQ(g.take(), "xy\r\n");
+  REQUIRE_EQ(g.step(100000), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(g.x(21), 3);
+  CHECK_EQ(g.x(22), -kEinval);
+  CHECK_EQ(g.x(23), -29);  // ESPIPE
+  CHECK_EQ(g.take(), "ab\r\nxy\r\n");
+}
+
+TEST_CASE("pty_master_attributes_match_guest_ioctls_and_release_pending_input") {
+  Guest c;
+  c.sys(NR_ioctl, {0, 0x802c542a, kTerm}, 19).sys(NR_read, {0, kBuf, 8}, 20).finish();
+  Terminal g;
+  g.load(c);
+  armu_linux_termios2 t{};
+  CHECK_EQ(armu_linux_pty_master_getattr(g.p, 1, nullptr), -kEbadf);
+  CHECK_EQ(armu_linux_pty_master_setattr(g.p, 0, nullptr), -kEinval);
+  REQUIRE_EQ(armu_linux_pty_master_getattr(g.p, 0, &t), 0);
+  CHECK_EQ(t.c_iflag, 0x500);
+  CHECK_EQ(t.c_lflag, 0x8a3b);
+  CHECK_EQ(t.c_ispeed, 38400);
+  CHECK_EQ(t.c_cc[6], 1);
+  t.c_lflag &= ~8u;
+  t.c_cflag = 0x10f;
+  t.c_ospeed = 123;
+  t.c_cc[18] = 99;
+  REQUIRE_EQ(armu_linux_pty_master_setattr(g.p, 0, &t), 0);
+  CHECK_EQ(g.send("abc"), 3);
+  CHECK_EQ(g.poll(), kOut);
+  g.wait();
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.get32(kTerm + 8), 0xbf);
+  CHECK_EQ(g.get32(kTerm + 12), 0x8a33);
+  CHECK_EQ(g.get32(kTerm + 32) >> 24, 99);
+  CHECK_EQ(g.get32(kTerm + 40), 38400);
+  t.c_lflag &= ~2u;
+  REQUIRE_EQ(armu_linux_pty_master_setattr(g.p, 0, &t), 0);
+  REQUIRE_EQ(g.step(100000), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(text(g, kBuf, 3), "abc");
+  CHECK_EQ(armu_linux_pty_master_setattr(g.p, 0, &t), -ARMU_ERRNO_EIO);
+  CHECK_EQ(g.close(), 0);
+  CHECK_EQ(armu_linux_pty_master_getattr(g.p, 0, &t), -kEbadf);
+}
+
 }  // namespace

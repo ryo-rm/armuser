@@ -172,6 +172,7 @@ impl Proc {
         p.sigactions = self.sigactions;
         p.th.sigmask = self.th.sigmask;
         p.th.alt = self.th.alt;
+        p.th.autodisarm = self.th.autodisarm;
         Ok(p)
     }
 

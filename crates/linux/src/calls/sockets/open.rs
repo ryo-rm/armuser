@@ -10,7 +10,7 @@ impl Proc {
             return Err(Errno::ENOBUFS.into());
         }
         let s = match q.kind {
-            Kind::Netlink(kind) => self.netlink_new(kind),
+            Kind::Netlink(kind, protocol) => self.netlink_new(kind, protocol),
             Kind::Local(kind) => Sock::new_local(kind, self.cred()),
             Kind::Stream(family) => Sock::new(family, self.cred()),
             Kind::Datagram(family) => Sock::new_datagram(family, self.cred()),

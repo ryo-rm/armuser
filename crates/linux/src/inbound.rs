@@ -66,6 +66,14 @@ pub(crate) enum Pty<'a> {
         master: i32,
         events: u32,
     },
+    GetAttr {
+        master: Master,
+        out: &'a mut MaybeUninit<[u8; 44]>,
+    },
+    SetAttr {
+        master: Master,
+        bytes: [u8; 44],
+    },
     Resize {
         master: i32,
         rows: u32,
@@ -94,6 +102,7 @@ pub(crate) enum Inbound<'a> {
     SendStop { pid: i64, tid: i64, stop: StopSignal },
     SendContinue { pid: i64, tid: i64 },
     SendSignal { pid: i64, tid: i64, sig: u32 },
+    InstallFd { fd: i32, source: i32 },
     Pty(Pty<'a>),
     Connection(Connection<'a>),
     MemRead { pid: i64, addr: u64, buf: &'a mut [u8], copied: &'a mut usize },
@@ -117,7 +126,8 @@ impl<'i> Inbound<'i> {
         let relevant = move |tid| match self {
             Self::HostcallHold { tid: target } | Self::HostcallResume { tid: target } => *target == tid,
             Self::StepAgain { .. } | Self::SetPageSource { .. } | Self::CoreWrite { .. } => true,
-            Self::Pty(_)
+            Self::InstallFd { .. }
+            | Self::Pty(_)
             | Self::Connection(_)
             | Self::SendStop { .. }
             | Self::SendContinue { .. }
@@ -150,6 +160,7 @@ impl ArmuLinux {
             Inbound::SendStop { pid, tid, stop } => crate::outside_signal::send(self, pid, tid, stop.number()),
             Inbound::SendContinue { pid, tid } => crate::outside_signal::send(self, pid, tid, crate::outside_signal::SIGCONT),
             Inbound::SendSignal { pid, tid, sig } => crate::outside_signal::send(self, pid, tid, sig),
+            Inbound::InstallFd { fd, source } => self.install_fd(fd, source).unwrap_or_else(negative),
             Inbound::Pty(q) => self.pty(q).unwrap_or_else(negative),
             Inbound::Connection(q) => self.incoming(q).unwrap_or_else(negative),
             Inbound::MemRead { pid, addr, buf, copied } => {
@@ -183,6 +194,13 @@ impl ArmuLinux {
         }
     }
 
+    fn install_fd(&mut self, fd: i32, source: i32) -> Result<i32, Errno> {
+        if matches!(self.state.startup.get(), crate::Startup::Unavailable) {
+            return Err(Errno::EPERM);
+        }
+        self.procs.first_mut().ok_or(Errno::EPERM)?.install_host_fd(fd, source)
+    }
+
     fn pty(&mut self, request: Pty<'_>) -> Result<i32, Errno> {
         match request {
             Pty::OpenStdio { rows, columns } => self.open_stdio(rows, columns),
@@ -195,6 +213,16 @@ impl ArmuLinux {
                 bytes => master.write(self, bytes),
             },
             Pty::Poll { master, events } => Ok(self.pty_master(master)?.poll(self, events)),
+            Pty::GetAttr { .. } | Pty::SetAttr { .. } if self.result != 0 => Err(Errno::EIO),
+            Pty::GetAttr { master, out } => {
+                out.write(master.getattr());
+                Ok(0)
+            }
+            Pty::SetAttr { master, bytes } => {
+                master.setattr(bytes);
+                self.state.notified.set(true);
+                Ok(0)
+            }
             Pty::Resize { master, rows, columns } => self.pty_master(master)?.resize(self, rows, columns),
             Pty::Close { master } => Ok(self.pty_master(master)?.close(self)),
             #[cfg(target_family = "wasm")]
@@ -323,6 +351,20 @@ pub unsafe extern "C" fn armu_linux_conn_close(p: *mut ArmuLinux, conn: i32) -> 
     connection(p, || Connection::Close { conn })
 }
 
+/// # Safety
+/// The handle follows the contract of `armu_linux_install_fd` in linux.h.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C entry point borrowing the run")]
+pub unsafe extern "C" fn armu_linux_install_fd(p: *mut ArmuLinux, fd: i32, host_fd: i32) -> i32 {
+    if p.is_null() {
+        return negative(Errno::EINVAL);
+    }
+    if crate::shared_of(p).running.get() {
+        return negative(Errno::EIO);
+    }
+    (*p).inbound(Inbound::InstallFd { fd, source: host_fd })
+}
+
 #[allow(unsafe_code)]
 unsafe fn terminal<'a>(p: *mut ArmuLinux, arrival: impl FnOnce(&ArmuLinux) -> Result<Pty<'a>, Errno>) -> i32 {
     if p.is_null() {
@@ -407,6 +449,28 @@ pub unsafe extern "C" fn armu_linux_pty_master_close(p: *mut ArmuLinux, master: 
     terminal(p, |_| Ok(Pty::Close { master }))
 }
 
+/// # Safety
+/// The pointers are as `include/armuser/linux.h` says.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C entry point borrowing the caller's termios2 image")]
+pub unsafe extern "C" fn armu_linux_pty_master_getattr(p: *mut ArmuLinux, master: i32, out: *mut [u8; 44]) -> i32 {
+    terminal(p, |run| {
+        let master = run.pty_master(master)?;
+        Ok(Pty::GetAttr { master, out: out.cast::<MaybeUninit<_>>().as_mut().ok_or(Errno::EINVAL)? })
+    })
+}
+
+/// # Safety
+/// The pointers are as `include/armuser/linux.h` says.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C entry point borrowing the caller's termios2 image")]
+pub unsafe extern "C" fn armu_linux_pty_master_setattr(p: *mut ArmuLinux, master: i32, input: *const [u8; 44]) -> i32 {
+    terminal(p, |run| {
+        let master = run.pty_master(master)?;
+        Ok(Pty::SetAttr { master, bytes: *input.as_ref().ok_or(Errno::EINVAL)? })
+    })
+}
+
 /// Stops the run if requested and reports whether the master is draining final output.
 ///
 /// # Safety
@@ -460,7 +524,7 @@ mod tests {
         unsafe {
             assert_eq!(armu_linux_new(&config, &mut p), 0);
             let run = &mut *p;
-            run.state.terminals.borrow_mut().program_loaded();
+            run.state.startup.set(crate::Startup::Ready);
             let master = run.open_stdio(24, 80).and_then(|id| run.pty_master(id)).unwrap();
             let mut buf = [MaybeUninit::uninit(); 2];
             assert_eq!(inbound_state::read(&run.state, 0, &mut buf), Err(Errno::EBADF));

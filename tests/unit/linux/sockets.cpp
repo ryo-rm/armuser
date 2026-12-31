@@ -27,6 +27,28 @@ int64_t socket_answer(Guest &c) {
   return g.x(19);
 }
 
+TEST_CASE("tcp_disconnect_resets_the_peer_and_allows_reconnect") {
+  Proc g;
+  Guest c;
+  c.sys(kSocket, {kInet, kStream, 0}).sys(kBind, {3, kLoopback, 16}).sys(kListen, {3, 1})
+      .sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {4, kLoopback, 16}, 19).sys(kAccept, {3, 0, 0})
+      .sys(NR_write, {5, kLoopback, 1}).sys(kConnect, {4, kAny, 2}, 20)
+      .sys(kGetpeername, {4, kName, kLength}, 21).sys(NR_read, {5, kIn, 1}, 22)
+      .sys(kConnect, {4, kLoopback, 16}, 23).sys(kAccept, {3, 0, 0})
+      .sys(NR_write, {6, kLoopback + 4, 1}).sys(NR_read, {4, kIn, 1}, 24).finish();
+  g.start(c);
+  put_addresses(g);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), -107);  // ENOTCONN
+  CHECK_EQ(g.x(22), -kEconnreset);
+  CHECK_EQ(g.x(23), 0);
+  CHECK_EQ(g.x(24), 1);
+  CHECK_EQ(g.get(kIn, 1)[0], 127);
+}
+
 // A datagram socket of an internet family is in linux/datagrams.cpp.
 TEST_CASE("a_socket_of_a_kind_the_layer_does_not_have_is_refused") {
   const struct { uint64_t family, type; int64_t result; } cases[] = {

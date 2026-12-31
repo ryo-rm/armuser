@@ -25,6 +25,7 @@ const WAITING_MAX: usize = 64;
 #[derive(Default)]
 pub(crate) struct Netlink {
     raw: bool,
+    pub(crate) protocol: i32,
     portid: Cell<u32>,
     groups: Cell<u32>,
     queue: RefCell<VecDeque<Waiting>>,
@@ -41,13 +42,13 @@ impl Global {
         self.socks.retain(|s| s.strong_count() != 0);
         self.socks.iter().filter_map(|s| s.upgrade()).collect()
     }
-    fn used(&mut self, portid: u32) -> bool {
-        self.live().iter().any(|s| s.netlink().is_some_and(|n| n.portid.get() == portid))
+    fn used(&mut self, portid: u32, protocol: i32) -> bool {
+        self.live().iter().any(|s| s.netlink().is_some_and(|n| n.protocol == protocol && n.portid.get() == portid))
     }
-    fn free(&mut self, pid: u32) -> u32 {
+    fn free(&mut self, pid: u32, protocol: i32) -> u32 {
         let mut candidate = pid.max(1);
         let mut rover = -4097i32;
-        while self.used(candidate) {
+        while self.used(candidate, protocol) {
             candidate = rover.cast_unsigned();
             rover = rover.wrapping_sub(1);
         }
@@ -56,10 +57,10 @@ impl Global {
 }
 
 impl Sock {
-    pub(crate) fn new_netlink(kind: NetlinkType, cred: Cred) -> Rc<Sock> {
+    pub(crate) fn new_netlink(kind: NetlinkType, protocol: i32, cred: Cred) -> Rc<Sock> {
         let mut s = Sock::new(AF_NETLINK, cred);
         if let Some(own) = Rc::get_mut(&mut s) {
-            own.datagram = Some(Datagram::of_netlink(Netlink { raw: kind == NetlinkType::Raw, ..Default::default() }));
+            own.datagram = Some(Datagram::of_netlink(Netlink { protocol, raw: kind == NetlinkType::Raw, ..Default::default() }));
         }
         // net.core.wmem_default and rmem_default, which a datagram socket has.
         s.with(|st| st.bufs = [212992; 2]);
@@ -91,8 +92,8 @@ impl Sock {
 }
 
 impl Proc {
-    pub(super) fn netlink_new(&mut self, kind: NetlinkType) -> Rc<Sock> {
-        let s = Sock::new_netlink(kind, self.cred());
+    pub(super) fn netlink_new(&mut self, kind: NetlinkType, protocol: i32) -> Rc<Sock> {
+        let s = Sock::new_netlink(kind, protocol, self.cred());
         if let Ok(mut global) = self.h.state().netlink.try_borrow_mut() {
             global.live();
             global.socks.push(Rc::downgrade(&s));
@@ -107,7 +108,7 @@ impl Proc {
         }
         let pid = self.cred().pid;
         if let Ok(mut global) = self.h.state().netlink.try_borrow_mut() {
-            n.portid.set(global.free(pid));
+            n.portid.set(global.free(pid, n.protocol));
         }
     }
 
@@ -121,7 +122,7 @@ impl Proc {
             self.netlink_autobind(s);
         } else {
             let Ok(mut global) = self.h.state().netlink.try_borrow_mut() else { return Err(Errno::EIO) };
-            if global.used(pid) {
+            if global.used(pid, n.protocol) {
                 return Err(Errno::EADDRINUSE);
             }
             n.portid.set(pid);
@@ -143,6 +144,7 @@ impl Proc {
     }
 
     pub(super) fn netlink_send(&mut self, s: &Rc<Sock>, parts: Parts<'_>, name: Option<(u64, u64)>) -> Answer {
+        let socket = s.netlink().ok_or(Errno::EINVAL)?;
         if let Some((addr, len)) = name {
             let peer = NetlinkAddr::parse(&self.socket_bytes(addr, len)?)?;
             if peer.groups != 0 {
@@ -150,7 +152,7 @@ impl Proc {
             }
             if peer.pid != 0 {
                 self.netlink_autobind(s);
-                let held = self.h.state().netlink.try_borrow_mut().is_ok_and(|mut g| g.used(peer.pid));
+                let held = self.h.state().netlink.try_borrow_mut().is_ok_and(|mut g| g.used(peer.pid, socket.protocol));
                 return Err(if held { Errno::EPERM } else { Errno::ECONNREFUSED }.into());
             }
         }
@@ -163,7 +165,6 @@ impl Proc {
             return Err(Errno::EMSGSIZE.into());
         }
         let data = self.gather_message(parts, total)?;
-        let socket = s.netlink().ok_or(Errno::EINVAL)?;
         self.netlink_requests(socket, &data)?;
         Ok(total)
     }
@@ -175,11 +176,13 @@ impl Proc {
                 return Err(Errno::ENOBUFS);
             }
             let state = if queue.iter().any(|w| w.then.is_some()) { Dump::Busy } else { Dump::Ready };
-            let answer = request.reply(state, socket.portid.get());
+            let port = socket.portid.get();
+            let answer =
+                if socket.protocol == 4 { request.diagnostic(state, port, |dump| self.unix_rows(0, Some(dump))) } else { request.reply(state, port) };
             if !self.charge(answer.cost()) {
                 return Err(Errno::ENOBUFS);
             }
-            queue.push_back(answer)
+            answer.enqueue(&mut queue);
         }
         Ok(())
     }

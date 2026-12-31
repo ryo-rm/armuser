@@ -78,7 +78,8 @@ impl Proc {
             Type => Ok(Value::Integer(s.netlink_type().unwrap_or(if s.datagram.is_some() { 2 } else { i32::from(s.kind) }))),
             Domain => Ok(Value::Integer(i32::from(s.family))),
             ProtocolNumber => Ok(Value::Integer(match s.protocol() {
-                Protocol::Local | Protocol::Netlink => 0,
+                Protocol::Local => 0,
+                Protocol::Netlink => s.netlink().map_or(0, |n| n.protocol),
                 Protocol::Internet { transport: Transport::Datagram, .. } => i32::from(IPPROTO_UDP),
                 Protocol::Internet { transport: Transport::Stream, .. } => i32::from(IPPROTO_TCP),
             })),

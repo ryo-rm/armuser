@@ -18,6 +18,7 @@ pub(super) fn restore(q: &mut Proc, core: &Parsed) -> Start<()> {
         match note.and_then(|n| n.threads.get(i)) {
             Some(n) => {
                 th.cpu_ns = n.cpu_ns;
+                th.autodisarm = n.autodisarm;
                 // SIGKILL and SIGSTOP cannot be blocked.
                 (th.tid, th.sigmask, th.pending) = (n.tid, n.sigmask & !(1 << 8 | 1 << 18), n.pending);
                 (th.alt, th.clear_tid, th.robust, th.comm) = (n.alt, n.clear_tid, n.robust, comm_of(&n.comm));

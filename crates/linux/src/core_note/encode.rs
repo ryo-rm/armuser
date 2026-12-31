@@ -144,7 +144,7 @@ impl Out {
             self.u64(v);
         }
         self.u32(thread_wait(q, t).word());
-        self.u32(0);
+        self.u32(u32::from(t.autodisarm) << 31);
         self.bytes(&t.comm);
         if let Some(i) = image {
             self.image(i);

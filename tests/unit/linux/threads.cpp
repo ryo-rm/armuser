@@ -933,6 +933,27 @@ TEST_CASE("test_sigaltstack_reports_the_stack_in_use_and_refuses_to_change_it_fr
   CHECK_EQ(g.get64(kBuf + 0x5a0), kAlt);
 }
 
+TEST_CASE("sigaltstack_autodisarm_is_disabled_in_the_handler_and_restored_by_sigreturn") {
+  Proc g;
+  Guest c;
+  c.sys(NR_sigaltstack, {kBuf + 0x500, 0})
+      .sys(NR_rt_sigaction, {10, kBuf + 0x100, 0, 8})
+      .sys(NR_kill, {100, 10}).sys(NR_sigaltstack, {0, kBuf + 0x5a0}).finish();
+  const uint64_t handler = c.here();
+  c.sys(NR_sigaltstack, {0, kBuf + 0x560}).raw({kRet});
+  const auto act = action(c, handler, kSaOnstack);
+  g.start(c, kMemSize, kWide);
+  const uint64_t stack[3] = {kAlt, 1ull << 31, 0x4000};
+  g.put(kBuf + 0x500, stack, sizeof stack);
+  g.put(kBuf + 0x100, act.data(), 32);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.get32(kBuf + 0x568), 2);
+  CHECK_EQ(g.get32(kBuf + 0x5a8), 1u << 31);
+  CHECK_EQ(g.get64(kBuf + 0x5a0), kAlt);
+  CHECK_EQ(g.get64(kBuf + 0x5b0), 0x4000);
+}
+
 TEST_CASE("test_sigaltstack_checks_its_pointers_its_size_and_its_flags") {
   Proc g;
   Guest c;
@@ -948,8 +969,8 @@ TEST_CASE("test_sigaltstack_checks_its_pointers_its_size_and_its_flags") {
   const uint64_t small[3] = {kAlt, 0, 5119}, flag[3] = {kAlt, 4, 0x4000}, off[3] = {kAlt, 2, 0}, disarm[3] = {kAlt, 1ull << 31, 0x4000};
   g.put(kBuf + 0x500, small, 24); g.put(kBuf + 0x520, flag, 24); g.put(kBuf + 0x540, off, 24); g.put(kBuf + 0x560, disarm, 24);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented sigaltstack ss_flags 0x80000000 (SS_AUTODISARM)");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(25), 0);
   CHECK_EQ(g.x(19), -kEfault);
   CHECK_EQ(g.x(20), -kEnomem);
   CHECK_EQ(g.x(21), -kEinval);

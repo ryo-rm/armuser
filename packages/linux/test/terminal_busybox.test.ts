@@ -417,6 +417,29 @@ describe('stdioPty', () => {
     expect(() => s.compactSnapshot()).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_STATE' }));
   });
 
+  test('a starting descriptor preserves stdout across PTY setup without close-on-exec', async ({ loaded }) => {
+    const elf = tinyElf([movz(0, 9), movz(1, 1), movz(8, 25), SVC, movz(8, 94), SVC]);
+    using s = await start({ ...loaded, host: memoryHost(), elf, argv: ['guest'], fds: [[9, 1]], stdioPty });
+    expect(() => s.installFd(9, 2)).toThrow(expect.objectContaining({ code: 'EEXIST' }));
+    s.installFd(8, 1);
+    expect(s.step(STEP_LIMIT)).toMatchObject({ kind: 'exit', code: 0 });
+    expect(() => s.installFd(7, 2)).toThrow(expect.objectContaining({ code: 'EPERM' }));
+  });
+
+  test('master attributes are copied and take effect before the first step', async ({ loaded }) => {
+    using s = await start({ ...loaded, host: memoryHost(), elf: READ_GUESTS[0][1], argv: ['guest'], stdioPty });
+    const master = s.ptyMaster!, t = master.getattr();
+    expect(t).toMatchObject({ c_iflag: 0x500, c_lflag: 0x8a3b, c_ispeed: 38400 });
+    t.c_cc[18] = 99;
+    t.c_lflag &= ~10;
+    expect(master.getattr().c_cc[18]).toBe(0);
+    master.setattr(t);
+    expect(master.getattr()).toEqual(t);
+    expect(() => master.setattr({ ...t, c_cc: new Uint8Array(18) })).toThrow(RangeError);
+    master.close();
+    expect(() => master.getattr()).toThrow(expect.objectContaining({ code: 'EBADF' }));
+  });
+
   test('a driver stop keeps its message and pid without a master', async ({ loaded }) => {
     const elf = tinyElf([movz(16, 16), 0xf2d00010, 0xd63f0200]);
     using s = await start({ ...loaded, host: memoryHost(), elf, argv: ['guest'], hostcallRegionSize: 4096 });

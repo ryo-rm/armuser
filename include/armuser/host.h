@@ -10,7 +10,7 @@
    File descriptors. A host fd is a small non-negative integer the host chooses. Host fds 0, 1 and 2 are open at start: standard input, output and error.
    The Linux layer owns the guest's fd table and maps guest fds to host fds, so dup and close-on-exec never reach the host.
    A host fd is a cache of the open file, which the layer describes by its path, its flags and its position: after a snapshot is restored (linux.h) the
-   host has no handle but 0, 1 and 2, and the layer calls open again for each file it uses, with the flags of the first open less ARMU_HOST_O_CREAT,
+   host has only the inherited streams (0, 1 and 2 and those of armu_linux_install_fd), and the layer calls open again for each file it uses, with the flags of the first open less ARMU_HOST_O_CREAT,
    ARMU_HOST_O_EXCL and ARMU_HOST_O_TRUNC and with mode 0, then seek to the position it kept. So the only state a host has to keep for a run is its files,
    its handle table, and its clocks; the layer never closes a handle of the host that served the snapshotted run.
    The path of an open file is the one it has after the renames of the run. A directory that a rename moved is closed and opened again by its new
@@ -24,7 +24,7 @@
 
    packages/linux/test/host_conformance.test.ts runs the checks in packages/linux/test/conformance.ts on both JavaScript hosts.
 
-   Not now. A read or a write of host fd 0, 1 or 2 may return ARMU_ERRNO_EAGAIN when the stream has no bytes yet (and has not ended) or no room: the host
+   Not now. A read or a write of an inherited stream (including 0, 1 and 2) may return ARMU_ERRNO_EAGAIN when the stream has no bytes yet (and has not ended) or no room: the host
    says "not now, I will tell you". A guest descriptor without O_NONBLOCK then waits inside the layer: the call is made again at each turn of its
    thread, and when nothing else can run armu_linux_step returns ARMU_LINUX_WAIT (linux.h). The host tells by armu_linux_notify, or by calling
    armu_linux_step again. poll says the same without moving bytes, for ppoll, pselect6 and epoll of the guest. A file opened by its path never waits:
@@ -356,7 +356,7 @@ typedef struct armu_host {
   /* The facts of the file system of the file at path, which is the target of a symbolic link. ARMU_ERRNO_ENOENT, ARMU_ERRNO_ENOTDIR, ARMU_ERRNO_ELOOP as stat. */
   int32_t (*statfs)(void *user, const char *path, size_t path_len, armu_host_statfs *out);
   /* Optional. An endpoint of datagram is ready for ARMU_HOST_POLL_IN when a datagram has arrived and for ARMU_HOST_POLL_OUT when sendto would take one.
-     Which of events the host fd 0, 1 or 2, or a stream of connect, is ready for now: ARMU_HOST_POLL_IN when a read would return bytes or the end,
+     Which of events an inherited stream, or a stream of connect, is ready for now: ARMU_HOST_POLL_IN when a read would return bytes or the end,
      ARMU_HOST_POLL_OUT when a write would take bytes, of those asked in events; with ARMU_HOST_POLL_HUP when the other side is gone and
      ARMU_HOST_POLL_ERR for a stream that failed, asked or not. A stream of connect that failed reports both, and ARMU_HOST_POLL_RDHUP, asked or not,
      once the host knows that the peer ended its side (a host may learn it only when the bytes before the end were read). A host whose streams
@@ -418,9 +418,10 @@ typedef struct armu_host {
      No notice for exec, an individual thread exit, or a live process dropped when the run ends. Restoring a snapshot
      does not replay notices. */
   void (*process_exit)(void *user, const armu_host_process_exit *event);
-  /* Optional. Report sockets outside the run for sock_diag_req.sdiag_family (currently AF_UNIX, 1, for /proc/net/unix).
+  /* Optional. Report sockets outside the run for sock_diag_req.sdiag_family (AF_UNIX, 1, for /proc/net/unix and NETLINK_SOCK_DIAG).
      For an unknown family return 0 without emitting rows. NULL adds none. Called once when a nonempty read builds
      a snapshot, including on a read at offset zero. Later reads at nonzero offsets reuse the snapshot.
+     Each AF_UNIX diagnostic dump also takes a snapshot. A failed dump replies with NLMSG_ERROR.
      Call emit(rows, &socket) synchronously on this thread for each socket. Neither argument may be retained.
      Return 0 on success, the first nonzero result of emit, or a negated Linux errno. A null or short row, a different
      family or an invalid type, state, name or result fails the read with EIO. If the snapshot exceeds the remaining

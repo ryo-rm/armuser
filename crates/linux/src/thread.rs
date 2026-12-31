@@ -78,9 +78,10 @@ pub(crate) struct Thread {
     pub pending: u64,                  // the signals sent to this thread and not acted on yet, bit sig - 1
     pub info: [[u32; 3]; 65],          // si_code, si_pid and si_status of each of them
     pub tails: [Option<[u8; 16]>; 65], // bytes 16 to 32 of its siginfo, when the sender gave them whole (post_tail)
-    pub alt: (u64, u64),               // the alternate signal stack: its lowest address and its size, 0 when there is none
-    pub clear_tid: u64,                // set_tid_address: the word the exit of the thread zeroes and wakes
-    pub robust: u64,                   // set_robust_list: the list head
+    pub autodisarm: bool,
+    pub alt: (u64, u64), // the alternate signal stack: its lowest address and its size, 0 when there is none
+    pub clear_tid: u64,  // set_tid_address: the word the exit of the thread zeroes and wakes
+    pub robust: u64,     // set_robust_list: the list head
     pub wait: Wait,
     pub timer_wait: crate::timers_state::Interests,
     pub deadline: Option<i64>, // of a parked wait, on the monotonic clock of the host
@@ -123,6 +124,7 @@ impl Thread {
             pending: 0,
             info: [[0; 3]; 65],
             tails: [None; 65],
+            autodisarm: false,
             alt: (0, 0),
             clear_tid: 0,
             robust: 0,
@@ -161,7 +163,7 @@ impl Thread {
     }
     // Whether sp is on the alternate signal stack.
     pub fn on_alt(&self, sp: u64) -> bool {
-        sp > self.alt.0 && sp.saturating_sub(self.alt.0) <= self.alt.1
+        !self.autodisarm && sp > self.alt.0 && sp.saturating_sub(self.alt.0) <= self.alt.1
     }
     // What a parked wait returns when its deadline passes.
     pub fn timed_out(&self) -> i64 {
@@ -249,6 +251,7 @@ impl Proc {
         }
         self.turn = 0;
         self.th.tid = self.pid;
+        self.th.autodisarm = false;
         (self.th.alt, self.th.clear_tid, self.th.robust) = ((0, 0), 0, 0);
     }
 }

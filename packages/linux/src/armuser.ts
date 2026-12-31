@@ -121,6 +121,8 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
   processors?: number;
   /** Install one controlling terminal on descriptors 0, 1 and 2. Both dimensions are integers from 1 through 65535. Only for start of a program. */
   stdioPty?: { rows: number; columns: number };
+  /** Guest and host descriptor pairs installed before stdioPty. A new host stream is read/write and owned by the run. */
+  fds?: readonly (readonly [fd: number, hostFd: number])[];
 }
 
 /**
@@ -133,7 +135,7 @@ export interface CoreFile {
   read(offset: bigint, length: number): Uint8Array;
 }
 /** What `start` takes to start from a core file instead of a program: `core` in place of `elf`, `argv` and `env`, which the core holds. */
-export interface CoreStartOptions extends Omit<StartOptions, 'elf' | 'path' | 'argv' | 'env' | 'cwd' | 'stdioPty'> {
+export interface CoreStartOptions extends Omit<StartOptions, 'elf' | 'path' | 'argv' | 'env' | 'cwd' | 'stdioPty' | 'fds'> {
   core: CoreFile;
 }
 
@@ -467,6 +469,18 @@ export interface AttachWorkersOptions {
   timeoutMs?: number;
 }
 
+/** Linux termios2. The control characters occupy 19 bytes. Speeds are in bits per second. */
+export interface Termios2 {
+  c_iflag: number;
+  c_oflag: number;
+  c_cflag: number;
+  c_lflag: number;
+  c_line: number;
+  c_cc: Uint8Array;
+  c_ispeed: number;
+  c_ospeed: number;
+}
+
 /** The master of the guest's controlling terminal. Calls run between steps. */
 export interface PtyMaster {
   /** Accepts a prefix of at most 4096 bytes. Keep the suffix and retry it after ready() if the count is zero. */
@@ -477,6 +491,10 @@ export interface PtyMaster {
   readonly readable: ReadableStream<Uint8Array>;
   /** Changes the window size in cells and signals the foreground group on change. */
   resize(rows: number, columns: number): void;
+  /** Returns a copy of the current slave settings. */
+  getattr(): Termios2;
+  /** Applies the settings immediately without flushing queued input. */
+  setattr(attributes: Termios2): void;
   /** Hangs up the terminal and discards any unread bytes. */
   close(): void;
 }
@@ -681,6 +699,9 @@ export interface Session extends Disposable {
   fetchRequests(): FetchRequest[];
   /** armu_linux_device_mappings: the mappings of devices of the host that the processes hold, in the order of the process list and by address within a process. Between two steps; read the pages with `memRead` and change them with `memWrite`. Throws an ArmuserError (ERR_ARMUSER_UNIMPL) where the module has no devices of the host. */
   deviceMappings(): DeviceMapping[];
+  /** Install an inherited host stream before the first step. A repeated source shares its open description.
+   * Out-of-range descriptors give EBADF, occupied slots EEXIST and late calls EPERM. */
+  installFd(fd: number, hostFd: number): void;
   /** The master installed by stdioPty or restored with the session, otherwise null. */
   readonly ptyMaster: PtyMaster | null;
 }
@@ -720,11 +741,14 @@ interface Exports {
   armu_wasm_linux_page_source_totals(p: Pointer, out: Pointer): number;
   armu_wasm_linux_set_direct_mmap?(p: Pointer, enabled: number): number;
   armu_wasm_linux_message(p: Pointer): Pointer;
+  armu_wasm_linux_install_fd?(p: Pointer, fd: number, hostFd: number): number;
   armu_wasm_linux_pty_master_open_stdio(p: Pointer, rows: number, columns: number): number;
   armu_wasm_linux_pty_master_write(p: Pointer, master: number, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_pty_master_read(p: Pointer, master: number, buf: Pointer, n: Pointer): number;
   armu_wasm_linux_pty_master_poll(p: Pointer, master: number, events: number): number;
   armu_wasm_linux_pty_master_resize(p: Pointer, master: number, rows: number, columns: number): number;
+  armu_wasm_linux_pty_master_getattr?(p: Pointer, master: number, out: Pointer): number;
+  armu_wasm_linux_pty_master_setattr?(p: Pointer, master: number, input: Pointer): number;
   armu_wasm_linux_pty_master_close(p: Pointer, master: number): number;
   armu_wasm_linux_pty_master_ended?(p: Pointer, master: number, stop: number): number;
   armu_wasm_linux_conn_open(p: Pointer, port: number): number;
@@ -1097,7 +1121,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
     },
   } as PlainMod;
   for (const name of ['new', 'new_with_reported_memory', 'new_with_options', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
-  for (const name of [...INBOUND, ...PTY, 'pty_master_ended', ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of [...INBOUND, ...PTY, 'install_fd', 'pty_master_getattr', 'pty_master_setattr', 'pty_master_ended', ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of PAGE_SOURCE) (m as PlainMod & Dyn)[`_armu_wasm_${name}`] = x[`armu_wasm_${name}`];
   for (const name of FETCH) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   return m;
@@ -1257,6 +1281,51 @@ class Master implements PtyMaster {
     const { m, p } = this.session;
     const r = m._armu_wasm_linux_pty_master_resize(p, this.handle, rows, columns);
     if (r < 0) throw failure(r, 'ptyMaster resize');
+    this.session.wake();
+  }
+
+  getattr(): Termios2 {
+    this.check();
+    this.checkLive();
+    const { m, p } = this.session;
+    if (!m._armu_wasm_linux_pty_master_getattr) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'module lacks pty_master_getattr');
+    const at = allocate(m, 44);
+    try {
+      const r = m._armu_wasm_linux_pty_master_getattr(p, this.handle, m.wide ? BigInt(at) : at);
+      if (r < 0) throw failure(r, 'ptyMaster getattr');
+      const v = new DataView(m.HEAPU8.buffer, at, 44);
+      return {
+        c_iflag: v.getUint32(0, true), c_oflag: v.getUint32(4, true), c_cflag: v.getUint32(8, true), c_lflag: v.getUint32(12, true),
+        c_line: v.getUint8(16), c_cc: m.HEAPU8.slice(at + 17, at + 36), c_ispeed: v.getUint32(36, true), c_ospeed: v.getUint32(40, true),
+      };
+    } finally { m._free(at); }
+  }
+
+  setattr(attributes: Termios2): void {
+    this.check();
+    this.checkLive();
+    const { m, p } = this.session;
+    if (!m._armu_wasm_linux_pty_master_setattr) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'module lacks pty_master_setattr');
+    const { c_iflag, c_oflag, c_cflag, c_lflag, c_line, c_cc, c_ispeed, c_ospeed } = attributes;
+    if (!(c_cc instanceof Uint8Array) || c_cc.length !== 19) throw new RangeError('c_cc must be a Uint8Array of length 19');
+    if (!Number.isInteger(c_line) || c_line < 0 || c_line > 255) throw new RangeError('c_line must be an unsigned byte');
+    for (const n of [c_iflag, c_oflag, c_cflag, c_lflag, c_ispeed, c_ospeed]) {
+      if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new RangeError('terminal flags and speeds must be unsigned 32-bit integers');
+    }
+    const at = allocate(m, 44);
+    try {
+      const v = new DataView(m.HEAPU8.buffer, at, 44);
+      v.setUint32(0, c_iflag, true);
+      v.setUint32(4, c_oflag, true);
+      v.setUint32(8, c_cflag, true);
+      v.setUint32(12, c_lflag, true);
+      v.setUint8(16, c_line);
+      m.HEAPU8.set(c_cc, at + 17);
+      v.setUint32(36, c_ispeed, true);
+      v.setUint32(40, c_ospeed, true);
+      const r = m._armu_wasm_linux_pty_master_setattr(p, this.handle, m.wide ? BigInt(at) : at);
+      if (r < 0) throw failure(r, 'ptyMaster setattr');
+    } finally { m._free(at); }
     this.session.wake();
   }
 
@@ -1927,6 +1996,17 @@ class SessionImpl implements Session {
     this.pokedSinceStep = true;
     this.poke();
   }
+  installFd(fd: number, hostFd: number): void {
+    this.idle('installFd');
+    if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}`);
+    if (!this.m._armu_wasm_linux_install_fd) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'module lacks install_fd');
+    for (const n of [fd, hostFd]) {
+      if (!Number.isInteger(n) || n < 0 || n > 0x7fffffff) throw failure(-EBADF, 'installFd');
+    }
+    const r = this.m._armu_wasm_linux_install_fd(this.p, fd, hostFd);
+    if (r < 0) throw failure(r, 'installFd');
+  }
+
   sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number; pgid?: number }): boolean {
     if (target?.pgid !== undefined && (target.pid !== undefined || target.tid !== undefined)) throw new TypeError('pgid cannot be combined with pid or tid');
     const sig = signalNumberFrom(signal), tid = idNumber(target?.tid, 'tid');
@@ -2375,6 +2455,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (options.directMmap !== undefined && typeof options.directMmap !== 'boolean') throw new TypeError('directMmap is a boolean');
   if (options.waitForSignal !== undefined && typeof options.waitForSignal !== 'boolean') throw new TypeError('waitForSignal is a boolean');
   const core = 'core' in options ? options.core : undefined;
+  if ('core' in options && 'fds' in options && options.fds !== undefined) throw new TypeError('fds cannot be used with core');
   const size = 'stdioPty' in options ? options.stdioPty : undefined;
   const rows = size?.rows, columns = size?.columns;
   if (size !== undefined) {
@@ -2498,6 +2579,14 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (loaded === 6) throw new TypeError(messageOf(s));
   if (loaded !== 0) throw refuse(EXEC_CODES[loaded] ?? 'ERR_ARMUSER_HOST', messageOf(s));
   applyCompiled(s, code);
+  if ('fds' in options && options.fds !== undefined) {
+    try {
+      for (const [fd, hostFd] of options.fds) s.installFd(fd, hostFd);
+    } catch (error) {
+      s.free();
+      throw error;
+    }
+  }
   if (size !== undefined) {
     const handle = s.guarded(() => m._armu_wasm_linux_pty_master_open_stdio(p, rows!, columns!));
     if (handle < 0) {

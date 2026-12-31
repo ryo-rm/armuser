@@ -94,9 +94,11 @@
    ready already. Sets nest five deep at most (ELOOP), and a call looks at each set once however many sets watch it.
    Pipes. A pipe has sixteen 4096-byte slots. A write of at most 4096 bytes goes in whole and may fit at the end of the last page.
    vmsplice into a pipe copies each page fragment of each vector element into its own slot and returns when the slots fill.
+   splice between a pipe and a pseudoterminal uses the terminal line discipline in either direction. sendfile can
+   copy from a regular file or memfd to a pseudoterminal and from a pseudoterminal to a pipe. A terminal offset gives ESPIPE.
    A read frees a slot only when it drains that page. Poll reports room when a slot is free. O_NONBLOCK and O_CLOEXEC are honoured.
    An eventfd read needs at least eight bytes and consumes the counter before copying the result to the guest. ppoll answers for pipes,
-   reports a file of the host opened by its path as ready and a standard stream as the host says (armu_host.poll). It waits for the given timeout,
+   reports a file of the host opened by its path as ready and an inherited stream as the host says (armu_host.poll). It waits for the given timeout,
    indefinitely or not at all. A signal mask supplied to ppoll, pselect6, epoll_pwait or epoll_pwait2 replaces the calling thread's mask for the wait.
    SIGKILL and SIGSTOP remain unblockable. A handler that interrupts the wait runs under the temporary mask with the usual handler additions.
    Its frame saves the mask from before the call for rt_sigreturn, and a call that returns without a handler puts that mask back.
@@ -161,12 +163,16 @@
    outside stops the run by name. A stream that its first
    send opens (TCP_FASTOPEN_CONNECT, sendmsg with MSG_FASTOPEN, as a resolver sends a query whose answer did not fit a datagram) connects as
    a connect that does not wait: EINPROGRESS, and no byte goes with it.
+   Connecting a TCP socket to AF_UNSPEC disconnects it and leaves the descriptor available for another connect.
    A connection the embedder makes to a listening socket of an internet family is described at armu_linux_conn_open.
    Netlink. A socket of AF_NETLINK, type SOCK_RAW or SOCK_DGRAM, protocol NETLINK_ROUTE answers the dumps of RTM_GETLINK and RTM_GETADDR (every family, and
    the one of AF_INET or AF_INET6) with the one interface a guest has, the loopback interface "lo" with 127.0.0.1/8 and ::1/128, in the messages of the pinned
    kernel (RTM_NEWLINK or RTM_NEWADDR, each answer a datagram of its own, then NLMSG_DONE; a second request while a dump is not read is told EBUSY; the
    counters and the time stamps are zero): getifaddrs of the C libraries and the address sorting of getaddrinfo ask no more. Outside destinations are
-   reached through the host, which names no interface. bind keeps the port and the groups (no group ever sends), getsockname and getpeername tell them. Another
+   reached through the host, which names no interface. NETLINK_SOCK_DIAG answers SOCK_DIAG_BY_FAMILY dumps for AF_UNIX
+   from the sockets of the run and armu_host.sock_diag. It filters by state and supplies type, state, inode and the
+   requested UNIX_DIAG_NAME, then NLMSG_DONE. Other diagnostic requests receive NLMSG_ERROR.
+   bind keeps the port and the groups (no group ever sends), getsockname and getpeername tell them. Another
    netlink protocol is EPROTONOSUPPORT. Another request is answered with an error message, EOPNOTSUPP for a question and EPERM for a change; a
    message to another port of the run or to groups is EPERM, and an option of SOL_NETLINK ENOPROTOOPT.
    Files the layer answers. The layer owns /proc/self, /proc/thread-self and the directories of each process and thread of the run,
@@ -221,6 +227,7 @@
    SIOCGIFCONF answer for that same interface, and on an AF_INET socket SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR and SIOCGIFNETMASK do (ENOTTY on the other families);
    any other name or index is ENODEV. The requests that change an interface are EPERM.
    Signals. The handlers belong to the process; the mask, the alternate stack (sigaltstack) and the signals of tkill and tgkill belong to a thread.
+   SS_AUTODISARM disables the alternate stack on handler entry. rt_sigreturn restores it from the signal frame.
    For a positive id outside the run, kill and tkill ask armu_host.kill, as does tgkill when pid and tid are equal. Signal 0 checks
    existence and permission. An invalid signal reaches the host as signal 0. The guest gets EINVAL if the host answers 0 or EPERM,
    and ESRCH if the process is absent. A missing function gives ESRCH. Group signals and pidfds stay within the run.
@@ -232,7 +239,7 @@
    with whatever the handler changed in the frame; a blocked signal waits until it is unblocked. A system call that waits fails with EINTR when a
    handler interrupts it, or runs again with SA_RESTART (a sleep, a timed futex wait and a pseudoterminal read with an active deadline do not).
    SA_ONSTACK, SA_RESETHAND and SA_NODEFER are honoured. A handler without SA_RESTORER returns through two instructions (mov x8, #139; svc #0)
-   that the layer writes in the tail of the siginfo, where the kernel's vDSO has its trampoline. SS_AUTODISARM stops the run.
+   that the layer writes in the tail of the siginfo, where the kernel's vDSO has its trampoline.
    An orphaned process group discards SIGTSTP, SIGTTIN and SIGTTOU with the default action. In other groups their default action
    stops the process, as SIGSTOP does in every group. SIGCONT resumes it even when blocked or ignored. SIGKILL ends it even while stopped. The siginfo of a signal the kernel sends (an interval timer) has no sender (si_pid and si_uid 0), and that of a child has the child's pid and real user. A signal that ends the
    initial process stops the run, and the message names the signal. A signal below SIGRTMIN that is sent while one of its number waits is not
@@ -734,11 +741,11 @@ const char *armu_linux_message(const armu_linux *p);
    first call that follows, before armu_linux_step. The module cannot tell builds apart, so the embedder records the build with the snapshot: the JavaScript
    loader of @armuser/linux stores the SHA-256 of the module bytes in it and refuses, by name, a restore into a module with another one. Two builds of
    one source differ in code and layout, so the fingerprint is of bytes, not of a version.
-   What the snapshot does not hold is what the host holds. The layer keeps, for every open file that is not a standard stream, its absolute path (the
+   What the snapshot does not hold is what the host holds. The layer keeps, for every open file that is not an inherited stream, its absolute path (the
    one it has after the renames of the run), its
    open flags without O_CREAT, O_EXCL and O_TRUNC, and its position (for a directory, the number of host entries returned): the host handle is a cache.
-   The host that serves the restored run owns no handle but 0, 1 and 2, and the layer opens the file again at the first use of it, at the position it
-   kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. If the saved path cannot be
+   The restored host supplies the inherited streams still open, including those of armu_linux_install_fd. The layer opens
+   each other host file again at the first use of it, at the position it kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. If the saved path cannot be
    reopened or fstat reports a different inode, its first use stops the run by name (host.h, "File descriptors"). For a regular file or directory both hosts must
    also report the same nonzero file_identity on its open handle (host.h, armu_host_stat). An unknown identity stops the first operation that requires the host file, before the guest
    reads or writes it or uses a restored directory as the base for a relative path. Hosts returning the same inode and identity for different files make them indistinguishable. Standard streams
@@ -1107,6 +1114,28 @@ int32_t armu_linux_jit_disable(armu_linux *p);
 /* armu_jit_record for the engine of every process: on = 1 hands the program each page they compile (armu_jit_recorded), 0 stops; another value is ARMU_ERR_ARG. */
 int32_t armu_linux_jit_record(armu_linux *p, uint32_t on);
 
+/* After a successful exec, exec_read or exec_path and before the first step, install host_fd at
+   guest descriptor fd without FD_CLOEXEC. Returns 0 or a negated ARMU_ERRNO_* value. A new host_fd
+   supplies a read/write stream through the standard stream callbacks. Success transfers ownership
+   to the run. An already bound host_fd shares its open file description, including access mode.
+   Fork and dup share that description too. The host receives close once at the last reference.
+   On snapshot restore supply the same host numbers for inherited streams still open.
+   NULL p gives EINVAL, reentry EIO, outside startup EPERM, a negative host_fd or an fd outside
+   the range 0 through 1023 EBADF, and an occupied fd EEXIST. Failure leaves ownership unchanged. */
+int32_t armu_linux_install_fd(armu_linux *p, int32_t fd, int32_t host_fd);
+
+/* Guest Linux termios2, including the input and output speeds in bits per second. */
+typedef struct armu_linux_termios2 {
+  uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+  uint8_t c_line, c_cc[19];
+  uint32_t c_ispeed, c_ospeed;
+} armu_linux_termios2;
+#ifdef __cplusplus
+static_assert(sizeof(armu_linux_termios2) == 44, "armu_linux_termios2 is 44 bytes");
+#else
+_Static_assert(sizeof(armu_linux_termios2) == 44, "armu_linux_termios2 is 44 bytes");
+#endif
+
 /* Pseudoterminal master. These nonblocking calls run between steps, outside callbacks, serialized with other calls on p.
    They return a nonnegative result or a negated ARMU_ERRNO_* value. NULL p gives EINVAL and reentry gives EIO.
    Every call taking a master checks it first and gives EBADF for an unknown or closed handle. The handle belongs to this
@@ -1116,7 +1145,7 @@ int32_t armu_linux_jit_record(armu_linux *p, uint32_t on);
    and only while the group belongs to the attached session.
 
    open_stdio returns master 0. After a successful exec, exec_read or exec_path and before the first step, it replaces
-   descriptors 0, 1 and 2 together with references to one read/write slave, closes the old host streams and makes the
+   descriptors 0, 1 and 2 together with references to one read/write slave, releases the old stream references and makes the
    slave (/dev/pts/N) the initial session's controlling terminal (/dev/tty), with the initial group in front. It starts
    with default terminal settings, the given size and zero pixel dimensions, without SIGWINCH. Rows and columns must each
    be 1 through 65535 (EINVAL). Outside this startup interval, including a core start, it gives EPERM. A repeat during
@@ -1145,6 +1174,12 @@ int32_t armu_linux_pty_master_poll(armu_linux *p, int32_t master, uint32_t event
 /* resize returns 0, preserves pixel dimensions and posts SIGWINCH to the foreground group only on change.
    Rows and columns must each be 1 through 65535 (EINVAL). Run end gives EIO. */
 int32_t armu_linux_pty_master_resize(armu_linux *p, int32_t master, uint32_t rows, uint32_t columns);
+/* getattr returns 0 and writes the current slave settings (TCGETS2), available from open.
+   out must be writable and disjoint from the run. NULL gives EINVAL. Run end gives EIO. */
+int32_t armu_linux_pty_master_getattr(armu_linux *p, int32_t master, armu_linux_termios2 *out);
+/* setattr returns 0 and applies the settings immediately (TCSETS2), without flushing pending input.
+   in must be readable and disjoint from the run. NULL gives EINVAL. Run end gives EIO. Step again after a change. */
+int32_t armu_linux_pty_master_setattr(armu_linux *p, int32_t master, const armu_linux_termios2 *in);
 /* close returns 0 even after run end. It invalidates the handle, removes the slave name, discards queued bytes,
    wakes waiters and detaches the terminal. While the run is live it posts SIGHUP then SIGCONT to the foreground group
    only if the group still belongs to the session attached to the terminal at close. A waiting slave read can give EIO,

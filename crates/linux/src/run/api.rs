@@ -53,7 +53,7 @@ pub unsafe extern "C" fn armu_linux_step(p: *mut ArmuLinux, budget: u64, out: *m
     if let Some(after) = (*p).step_after {
         (*p).inbound(Inbound::StepAgain { after, budget });
     }
-    shared.terminals.borrow_mut().stepping();
+    shared.startup.set(Startup::Unavailable);
     // The list of the last return is gone (linux.h, "Fetch").
     shared.source.fetch.begin_run();
     shared.source.begin_run();

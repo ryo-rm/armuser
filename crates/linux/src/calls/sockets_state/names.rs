@@ -16,7 +16,7 @@ enum Usage {
 impl Global {
     fn tidy(&mut self) {
         self.names.retain(|(_, s)| s.strong_count() != 0);
-        self.ports.retain(|s| s.strong_count() != 0);
+        self.ports.retain(|s| s.upgrade().is_some_and(|socket| socket.port() != 0));
     }
     // The socket bound to the file with this inode number, while it lives.
     pub(crate) fn at_inode(&self, ino: u64) -> Option<Rc<Sock>> {
