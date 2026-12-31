@@ -48,7 +48,8 @@ static inline armu_cpu_state *interp_state(Interp &I, const Ctx &in, uint64_t tp
 }
 
 // Runs the body [pc0, end) until the pc reaches end, one instruction per call. Returns false with *msg set on a fault, another event or the deadline.
-static bool interp_run(Interp &I, uint64_t pc0, uint64_t end, std::string *msg, bool *timed_out) {
+// An event that ends the run is also stored in *stop.
+static bool interp_run(Interp &I, uint64_t pc0, uint64_t end, std::string *msg, bool *timed_out, armu_event *stop = nullptr) {
   armu_cpu_state *st = armu_cpu_state_ptr(I.c);
   st->pc = pc0;
   timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -61,6 +62,7 @@ static bool interp_run(Interp &I, uint64_t pc0, uint64_t end, std::string *msg, 
     const int32_t rc = armu_cpu_run(I.c, 1, ARMU_RUN_EXACT, &ev);   // one instruction: a taken branch must not leave room to run past the body
     if (rc != ARMU_OK) { snprintf(tmp, sizeof tmp, " interp armu_cpu_run rc=%d", rc); *msg += tmp; return false; }
     if (ev.kind != ARMU_EV_YIELD || ev.code != ARMU_YIELD_BUDGET) {
+      if (stop) *stop = ev;
       char text[128]; armu_event_text(I.c, text, sizeof text);
       snprintf(tmp, sizeof tmp, " interp event kind=%u code=%#x addr=%llx pc=%llx (%s)", ev.kind, ev.code, (unsigned long long) ev.addr, (unsigned long long) st->pc, text);
       *msg += tmp; return false;
