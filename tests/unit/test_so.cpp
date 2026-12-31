@@ -53,6 +53,7 @@ struct Machine {
   using Function = std::function<uint64_t(Machine &, const uint64_t *x)>;
   std::map<std::string, Function> host;   // the functions the embedder supplies, by name
   std::map<std::string, uint64_t> data;   // the objects it supplies: guest addresses of memory it mapped
+  std::map<std::pair<uint32_t, std::string>, uint64_t> bindings;
   std::vector<std::string> imports;       // the names the resolver was asked for and took: the i-th has the address kHost + 4 * i
   std::string stopped;                    // the unresolved symbol a call reached
   uint64_t tls_size = 0;
@@ -88,8 +89,10 @@ struct Machine {
   }
   Machine(const Machine &) = delete;
 
-  static int32_t resolve(void *user, const char *name, uint32_t, uint64_t *addr) {
+  static int32_t resolve(void *user, uint32_t referrer, const char *name, uint32_t, uint64_t *addr) {
     Machine &m = *(Machine *) user;
+    auto binding = m.bindings.find({referrer, name});
+    if (binding != m.bindings.end()) { *addr = binding->second; return 1; }
     if (m.data.count(name)) { *addr = m.data[name]; return 1; }
     if (!m.host.count(name)) return 0;
     auto it = std::find(m.imports.begin(), m.imports.end(), name);
@@ -424,6 +427,9 @@ TEST_CASE("test_a_declined_symbol_gets_an_address_that_names_it") {
   m.add("liba.so");
   m.add("libb.so");   // main_add is the embedder's, and this embedder supplies nothing
   m.relocate();
+  uint32_t referrer;
+  const char *symbol;
+  CHECK_EQ(armu_so_message_symbol(m.so, &referrer, &symbol), ARMU_SO_NONE);
   m.thread();
   // A call of a declined function enters the unresolved range, and the address gives the name back.
   CHECK_EQ(m.call("a_calls_main", {1}), ~0ull);
@@ -487,7 +493,7 @@ TEST_CASE("test_a_configuration_is_read_by_its_size") {
   armu_so_free(so);
   // A size that ends inside a member is not the size of any header: it would read half a function pointer.
   cfg = ARMU_SO_CONFIG_INIT;
-  cfg.resolve = reinterpret_cast<armu_so_resolve_fn>(&armu_so_new);   // any non-NULL value
+  cfg.resolve = Machine::resolve;
   for (size_t size : {offsetof(armu_so_config, resolve) + 2, offsetof(armu_so_config, user) - 1, offsetof(armu_so_config, max_objects) + 1, size_t{5}}) {
     cfg.size = static_cast<uint32_t>(size);
     so = reinterpret_cast<armu_so_set *>(&cfg);   // a failure must write *out, not leave it
@@ -931,23 +937,51 @@ TEST_CASE("test_a_configuration_without_the_thread_local_members_closes_the_layo
 }
 
 TEST_CASE("test_without_an_unresolved_range_a_declined_symbol_fails_by_name") {
+  uint32_t referrer = ARMU_SO_ANY;
+  const char *name = nullptr;
   Machine with_b(0);
   with_b.add("libb.so");
-  with_b.add("liba.so");
+  const uint32_t a = with_b.add("liba.so");
   CHECK_EQ(armu_so_relocate(with_b.so, with_b.e), ARMU_ERR_ARG);
   CHECK_EQ(std::string(armu_so_message(with_b.so)), "liba.so: undefined symbol: main_add");
+  REQUIRE_EQ(armu_so_message_symbol(with_b.so, &referrer, &name), ARMU_OK);
+  CHECK_EQ(referrer, a);
+  CHECK_EQ(std::string(name), "main_add");
   // A thread-local variable has no address the embedder could give: without the object that defines it the relocation fails, range or not.
   Machine m;
-  m.add("liba.so");
+  const uint32_t alone = m.add("liba.so");
   CHECK_EQ(armu_so_relocate(m.so, m.e), ARMU_ERR_ARG);
+  REQUIRE_EQ(armu_so_message_symbol(m.so, &referrer, &name), ARMU_OK);
+  CHECK_EQ(referrer, alone);
+  CHECK_EQ(std::string(name), "b_tls");
   CHECK_EQ(std::string(armu_so_message(m.so)), "liba.so: a thread-local relocation names an undefined symbol: b_tls");
   // The object is half-linked: the set refuses to go on until it is removed.
   CHECK_EQ(armu_so_relocate(m.so, m.e), ARMU_ERR_STATE);
+  CHECK_EQ(armu_so_message_symbol(m.so, &referrer, &name), ARMU_SO_NONE);
   CHECK_EQ(std::string(armu_so_message(m.so)), "an object of the set failed to relocate: remove it");
   uint64_t lo = 0, hi = 0;
   REQUIRE_EQ(armu_so_remove(m.so, 0, &lo, &hi), ARMU_OK);
   CHECK_EQ(lo, kLoadLo);
   CHECK_EQ(armu_so_relocate(m.so, m.e), ARMU_OK);
+  CHECK_EQ(armu_so_message_symbol(m.so, &referrer, &name), ARMU_SO_NONE);
+}
+
+TEST_CASE("test_the_first_undefined_symbol_is_available_even_when_the_message_is_cut_short") {
+  for (uint64_t room : {0, 4}) {
+    Machine m(room);
+    uint32_t object, referrer = ARMU_SO_ANY;
+    const char *name = nullptr;
+    REQUIRE_EQ(m.try_add(file("libuse.so"), std::string(255, 'x').c_str(), &object), ARMU_OK);
+    REQUIRE_EQ(armu_so_relocate(m.so, m.e), ARMU_ERR_ARG);
+    REQUIRE_EQ(armu_so_message_symbol(m.so, &referrer, &name), ARMU_OK);
+    CHECK_EQ(referrer, object);
+    CHECK_EQ(std::string(name), room == 0 ? "dup_value" : "dup_get");
+    REQUIRE_EQ(armu_so_remove(m.so, object, nullptr, nullptr), ARMU_OK);
+    m.add("libb.so");
+    CHECK_EQ(armu_so_message_symbol(m.so, &referrer, &name), ARMU_SO_NONE);
+    REQUIRE_EQ(armu_so_relocate(m.so, m.e), ARMU_OK);
+    CHECK_EQ(armu_so_message_symbol(m.so, &referrer, &name), ARMU_SO_NONE);
+  }
 }
 
 TEST_CASE("test_an_indirect_function_is_resolved_by_the_embedder_before_it_is_called") {
@@ -1164,6 +1198,17 @@ Pair add_pair(Machine &m, uint32_t scope) {
   return {a, m.add("libb.so", scope)};
 }
 void supply_main_add(Machine &m) { m.host["main_add"] = [](Machine &, const uint64_t *x) { return x[0] + x[1]; }; }
+
+TEST_CASE("test_the_resolver_can_bind_the_same_import_by_referring_object") {
+  Machine m(0);
+  const uint32_t b = m.add("libb.so");
+  const uint32_t one = m.add("liba.so", 17), two = m.add("liba.so", 17);
+  m.bindings[{one, "main_add"}] = m.sym_of(b, "b_twice");
+  m.bindings[{two, "main_add"}] = m.sym_of(two, "a_exported");
+  REQUIRE_EQ(armu_so_relocate(m.so, m.e), ARMU_OK);
+  CHECK_EQ(m.call(m.sym_of(one, "a_calls_main"), {5}), 10);
+  CHECK_EQ(m.call(m.sym_of(two, "a_calls_main"), {5}), 12);
+}
 
 TEST_CASE("test_thread_local_variables_of_one_name_in_two_scopes_are_apart") {
   Machine m;

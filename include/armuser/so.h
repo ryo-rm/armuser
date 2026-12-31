@@ -78,7 +78,7 @@
    file and of the range the object occupies. After a failed armu_so_add the range may hold part of the object, and the set does not hold it. An
    object whose relocation failed stays in the set half-linked: remove it.
    Threads. One set is used by one thread at a time.
-   Strings. The names the set returns (armu_so_needed, armu_so_name, armu_so_soname, armu_so_addr, armu_so_unresolved) are NUL-terminated and owned by
+   Strings. The names the set returns (armu_so_message_symbol, armu_so_needed, armu_so_name, armu_so_soname, armu_so_addr, armu_so_unresolved) are NUL-terminated and owned by
    the set: the caller copies one that it keeps beyond the lifetime each declaration states.
    Versions. As cpu.h says: a release may add and removes or changes nothing. armu_so_config is read by its size and grows only at its end; the other structures here are the records of one item and keep their layout. */
 #ifndef ARMUSER_SO_H
@@ -97,11 +97,12 @@ enum { ARMU_SO_NONE = 1 };      /* nothing there: no such symbol, no object at t
 enum { ARMU_SO_GLOBAL = 0 };    /* the scope whose definitions every object of the set sees */
 #define ARMU_SO_ANY UINT32_MAX  /* armu_so_sym: the objects of the global scope; armu_so_fini_list: every object */
 
-/* Called for a symbol that no object searched for the reference defines (see Symbols). name is NUL-terminated and valid during the call; info is the
+/* Called for a symbol that no object searched for the reference defines (see Symbols). referrer is the index armu_so_add or armu_so_add_scope
+   returned for the object that makes the reference. name is NUL-terminated and valid during the call; info is the
    st_info byte of the reference (binding << 4 | type; type 2 is a function, 1 an object, 0 unknown). Return 1 with *addr set, or 0 to decline. It is
    called once per reference, so the same name may come again. It must not call an armu_so_* function on the set being relocated. On WebAssembly it
    must be a C function linked into the module. */
-typedef int32_t (*armu_so_resolve_fn)(void *user, const char *name, uint32_t info, uint64_t *addr);
+typedef int32_t (*armu_so_resolve_fn)(void *user, uint32_t referrer, const char *name, uint32_t info, uint64_t *addr);
 
 /* What armu_so_new reads. Start from ARMU_SO_CONFIG_INIT, which sets size, and set what the program needs; every member left alone is 0.
    size is sizeof(armu_so_config) as the caller compiled it. A size below the whole structure must end where a member ends, and leaves the members it does not reach at 0; a larger one,
@@ -136,6 +137,10 @@ static inline armu_so_config armu_so_config_init_(void) { armu_so_config c = {};
 int32_t armu_so_new(const armu_so_config *cfg, armu_so_set **out);
 void armu_so_free(armu_so_set *s);   /* frees the loader's tables; guest memory is the embedder's */
 const char *armu_so_message(const armu_so_set *s);  /* the reason of the last failed call on the set, else ""; valid until the next call on the set or its free */
+/* If armu_so_relocate failed on an undefined symbol, ARMU_OK with the index of the referencing object in *referrer and the full name of the
+   first such symbol in *name, valid until the next call on the set or its free. ARMU_SO_NONE after another failure, a successful relocation
+   or removal of that object, or if there has been no failure. ARMU_ERR_ARG for a NULL argument. */
+int32_t armu_so_message_symbol(const armu_so_set *s, uint32_t *referrer, const char **name);
 
 /* The size of the range the n bytes at file occupy when loaded, a multiple of 4096, and the alignment its address needs: the largest p_align, at least 4096. */
 int32_t armu_so_measure(armu_so_set *s, const void *file, size_t n, uint64_t *size, uint64_t *align);

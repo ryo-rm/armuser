@@ -88,8 +88,9 @@ static const struct { const char *name; uint64_t (*function)(const uint64_t *x);
 enum { IMPORTS = sizeof imports / sizeof imports[0] };
 
 /* The loader asks for every symbol the object does not define. The answer is a guest address: here HOST + 4 * i for the i-th host function. */
-static int32_t resolve(void *user, const char *name, uint32_t info, uint64_t *address) {
+static int32_t resolve(void *user, uint32_t referrer, const char *name, uint32_t info, uint64_t *address) {
   (void) user;
+  (void) referrer;
   (void) info;
   for (size_t i = 0; i < IMPORTS; i++) {
     if (strcmp(name, imports[i].name) == 0) {
