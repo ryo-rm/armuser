@@ -119,6 +119,47 @@ fn refreshing_the_socket_table_reuses_its_existing_charge() {
 }
 
 #[test]
+fn the_socket_table_preserves_newlines_in_guest_and_host_names() {
+    use crate::host::{ArmuHost, ArmuHostSockDiag, ArmuHostSockEmit, ArmuHostSockRows, HostState};
+    use core::ffi::c_void;
+
+    extern "C" fn list(_: *mut c_void, family: u8, rows: &mut ArmuHostSockRows, emit: ArmuHostSockEmit) -> i32 {
+        let mut socket = ArmuHostSockDiag {
+            size: u32::try_from(size_of::<ArmuHostSockDiag>()).unwrap_or_default(),
+            family,
+            kind: 1,
+            state: 7,
+            inode: 12345,
+            name_len: 5,
+            name: [0; 108],
+        };
+        for name in [b"/a\nb\0", b"\0c\n\0d"] {
+            socket.name[..name.len()].copy_from_slice(name);
+            let result = emit(rows, Some(&socket));
+            if result != 0 {
+                return result;
+            }
+        }
+        0
+    }
+    let table = ArmuHost { sock_diag: Some(list), ..Default::default() };
+    let host = Shared::new(HostState { table, ..Default::default() });
+    let mut p = Proc::bare(host.host(), 16 << 20, 0, 0, 32).unwrap();
+    assert!(p.mem.take(GUEST_LO, PAGE));
+    p.put(GUEST_LO, b"\x01\0\0x\ny").unwrap();
+    assert_eq!(p.test_call(198, [1, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(p.test_call(200, [0, GUEST_LO, 6, 0, 0, 0]), 0);
+    let path = b"/proc/self/net/unix";
+    let fd = p.install_node(p.node_at(path).unwrap(), path.to_vec(), OpenFlags::from_bits_truncate(0)).ok().unwrap();
+    let n = p.test_call(63, [fd, GUEST_LO, PAGE, 0, 0, 0]);
+    assert!(n > 0, "read returned {n}");
+    let text = p.mem.read_vec(GUEST_LO, n.cast_unsigned()).unwrap();
+    assert!(text.windows(6).any(|w| w == b" @x\ny\n"));
+    assert!(text.windows(6).any(|w| w == b" /a\nb\n"));
+    assert!(text.ends_with(b" @c\n@d\n"));
+}
+
+#[test]
 fn host_rows_stop_at_the_remaining_budget_before_growing_the_table() {
     use crate::host::{ArmuHost, ArmuHostSockDiag, ArmuHostSockEmit, ArmuHostSockRows, HostState};
     use core::ffi::c_void;

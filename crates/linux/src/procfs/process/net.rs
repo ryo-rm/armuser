@@ -52,9 +52,6 @@ impl TryFrom<&ArmuHostSockDiag> for UnixSocket {
         };
         let len = usize::try_from(row.name_len).map_err(|_| Errno::EIO)?;
         let bytes = row.name.get(..len).ok_or(Errno::EIO)?;
-        if bytes.contains(&b'\n') {
-            return Err(Errno::EIO);
-        }
         let copy = |bytes: &[u8]| {
             let mut name = Vec::new();
             name.try_reserve_exact(bytes.len()).map_err(|_| Errno::ENOMEM)?;

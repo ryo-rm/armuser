@@ -257,7 +257,7 @@ typedef struct {
   uint8_t state;           /* udiag_state, TCP_ESTABLISHED (1), TCP_CLOSE (7) or TCP_LISTEN (10) */
   uint32_t inode;          /* udiag_ino, zero for a connection awaiting accept */
   uint32_t name_len;       /* UNIX_DIAG_NAME payload length in bytes, zero for an unnamed socket */
-  uint8_t name[108];       /* sun_path bytes, no newline. A leading NUL marks an abstract name and counts in
+  uint8_t name[108];       /* sun_path bytes, including any newlines. A leading NUL marks an abstract name and counts in
                               name_len along with any embedded NULs. A pathname may include one trailing NUL. */
 } armu_host_sock_diag;
 

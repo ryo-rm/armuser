@@ -306,7 +306,7 @@ TEST_CASE("test_proc_net_unix_rejects_bad_host_rows_before_copying") {
         case 1: s.name_len++; break;
         case 2: s.family = 2; break;
         case 3: emit(rows, nullptr); return 0;
-        case 4: s.name[1] = '\n'; break;
+        case 4: s.name[sizeof s.name - 2] = s.name[sizeof s.name - 1] = 0; break;
         case 5: s.name[2] = 0; break;
         case 6: return -ARMU_ERRNO_EACCES;
         case 7: return 1;

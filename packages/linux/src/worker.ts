@@ -31,6 +31,8 @@ function instantiate({ module, memory }: AttachMessage): WorkerExports {
     if (i.kind !== 'function') continue;
     (imports[i.module] ??= {})[i.name] = () => { throw new Error(`the host function ${i.name} was called on a worker`); };
   }
+  // Refresh this worker's buffer length to include pages grown by other threads.
+  memory.grow(0);
   (imports.env ??= {}).memory = memory;
   return new WebAssembly.Instance(module, imports).exports as unknown as WorkerExports;
 }
