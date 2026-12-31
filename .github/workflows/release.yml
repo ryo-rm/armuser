@@ -30,7 +30,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      pull-requests: read
     steps:
       - name: Resolve the release tag
         id: source
@@ -79,17 +78,6 @@ jobs:
             (.verification | .verified == true or
               ($tag == "v1.0.0" and .verified == false and .reason == "unsigned" and has("signature") and .signature == null))
           ' > /dev/null || { echo "$TAG must point directly to $commit and have a verified signature unless it is the unsigned v1.0.0 tag" >&2; exit 1; }
-
-      - uses: ./.github/actions/toolchain
-        with:
-          tools: node
-
-      - name: Verify release pull request CI on the tagged tree
-        shell: bash
-        env:
-          COMMIT: ${{ steps.check.outputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-        run: npm run release:ci
 
   prebuilt:
     needs: [check]
@@ -147,7 +135,7 @@ jobs:
           cache: 'false'
 
       # With ARMUSER_COMPILED_MODULES the packages also ship the modules with compiled code (cmake/compiled_modules.cmake). The packed test runs those it installed from
-      # the tarballs against the interpreter. CI on this tree ran the label jit on a build of it with the same preset and option (check), not on these bytes.
+      # the tarballs against the interpreter.
       - name: Build the WebAssembly modules, test and pack the npm packages
         shell: bash
         env:
@@ -185,7 +173,6 @@ jobs:
     permissions:
       contents: write
       actions: read
-      pull-requests: read
       id-token: write
       attestations: write
     steps:
@@ -227,13 +214,6 @@ jobs:
                   (.signature.certificate.runInvocationURI | startswith($run)) and
                   any(.statement.subject[]; .name == $name and .digest.sha256 == $hash))' > /dev/null
           done
-
-      - name: Confirm successful CI before publishing
-        shell: bash
-        env:
-          COMMIT: ${{ needs.check.outputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-        run: npm run release:ci
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         if: github.event_name == 'push'

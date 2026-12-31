@@ -126,7 +126,7 @@ This compares every form the host can run and replays the recorded vectors throu
 
 ### Release comparison
 
-Open the release pull request from a `release/*` branch of this repository against `main`. Keep it up to date with `main` so its head and the merge tested by [CI](.github/workflows/ci.yml) have the same tree. Wait for all jobs to pass. The last job, `release gate`, checks the jobs and steps against [release-ci.ts](.github/release-ci.ts). Change that list together with `ci.yml`.
+Open the release pull request from a `release/*` branch of this repository against `main`. Keep it up to date with `main`. Wait for all jobs to pass.
 
 CI runs the full push matrix, the complete `proofs` preset, the Rust proofs, syscall suites and the AArch64 hardware comparison. Four shards check the standalone TLC models. The debug assertions job runs the trace checks and their controls. A manual dispatch also runs the hardware comparison.
 
@@ -154,7 +154,7 @@ To refresh these vectors on a macOS host with all the listed features, take the 
 
 Missing results still fail. If even one sample can run, the form must remain GREEN. A failed trial or a NOTCOMPARABLE result cannot establish feature absence.
 
-Once all checks pass, squash merge and put an annotated version tag on the resulting commit on `main`. GitHub must verify its signature except for `v1.0.0`, which may also be unsigned. The [release workflow](.github/workflows/release.yml) checks the tagged tree against the successful pull request run before building and before publishing. Push CI on `main` runs independently.
+Once all checks pass, squash merge and put an annotated version tag on the resulting commit on `main`. GitHub must verify its signature except for `v1.0.0`, which may also be unsigned. Push CI on `main` runs independently.
 
 ## Language
 

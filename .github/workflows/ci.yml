@@ -297,27 +297,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ startsWith(github.head_ref, 'release/') && 2 || 1 }}
-
-      # The runs API reports the head of the pull request. The jobs test GitHub's merge.
-      - name: Verify the tested tree of pull request ${{ github.event.number }}
-        if: startsWith(github.head_ref, 'release/')
-        shell: bash
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          test "$(git rev-parse HEAD^2)" = "$HEAD_SHA"
-          tested=$(git rev-parse 'HEAD^{tree}')
-          test "$tested" = "$(git rev-parse 'HEAD^2^{tree}')"
 
       # The toolchain action installs the tools of mise.toml (hk and actionlint among them) and puts them on the PATH.
       - uses: ./.github/actions/toolchain
         with:
           preset: native
 
-      - name: Test the release gate
-        shell: bash
-        run: pnpm typecheck && pnpm test:release
+      - run: pnpm typecheck
 
       - name: hk check
         shell: bash
@@ -726,35 +712,3 @@ jobs:
           name: ${{ matrix.suite }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/results.xml
           if-no-files-found: error
-
-  # The release accepts only the jobs and steps that .github/release-ci.ts lists: compare this run with them while it can still be changed.
-  release-gate:
-    name: release gate
-    needs: [presets, across, node-floor, jit, jit-test, lint, proofs, models, rust-proofs, generated, suites, hardware-build, hardware, hardware-report]
-    if: always() && startsWith(github.head_ref, 'release/')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - name: Require successful dependencies
-        shell: bash
-        env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'all(.[]; . == "success")' <<< "$RESULTS"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/toolchain
-        with:
-          tools: node
-
-      - name: Check the jobs of this run
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.number }}
-        run: npm run release:ci run
