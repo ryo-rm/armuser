@@ -26,8 +26,8 @@ export const NODE_SOURCE_DIR: string = NODE_SOURCE.replace(/\.tar\.gz$/, '');   
 export const FEATURES_JSON = 'aarchmrs-Features.json';
 
 // The Alpine packages of the C++ guests: musl with its headers and start files, libgcc's runtime library, and libstdc++ with its headers.
-export const MUSL = 'alpine-musl-1.2.6-r3.apk';
-export const MUSL_DEV = 'alpine-musl-dev-1.2.6-r3.apk';
+export const MUSL = 'alpine-musl-1.2.6-r5.apk';
+export const MUSL_DEV = 'alpine-musl-dev-1.2.6-r5.apk';
 const LIBGCC = 'alpine-libgcc-15.2.0-r5.apk';
 const LIBSTDCXX = 'alpine-libstdcxx-15.2.0-r5.apk';
 export const CXX_PACKAGES: string[] = [MUSL, MUSL_DEV, LIBGCC, LIBSTDCXX, 'alpine-libstdcxx-dev-15.2.0-r5.apk'];

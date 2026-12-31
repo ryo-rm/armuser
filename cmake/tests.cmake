@@ -278,7 +278,7 @@ endif()
 # The loader and C++ tests use Alpine's musl package. @armuser/node-api ships its dynamic linker with COPYRIGHT from the matching musl source release.
 # packages/node-api/README.md describes the compiler runtime linked into that binary.
 set(alpine https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64)
-armu_fetch(so_fetched alpine-musl-1.2.6-r3.apk ${alpine}/musl-1.2.6-r3.apk 2e17864102278d9049c3a56f1bceed9e8cf287065617e579325123443daed8a5)
+armu_fetch(so_fetched alpine-musl-1.2.6-r5.apk ${alpine}/musl-1.2.6-r5.apk 04912da3d3c9e625407deda74692705f3d714eb9ff9bf0d3a051fe3dede515ac)
 armu_fetch(musl_source_fetched musl-1.2.6.tar.gz https://musl.libc.org/releases/musl-1.2.6.tar.gz d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a)
 if(ARMU_LLVM_BIN AND EXISTS ${ARMU_LLVM_BIN}/clang AND EXISTS ${ARMU_LLVM_BIN}/lld)
   set(ARMU_SO_DIR ${PROJECT_BINARY_DIR}/so)
@@ -291,7 +291,7 @@ if(ARMU_LLVM_BIN AND EXISTS ${ARMU_LLVM_BIN}/clang AND EXISTS ${ARMU_LLVM_BIN}/l
     64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba)
   armu_fetch(so_fetched linux-libc-dev_6.12.117-1_all.deb ${debian}/l/linux/linux-libc-dev_6.12.117-1_all.deb
     8b4848725a2705e5b1612f2135c44300716690ba762368ab87df127e9a5ed416)
-  armu_fetch(so_fetched alpine-musl-dev-1.2.6-r3.apk ${alpine}/musl-dev-1.2.6-r3.apk 45afe0a9f78de3402b6b5d11f5153ed955bf59d59b45344d9c3fed9f4bbf2f66)
+  armu_fetch(so_fetched alpine-musl-dev-1.2.6-r5.apk ${alpine}/musl-dev-1.2.6-r5.apk f80612338c6661ed2f5fb7c0f15734950c23e50dfd3f3340958bc96c24b59a34)
   armu_fetch(so_fetched alpine-libgcc-15.2.0-r5.apk ${alpine}/libgcc-15.2.0-r5.apk 369aaa6e9d099a737bad6dd3e6c2fe7bb1547ca26d22b94ee0411228f709b403)
   armu_fetch(so_fetched alpine-libstdcxx-15.2.0-r5.apk ${alpine}/libstdc++-15.2.0-r5.apk 2302e766d4e4926038ec166ecb85837ee884576115236ddb565e3a5fca4a11d7)
   armu_fetch(so_fetched alpine-libstdcxx-dev-15.2.0-r5.apk ${alpine}/libstdc++-dev-15.2.0-r5.apk 8385c811d93b64ee1877005a5473cde8ebabe82d346301f2b153ff8cb6a71510)
@@ -542,7 +542,7 @@ if(EMSCRIPTEN)
     set(ARMU_MUSL_DIR ${PROJECT_BINARY_DIR}/musl)
     file(MAKE_DIRECTORY ${ARMU_MUSL_DIR})   # the working directory of the target must exist
     set(ARMU_MUSL_COMMANDS)
-    foreach(input alpine-musl-1.2.6-r3.apk musl-1.2.6.tar.gz)
+    foreach(input alpine-musl-1.2.6-r5.apk musl-1.2.6.tar.gz)
       get_property(fetched GLOBAL PROPERTY ARMU_FETCH_${input})
       list(GET fetched 0 url)
       list(GET fetched 1 sha256)
@@ -551,7 +551,7 @@ if(EMSCRIPTEN)
     add_custom_target(armuser_node_api_assets ALL
       ${ARMU_MUSL_COMMANDS}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${ARMU_PACKAGES}/node-api/dist
-      COMMAND ${CMAKE_COMMAND} -E tar xzf ${ARMU_EXT}/alpine-musl-1.2.6-r3.apk lib/ld-musl-aarch64.so.1
+      COMMAND ${CMAKE_COMMAND} -E tar xzf ${ARMU_EXT}/alpine-musl-1.2.6-r5.apk lib/ld-musl-aarch64.so.1
       COMMAND ${CMAKE_COMMAND} -E tar xzf ${ARMU_EXT}/musl-1.2.6.tar.gz musl-1.2.6/COPYRIGHT
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_MUSL_DIR}/lib/ld-musl-aarch64.so.1 ${ARMU_PACKAGES}/node-api/dist/ld-musl-aarch64.so.1.bin
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ARMU_MUSL_DIR}/musl-1.2.6/COPYRIGHT ${ARMU_PACKAGES}/node-api/dist/ld-musl-aarch64.so.1.COPYRIGHT

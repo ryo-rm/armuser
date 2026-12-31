@@ -127,10 +127,10 @@ add_custom_target(armuser_jit_guests ALL DEPENDS ${ARMU_GUEST_DIR}/jit_frames ${
   ${ARMU_JIT_GUEST_COPY}
   VERBATIM)
 
-armu_fetch(jit_musl alpine-musl-dev-1.2.6-r3.apk)
+armu_fetch(jit_musl alpine-musl-dev-1.2.6-r5.apk)
 add_test(NAME jit_guests COMMAND ${CMAKE_CTEST_COMMAND} --build-and-test ${PROJECT_SOURCE_DIR}/tests/e2e/jit
   ${PROJECT_BINARY_DIR}/jit-guests --build-generator "Unix Makefiles" --build-options -DLLVM_BIN=${ARMU_LLVM_BIN}
-  -DOUT=${ARMU_JIT_DIR} -DMUSL=${ARMU_EXT}/alpine-musl-dev-1.2.6-r3.apk)
+  -DOUT=${ARMU_JIT_DIR} -DMUSL=${ARMU_EXT}/alpine-musl-dev-1.2.6-r5.apk)
 set_tests_properties(jit_guests PROPERTIES FIXTURES_REQUIRED jit_musl FIXTURES_SETUP jit_guests LABELS jit)
 
 foreach(pkg IN ITEMS core linux)
