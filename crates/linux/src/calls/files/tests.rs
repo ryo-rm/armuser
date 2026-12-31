@@ -12,6 +12,35 @@ fn process<T>(test: impl FnOnce(&mut Proc) -> T) -> T {
 }
 
 #[test]
+fn duplicate_minimum_uses_the_low_word() {
+    process(|p| {
+        let fd = p.test_call(279, [GUEST_LO, 0, 0, 0, 0, 0]).cast_unsigned();
+        for cmd in [0, 1030] {
+            assert_eq!(p.test_call(25, [fd, cmd, (1 << 32) | 20, 0, 0, 0]), 20);
+            assert_eq!(p.test_call(57, [20, 0, 0, 0, 0, 0]), 0);
+        }
+    });
+}
+
+#[test]
+fn copy_range_reads_offsets_before_flags() {
+    process(|p| {
+        let fd = p.test_call(279, [GUEST_LO, 0, 0, 0, 0, 0]).cast_unsigned();
+        assert_eq!(p.test_call(285, [fd, 8, fd, 0, 1, 1]), Errno::EFAULT.negated());
+        assert_eq!(p.test_call(285, [fd, 0, fd, 0, 1, 1]), Errno::EINVAL.negated());
+    });
+}
+
+#[test]
+fn sendfile_cannot_position_a_pipe() {
+    process(|p| {
+        assert_eq!(p.test_call(59, [GUEST_LO, 0, 0, 0, 0, 0]), 0);
+        let rd = u64::from(p.mem.read_u32(GUEST_LO).unwrap());
+        assert_eq!(p.test_call(71, [rd + 1, rd, GUEST_LO + 8, 1, 0, 0]), Errno::ESPIPE.negated());
+    });
+}
+
+#[test]
 fn file_type_precedes_advice_and_the_directory_count() {
     process(|p| {
         assert_eq!(p.test_call(59, [GUEST_LO, 0, 0, 0, 0, 0]), 0);

@@ -476,23 +476,23 @@ test_mapping:
     svc #0
     b success
 
-@ Both legacy copyouts must fail before writing even the first word.
+@ Legacy seconds fields hold the low word even after 2038.
 test_old_clock:
     mov r0, #0
     movw r7, #263
-    b overflow_copyout
+    mov r4, #0
+    b time_copyout
 test_stat_time:
     ldr r0, =foreign
     mov r7, #195
-overflow_copyout:
+    mov r4, #80
+time_copyout:
     mov r1, sp
-    mov r4, #73
-    str r4, [r1]
     svc #0
-    cmn r0, #75
+    cmp r0, #0
     bne fail
-    ldr r0, [sp]
-    cmp r0, r4
+    ldr r0, [sp, r4]
+    cmp r0, #0x80000000
     bne fail
     b success
 

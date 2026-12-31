@@ -82,35 +82,35 @@ impl ArmuLinux {
 
     fn wait_zombie(&mut self, at: usize, request: WaitFor) -> Answer {
         let event = ChildReport::exited(self.zombies.get(at).ok_or(Errno::ECHILD)?);
-        // A zombie survives either failed store, even after status reached guest memory.
-        let pid = self.copy_report(request, &event)?;
-        if !request.options.contains(Options::NOWAIT) {
+        // A failed copy consumes the exit just like a live event. A page fetch retries the call.
+        let copied = self.copy_report(request, &event);
+        if !request.options.contains(Options::NOWAIT) && !self.state.source.fetch.wanting() {
             let z = self.zombies.remove(at);
             if let Some(p) = self.procs.get_mut(self.cur) {
                 p.children_cpu_ns = p.children_cpu_ns.saturating_add(z.cpu_ns);
                 p.children_peak = p.children_peak.max(z.peak);
             }
         }
-        Ok(pid)
+        copied
     }
 
     fn copy_report(&mut self, request: WaitFor, event: &ChildReport) -> Answer {
         let p = self.procs.get_mut(self.cur).ok_or(Errno::EFAULT)?;
-        match request.output {
-            Output::Status(0) | Output::Info(0) => {}
-            Output::Status(at) => p.put(at, &event.wstatus.to_le_bytes()).ok_or(Errno::EFAULT)?,
-            Output::Info(at) => {
-                let (code, tail) = event.info();
-                let mut info = [0; 128];
-                put(&mut info, 0, &uint(SIGCHLD).to_le_bytes());
-                put(&mut info, 8, &code.to_le_bytes());
-                put(&mut info, 16, &tail);
-                let info = crate::abi!(p, crate::a32::layout::wait_info(info), info);
-                p.put(at, &info).ok_or(Errno::EFAULT)?;
-            }
+        // wait4 copies status before rusage. waitid copies siginfo after rusage.
+        if let Output::Status(at @ 1..) = request.output {
+            p.put(at, &event.wstatus.to_le_bytes()).ok_or(Errno::EFAULT)?;
         }
         if request.usage != 0 && !p.put_rusage(request.usage, event.cpu_ns, event.peak) {
             return Err(Errno::EFAULT.into());
+        }
+        if let Output::Info(at @ 1..) = request.output {
+            let (code, tail) = event.info();
+            let mut info = [0; 128];
+            put(&mut info, 0, &uint(SIGCHLD).to_le_bytes());
+            put(&mut info, 8, &code.to_le_bytes());
+            put(&mut info, 16, &tail);
+            let info = crate::abi!(p, crate::a32::layout::wait_info(info), info);
+            p.put(at, &info).ok_or(Errno::EFAULT)?;
         }
         Ok(event.pid.cast_unsigned())
     }
@@ -133,17 +133,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_usage_store_keeps_status_and_zombie() -> Result<(), i32> {
+    fn wait4_reaps_even_if_copying_status_or_usage_fails() -> Result<(), i32> {
+        for (status, usage) in [(1, 0), (GUEST_LO, 1)] {
+            let mut k = test_kernel()?;
+            assert_eq!(k.kernel("clone", [17, 0, 0, 0, 0, 0]).0, 101);
+            k.exit(1, Exit::Status(42 << 8));
+            assert_eq!(k.kernel("wait4", [101, status, 0, usage, 0, 0]).0, Errno::EFAULT.negated());
+            if status == GUEST_LO {
+                assert_eq!(k.procs[0].mem.read_u32(status), Some(42 << 8));
+            }
+            assert_eq!(k.kernel("wait4", [101, 0, 0, 0, 0, 0]).0, Errno::ECHILD.negated());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waitid_fault_on_usage_leaves_siginfo_untouched() -> Result<(), i32> {
         let mut k = test_kernel()?;
         assert_eq!(k.kernel("clone", [17, 0, 0, 0, 0, 0]).0, 101);
         k.exit(1, Exit::Status(42 << 8));
-        assert_eq!(k.kernel("wait4", [101, GUEST_LO, 0, 1, 0, 0]).0, Errno::EFAULT.negated());
-        assert_eq!(k.procs[0].mem.read_u32(GUEST_LO), Some(42 << 8));
-        assert_eq!(k.zombies.len(), 1);
+        k.procs[0].put(GUEST_LO, &[0xa5; 128]).unwrap();
+        assert_eq!(k.kernel("waitid", [1, 101, GUEST_LO, 0x1000004, 1, 0]).0, Errno::EFAULT.negated());
+        assert_eq!(k.procs[0].mem.read_array(GUEST_LO), Some([0xa5; 128]));
         assert_eq!(k.kernel("waitid", [1, 101, GUEST_LO, 0x1000004, 0, 0]).0, 0);
         assert_eq!(k.procs[0].mem.read_u32(GUEST_LO + 16), Some(101));
         assert_eq!(k.kernel("wait4", [101, 0, 0, 0, 0, 0]).0, 101);
-        assert!(k.zombies.is_empty());
         Ok(())
     }
 

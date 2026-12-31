@@ -147,7 +147,7 @@ pub(crate) fn timer_settime(p: &mut Proc, args: Args) -> Answer {
         *slot = t;
     }
     if q.old != 0 {
-        p.put(q.old, &before).ok_or(Errno::EFAULT)?;
+        return put_spec(p, q.old, &before);
     }
     Ok(0)
 }
@@ -200,6 +200,33 @@ mod tests {
         let mut p = Proc::bare(state.host(), 16 << 20, 0, 0, 32).unwrap();
         assert!(p.mem.take(GUEST_LO, PAGE));
         test(&mut p);
+    }
+
+    #[test]
+    #[cfg(feature = "aarch32")]
+    fn arm_timer_settime_writes_only_the_previous_time32_pair() {
+        process(|p| {
+            p.make_arm().unwrap();
+            assert!(p.mem.take(GUEST_LO, PAGE));
+            p.mem.protect(GUEST_LO, GUEST_LO + PAGE, 3);
+            let base = u32::try_from(GUEST_LO).unwrap();
+            let call = |p: &mut Proc, nr, args: [u32; 4]| {
+                let mut regs = [0; 16];
+                regs[..4].copy_from_slice(&args);
+                let call = crate::a32::calls::decode(nr, &regs);
+                p.th.call = Some(call);
+                p.dispatch_arm(call.original, call.args)
+            };
+            assert_eq!(call(p, 257, [1, 0, base, 0]), 0);
+            let id = p.mem.read_u32(GUEST_LO).unwrap();
+            p.put(GUEST_LO + 16, &42u32.to_le_bytes()).unwrap();
+            p.put(GUEST_LO + 48, &[0xa5; 16]).unwrap();
+            for old in [0, base + 32] {
+                assert_eq!(call(p, 258, [id, 0, base + 8, old]), 0);
+            }
+            assert_eq!(p.mem.read_u64(GUEST_LO + 40), Some(42));
+            assert_eq!(p.mem.read_array(GUEST_LO + 48), Some([0xa5; 16]));
+        });
     }
 
     #[test]

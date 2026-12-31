@@ -124,15 +124,21 @@ fn legacy_timespec_and_timeval() {
 }
 
 #[test]
-fn legacy_copyout_overflow() {
+fn legacy_time_keeps_the_low_seconds_word() {
     for v in [0x8000_0000_i64, -0x8000_0001_i64] {
         let mut time = [0; 16];
         time[..8].copy_from_slice(&v.to_le_bytes());
-        assert_eq!(time32(&time), Err(Errno::EOVERFLOW));
-        for at in [72, 88, 104] {
+        assert_eq!(time32(&time).unwrap()[..4], v.to_le_bytes()[..4]);
+    }
+}
+
+#[test]
+fn stat64_keeps_the_low_seconds_word() {
+    for v in [0x8000_0000_i64, -0x8000_0001_i64] {
+        for (at, out) in [(72, 72), (88, 80), (104, 88)] {
             let mut stat = [0; 128];
             stat[at..][..8].copy_from_slice(&v.to_le_bytes());
-            assert_eq!(stat64(&stat), Err(Errno::EOVERFLOW));
+            assert_eq!(stat64(&stat).unwrap()[out..][..4], v.to_le_bytes()[..4]);
         }
     }
 }
@@ -170,26 +176,28 @@ fn iovec_signed_length_and_address_end() {
 }
 
 #[test]
-fn stat_overflow_precedes_copyout_even_at_an_invalid_address() {
+fn stat_with_large_seconds_still_requires_a_writable_address() {
     let host = crate::host::Shared::new(Default::default());
     let mut p = Proc::bare(host.host(), 16 << 20, 0, 0, 32).unwrap();
     p.make_arm().unwrap();
     let mut native = [0; 128];
     assert!(matches!(p.put_arm_stat(0, &native), Err(crate::answer::Halt::Errno(Errno::EFAULT))));
     native[76] = 1;
-    assert!(matches!(p.put_arm_stat(0, &native), Err(crate::answer::Halt::Errno(Errno::EOVERFLOW))));
+    assert!(matches!(p.put_arm_stat(0, &native), Err(crate::answer::Halt::Errno(Errno::EFAULT))));
     assert!(p.stopped.is_none());
 }
 
 #[test]
-fn short_flock_has_signed_offsets_and_checks_both_before_copyout() {
+fn short_flock_caps_the_length_but_refuses_an_unrepresentable_start() {
     let mut short = [0; 16];
     short[4..8].copy_from_slice(&i32::MIN.to_le_bytes());
     short[8..12].copy_from_slice(&(-1_i32).to_le_bytes());
     let mut wide = layout::widen_flock(short);
     assert_eq!(wide[8..16], i64::from(i32::MIN).to_le_bytes());
     assert_eq!(layout::flock(&wide), Ok(short));
-    wide[20] = 1;
+    wide[16..24].copy_from_slice(&0x8000_0000_i64.to_le_bytes());
+    assert_eq!(layout::flock(&wide).unwrap()[8..12], i32::MAX.to_le_bytes());
+    wide[8..16].copy_from_slice(&0x8000_0000_i64.to_le_bytes());
     assert_eq!(layout::flock(&wide), Err(Errno::EOVERFLOW));
 }
 

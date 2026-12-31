@@ -163,6 +163,7 @@ impl WaitNote {
 }
 
 pub struct ThreadNote {
+    pub cpu_ns: u64,
     pub tid: i64,
     pub sigmask: u64,
     pub pending: u64,
@@ -184,7 +185,7 @@ impl ThreadNote {
         // Unknown wait kinds must reach validation for the same named refusal.
         let wait = if r.u32()? == 0 { WaitNote::Replay } else { WaitNote::Uncarried };
         r.u32()?;
-        Some(Self { tid, sigmask, pending, alt, clear_tid, robust, wait, comm: r.array()? })
+        Some(Self { cpu_ns: 0, tid, sigmask, pending, alt, clear_tid, robust, wait, comm: r.array()? })
     }
 }
 

@@ -352,6 +352,96 @@ TEST_CASE("test_sendfile_moves_at_most_one_mebibyte_a_call_and_the_caller_asks_a
   CHECK_EQ(g.host.files.at("/dst").data.size(), 3u << 20);
 }
 
+TEST_CASE("linkat_follows_forty_symlinks_but_not_forty_one") {
+  Proc g;
+  g.host.add("/", true);
+  g.host.add("/d", true);
+  g.host.add("/d/0", false, "data");
+  for (int i = 1; i <= 41; ++i) {
+    const auto path = "/d/" + std::to_string(i);
+    g.host.add(path, false, "/d/" + std::to_string(i - 1));
+    g.host.files.at(path).link = true;
+  }
+  Guest c;
+  c.sys(NR_linkat, {kAtFdcwd, kPath, kAtFdcwd, kPath2, 0x400}, 19)
+      .sys(NR_linkat, {kAtFdcwd, kPath + 64, kAtFdcwd, kPath2, 0x400}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "/d/41");
+  g.put_str(kPath + 64, "/d/40");
+  g.put_str(kPath2, "/d/new");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -ARMU_ERRNO_ELOOP);
+  CHECK_EQ(g.x(20), 0);
+}
+
+TEST_CASE("privileged_truncate_of_proc_text_preserves_its_contents") {
+  Proc g;
+  Guest c;
+  c.sys(NR_truncate, {kPath, 0}, 19).sys(NR_openat, {kAtFdcwd, kPath, 0, 0})
+      .sys(NR_read, {3, kBuf, 3}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "/proc/net/unix");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(memcmp(g.get(kBuf, 3).data(), "Num", 3), 0);
+}
+
+TEST_CASE("pipe_times_do_not_change_between_stat_calls") {
+  Proc g;
+  Guest c;
+  c.sys(NR_pipe2, {kBuf, 0}).sys(NR_fstat, {3, kBuf + 16}, 19)
+      .sys(NR_fstat, {4, kBuf + 160}, 20).finish();
+  g.host.step_ns = 1000000;
+  g.start(c);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  REQUIRE_EQ(g.x(19), 0);
+  REQUIRE_EQ(g.x(20), 0);
+  CHECK_EQ(g.get(kBuf + 16 + 72, 48), g.get(kBuf + 160 + 72, 48));
+}
+
+TEST_CASE("sendfile_checks_the_current_position_for_overflow") {
+  Proc g;
+  g.host.add("/src", false, "abc");
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}).sys(NR_lseek, {3, 1, 0})
+      .sys(NR_sendfile, {1, 3, 0, INT64_MAX}, 19)
+      .sys(NR_lseek, {3, 0, 1}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "/src");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -ARMU_ERRNO_EINVAL);
+  CHECK_EQ(g.x(20), 1);
+}
+
+TEST_CASE("copy_file_range_restores_the_input_when_the_output_seek_fails") {
+  Proc g;
+  g.host.add("/src", false, "abc");
+  g.host.add("/dst", false);
+  g.table.seek = [](void *u, int32_t fd, int64_t offset, int32_t whence) -> int64_t {
+    if (offset == 9 && whence == ARMU_HOST_SEEK_SET) return -ARMU_ERRNO_EIO;
+    return kTable.seek(u, fd, offset, whence);
+  };
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0})
+      .sys(NR_openat, {kAtFdcwd, kPath2, kOWronly, 0})
+      .sys(NR_copy_file_range, {3, kBuf, 4, kBuf + 8, 1, 0}, 19)
+      .sys(NR_lseek, {3, 0, 1}, 20).finish();
+  g.start(c);
+  g.put_str(kPath, "/src");
+  g.put_str(kPath2, "/dst");
+  const uint64_t offsets[] = {1, 9};
+  g.put(kBuf, offsets, sizeof offsets);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -ARMU_ERRNO_EIO);
+  CHECK_EQ(g.x(20), 0);
+}
+
 TEST_CASE("test_copy_file_range_moves_at_most_one_mebibyte_a_call") {
   Proc g;
   g.host.add("/src", false, std::string(3 << 20, 'x'));

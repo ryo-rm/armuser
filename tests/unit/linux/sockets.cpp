@@ -821,6 +821,30 @@ TEST_CASE("a_write_waits_for_room_of_the_host_or_says_EAGAIN") {
   CHECK_EQ(std::string(g.w.only().out.c_str()), "ping");
 }
 
+TEST_CASE("read_shutdown_preserves_unread_bytes_on_an_outside_stream") {
+  for (unsigned how : {0u, 2u}) {
+    Net g;
+    g.w.first_state = -ARMU_ERRNO_EAGAIN;
+    Guest c;
+    c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16})
+        .sys(kShutdown, {3, how}, 19)
+        .sys(kRecvfrom, {3, kIn, 2, 2, 0, 0}, 20)
+        .sys(NR_read, {3, kIn + 8, 8}, 21).sys(NR_read, {3, kIn + 16, 8}, 22).finish();
+    g.start(c);
+    put_addresses(g);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    g.w.only().in = "abc";
+    g.w.only().state = 0;
+    REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), 0);
+    CHECK_EQ(g.x(20), 2);
+    CHECK_EQ(text(g, kIn, 2), "ab");
+    CHECK_EQ(g.x(21), 3);
+    CHECK_EQ(text(g, kIn + 8, 3), "abc");
+    CHECK_EQ(g.x(22), 0);
+  }
+}
+
 TEST_CASE("a_shutdown_of_the_writing_is_the_half_close_of_the_host_and_reads_go_on") {
   Net g;
   Guest c;

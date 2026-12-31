@@ -156,6 +156,15 @@ impl Proc {
         }
         // A failed host shutdown leaves the local directions alone.
         if let Some(stream) = s.stream(self.h.state()) {
+            // The host can discard its input on shutdown. Keep everything already readable.
+            if matches!(how, Shutdown::Read | Shutdown::Both) {
+                if !s.buffer_host(&self.h, stream, usize::MAX) {
+                    return Err(Errno::ENOBUFS.into());
+                }
+                if s.stream(self.h.state()).is_none() {
+                    return Err(Errno::ENOTCONN.into());
+                }
+            }
             let request = match how {
                 Shutdown::Read => crate::host::ARMU_HOST_SHUT_RD,
                 Shutdown::Write => crate::host::ARMU_HOST_SHUT_WR,

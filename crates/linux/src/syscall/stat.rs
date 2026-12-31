@@ -87,18 +87,16 @@ impl Proc {
             let now = self.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
             return Ok(ArmuHostStat { mode: 0o600, nlink: 1, atime_ns: now, mtime_ns: now, ctime_ns: now, ..s });
         }
-        if f.pipe.is_some() {
-            // A pipe has no time of its own to report: the layer says now, where a kernel says when the pipe was made.
-            let now = self.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0);
+        if let Some(pipe) = &f.pipe {
             return Ok(ArmuHostStat {
-                ino: f.pipe.as_ref().map_or(0, |p| p.ino),
+                ino: pipe.ino,
                 mode: S_IFIFO | 0o600,
                 nlink: 1,
                 uid: self.uid,
                 gid: self.gid,
-                atime_ns: now,
-                mtime_ns: now,
-                ctime_ns: now,
+                atime_ns: pipe.created_ns,
+                mtime_ns: pipe.created_ns,
+                ctime_ns: pipe.created_ns,
                 ..s
             });
         }

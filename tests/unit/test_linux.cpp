@@ -1533,7 +1533,7 @@ TEST_CASE("test_wait4_and_waitid_report_children_and_bad_arguments") {
       .parent()
       .sys(NR_wait4, {~0ull, kBuf, 1, 0}, 20)              // WNOHANG: the child has not run yet
       .sys(NR_wait4, {102, kBuf, 0, 0}, 21)                // not a child
-      .sys(NR_wait4, {101, 8, 0, 0}, 22)                   // waits, then cannot store the status: the child stays
+      .sys(NR_wait4, {101, 8, 0, 0}, 22)                   // the child is reaped before the status store faults
       .sys(NR_wait4, {101, kBuf, 0, 0}, 23)
       .fork()
       .sys(NR_exit_group, {5})
@@ -1552,8 +1552,8 @@ TEST_CASE("test_wait4_and_waitid_report_children_and_bad_arguments") {
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.x(21), -kEchild);
   CHECK_EQ(g.x(22), -kEfault);
-  CHECK_EQ(g.x(23), 101);
-  CHECK_EQ(g.get32(kBuf), 3 << 8);
+  CHECK_EQ(g.x(23), -kEchild);
+  CHECK_EQ(g.get32(kBuf), 0);
   CHECK_EQ(g.x(24), 0);
   CHECK_EQ(g.get32(kBuf + 0x100), 17);                     // si_signo: SIGCHLD
   CHECK_EQ(g.get32(kBuf + 0x108), 1);                      // si_code: CLD_EXITED

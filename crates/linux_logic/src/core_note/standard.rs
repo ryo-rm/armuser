@@ -110,6 +110,8 @@ impl FileMap {
             let name = names.next().ok_or(FileError::Names)?;
             maps.push(Self::parse_one(entry, page, name)?);
         }
+        // A terminating NUL leaves a final slice, even when it is empty.
+        names.next().ok_or(FileError::Names)?;
         maps.sort_unstable_by_key(|m| m.start);
         if maps.array_windows().any(|[a, b]| a.end > b.start) {
             return Err(FileError::Overlap);

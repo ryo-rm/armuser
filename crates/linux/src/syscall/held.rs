@@ -57,13 +57,40 @@ fn finish(run: &mut ArmuLinux, original: Weak<crate::File>) -> i64 {
 }
 
 #[test]
+fn setting_nonblock_does_not_cancel_a_waiting_pipe_read() {
+    let mut run = process();
+    let p = &mut run.procs[0];
+    let (rd, wr) = pipe(p);
+    p.core.set_x(8, 63);
+    p.core.set_x(0, rd);
+    p.core.set_x(1, DATA);
+    p.core.set_x(2, 1);
+    assert!(matches!(run.test_svc(), CallEnd::Waiting { .. }));
+    let p = &mut run.procs[0];
+    p.rotate();
+    assert_eq!(p.test_call(25, [rd, 4, 0o4000, 0, 0, 0]), 0);
+    p.rotate();
+    assert!(matches!(run.test_svc(), CallEnd::Waiting { .. }));
+    let p = &mut run.procs[0];
+    p.rotate();
+    p.put(MSG, &[77]).unwrap();
+    assert_eq!(p.test_call(64, [wr, MSG, 1, 0, 0, 0]), 1);
+    p.rotate();
+    assert!(matches!(run.test_svc(), CallEnd::Keep));
+    let p = &mut run.procs[0];
+    assert_eq!(p.core.x(0), 1);
+    assert_eq!(p.mem.read_u8(DATA), Some(77));
+    assert_eq!(p.test_call(63, [rd, DATA, 1, 0, 0, 0]), Errno::EAGAIN.negated());
+}
+
+#[test]
 fn reads_ignore_reuse_and_release_the_last_reader() {
-    for (nr, address) in [(63, DATA), (65, IOV)] {
+    for (nr, address, offset) in [(63, DATA, 0), (65, IOV, 0), (286, IOV, u64::MAX)] {
         let mut run = process();
         let p = &mut run.procs[0];
         let (rd, wr) = pipe(p);
         message(p, 1);
-        let original = replace_blocked(&mut run, nr, [rd, address, 1, 0, 0, 0]);
+        let original = replace_blocked(&mut run, nr, [rd, address, 1, offset, 0, 0]);
         let p = &mut run.procs[0];
         p.put(MSG, &[77]).unwrap();
         assert_eq!(p.test_call(64, [wr, MSG, 1, 0, 0, 0]), 1);
@@ -76,13 +103,13 @@ fn reads_ignore_reuse_and_release_the_last_reader() {
 
 #[test]
 fn partial_writes_finish_on_the_same_pipe() {
-    for (nr, address, len) in [(64, DATA, 65_537), (66, IOV, 1)] {
+    for (nr, address, len, offset) in [(64, DATA, 65_537, 0), (66, IOV, 1, 0), (287, IOV, 1, u64::MAX)] {
         let mut run = process();
         let p = &mut run.procs[0];
         let (rd, wr) = pipe(p);
         message(p, 65_537);
         p.put(DATA + 65_536, &[88]).unwrap();
-        let original = replace_blocked(&mut run, nr, [wr, address, len, 0, 0, 0]);
+        let original = replace_blocked(&mut run, nr, [wr, address, len, offset, 0, 0]);
         assert_eq!(run.procs[0].test_call(63, [rd, DATA, 65_536, 0, 0, 0]), 65_536);
         assert_eq!(finish(&mut run, original), 65_537);
         assert_eq!(run.procs[0].test_call(63, [rd, DATA, 1, 0, 0, 0]), 1);

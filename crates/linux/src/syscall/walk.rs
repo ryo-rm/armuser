@@ -295,7 +295,7 @@ impl Proc {
     // The path a symbolic link at path leads to, as the last link in a chain of at most 40 (or path itself when it is none).
     pub(crate) fn follow_last(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
         let mut p = path.to_vec();
-        for _ in 0..40 {
+        for links in 0..=40 {
             let mut s = ArmuHostStat::default();
             let r = self.lstat_path(&p, &mut s);
             if r < 0 {
@@ -303,6 +303,9 @@ impl Proc {
             }
             if s.mode & 0o170000 != 0o120000 {
                 return Ok(p);
+            }
+            if links == 40 {
+                break;
             }
             let target = self.link_bytes(&p)?;
             let mut joined = Vec::new();

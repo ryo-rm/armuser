@@ -7,9 +7,6 @@ pub fn narrow(word: [u8; 8]) -> Result<i32, Errno> {
 }
 
 pub fn stat64(k: &[u8; 128]) -> Result<[u8; 104], Errno> {
-    narrow(Field::<72, 8>::read(k))?;
-    narrow(Field::<88, 8>::read(k))?;
-    narrow(Field::<104, 8>::read(k))?;
     // The inode is present twice, truncated at byte 12 and full-width at byte 96.
     Ok(fields!(
         k,
@@ -62,8 +59,10 @@ pub fn statfs64(k: &[u8; 120]) -> Result<[u8; 84], Errno> {
 
 pub fn flock(full: &[u8; 32]) -> Result<[u8; 16], Errno> {
     narrow(Field::<8, 8>::read(full))?;
-    narrow(Field::<16, 8>::read(full))?;
-    Ok(fields!(full, 16, (0, 0, 4), (4, 8, 4), (8, 16, 4), (12, 24, 4)))
+    let len = i64::from_le_bytes(Field::<16, 8>::read(full)).min(i64::from(i32::MAX));
+    let mut out = fields!(full, 16, (0, 0, 4), (4, 8, 4), (12, 24, 4));
+    Field::<8, 4>::write(&mut out, i32::try_from(len).map_err(|_| Errno::EOVERFLOW)?.to_le_bytes());
+    Ok(out)
 }
 
 pub fn widen_flock(short: [u8; 16]) -> [u8; 32] {

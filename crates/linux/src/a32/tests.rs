@@ -4,6 +4,29 @@ use armuser_core::ffi::{ARMU_EV_NO_FRAME, ARMU_EV_SYSCALL, ARMU_EV_YIELD, ARMU_F
 use armuser_linux_logic::args::uint;
 
 #[test]
+fn read_into_write_only_pages_needs_no_read_permission() {
+    extern "C" fn eof(_: *mut core::ffi::c_void, _: i32, _: *mut core::ffi::c_void, _: usize) -> i32 {
+        0
+    }
+    for engine in [access::Engine::Arm, access::Engine::FramedArm] {
+        let table = host::ArmuHost { read: Some(eof), ..Default::default() };
+        let h = host::Shared::new(host::HostState { table, ..Default::default() });
+        let mut p = Proc::new(h.host(), ARMU_LINUX_MEMORY_BYTES_MIN, 0, 0, 32).unwrap();
+        engine.select(&mut p);
+        let at = p.mem.lazy_place(2 * PAGE).unwrap();
+        p.mem.protect(at, at + 2 * PAGE, 2);
+        let mut regs = [0; 16];
+        regs[1] = uint(at + 1);
+        regs[2] = uint(PAGE);
+        let call = calls::decode(3, &regs);
+        p.th.call = Some(call);
+        assert_eq!(p.dispatch_arm(call.original, call.args), 0, "{engine:?}");
+        p.mem.protect(at, at + 2 * PAGE, 1);
+        assert_eq!(p.dispatch_arm(call.original, call.args), -14);
+    }
+}
+
+#[test]
 fn cacheflush_drops_independent_thumb_decode_at_second_half() {
     let h = host::Shared::new(Default::default());
     let mut p = Proc::bare(h.host(), ARMU_LINUX_MEMORY_BYTES_MIN, 0, 0, 32).unwrap();

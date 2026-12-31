@@ -79,7 +79,8 @@ pub(crate) enum Files {
 impl Files {
     pub(crate) const fn of(name: &str) -> Self {
         match name.as_bytes() {
-            b"read" | b"readv" | b"write" | b"writev" | b"recvfrom" | b"recvmsg" | b"recvmmsg" | b"accept" | b"accept4" => Self::Hold,
+            b"read" | b"readv" | b"preadv2" | b"write" | b"writev" | b"pwritev2" | b"recvfrom" | b"recvmsg" | b"recvmmsg" | b"accept"
+            | b"accept4" => Self::Hold,
             b"connect" | b"shutdown" | b"vmsplice" => Self::First,
             b"sendfile" | b"tee" => Self::FirstTwo,
             b"splice" => Self::FirstAndThird,

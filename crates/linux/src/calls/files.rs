@@ -126,7 +126,7 @@ pub(crate) const ROWS: &[Call] = &[
     ),
     typed(
         "pipe2",
-        "",
+        "clock",
         &[bits("flags", 8, &[("O_NONBLOCK", O_NONBLOCK), ("O_CLOEXEC", O_CLOEXEC)], &[("O_NOTIFICATION_PIPE", O_EXCL), ("O_DIRECT", 0o200000)])],
         &[],
         &[Bytes(0, 8)],

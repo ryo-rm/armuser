@@ -49,10 +49,13 @@ fn failed_attribute_copy_does_not_roll_back_nonblocking() {
 }
 
 #[test]
-fn status_file_uses_the_host_word_for_its_index() {
-    let at = 1i64 << 32;
-    assert_eq!(status_offset(at, u64::from(u32::MAX)), 0);
-    assert_eq!(status_offset(at, u64::MAX), usize::try_from(at).unwrap_or(usize::MAX));
+fn queue_status_reads_past_four_gib_return_eof() {
+    process(|p, fd, _| {
+        assert_eq!(p.test_call(62, [fd, 1 << 32, 0, 0, 0, 0]), 1 << 32);
+        assert_eq!(p.test_call(63, [fd, GUEST_LO, 5, 0, 0, 0]), 0);
+        assert_eq!(p.test_call(67, [fd, GUEST_LO, 5, 0, 0, 0]), 5);
+        assert_eq!(p.mem.read_array(GUEST_LO), Some(*b"QSIZE"));
+    });
 }
 
 #[test]

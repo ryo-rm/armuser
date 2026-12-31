@@ -206,6 +206,7 @@ impl Default for ArmuLinuxConfig {
 
 // A pipe: the bytes written and not yet read, and how many open files hold each end.
 pub(crate) struct Pipe {
+    pub created_ns: i64,
     pub ino: u64, // what stat and the links of /proc/PID/fd report for both ends
     pub buf: RefCell<VecDeque<u8>>,
     // Unread bytes of each occupied page and the unused end of the last mergeable page.

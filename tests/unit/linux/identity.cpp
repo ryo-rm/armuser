@@ -9,19 +9,18 @@ constexpr int64_t kEmfile = 24;
 
 }  // namespace
 
-// The limits a process reads are the stack the layer gave it, its descriptor table, and no limit on the rest. Another process's limits are EPERM.
-TEST_CASE("test_prlimit64_reports_the_stack_and_the_descriptor_table_and_refuses_a_process_of_another_id") {
+TEST_CASE("prlimit64_reports_the_stack_and_descriptor_limits_and_rejects_a_missing_pid") {
   Proc g;
   Guest c;
   c.sys(NR_prlimit64, {0, 3, 0, kBuf}, 23)              // RLIMIT_STACK
       .sys(NR_prlimit64, {0, 7, 0, kBuf + 16}, 24)      // RLIMIT_NOFILE
       .sys(NR_prlimit64, {0, 16, 0, kBuf + 32}, 25)     // no such resource
-      .sys(NR_prlimit64, {5, 3, 0, kBuf}, 26)           // another process
+      .sys(NR_prlimit64, {5, 3, 0, kBuf}, 26)
       .finish();
   g.start(c);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
-  CHECK_EQ(g.x(26), -1);
+  CHECK_EQ(g.x(26), -kEsrch);
   CHECK_EQ(g.x(23), 0);
   CHECK_EQ(g.get64(kBuf), 8 << 20);
   CHECK_EQ(g.get64(kBuf + 8), ~0ull);

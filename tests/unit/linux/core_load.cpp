@@ -907,6 +907,16 @@ TEST_CASE("test_a_foreign_core_with_a_hostile_nt_file_is_refused") {
     s.g.host.add("/f", false, "ABCDEFGH");
     CHECK_MESSAGE(s.start(with_note_of(core, "CORE", core_reader::NT_FILE, file_note(k.entries))) == k.want, std::string(k.name));
   }
+  for (const std::string name : {"", "/f"}) {
+    Started s;
+    s.g.host.add("/f", false, "ABCDEFGH");
+    const auto malformed = with_note_of(core, "CORE", core_reader::NT_FILE, [&](Bytes &d) {
+      file_note({Entry{4 * 4096, 8 * 4096, 0}})(d);
+      d.resize(40);
+      d.insert(d.end(), name.begin(), name.end());
+    });
+    CHECK_EQ(s.start(malformed), ARMU_ERR_FORMAT);
+  }
 }
 
 // What the note keeps in lists is bounded by what a process has, and its numbers by what the layer does arithmetic on.
@@ -1061,6 +1071,23 @@ TEST_CASE("test_a_refused_start_from_a_core_leaves_the_page_source_of_the_run") 
     CHECK_EQ(armu_linux_exec_core(g.p, core.size(), Blob::read, &b), ARMU_ERR_STATE);
     CHECK_EQ(armu_linux_set_page_source(g.p, Store::give, &store), ARMU_ERR_STATE);   // the page source of the embedder is still there
   }
+}
+
+TEST_CASE("thread_cpu_time_continues_from_the_core") {
+  Guest c;
+  c.sys(NR_getpid, {}).sys(NR_clock_gettime, {3, kBuf});
+  c.spin();
+  c.sys(NR_clock_gettime, {3, kBuf + 16}).finish();
+  Proc first;
+  first.host.step_ns = 1000000;
+  const Bytes core = waiting_core(first, c);
+  REQUIRE_GT(first.get64(kBuf + 8), 0u);
+  Started s;
+  REQUIRE_EQ(s.start(core), ARMU_OK);
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+  CHECK_GE(s.g.get64(kBuf + 24), first.get64(kBuf + 8));
 }
 
 TEST_CASE("monotonic_time_and_absolute_sleep_continue_from_the_core") {

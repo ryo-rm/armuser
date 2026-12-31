@@ -35,8 +35,8 @@
    the guest had not read are not in the snapshot.
 
    Streams. A connection to the world outside the run is a host fd too: connect makes it, read, write, poll and close are the functions above,
-   and connect_status and shutdown are its own. The layer keeps the guest's socket (its options, its state, the errors it has told) and no byte of the
-   stream: a read of the guest is a read of the host. "Not now" is the same answer as for a standard stream: ARMU_ERRNO_EAGAIN from read when no byte
+   and connect_status and shutdown are its own. The layer may buffer input for peeking, readiness thresholds and bytes already readable before
+   read shutdown. "Not now" is the same answer as for a standard stream: ARMU_ERRNO_EAGAIN from read when no byte
    has arrived and the peer has not ended, from write when there is no room, and from connect_status while the connection is being made; the guest
    thread waits or its descriptor reports EAGAIN, poll, ppoll and epoll of the guest ask poll, and the host tells by armu_linux_notify or by
    calling armu_linux_step again. No function waits. A stream that failed (refused, reset, timed out) says so by the errno of connect_status, read and

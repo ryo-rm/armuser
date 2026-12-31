@@ -3,7 +3,7 @@
 use super::*;
 use crate::syscall::calls::passing_state::{Install, PendingSend};
 use armuser_linux_logic::sockets::message::{Header, Transport};
-use armuser_linux_logic::sockets::transfer::Parts;
+use armuser_linux_logic::sockets::transfer::{total, Parts};
 
 pub(super) struct Message {
     pub(super) parts: Vec<(u64, u64)>,
@@ -58,10 +58,10 @@ impl Proc {
     pub(super) fn sendmsg(&mut self, args: Args) -> Answer {
         let q = Msg::parse(args)?;
         let (file, s) = self.sending(q.fd)?;
-        self.send_message(&Outgoing { file: &file, socket: &s, call: "sendmsg" }, q)
+        self.send_message(&Outgoing { file: &file, socket: &s, call: "sendmsg" }, q).map(|(sent, _)| sent)
     }
 
-    pub(super) fn send_message(&mut self, to: &Outgoing<'_>, q: Msg) -> Answer {
+    pub(super) fn send_message(&mut self, to: &Outgoing<'_>, q: Msg) -> Result<(u64, u64), Halt> {
         let m = self.message(q.at)?;
         let with = match &mut self.th.send {
             Some(saved) => core::mem::take(&mut saved.with),
@@ -71,7 +71,8 @@ impl Proc {
         if to.socket.packets() {
             name = name.map(|(a, n)| (a, n.min(128)))
         }
-        self.transmit(to, q, Payload { parts: &m.parts, name, with })
+        let sent = self.transmit(to, q, Payload { parts: &m.parts, name, with })?;
+        Ok((sent, total(&m.parts)))
     }
 
     fn transmit(&mut self, to: &Outgoing<'_>, q: Msg, data: Payload<'_>) -> Answer {

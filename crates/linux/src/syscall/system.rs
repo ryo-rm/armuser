@@ -150,13 +150,13 @@ impl Proc {
 
     // sched_getaffinity: the processors of the configuration, at most 64, which a kernel answers with a mask of one word.
     pub(super) fn sched_getaffinity(&mut self, pid: i64, Buffer { addr: mask, len: size }: Buffer) -> Answer {
-        if pid != 0 && pid != self.pid && pid != self.th.tid {
-            return Err(self.limit_halt("sched_getaffinity", "of another process", ""));
-        }
         let processors = u64::from(self.h.state().processors.get().clamp(1, 64));
         // The mask is counted in the words of the guest: a 32-bit one takes a multiple of four bytes, and a kernel writes at most one word of 64 bits.
         if !size.is_multiple_of(crate::abi!(self, 4u64, 8u64)) || size.saturating_mul(8) < processors {
             return Err(Errno::EINVAL.into());
+        }
+        if pid < 0 {
+            return Err(Errno::ESRCH.into());
         }
         let n = size.min(8);
         let bytes = (u64::MAX >> 64u64.saturating_sub(processors)).to_le_bytes();

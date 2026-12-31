@@ -3,6 +3,22 @@
 use super::*;
 use armuser_linux_logic::processes::SetGroup;
 
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn setsid_waits_for_the_last_group_member_to_be_reaped() -> Result<(), i32> {
+    let mut k = test_kernel()?;
+    assert_eq!(k.kernel("clone", [17, 0, 0, 0, 0, 0]).0, 101);
+    k.cur = 1;
+    assert_eq!(k.kernel("setpgid", [0; 6]).0, 0);
+    assert_eq!(k.kernel("clone", [17, 0, 0, 0, 0, 0]).0, 102);
+    k.exit(2, Exit::Status(0));
+    assert_eq!(k.kernel("setpgid", [0, 100, 0, 0, 0, 0]).0, 0);
+    assert_eq!(k.kernel("setsid", [0; 6]).0, Errno::EPERM.negated());
+    assert_eq!(k.kernel("wait4", [102, 0, 0, 0, 0, 0]).0, 102);
+    assert_eq!(k.kernel("setsid", [0; 6]).0, 101);
+    Ok(())
+}
+
 impl ArmuLinux {
     pub(super) fn session_id(&self, name: &str, [pid, ..]: Args, me: i64) -> Answer {
         let pid = i64::from(int(pid));
@@ -19,7 +35,7 @@ impl ArmuLinux {
     }
 
     pub(super) fn new_session(&mut self, me: i64) -> Answer {
-        if self.procs.iter().any(|p| p.pgid == me) {
+        if self.procs.iter().any(|p| p.pgid == me) || self.zombies.iter().any(|z| z.pgid == me) {
             return Err(Errno::EPERM.into());
         }
         if let Some(p) = self.procs.get_mut(self.cur) {

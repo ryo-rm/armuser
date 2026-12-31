@@ -191,6 +191,7 @@ impl Proc {
             return Err(Errno::ENOMEM);
         }
         Ok(Rc::new(Pipe {
+            created_ns: self.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0),
             ino: self.h.state().new_ino(),
             slots: Default::default(),
             tail_room: Cell::new(0),

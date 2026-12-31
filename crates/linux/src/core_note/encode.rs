@@ -149,6 +149,7 @@ impl Out {
         if let Some(i) = image {
             self.image(i);
         }
+        self.u64(t.cpu_ns);
         Ok(())
     }
 
