@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // What an engine holds of compiled code besides its decoded pages: the settings (jit.h, armu_jit_enable), the switches, and the counters
 // that armu_jit_stats reads.
 
@@ -170,7 +172,7 @@ impl EngineJit {
             retry.store(0, Relaxed);
             return if result == 0 { Load::Loaded } else { Load::Refused };
         }
-        self.failed(result as u8);
+        self.failed(u8::try_from(result).unwrap_or_default());
         let streak = ((state >> 8) + 1).min(7);
         retry.store((streak << 8) | ((1 << (streak - 1)) - 1), Relaxed);
         Load::Refused
@@ -189,7 +191,7 @@ impl EngineJit {
     #[inline(always)]
     pub(super) fn bump_by(&self, w: Worker, k: usize, n: u64) {
         #[cfg(armuser_shared_memory)]
-        if let Some(c) = self.hot(w.number() as usize % WORKERS, k) {
+        if let Some(c) = self.hot(crate::bits::index(w.number()) % WORKERS, k) {
             add(c, n);
             return;
         }
@@ -209,7 +211,7 @@ impl EngineJit {
         if j > LINKS - ENTRIES {
             return None;
         }
-        let skew = (self.hot.as_ptr() as usize / 8).wrapping_neg() % LINE;
+        let skew = (self.hot.as_ptr().addr() / 8).wrapping_neg() % LINE;
         self.hot.get(skew + LINE * w + j)
     }
     // A page's compiled code of n bytes got a slot, or gave its slot back. With shared memory the bytes were counted by reserve.

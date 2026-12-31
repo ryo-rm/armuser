@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
+
 // The record of what was done to shared objects, for the check against proofs/mm/LinuxShare.tla (builds with cfg armuser_sched_trace). Nothing is
 // kept unless ARMUSER_SHARE_TRACE names a file; armu_linux_free writes it, as a module of TLA+ that holds the records of every run of the
 // program so far.
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 // The kinds of a record, in the order of KindNames below.
@@ -80,7 +82,8 @@ pub(crate) fn record(kind: u32, [other, _, _, object, index, frame]: [u32; 6]) {
 }
 
 // A record about the memory space. index is a page of the object, or the page a move goes to.
-pub(crate) fn record_at(kind: u32, space: u32, other: u32, page: u64, index: u64, [count, object, frame]: [u32; 3]) {
+pub(crate) fn record_at(kind: u32, space: u32, [page, count, index]: [u64; 3], [other, object, frame]: [u32; 3]) {
+    let count = armuser_linux_logic::args::uint(count);
     push(Record { kind, space, other, page, count, object, index, frame });
 }
 
@@ -93,10 +96,10 @@ fn write_module(mut out: impl Write, records: &[Record]) -> std::io::Result<()> 
     let low = records.iter().flat_map(pages).flatten().min().unwrap_or(0);
     writeln!(out, "---- MODULE LinuxShareLog ----\nEXTENDS Integers\nRecords == <<")?;
     for (i, r) in records.iter().enumerate() {
-        let name = KIND_NAMES.get(r.kind.wrapping_sub(1) as usize).copied().unwrap_or("unknown");
-        let [page, to] = pages(r).map(|p| p.map_or(0, |p| p - low + 1));
+        let name = r.kind.checked_sub(1).and_then(|n| usize::try_from(n).ok()).and_then(|n| KIND_NAMES.get(n)).copied().unwrap_or("unknown");
+        let [page, to] = pages(r).map(|p| p.map_or(0, |p| p.abs_diff(low).saturating_add(1)));
         let index = if r.kind == MOVE { to } else { r.index };
-        let comma = if i + 1 < records.len() { "," } else { "" };
+        let comma = if i.saturating_add(1) < records.len() { "," } else { "" };
         writeln!(
             out,
             "[kind |-> \"{name}\", p |-> {}, q |-> {}, v |-> {page}, n |-> {}, o |-> {}, i |-> {index}, f |-> {}]{comma}",

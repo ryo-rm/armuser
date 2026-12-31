@@ -2,6 +2,7 @@ use crate::host::HostState;
 use crate::thread::Thread;
 use crate::Proc;
 use armuser_elf::{Profile, Sample};
+use core::num::NonZeroU64;
 
 pub(crate) const PROFILE_BYTES: u64 = 64 << 20;
 pub(crate) const PROFILE_FRAMES: usize = 128;
@@ -10,11 +11,15 @@ const SVC: u64 = 4;
 
 const TYPES: [(&[u8], &[u8]); 4] = [(b"instructions", b"count"), (b"cpu", b"nanoseconds"), (b"syscalls", b"count"), (b"syscall", b"nanoseconds")];
 
-pub(crate) struct At {
+struct Trace {
     chain: Vec<u64>,
     space: u64,
     tid: i64,
     comm: [u8; 16],
+}
+
+pub(crate) struct At {
+    trace: Trace,
     began: i64,
 }
 
@@ -36,6 +41,14 @@ impl HostState {
     }
 }
 
+// A stretch can cross several sampling boundaries. Charge complete periods and carry the rest.
+fn advance(period: NonZeroU64, left: u64, ran: u64) -> (u64, Option<u64>) {
+    let Some(over) = ran.checked_sub(left) else { return (left.abs_diff(ran), None) };
+    let next = period.get().abs_diff(over % period);
+    let weight = (over / period).saturating_add(1).saturating_mul(period.get());
+    (next, Some(weight))
+}
+
 impl Proc {
     pub(crate) fn profile_left(&self) -> u64 {
         self.profile_left_of(&self.th)
@@ -55,45 +68,41 @@ impl Proc {
     }
 
     pub(crate) fn profile_ran_of(&mut self, tid: i64, ran: u64, ns: u64) {
-        let period = self.h.state().profile_period.get();
-        if period == 0 {
-            return;
-        }
+        let Some(period) = NonZeroU64::new(self.h.state().profile_period.get()) else { return };
         let Some(th) = self.each_thread_mut().find(|t| t.tid == tid) else { return };
-        let left = if th.prof_left == 0 { period } else { th.prof_left };
+        let left = if th.prof_left == 0 { period.get() } else { th.prof_left };
         th.prof_ns = th.prof_ns.saturating_add(ns);
-        if ran < left {
-            th.prof_left = left - ran;
-            return;
-        }
-        let over = ran - left;
-        th.prof_left = period - over % period;
-        let weight = (over / period).saturating_add(1).saturating_mul(period);
+        let (next, weight) = advance(period, left, ran);
+        th.prof_left = next;
+        let Some(weight) = weight else { return };
         let ns = core::mem::take(&mut th.prof_ns);
         let (core, comm) = (th.core, th.comm);
         let chain = self.call_chain_of(core, PROFILE_FRAMES);
-        self.add_sample(&chain, self.space, tid, &comm, [weight, ns, 0, 0], b"", b"");
+        self.add_sample(&Trace { chain, space: self.space, tid, comm }, [weight, ns, 0, 0], None);
     }
 
-    pub(crate) fn profile_flush(&mut self, every: bool) {
+    pub(crate) fn flush_threads(&mut self, count: usize) {
         let period = self.h.state().profile_period.get();
         if period == 0 {
             return;
         }
-        let pending: Vec<(Vec<u64>, i64, [u8; 16], u64, u64)> = self
+        let pending: Vec<_> = self
             .each_thread()
-            .take(if every { usize::MAX } else { 1 })
+            .take(count)
             .filter_map(|t| {
                 let ran = if t.prof_left == 0 { 0 } else { period.saturating_sub(t.prof_left) };
                 let ns = t.prof_ns;
-                (ran != 0 || ns != 0).then(|| (self.call_chain_of(t.core, PROFILE_FRAMES), t.tid, t.comm, ran, ns))
+                (ran != 0 || ns != 0).then(|| {
+                    let trace = Trace { chain: self.call_chain_of(t.core, PROFILE_FRAMES), space: self.space, tid: t.tid, comm: t.comm };
+                    (trace, [ran, ns, 0, 0])
+                })
             })
             .collect();
-        for t in self.each_thread_mut().take(if every { usize::MAX } else { 1 }) {
+        for t in self.each_thread_mut().take(count) {
             (t.prof_left, t.prof_ns) = (0, 0);
         }
-        for (chain, tid, comm, ran, ns) in &pending {
-            self.add_sample(chain, self.space, *tid, comm, [*ran, *ns, 0, 0], b"", b"");
+        for (trace, values) in &pending {
+            self.add_sample(trace, *values, None);
         }
     }
 
@@ -103,25 +112,30 @@ impl Proc {
         if let Some(pc) = chain.first_mut() {
             *pc = pc.wrapping_sub(SVC);
         }
-        At { chain, space: self.space, tid: self.th.tid, comm: self.th.comm, began }
+        At { trace: Trace { chain, space: self.space, tid: self.th.tid, comm: self.th.comm }, began }
     }
 
+    #[expect(clippy::fn_params_excessive_bools, reason = "syscall dispatch passes a retry flag")]
     pub(crate) fn profile_call(&self, at: &At, name: &str, again: bool) {
         let ns = u64::try_from(self.h.clock(crate::host::ARMU_HOST_CLOCK_MONOTONIC).saturating_sub(at.began)).unwrap_or(0);
-        self.add_sample(&at.chain, at.space, at.tid, &at.comm, [0, 0, u64::from(!again), ns], b"syscall", name.as_bytes());
+        self.add_sample(&at.trace, [0, 0, u64::from(!again), ns], Some(name));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn add_sample(&self, chain: &[u64], space: u64, tid: i64, comm: &[u8; 16], values: [u64; 4], key: &[u8], label: &[u8]) {
-        let thread = comm.get(..comm.iter().position(|&b| b == 0).unwrap_or(comm.len())).unwrap_or(&[]);
+    fn add_sample(&self, trace: &Trace, values: [u64; 4], call: Option<&str>) {
+        let Trace { chain, space, tid, comm } = trace;
+        let thread = comm.split(|&b| b == 0).next().unwrap_or_default();
+        let (key, label): (&[u8], &[u8]) = match call {
+            Some(name) => (b"syscall", name.as_bytes()),
+            None => (b"", b""),
+        };
         let values = values.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
-        if space == self.space {
+        if *space == self.space {
             self.profile_sync();
         }
         let state = self.h.state();
         let mut prof = state.profile.borrow_mut();
         if let Some(p) = prof.as_mut() {
-            let _ = p.sample(&Sample { space, chain, values: &values, tid, thread, key, label });
+            let _ = p.sample(&Sample { space: *space, chain, values: &values, tid: *tid, thread, key, label });
         }
     }
 
@@ -187,7 +201,7 @@ pub unsafe extern "C" fn armu_linux_profile_write(
     let state = first.h.state();
     let mut prof = state.profile.borrow_mut();
     let Some(profile) = prof.as_mut() else { return armuser_core::ffi::ARMU_ERR_STATE };
-    let mut to = |b: &[u8]| sink(user, b.as_ptr() as *const core::ffi::c_void, b.len());
+    let mut to = |b: &[u8]| sink(user, b.as_ptr().cast(), b.len());
     crate::shared_of(p).running.set(true);
     let result = profile.write(&mut to);
     crate::shared_of(p).running.set(false);
@@ -224,4 +238,13 @@ pub unsafe extern "C" fn armu_linux_profile_clear(p: *mut crate::ArmuLinux) -> i
         p.prof_seen.set((0, 0));
     }
     crate::ARMU_OK
+}
+
+#[test]
+fn sampling_carries_partial_periods_and_saturates_weight() {
+    let period = NonZeroU64::new(10).unwrap();
+    assert_eq!(advance(period, 4, 3), (1, None));
+    assert_eq!(advance(period, 4, 4), (10, Some(10)));
+    assert_eq!(advance(period, 4, 29), (5, Some(30)));
+    assert_eq!(advance(period, 1, u64::MAX), (6, Some(u64::MAX)));
 }

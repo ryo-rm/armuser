@@ -2,13 +2,16 @@
 import path from 'node:path';
 import { describe, expect } from 'vitest';
 import { linuxTest as base } from './fixtures.ts';
-import { run, start, type Session, type StartOptions } from '@armuser/linux';
+import { withExports } from './patched_module.ts';
+import { compactPageSource, dense, sparse } from '@armuser/linux/snapshot';
+import { nodeHost } from '@armuser/linux/host-node';
+import { drive, restore, run, start, type Session, type StartOptions } from '@armuser/linux';
 import { moduleFingerprint } from '@armuser/linux/fingerprint';
 import { terminal, withDevices } from '@armuser/linux/devices';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { BUSYBOX_STATIC, pinned } from '../../../tests/support/pinned.ts';
 import fs from 'node:fs';
-import { SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
+import { B_SELF, SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { elf as armElf, words } from '../../../tests/support/arm_guest.ts';
 
 // An ELF32 program of these instructions.
@@ -227,5 +230,299 @@ describe.each(READ_GUESTS)('a read of the terminal by a guest of the ELF class %
     reader.type('hi\r');
     await session.wait();
     expect(session.step(STEP_LIMIT)).toEqual({ kind: 'exit', code: 3 });
+  });
+});
+
+const stdioPty = { rows: 24, columns: 80 };
+const encode = (s: string): Uint8Array => new TextEncoder().encode(s);
+const waitForInput = (session: Session): void => {
+  expect(session.step(STEP_LIMIT)).toEqual({ kind: 'wait', timeoutNs: null });
+};
+
+describe('stdioPty', () => {
+  const shellTest = test.extend('shell', async ({ loaded, busybox, resources }) => {
+    const files = new MemoryFs();
+    files.add('/bin', 'dir');
+    files.add('/bin/busybox', 'file', { bytes: busybox, mode: 0o755 });
+    const host = memoryHost({ fs: files });
+    const changes: number[][] = [];
+    host.jobChange = (...event) => { changes.push(event); };
+    const session = resources.use(await start({ ...loaded, host, elf: busybox, argv: ['busybox', 'sh', '-i'], stdioPty }));
+    const master = session.ptyMaster!, reader = master.readable.getReader();
+    const untilWait = async (exit = false): Promise<void> => {
+      // The shell can briefly sleep while it hands off the terminal.
+      for (let i = 0; i < 16; i++) {
+        const outcome = session.step(STEP_LIMIT);
+        if (outcome.kind !== 'wait' || outcome.timeoutNs === null) {
+          expect(outcome).toEqual(exit ? { kind: 'exit', code: 0 } : { kind: 'wait', timeoutNs: null });
+          return;
+        }
+        await host.wait(outcome.timeoutNs, new AbortController().signal);
+      }
+      throw new Error('the shell did not wait for input');
+    };
+    const shown = async (): Promise<string> => new TextDecoder().decode((await reader.read()).value);
+    const type = (text: string): void => { expect(master.write(encode(text))).toBe(text.length); };
+    await untilWait();
+    expect(await shown()).toContain('/ # ');
+    return { session, master, reader, changes, untilWait, shown, type };
+  });
+
+  shellTest('sh -i hands cat the foreground and takes it back on Ctrl-C', async ({ shell }) => {
+    const { session, master, reader, untilWait, shown, type } = shell;
+    // A drain before wait subscribes must also wake it.
+    await session.wait();
+    await untilWait();
+    const pending = session.wait();
+    type('/bin/busybox cat\r');
+    await pending;
+    await untilWait();
+    expect(await shown()).toContain('cat');
+    type('typed\r');
+    await untilWait();
+    expect(await shown()).toContain('typed\r\ntyped\r\n');
+    type('\x03');
+    await untilWait();
+    expect(await shown()).toContain('/ # ');
+    type('echo status $?\r');
+    await untilWait();
+    expect(await shown()).toContain('\r\nstatus 130\r\n/ # ');
+    master.resize(43, 123);
+    type('/bin/busybox stty size < /dev/tty\r');
+    await untilWait();
+    expect(await shown()).toContain('\r\n43 123\r\n/ # ');
+    type('exit\r');
+    await untilWait(true);
+    expect(await shown()).toContain('exit');
+    expect((await reader.read()).done).toBe(true);
+    await expect(master.ready()).rejects.toMatchObject({ code: 'EIO' });
+    master.close();
+  });
+
+  shellTest('Ctrl-Z stops cat, fg resumes it and bg stops its pending read with SIGTTIN', async ({ shell }) => {
+    const { changes, untilWait, shown, type } = shell;
+    const enter = async (input: string): Promise<string> => {
+      type(input);
+      await untilWait();
+      return shown();
+    };
+    const cat = FIRST_PID + 1;
+    const stopped = [cat, cat, 0x147f], continued = [cat, cat, 0xffff], backgroundRead = [cat, cat, 0x157f];
+    expect(await enter('/bin/busybox cat\r')).toContain('cat');
+    expect(await enter('\x1a')).toContain('/ # ');
+    expect(changes.splice(0)).toEqual([stopped]);
+    expect(await enter('fg\r')).toContain('cat');
+    expect(changes.splice(0)).toEqual([continued]);
+    expect(await enter('first\r')).toContain('first\r\nfirst\r\n');
+    expect(await enter('\x1a')).toContain('/ # ');
+    expect(changes.splice(0)).toEqual([stopped]);
+    expect(await enter('bg\r')).toContain('/ # ');
+    expect(changes.splice(0)).toEqual([continued, backgroundRead]);
+    expect(await enter('jobs\r')).toContain('Stopped');
+    expect(await enter('fg\r')).toContain('cat');
+    expect(changes.splice(0)).toEqual([continued]);
+    expect(await enter('second\r')).toContain('second\r\nsecond\r\n');
+    expect(await enter('\x04')).toContain('/ # ');
+    type('exit\r');
+    await untilWait(true);
+  });
+
+  test('input leaves the only reader stopped until master close continues it and delivers SIGHUP', async ({ loaded }) => {
+    const host = memoryHost(), changes: number[] = [];
+    host.jobChange = (_pid, _pgid, word) => { changes.push(word); };
+    using session = await start({ ...loaded, host, elf: READ_GUESTS[0][1], argv: ['guest'], stdioPty });
+    const master = session.ptyMaster!;
+    waitForInput(session);
+    expect(session.sendSignal('SIGSTOP')).toBe(true);
+    waitForInput(session);
+    expect(master.write(encode('x\r'))).toBe(2);
+    waitForInput(session);
+    const waiting = session.wait();
+    master.close();
+    await waiting;
+    expect(changes).toEqual([0x137f]);
+    expect(session.step(STEP_LIMIT)).toMatchObject({ kind: 'signal', signal: 'SIGHUP' });
+    expect(changes).toEqual([0x137f, 0xffff]);
+  });
+
+  test('full, sparse and compact restores keep unread echo and a partial canonical line', async ({ loaded, busybox }) => {
+    using original = await start({ ...loaded, host: memoryHost(), elf: busybox, argv: ['busybox', 'head', '-n', '1'], stdioPty, compactReserveBytes: 8 << 20 });
+    waitForInput(original);
+    expect(original.ptyMaster!.write(encode('part'))).toBe(4);
+    waitForInput(original);
+    const full = original.snapshot(), compact = original.compactSnapshot();
+    for (const [suffix, options] of [
+      ['A', { snapshot: full }],
+      ['B', { snapshot: sparse(full) }],
+      ['C', { snapshot: compact, pageSource: compactPageSource(compact) }],
+    ] as const) {
+      using branch = await restore({ ...loaded, ...options, host: memoryHost() });
+      const master = branch.ptyMaster!, reader = master.readable.getReader();
+      expect((await reader.read()).value).toEqual(encode('part'));
+      expect(master.write(encode(suffix + '\r'))).toBe(2);
+      expect(await drive(branch, { budget: STEP_LIMIT })).toEqual({ kind: 'exit', code: 0 });
+      expect((await reader.read()).value).toEqual(encode(suffix + '\r\npart' + suffix + '\r\n'));
+      expect((await reader.read()).done).toBe(true);
+    }
+  });
+
+  test('restoring an ended run drains the master and rejects readiness without stepping', async ({ loaded }) => {
+    using original = await start({ ...loaded, host: memoryHost(), elf: READ_GUESTS[0][1], argv: ['guest'], stdioPty });
+    expect(original.ptyMaster!.write(encode('a\n'))).toBe(2);
+    expect(original.step(STEP_LIMIT)).toEqual({ kind: 'exit', code: 2 });
+    using restored = await restore({ ...loaded, host: memoryHost(), snapshot: original.snapshot() });
+    const master = restored.ptyMaster!, reader = master.readable.getReader();
+    expect((await reader.read()).value).toEqual(encode('a\r\na\r\n'));
+    await Promise.all([
+      expect(reader.read()).resolves.toMatchObject({ done: true }),
+      expect(master.ready()).rejects.toMatchObject({ code: 'EIO' }),
+    ]);
+  });
+
+  test('restoring a live run with no slave open still allows echo', async ({ loaded }) => {
+    const elf = tinyElf([movz(8, 57), movz(0, 0), SVC, movz(0, 1), SVC, movz(0, 2), SVC, B_SELF]);
+    using original = await start({ ...loaded, host: memoryHost(), elf, argv: ['guest'], stdioPty });
+    expect(original.step(10000)).toEqual({ kind: 'yield' });
+    using restored = await restore({ ...loaded, host: memoryHost(), snapshot: original.snapshot() });
+    const master = restored.ptyMaster!, reader = master.readable.getReader();
+    await master.ready();
+    expect(master.write(encode('a'))).toBe(1);
+    expect((await reader.read()).value).toEqual(encode('a'));
+  });
+
+  test.for(['with', 'without'])('a driver stop finishes the pipe and survives restore %s the master end export', async (mode, { moduleBytes }) => {
+    const module = mode === 'with' ? moduleBytes : withExports(moduleBytes, (entries) => entries.filter((e) => e.name !== 'armu_wasm_linux_pty_master_ended'));
+    const host: StartOptions['host'] = memoryHost();
+    delete host.wait;
+    using s = await start({ module, host, elf: READ_GUESTS[0][1], argv: ['guest'], stdioPty, compactReserveBytes: 8 << 20 });
+    const master = s.ptyMaster!;
+    expect(master.write(encode('a'))).toBe(1);
+    const chunks: Uint8Array[] = [];
+    const [outcome] = await Promise.all([
+      drive(s, { budget: STEP_LIMIT }),
+      master.readable.pipeTo(new WritableStream({ write(bytes) { chunks.push(bytes); } })),
+    ]);
+    expect(outcome).toMatchObject({ kind: 'stop', reason: 'host' });
+    expect(chunks).toEqual([encode('a')]);
+    await expect(master.ready()).rejects.toMatchObject({ code: 'EIO' });
+    const resumed = memoryHost();
+    resumed.wait = () => { throw new Error('a stopped session waited for input'); };
+    using restored = await restore({ module, host: resumed, snapshot: s.snapshot() });
+    await expect(restored.ptyMaster!.ready()).rejects.toMatchObject({ code: 'EIO' });
+    expect((await restored.ptyMaster!.readable.getReader().read()).done).toBe(true);
+    expect(await drive(restored, { budget: STEP_LIMIT })).toEqual(outcome);
+    expect(restored.step(STEP_LIMIT)).toEqual(outcome);
+    expect(s.step(STEP_LIMIT)).toEqual(outcome);
+    expect(restored.sendSignal(0)).toBe(false);
+    expect(() => s.compactSnapshot()).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_STATE' }));
+  });
+
+  test('a driver stop keeps its message and pid without a master', async ({ loaded }) => {
+    const elf = tinyElf([movz(16, 16), 0xf2d00010, 0xd63f0200]);
+    using s = await start({ ...loaded, host: memoryHost(), elf, argv: ['guest'], hostcallRegionSize: 4096 });
+    const outcome = await drive(s, { budget: STEP_LIMIT });
+    expect(outcome).toMatchObject({ kind: 'stop', reason: 'host', pid: FIRST_PID });
+    const thin = sparse(s.snapshot());
+    for (const snapshot of [thin, dense(thin)]) {
+      using restored = await restore({ ...loaded, host: memoryHost(), snapshot });
+      expect(await drive(restored, { budget: 0 })).toEqual(outcome);
+      expect(restored.step(STEP_LIMIT)).toEqual(outcome);
+    }
+  });
+
+  test('a driver stop at an unanswered host call rejects pending readiness', async ({ loaded }) => {
+    const elf = tinyElf([movz(16, 16), 0xf2d00010, 0xd63f0200]);
+    using s = await start({ ...loaded, host: memoryHost(), elf, argv: ['guest'], hostcallRegionSize: 4096, stdioPty });
+    const master = s.ptyMaster!, line = encode('x'.repeat(4095) + '\n');
+    for (let i = 0; i < 5; ++i) expect(master.write(line)).toBe(4096);
+    const pending = master.ready();
+    expect(await drive(s, { budget: STEP_LIMIT })).toMatchObject({ kind: 'stop', reason: 'host' });
+    expect(() => master.write(encode('a'))).toThrow(expect.objectContaining({ code: 'EIO' }));
+    expect(() => master.resize(25, 80)).toThrow(expect.objectContaining({ code: 'EIO' }));
+    await expect(pending).rejects.toMatchObject({ code: 'EIO' });
+  });
+
+  test('backpressure leaves the suffix with the writer and wakes a blocked drive on drain', async ({ loaded, busybox }) => {
+    using s = await start({ ...loaded, host: memoryHost(), elf: busybox, argv: ['busybox', 'cat'], stdioPty });
+    const master = s.ptyMaster!, reader = master.readable.getReader();
+    const line = encode('a'.repeat(4095) + '\n');
+    for (let i = 0; i < 5; i++) expect(master.write(line)).toBe(4096);
+    expect(master.write(line)).toBe(0);
+    const writable = master.ready();
+    const running = drive(s, { budget: STEP_LIMIT });
+    for (let i = 0; i < 2; i++) expect((await reader.read()).value).toHaveLength(4096);
+    await writable;
+    expect(master.write(encode('\x04'))).toBe(1);
+    let count = 8192;
+    for (let i = 0; i < 16; i++) {
+      const next = await reader.read();
+      if (next.done) break;
+      count += next.value.length;
+    }
+    expect(await running).toEqual({ kind: 'exit', code: 0 });
+    expect(count).toBe(10 * 4097);
+  });
+
+  test('close and run end reject readiness while the input queue is full', async ({ loaded, busybox }) => {
+    for (const close of [false, true]) {
+      using session = await start({ ...loaded, host: memoryHost(), elf: busybox, argv: ['busybox', 'true'], stdioPty });
+      const master = session.ptyMaster!, line = encode('x'.repeat(4095) + '\n');
+      for (let i = 0; i < 5; ++i) expect(master.write(line)).toBe(4096);
+      const pending = master.ready();
+      if (close) master.close();
+      else expect(session.step(STEP_LIMIT)).toEqual({ kind: 'exit', code: 0 });
+      await expect(pending).rejects.toMatchObject({ code: close ? 'EBADF' : 'EIO' });
+    }
+  });
+
+  test('cancel hangs up and free rejects a pending read', async ({ loaded, busybox }) => {
+    const options = { ...loaded, elf: busybox, argv: ['busybox', 'cat'], stdioPty };
+    using first = await start({ ...options, host: memoryHost() });
+    waitForInput(first);
+    await first.ptyMaster!.readable.cancel();
+    expect(first.step(STEP_LIMIT)).toMatchObject({ kind: 'signal', signal: 'SIGHUP' });
+    expect(() => first.ptyMaster!.write(encode('x'))).toThrow(expect.objectContaining({ code: 'EBADF' }));
+    const second = await start({ ...options, host: memoryHost() });
+    const read = second.ptyMaster!.readable.getReader().read();
+    await Promise.resolve();
+    second.free();
+    await expect(read).rejects.toMatchObject({ code: 'ERR_ARMUSER_STATE' });
+  });
+
+  test('input runs the clock under the session guard and a failure rejects a pending read', async ({ loaded }) => {
+    const host = memoryHost();
+    using s = await start({ ...loaded, host, elf: READ_GUESTS[0][1], argv: ['guest'], stdioPty });
+    const master = s.ptyMaster!, pending = master.readable.getReader().read();
+    await Promise.resolve();
+    host.clock = () => {
+      expect(() => s.step(1)).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_BUSY' }));
+      throw new Error('clock failed');
+    };
+    expect(() => master.write(encode('a'))).toThrow('clock failed');
+    expect(s.state).toBe('failed');
+    await expect(pending).rejects.toMatchObject({ code: 'ERR_ARMUSER_STATE' });
+  });
+
+  test('restoring a closed master leaves it closed', async ({ loaded }) => {
+    using s = await start({ ...loaded, host: memoryHost(), elf: READ_GUESTS[1][1], argv: ['guest'], stdioPty });
+    waitForInput(s);
+    s.ptyMaster!.close();
+    using restored = await restore({ ...loaded, snapshot: s.snapshot(), host: memoryHost() });
+    expect(restored.ptyMaster).toBeNull();
+    expect(restored.step(STEP_LIMIT)).toMatchObject({ kind: 'signal', signal: 'SIGHUP' });
+  });
+
+  test('conflicting host choices and invalid sizes are refused by name', async ({ loaded, busybox, ownHost }) => {
+    const options = { ...loaded, elf: busybox, argv: ['busybox'], stdioPty, host: memoryHost() };
+    await expect(run(options)).rejects.toThrow(/stdioPty.*run/);
+    await expect(start({ ...options, core: { size: 0, read: () => new Uint8Array() } })).rejects.toThrow(/stdioPty.*core/);
+    await expect(start({ ...options, stdioPty: { rows: 1.5, columns: 80 } })).rejects.toThrow(/stdioPty/);
+    await expect(start({ ...options, host: memoryHost({ stdin: encode('') }) })).rejects.toThrow(/stdioPty.*stdin/);
+    await expect(start({ ...options, host: ownHost(nodeHost({ stdout: () => {} })) })).rejects.toThrow(/stdioPty.*stdout/);
+    const device = { rdev: 0x500 };
+    const streams = withDevices(memoryHost(), { streams: device });
+    await expect(start({ ...options, host: withDevices(streams, {}) })).rejects.toThrow(/stdioPty.*streams/);
+    await expect(start({ ...options, host: withDevices(memoryHost(), { '/dev/tty': device }) })).rejects.toThrow(/stdioPty.*tty/);
+    await expect(start({ ...options, host: withDevices(memoryHost(), { '/dev/other': device }) })).rejects.toThrow(/host_devices.*tty/);
   });
 });

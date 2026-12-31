@@ -5,8 +5,9 @@
 //    not report is not run (NOTCOMPARABLE, report.ts), though the CPU under a hypervisor may well execute it: what the kernel hides has no promised behaviour.
 //  - the system registers a process may read. Linux answers an mrs of the ID registers itself, with its own view of the CPU; macOS kills the instruction.
 //  - features that neither lists: FEAT_LOR and FEAT_XS have an instruction that EL0 runs, and no sysctl and no hwcap. The probes below run one of
-//    their instructions under the harness's signal guard on both systems: an instruction that does not trap means the CPU has the feature. A probe that cannot
+//    their instructions under the harness's signal guard: an instruction that does not trap means the CPU has the feature. A probe that cannot
 //    run (the guard is not installed, or a signal other than the trap of an absent instruction) ends the run as RED, so an unknown is never a pass.
+//    Linux reports FEAT_XS absent without a probe: the shards of one comparison may run on CPUs that differ in it, and the recorded trials cover its form.
 #pragma once
 #if !defined(__aarch64__)
 #error "difftest: the oracle is the host CPU, so difftest builds on an AArch64 host only (macOS or Linux). Other hosts replay recorded vectors"
@@ -31,8 +32,15 @@ static uint64_t host_fault_pc(void *context) {
 static int host_run_guarded(void (*body)());
 // One instruction of each feature that the operating system does not list, as .inst words (the assembler of an ARMv8.0 target does not know the names).
 static void probe_lor() { uint64_t cell = 0; asm volatile("mov x1, %0\n .inst 0xc8df7c20" : : "r"(&cell) : "x0", "x1", "memory"); }   // ldlar x0, [x1]
+#ifdef __APPLE__
 static void probe_xs() { asm volatile(".inst 0xd503323f" : : : "memory"); }                                                              // dsb oshnxs
-static const struct { const char *name; void (*run)(); } kProbes[] = {{"FEAT_LOR", probe_lor}, {"FEAT_XS", probe_xs}};
+#endif
+static const struct { const char *name; void (*run)(); } kProbes[] = {
+  {"FEAT_LOR", probe_lor},
+#ifdef __APPLE__
+  {"FEAT_XS", probe_xs},
+#endif
+};
 // Whether a feature of kProbes is present (SIGILL: absent), or nothing when the name is not one of them.
 static bool host_probed(const std::string &feature, bool *has) {
   for (const auto &p : kProbes) {

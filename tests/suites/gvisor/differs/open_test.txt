@@ -1,0 +1,2 @@
+open_test:OpenTest.OpenWithOpath  # permission denied at open.cc:603
+open_test:OpenTest.ReopenDeletedFileWithReusedName  # bad file descriptor at open.cc:633

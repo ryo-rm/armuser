@@ -1,7 +1,9 @@
 /* armuser linux: the host interface.
 
-   The Linux layer reaches files, clocks, random numbers and connections to the world outside the run only through this table. A host fills it once. On WebAssembly the functions are imports (the wasm crate).
-   Every function is synchronous. A function returns a value >= 0 on success and a negated ARMU_ERRNO_E* number on failure. The ARMU_ERRNO_E* numbers are the Linux errno numbers,
+   The Linux layer reaches files, clocks, random numbers, processes and connections to the world outside the run only through this table. A host fills it once.
+   The WebAssembly modules of the wasm crate import the host functions and leave sock_diag NULL.
+   Every function is synchronous. job_change and process_exit return no value. Other functions return a value >= 0 on success and a negated ARMU_ERRNO_E*
+   number on failure. The ARMU_ERRNO_E* numbers are the Linux errno numbers,
    so the layer passes them to the guest unchanged. The sign is written once, here: where this header or linux.h says that a function answers, returns
    or fails with ARMU_ERRNO_EX, the value it returns is -ARMU_ERRNO_EX, and no function returns a positive errno number.
 
@@ -18,8 +20,9 @@
    no two files have one ino.
    Permissions. A host keeps the owner and the mode of a file and checks nothing against them: the layer checks them for the ids of the guest process (a process
    with a file-system user id other than 0), from the owner, group and mode that stat reports, and calls the host only for what is allowed.
+   Guest file calls reach the host's files under /proc like any other host files. A host that forbids writes, removals or renames there refuses those calls itself.
 
-   packages/linux/test/conformance.ts (run by host_conformance.test.ts on both hosts) checks every function of this table against what is written here, and a host passes it before it runs a guest.
+   packages/linux/test/host_conformance.test.ts runs the checks in packages/linux/test/conformance.ts on both JavaScript hosts.
 
    Not now. A read or a write of host fd 0, 1 or 2 may return ARMU_ERRNO_EAGAIN when the stream has no bytes yet (and has not ended) or no room: the host
    says "not now, I will tell you". A guest descriptor without O_NONBLOCK then waits inside the layer: the call is made again at each turn of its
@@ -101,7 +104,7 @@ extern "C" {
 #endif
 
 enum {
-  ARMU_ERRNO_EPERM = 1, ARMU_ERRNO_ENOENT = 2, ARMU_ERRNO_EIO = 5, ARMU_ERRNO_ENXIO = 6, ARMU_ERRNO_EBADF = 9, ARMU_ERRNO_EAGAIN = 11, ARMU_ERRNO_ENOMEM = 12, ARMU_ERRNO_EACCES = 13, ARMU_ERRNO_EFAULT = 14, ARMU_ERRNO_EEXIST = 17, ARMU_ERRNO_ENODEV = 19, ARMU_ERRNO_ENOTDIR = 20,
+  ARMU_ERRNO_EPERM = 1, ARMU_ERRNO_ENOENT = 2, ARMU_ERRNO_ESRCH = 3, ARMU_ERRNO_EIO = 5, ARMU_ERRNO_ENXIO = 6, ARMU_ERRNO_EBADF = 9, ARMU_ERRNO_EAGAIN = 11, ARMU_ERRNO_ENOMEM = 12, ARMU_ERRNO_EACCES = 13, ARMU_ERRNO_EFAULT = 14, ARMU_ERRNO_EEXIST = 17, ARMU_ERRNO_ENODEV = 19, ARMU_ERRNO_ENOTDIR = 20,
   ARMU_ERRNO_EISDIR = 21, ARMU_ERRNO_EINVAL = 22, ARMU_ERRNO_EMFILE = 24, ARMU_ERRNO_ENOTTY = 25, ARMU_ERRNO_EFBIG = 27, ARMU_ERRNO_ENOSPC = 28, ARMU_ERRNO_ESPIPE = 29, ARMU_ERRNO_EROFS = 30, ARMU_ERRNO_EPIPE = 32, ARMU_ERRNO_ERANGE = 34,
   ARMU_ERRNO_ENAMETOOLONG = 36, ARMU_ERRNO_ENOSYS = 38, ARMU_ERRNO_ENOTEMPTY = 39, ARMU_ERRNO_ELOOP = 40, ARMU_ERRNO_EOVERFLOW = 75,
   /* What a stream fails with. */
@@ -129,6 +132,8 @@ enum {
 enum { ARMU_HOST_SEEK_SET = 0, ARMU_HOST_SEEK_CUR = 1, ARMU_HOST_SEEK_END = 2 };
 /* stat, utimens, chmod and chown flags (AT_SYMLINK_NOFOLLOW of Linux): the symbolic link itself, not its target */
 enum { ARMU_HOST_AT_SYMLINK_NOFOLLOW = 0x100 };
+/* Mount flags in armu_host_stat.reserved[0], with the Linux statfs values. */
+enum { ARMU_HOST_ST_RDONLY = 1 };
 enum { ARMU_HOST_CLOCK_REALTIME = 0, ARMU_HOST_CLOCK_MONOTONIC = 1 };
 /* unlink flags (AT_REMOVEDIR of Linux): remove an empty directory */
 enum { ARMU_HOST_AT_REMOVEDIR = 0x200 };
@@ -171,7 +176,12 @@ enum { ARMU_HOST_SHUT_RD = 0, ARMU_HOST_SHUT_WR = 1, ARMU_HOST_SHUT_RDWR = 2, AR
    the file's identity after its handle closes. UINT64_MAX means the host guarantees that this inode is never reused for another file in the file system
    supplied at restore. Otherwise it is a persistent generation of this open file: the same through all its hard links and changes of contents and metadata,
    and different for another file that can have the same inode. Use the same identity provider across hosts and process restarts. file_identity and reserved
-   are zero when the host is called. A host can leave file_identity alone. The guest's stat and directory entries report ino as before. */
+   are zero when the host is called. On stat and fstat the host may set reserved[0] to ARMU_HOST_ST_RDONLY for a file or directory on a
+   read-only mount. A host with multiple mounts can set reserved[1] to a stable mount id, distinct even for bind mounts of the same
+   file system. Zero names the default mount. Leave reserved[2] zero. Report the mount of the object stat describes, including the link
+   itself with ARMU_HOST_AT_SYMLINK_NOFOLLOW.
+   The layer checks the directory for changes to entries and the file for changes to its contents or metadata. The host must still refuse
+   writes to a read-only mount. A host can leave file_identity alone. The guest's stat and directory entries report ino as before. */
 typedef struct {
   uint64_t ino, size;
   int64_t atime_ns, mtime_ns, ctime_ns;
@@ -211,6 +221,49 @@ _Static_assert(sizeof(armu_host_statfs) == 96, "armu_host_statfs is 96 bytes for
 _Static_assert(sizeof(armu_host_ioctl_call) == 48, "armu_host_ioctl_call is 48 bytes for good");
 #endif
 
+/* A signal or probe for a process outside the run (armu_host.kill). The layer fills this structure. New members go at the end.
+   The host reads only members covered by size and ignores any extra bytes. */
+typedef struct {
+  uint32_t size;             /* sizeof(armu_host_kill_call) in the layer */
+  int32_t pid;               /* positive target process id */
+  uint32_t sig;              /* 1 to 64, or 0 to probe */
+  int32_t sender_pid;        /* guest process id */
+  uint32_t sender_uid;       /* real user id */
+  uint32_t sender_euid;      /* effective user id */
+  uint32_t sender_cap_kill;  /* 1 if CAP_KILL is effective, 0 otherwise */
+} armu_host_kill_call;
+
+/* One process exit (armu_host.process_exit). The host reads only members covered by size. New members go at the end.
+   The signal fields are those a handler would see in siginfo, all zero on a normal exit. */
+typedef struct {
+  uint32_t size;           /* sizeof(armu_host_process_exit) in the layer */
+  int32_t pid;             /* process that ended */
+  int32_t tid;             /* thread that took the fatal signal, even for a process-directed signal, or 0 if none */
+  uint32_t wstatus;        /* complete wait4 word, including the core bit */
+  int32_t signal_code;     /* si_code, SI_KERNEL (0x80) for an out-of-memory kill or an invalid or unwritable signal frame */
+  uint64_t fault_address;  /* si_addr for a fault, 0 otherwise */
+  int32_t sender_pid;      /* si_pid for a signal sent by a process, 0 otherwise */
+  uint32_t sender_uid;     /* si_uid for a signal sent by a process, 0 otherwise */
+  char comm[16];           /* NUL-terminated name of the leader, even after its exit */
+  char thread_comm[16];    /* NUL-terminated name of the receiving thread, empty for tid 0 */
+} armu_host_process_exit;
+
+/* One host-only socket. Zero-initialize the row and set size to sizeof(armu_host_sock_diag). New fields go at the end.
+   For AF_UNIX the fields follow unix_diag_msg and UNIX_DIAG_NAME in sock_diag(7). The layer reads the row only during emit. */
+typedef struct {
+  uint32_t size;
+  uint8_t family;          /* udiag_family, the requested Linux address family */
+  uint8_t type;            /* udiag_type, SOCK_STREAM (1), SOCK_DGRAM (2) or SOCK_SEQPACKET (5) */
+  uint8_t state;           /* udiag_state, TCP_ESTABLISHED (1), TCP_CLOSE (7) or TCP_LISTEN (10) */
+  uint32_t inode;          /* udiag_ino, zero for a connection awaiting accept */
+  uint32_t name_len;       /* UNIX_DIAG_NAME payload length in bytes, zero for an unnamed socket */
+  uint8_t name[108];       /* sun_path bytes, no newline. A leading NUL marks an abstract name and counts in
+                              name_len along with any embedded NULs. A pathname may include one trailing NUL. */
+} armu_host_sock_diag;
+
+typedef struct armu_host_sock_rows armu_host_sock_rows;
+typedef int32_t (*armu_host_sock_emit)(armu_host_sock_rows *rows, const armu_host_sock_diag *socket);
+
 /* The table. Start from ARMU_HOST_INIT, which sets size, and fill the functions; armu_linux_new (linux.h) copies the table: it reads size first
    and of the table only its first size bytes. The table grows at its end: a table that ends before a function is that of a host built with older
    headers, and that function is NULL; a function this library does not know, in a longer table, is never called. A size below 4, above 65536 or
@@ -223,7 +276,10 @@ _Static_assert(sizeof(armu_host_ioctl_call) == 48, "armu_host_ioctl_call is 48 b
      connect, connect_status, shutdown   no streams ("Streams" above): the three come together, and one of them NULL is all of them NULL.
      open_datagram, sendto, recvfrom     no datagrams ("Datagrams" above), likewise.
      ioctl, mappable                     no devices of the host ("Devices of the host" in linux.h): with armu_linux_config.host_devices 1, ioctl NULL is
-                                         ARMU_ERR_ARG from armu_linux_new; mappable NULL answers ARMU_ERRNO_ENODEV. */
+                                         ARMU_ERR_ARG from armu_linux_new; mappable NULL answers ARMU_ERRNO_ENODEV.
+     kill                                ARMU_ERRNO_ESRCH.
+     job_change, process_exit            no notification.
+     sock_diag                           no additional socket rows. */
 typedef struct armu_host {
   uint32_t size;      /* sizeof(armu_host) as the host compiled it: the first member in every version */
   uint32_t reserved;  /* 0, else ARMU_ERR_ARG */
@@ -344,9 +400,35 @@ typedef struct armu_host {
      negated errno is the answer of mmap. Any other value stops the run with ARMU_STOP_HOST. The host maps nothing: the pages are the process's own ("Devices of the host"
      in linux.h). */
   int32_t (*mappable)(void *user, int32_t fd, uint64_t offset, uint64_t len, uint32_t prot);
+  /* Optional. The host checks existence and permission and sends the signal only for nonzero sig. The layer permits a signal
+     within the run if the sender has effective CAP_KILL or either sender uid matches the target's real or saved user id. SIGCONT also permits a sender in the same session.
+     The call is valid only during this function. Return 0 or a negated Linux errno (-4095 to -1). Other answers give the guest EIO.
+     An invalid signal reaches the host as a probe (sig 0). For that probe 0 and -ARMU_ERRNO_EPERM give the guest EINVAL,
+     and -ARMU_ERRNO_ESRCH remains ESRCH. After argument validation, rt_sigqueueinfo and rt_tgsigqueueinfo return ESRCH
+     for a pid outside the run without calling the host. */
+  int32_t (*kill)(void *user, const armu_host_kill_call *call);
+  /* Optional. The stepping thread reports stops and continuations in transition order, even without a parent or SIGCHLD.
+     pid and pgid identify the process and its group at the transition. wstatus is the wait4 word (signal << 8 | 0x7f for a stop,
+     0xffff for a continuation). The callback observes the change only. It does not reenter the run. Send signals between steps.
+     This hook omits exits and restoration of an already reported state. */
+  void (*job_change)(void *user, int32_t pid, int32_t pgid, uint32_t wstatus);
+  /* Optional. Once per process exit, including death by signal, on the stepping thread in transition order with job_change.
+     Observe only, do not reenter the run. The event is valid only during the call. Its tid identifies the thread that took
+     the signal even if sent to the process, or 0 for a normal exit or a kill without a receiving thread.
+     No notice for exec, an individual thread exit, or a live process dropped when the run ends. Restoring a snapshot
+     does not replay notices. */
+  void (*process_exit)(void *user, const armu_host_process_exit *event);
+  /* Optional. Report sockets outside the run for sock_diag_req.sdiag_family (currently AF_UNIX, 1, for /proc/net/unix).
+     For an unknown family return 0 without emitting rows. NULL adds none. Called once when a nonempty read builds
+     a snapshot, including on a read at offset zero. Later reads at nonzero offsets reuse the snapshot.
+     Call emit(rows, &socket) synchronously on this thread for each socket. Neither argument may be retained.
+     Return 0 on success, the first nonzero result of emit, or a negated Linux errno. A null or short row, a different
+     family or an invalid type, state, name or result fails the read with EIO. If the snapshot exceeds the remaining
+     memory budget, emit returns -ENOMEM. A failed read publishes no rows. */
+  int32_t (*sock_diag)(void *user, uint8_t family, armu_host_sock_rows *rows, armu_host_sock_emit emit);
 } armu_host;
 #ifdef __cplusplus
-/* As ARMU_LINUX_CONFIG_INIT (linux.h): the table has 36 members, and the braces `{ sizeof(armu_host) }` draw -Wmissing-field-initializers. */
+/* As ARMU_LINUX_CONFIG_INIT (linux.h): the braces `{ sizeof(armu_host) }` draw -Wmissing-field-initializers. */
 static inline armu_host armu_host_init_(void) { armu_host h = {}; h.size = sizeof h; return h; }
 #define ARMU_HOST_INIT armu_host_init_()
 #else

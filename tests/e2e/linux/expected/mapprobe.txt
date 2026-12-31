@@ -1,0 +1,18 @@
+msync = ENOMEM
+mincore = ENOMEM
+madvise = ENOMEM
+munmap = 0
+at hint = yes
+occupied = EEXIST
+release = 0
+msync = ENOMEM
+mincore = ENOMEM
+madvise = ENOMEM
+munmap = 0
+at hint = yes
+occupied = EEXIST
+release = 0
+unaligned = EINVAL
+length wraps = EINVAL
+outside = EINVAL
+exit 0

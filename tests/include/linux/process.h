@@ -1,7 +1,7 @@
 /* armuser linux: the part of a run a C or C++ caller may read directly. Only the tests use it.
    armu_linux begins with these fields in this order (crates/linux/src/lib.rs, ArmuLinux); what follows them is private. host is the copy the run
    keeps of the table it was made with. eng, cpu and st belong to the
-   initial process, cpu and st to its first thread (after an execve, to the thread that called it), and stay valid until armu_linux_free or armu_linux_set_page_source,
+   initial process, cpu and st to its first thread (after an execve, to the thread that called it), and stay valid until the next step, armu_linux_free or armu_linux_set_page_source,
    which makes new engines: after it they are those of the initial process and its current thread. */
 #ifndef ARMUSER_LINUX_PROCESS_H
 #define ARMUSER_LINUX_PROCESS_H

@@ -1,0 +1,17 @@
+mlock_test:MapLockedTest.Basic  # assertion failed at mlock.cc:254
+mlock_test:MapLockedTest.RlimitMemlockInsufficient  # assertion failed at mlock.cc:274
+mlock_test:MapLockedTest.RlimitMemlockZero  # assertion failed at mlock.cc:265
+mlock_test:Mlock2Test.MlockOnfault  # assertion failed at mlock.cc:237
+mlock_test:Mlock2Test.NoFlags  # assertion failed at mlock.cc:227
+mlock_test:MlockTest.Basic  # assertion failed at mlock.cc:75
+mlock_test:MlockTest.Fork  # assertion failed at mlock.cc:116
+mlock_test:MlockTest.MadviseDontneed  # assertion failed at mlock.cc:96
+mlock_test:MlockTest.MsyncInvalidate  # assertion failed at mlock.cc:105
+mlock_test:MlockTest.ProtNone  # assertion failed at mlock.cc:84
+mlock_test:MlockTest.RlimitMemlockZero  # cannot allocate memory at mlock.cc:130
+mlock_test:MlockallTest.Future  # assertion failed at mlock.cc:191
+mlock_test:MremapLockedTest.Basic  # assertion failed at mlock.cc:281
+mlock_test:MremapLockedTest.RlimitMemlockInsufficient  # assertion failed at mlock.cc:312
+mlock_test:MremapLockedTest.RlimitMemlockZero  # assertion failed at mlock.cc:297
+mlock_test:MunlockTest.Basic  # assertion failed at mlock.cc:150
+mlock_test:MunlockallTest.Basic  # assertion failed at mlock.cc:198

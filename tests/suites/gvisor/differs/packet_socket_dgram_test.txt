@@ -1,0 +1,11 @@
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.BindFail/0  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.BindFail/1  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.BindReceive/0  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.BindReceive/1  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.DoubleBindSucceeds/0  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.DoubleBindSucceeds/1  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.Receive/0  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.Receive/1  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.Send/0  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:AllInetTests/CookedPacketTest.Send/1  # skipped at packet_socket_dgram.cc:145
+packet_socket_dgram_test:BasicCookedPacketTest.WrongType  # skipped at packet_socket_dgram.cc:106

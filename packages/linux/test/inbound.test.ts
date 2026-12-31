@@ -1,12 +1,11 @@
 // Connections from outside the run to a server of the guest (include/armuser/linux.h, "Connections from outside"), through Session.connect.
 // tests/e2e/linux/inbound.c is the server: with the test as its client it prints what it printed on a Linux kernel with a client on the kernel's loopback.
 import { describe, expect } from 'vitest';
-import { linuxTest as base } from './fixtures.ts';
+import { kernelOutput, linuxTest as base } from './fixtures.ts';
 import { ArmuserError, drive, restore, start, type Session } from '@armuser/linux';
 import { moduleFingerprint as fingerprint } from '@armuser/linux/fingerprint';
 import { nodeHost } from '@armuser/linux/host-node';
 import { ending, type hostFactory } from '../../../tests/support/hosts.ts';
-import { kernelOutput } from '../../../tests/support/linux_programs.ts';
 
 const encoder = new TextEncoder();
 const isRefusal = (code: string, message?: RegExp) => expect.objectContaining({ name: 'ArmuserError', code, ...(message && { message: expect.stringMatching(message) }) });

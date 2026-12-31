@@ -1,10 +1,10 @@
 use super::ArmuHost;
-use std::ffi::c_void;
+use core::ffi::c_void;
 unsafe extern "C" fn clock(_: *mut c_void, _: i32) -> i64 {
     1_000_000_000
 }
 unsafe extern "C" fn random(_: *mut c_void, buf: *mut c_void, n: usize) -> i32 {
-    core::ptr::write_bytes(buf as *mut u8, 7, n);
+    core::ptr::write_bytes(buf.cast::<u8>(), 7, n);
     0
 }
 // The functions this guest never reaches: a table must have them (host.h).

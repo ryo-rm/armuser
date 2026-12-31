@@ -1,0 +1,13 @@
+{
+  "version": 6,
+  "configurePresets": [{
+    "name": "suites",
+    "binaryDir": "${sourceDir}/../../build/suites",
+    "cacheVariables": {
+      "FETCHCONTENT_BASE_DIR": "${sourceDir}/../../build/ext/suites",
+      "ARMUSER_LLVM_BIN": "$env{EMSDK}/upstream/bin"
+    }
+  }],
+  "buildPresets": [{ "name": "suites", "configurePreset": "suites" }],
+  "testPresets": [{ "name": "suites", "configurePreset": "suites", "output": { "outputOnFailure": true, "testOutputTruncation": "middle" } }]
+}

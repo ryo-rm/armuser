@@ -1,0 +1,2 @@
+uidgid_test:UidGidRootTest.SetfsuidNewFileOwner  # assertion failed at uidgid.cc:628
+uidgid_test:UidGidRootTest.SetresuidNoopKeepsFilesystemIDs  # skipped at uidgid.cc:550

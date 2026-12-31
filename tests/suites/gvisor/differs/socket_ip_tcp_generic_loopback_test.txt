@@ -1,0 +1,37 @@
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/0  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/1  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/10  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/11  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/2  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/3  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/4  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/5  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/6  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/7  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/8  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/9  # assertion failed at socket_ip_tcp_generic.cc:201
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/0  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/1  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/10  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/11  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/2  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/3  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/4  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/5  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/6  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/7  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/8  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/9  # operation not permitted at socket_ip_tcp_generic.cc:1332
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/0  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/1  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/10  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/11  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/2  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/3  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/4  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/5  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/6  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/7  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/8  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPCork/9  # assertion failed at socket_util.cc:843
+socket_ip_tcp_generic_loopback_test:TcpConnectTest.RefusalPreservesOnlyRequestedSourcePort  # address already in use at socket_ip_tcp_generic.cc:138

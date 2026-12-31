@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // The seam between the shared code of the layer and the groups of calls that keep state of their own (the <group>_state.rs files beside this one).
 // The shared code holds one value of each type a group declares and calls the hooks below; a group fills its types and overrides the hooks it needs,
 // and changes little outside its own files: the shared code names a group's state types and calls its read-only queries and per-kind helpers directly, and what a group does at fork, exec, exit and thread exit, in a call of a `kernel!` row, or for its kind of descriptor (`Kind`) goes through the hooks. What is not a hook is already there for a group to use:
@@ -10,19 +12,22 @@
 //   - the snapshot is the memory the layer allocates from (linux.h): whatever a group keeps is in it, as long as it keeps no handle of the host.
 use super::{handles_state, identity_state, processes, queues_state, sigevents_state, timers_state};
 // The sockets keep nothing per process and need no hook: a descriptor is shared by fork as every open file is, and its close tells its kind.
+use crate::answer::Answer;
 use crate::events::{POLLIN, POLLOUT};
 use crate::host::*;
-use crate::syscall::{err, ANON_INODE_FS_MAGIC};
+use crate::syscall::ANON_INODE_FS_MAGIC;
 use crate::{After, ArmuLinux, File, Proc, Special};
-use std::rc::Rc;
-
-const ENODEV: i32 = 19;
+use armuser_linux_logic::args::Args;
+use armuser_linux_logic::descriptors::handles::Transfer;
+use armuser_linux_logic::errno::Errno;
+use armuser_linux_logic::io::Buffer;
+use armuser_linux_logic::mm::map::Map;
 
 // The life of a process, told to every group. A hook finds the group's slot of the process at p.<group>, and the slot of the run, where the group has
 // one, at p.h.state().<group>.
 pub(crate) trait Hooks {
-    // fork made child from parent, with the group's slot empty and the descriptors shared: copy what a child inherits. Err stops the run with that text.
-    fn fork(_parent: &Proc, _child: &mut Proc) -> Result<(), String> {
+    // fork made child from parent, with the group's slot empty and the descriptors shared: copy what a child inherits. Err returns a negative errno before the child is visible.
+    fn fork(_parent: &Proc, _child: &mut Proc) -> Result<(), i64> {
         Ok(())
     }
     // execve passed the point of no return: the descriptors with close-on-exec are closed, the mappings are gone and the caller is the only thread.
@@ -32,7 +37,7 @@ pub(crate) trait Hooks {
     // The current thread of p ends and the process lives on.
     fn thread_exit(_p: &mut Proc) {}
     // A call whose row is kernel!(name), with every process in reach (the caller is k.procs[k.cur]). None: the call is not this group's.
-    fn kernel(_k: &mut ArmuLinux, _name: &str, _a: [u64; 6]) -> Option<(i64, After)> {
+    fn kernel(_k: &mut ArmuLinux, _name: &str, _a: Args) -> Option<(i64, After)> {
         None
     }
 }
@@ -42,12 +47,12 @@ pub(crate) trait Hooks {
 // an anonymous inode that does not have it. The other calls on a descriptor answer for every kind alike, as they do for an eventfd.
 pub(crate) trait Kind {
     // read of n bytes to addr, as the guest gave them: the whole call, count of 0 and bad address included.
-    fn read(&self, _p: &mut Proc, _f: &File, _addr: u64, _n: u64) -> i64 {
-        err(ARMU_ERRNO_EINVAL)
+    fn read(&self, _p: &mut Proc, _f: &File, _buf: Buffer) -> Answer {
+        Err(Errno::EINVAL.into())
     }
     // write of n bytes from addr, as the guest gave them.
-    fn write(&self, _p: &mut Proc, _f: &File, _addr: u64, _n: u64) -> i64 {
-        err(ARMU_ERRNO_EINVAL)
+    fn write(&self, _p: &mut Proc, _f: &File, _buf: Buffer) -> Answer {
+        Err(Errno::EINVAL.into())
     }
     // The poll events, of those asked, that the file is ready for (ppoll, pselect6, epoll). pending is the signals pending for the calling thread.
     fn poll(&self, _f: &File, events: u16, _pending: u64) -> u16 {
@@ -67,21 +72,25 @@ pub(crate) trait Kind {
         ANON_INODE_FS_MAGIC
     }
     // lseek, with a whence the row of lseek takes.
-    fn seek(&self, _p: &mut Proc, _f: &File, _offset: i64, _whence: u64) -> i64 {
-        err(ARMU_ERRNO_ESPIPE)
+    #[expect(clippy::too_many_arguments, reason = "the shared descriptor interface is also implemented by other call groups")]
+    fn seek(&self, _p: &mut Proc, _f: &File, _offset: i64, _whence: u64) -> Answer {
+        Err(Errno::ESPIPE.into())
     }
     // pread64 (is_write false) and pwrite64 at an offset that is not negative. The vectored calls at an offset answer ESPIPE for every kind.
-    fn at(&self, _p: &mut Proc, _f: &File, _is_write: bool, _addr: u64, _n: u64, _offset: i64) -> i64 {
-        err(ARMU_ERRNO_ESPIPE)
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "the shared descriptor interface is also implemented by other call groups"
+    )]
+    fn at(&self, _p: &mut Proc, _f: &File, _is_write: bool, _q: Transfer) -> Answer {
+        Err(Errno::ESPIPE.into())
     }
     // ftruncate to a length that is not negative.
-    fn truncate(&self, _p: &mut Proc, _f: &File, _length: i64) -> i64 {
-        err(ARMU_ERRNO_EINVAL)
+    fn truncate(&self, _p: &mut Proc, _f: &File, _length: i64) -> Answer {
+        Err(Errno::EINVAL.into())
     }
-    // mmap of the descriptor: the whole call, after the flags and the protection passed the row and the offset is a multiple of the page. Proc::sys_mmap
-    // with MAP_ANONYMOUS places an area.
-    fn mmap(&self, _p: &mut Proc, _f: &Rc<File>, _addr: u64, _len: u64, _prot: u64, _flags: u64, _offset: u64) -> i64 {
-        err(ENODEV)
+    fn mmap(&self, _p: &mut Proc, _f: &File, _q: Map) -> Answer {
+        Err(Errno::ENODEV.into())
     }
     // The last descriptor of the file is closed in every process: the file is dropped next. No process is at hand; f.host.state() is.
     fn close(&self, _f: &File) {}
@@ -99,12 +108,13 @@ impl Special {
             Special::Proc(k) => Some(k),
             Special::Queue(k) => Some(k),
             Special::Socket(k) => Some(k),
+            Special::Terminal(k) => Some(k),
         }
     }
 }
 
 // Every group is told, in this order.
-pub(crate) fn fork(parent: &Proc, child: &mut Proc) -> Result<(), String> {
+pub(crate) fn fork(parent: &Proc, child: &mut Proc) -> Result<(), i64> {
     timers_state::Group::fork(parent, child)?;
     sigevents_state::Group::fork(parent, child)?;
     identity_state::Group::fork(parent, child)?;
@@ -134,20 +144,14 @@ pub(crate) fn thread_exit(p: &mut Proc) {
 }
 // Whether the descriptor fd of p is open with O_NONBLOCK.
 pub(crate) fn pidfd_nonblock(p: &Proc, fd: i64) -> bool {
-    p.file(fd as u64).is_some_and(|f| f.status.get() as u64 & crate::syscall::O_NONBLOCK != 0)
+    p.file(fd.cast_unsigned()).is_some_and(|f| u64::from(f.status.get()) & crate::syscall::O_NONBLOCK != 0)
 }
 
-// The process a descriptor of p names as a pidfd, or the errno to return.
-pub(crate) fn pidfd_pid(p: &Proc, fd: i64) -> Result<i64, i64> {
-    handles_state::pid_of(p, fd)
-}
-
-pub(crate) fn scheduling(p: &mut Proc, name: &str, a: [u64; 6]) -> i64 {
-    processes::scheduling(p, name, a)
-}
+pub(crate) use handles_state::pid_of;
+pub(crate) use processes::scheduling;
 
 // The first group that knows the call answers it.
-pub(crate) fn kernel(k: &mut ArmuLinux, name: &str, a: [u64; 6]) -> Option<(i64, After)> {
+pub(crate) fn kernel(k: &mut ArmuLinux, name: &str, a: Args) -> Option<(i64, After)> {
     None.or_else(|| timers_state::Group::kernel(k, name, a))
         .or_else(|| sigevents_state::Group::kernel(k, name, a))
         .or_else(|| identity_state::Group::kernel(k, name, a))
@@ -170,7 +174,7 @@ impl Proc {
 }
 impl HostState {
     // Takes bytes of the budget, which is size (the guest memory of a process) less what the System V objects hold. The calls of the guest take through
-    // Proc::charge; the calls of the embedder, which has no process at hand, take here.
+    // Proc::charge; the calls of the host, which has no process at hand, take here.
     pub(crate) fn charge(&self, size: u64, bytes: u64) -> bool {
         let Ok(ipc) = self.ipc.try_borrow() else { return false };
         let Some(sum) = self.charged.get().checked_add(bytes).filter(|s| s.saturating_add(ipc.held()) <= size) else { return false };
@@ -180,5 +184,24 @@ impl HostState {
     // Gives back bytes that Proc::charge took. A method of the state of the run, so that the close of a descriptor can call it (f.host.state()).
     pub(crate) fn release(&self, bytes: u64) {
         self.charged.set(self.charged.get().saturating_sub(bytes));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::host::HostState;
+
+    #[test]
+    fn rejected_reservations_do_not_change_the_balance() {
+        let state = HostState::default();
+        assert!(state.charge(20, 17));
+        assert!(!state.charge(20, 4));
+        assert!(!state.charge(u64::MAX, u64::MAX));
+        let held = state.ipc.borrow_mut();
+        assert!(!state.charge(20, 1));
+        drop(held);
+        assert_eq!(state.charged.get(), 17);
+        state.release(17);
+        assert_eq!(state.charged.get(), 0);
     }
 }

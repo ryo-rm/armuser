@@ -1,0 +1,10 @@
+chown_test:ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/0  # operation not permitted at chown.cc:358
+chown_test:ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/1  # operation not permitted at chown.cc:358
+chown_test:ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/2  # operation not permitted at chown.cc:358
+chown_test:ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/3  # operation not permitted at chown.cc:358
+chown_test:ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/4  # operation not permitted at chown.cc:358
+chown_test:ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/5  # operation not permitted at chown.cc:358
+chown_test:ChownTest.ChownRemovesSecurityCapability  # skipped at chown.cc:190
+chown_test:ChownTest.FchownPipeFileFails  # assertion failed at chown.cc:138
+chown_test:ChownTest.FchownPipeFileSucceeds  # assertion failed at chown.cc:115
+chown_test:ChownTest.SetGroupIdBitDeniedWithoutCapFsetIdOrRelevantGroup  # assertion failed at chown.cc:228

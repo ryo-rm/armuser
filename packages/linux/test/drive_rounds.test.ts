@@ -44,6 +44,7 @@ function standIn({ script, requests, host = {}, fetchPages }: { script: Outcome[
       return outcome;
     },
     charged: () => 1,
+    pump: () => {}, // No terminal or connections to service on a driver stop.
     fetchRequests: () => (typeof requests === 'function' ? requests(steps) : requests),
   };
   return { session: s as unknown as Session, steps: () => steps, seen, held: () => s.m.fetched };

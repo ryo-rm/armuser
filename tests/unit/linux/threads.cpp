@@ -70,7 +70,7 @@ TEST_CASE("test_clone_of_a_thread_checks_its_pointers_and_flags_and_stops_by_nam
   CHECK_EQ(g.x(20), -kEinval);
 }
 
-TEST_CASE("test_a_loop_of_clones_ends_with_eagain_at_256_threads") {
+TEST_CASE("test_a_loop_of_clones_ends_with_eagain_at_1536_threads") {
   Proc g;
   Guest c;
   c.mov(20, 0);
@@ -89,7 +89,7 @@ TEST_CASE("test_a_loop_of_clones_ends_with_eagain_at_256_threads") {
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), -kEagain);
-  CHECK_EQ(g.x(20), 255);
+  CHECK_EQ(g.x(20), 1535);
 }
 
 TEST_CASE("test_futex_checks_the_value_the_alignment_the_pointers_and_the_operation") {
@@ -139,12 +139,13 @@ TEST_CASE("test_a_futex_wait_ends_at_its_timeout_relative_or_at_a_point_of_eithe
   Proc g;
   Guest c;
   c.sys(NR_futex, {kBuf, kFutexWait, 0, kBuf + 0x40}, 19)                           // 1.5 s from now
-      .sys(NR_futex, {kBuf, kFutexWaitBitset | 128, 0, kBuf + 0x50, 0, ~0u}, 20)    // until the monotonic clock reads 7 s: it reads 5 s
+      .sys(NR_futex, {kBuf, kFutexWaitBitset | 128, 0, kBuf + 0x70, 0, ~0u}, 20)    // two seconds from the start of the run
       .sys(NR_futex, {kBuf, kFutexWaitBitset | 256, 0, kBuf + 0x50, 0, ~0u}, 21)    // the same on the realtime clock
-      .sys(NR_futex, {kBuf, kFutexWaitBitset, 0, kBuf + 0x60, 0, ~0u}, 22)          // a point in the past
+      .sys(NR_futex, {kBuf, kFutexWaitBitset, 0, kBuf + 0x60, 0, ~0u}, 22)          // already expired
       .finish();
   g.start(c);
-  const uint64_t a[2] = {1, 500000000}, b[2] = {7, 0}, d[2] = {3, 0};
+  const uint64_t a[2] = {1, 500000000}, b[2] = {7, 0}, d[2] = {0, 0}, mono[2] = {2, 0};
+  g.put(kBuf + 0x70, mono, 16);
   g.put(kBuf + 0x40, a, 16); g.put(kBuf + 0x50, b, 16); g.put(kBuf + 0x60, d, 16);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);

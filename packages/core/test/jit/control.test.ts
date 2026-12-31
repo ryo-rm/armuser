@@ -10,7 +10,8 @@ import { describe, expect, inject } from 'vitest';
 import { packAot, type Core } from '@armuser/core';
 import { createHash } from 'node:crypto';
 import { coreTest as test } from '../fixtures.ts';
-import { WAYS, aotSection } from './driver.ts';
+import { WAYS, type Ways, aotSection } from './driver.ts';
+import { pageOpcodes } from '../../../../tests/support/wasm_ops.ts';
 import { withIndex } from '../../../../tests/support/aot.ts';
 
 const u = (x: number): number => x >>> 0;
@@ -295,6 +296,64 @@ describe('bundles that do not fit', () => {
   });
 });
 
+test('a Q pair copies whole vectors at unaligned guest addresses', async ({ ways }) => {
+  const r = await ways.run((core) => {
+    using e = core.newEngine();
+    e.map(CODE, 4096, RWX);
+    e.map(DATA, 4096, RW);
+    // ldp q1, q3, [x0] and stp q1, q3, [x0, #32]
+    e.write(CODE, w32([0x14000001, 0xad400c01, 0xad010c01, BRK]));
+    e.write(DATA + 1, Uint8Array.from({ length: 32 }, (_, k) => k + 1));
+    using cpu = e.newCpu();
+    cpu.state.pc = BigInt(CODE);
+    cpu.state.setX(0, BigInt(DATA + 1));
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    return e.read(DATA + 33, 32);
+  });
+  for (const way of WAYS) expect(r[way].result, way).toEqual(r.interp.result);
+  // Each Q moves between memory and the register bank with a v128.load and a v128.store.
+  expect(pageOpcodes(ways.recorded[0].code).filter(op => op === 0xfd)).toHaveLength(8);
+});
+
+describe.each([0, 1, 7, 191])('NZCV at a loop exit or a taken back edge, budget %i', (budget) => {
+  let ways: Ways;
+  test.beforeEach(({ ways: fixture }) => { ways = fixture; });
+
+  const ADDSW = 0x2b000000, SUBSW = 0x6b000000;
+  const UXTB = 0x200000, UXTW = 0x204000, SXTB = 0x208000, SXTH = 0x20a000;
+  // X0 counts iterations. Each branch stays taken through the largest budget, then falls through to BRK.
+  test.each([
+    ['subs w3, w2, w0, lsr #7; b.eq', 0, R3(SUBSW, 3, 2, 0, 7, 1), 0, 128],
+    ['subs x2, x2, #1; b.ne', 1, SUBSXI(2, 2, 1), 100, 100],
+    ['subs x3, x2, x0, asr #1; b.cs', 2, R3(SUBSX, 3, 2, 0, 1, 2), 49, 100],
+    ['adds w2, w2, #1; b.cc', 3, ADDWI(2, 2, 1) | 0x20000000, -100, 100],
+    ['adds x2, x2, #1; b.mi', 4, ADDXI(2, 2, 1) | 0x20000000, -100, 100],
+    ['subs w2, w2, #1; b.pl', 5, SUBSXI(2, 2, 1) & 0x7fffffff, 99, 100],
+    ['adds w3, w2, w0, lsl #24; b.vs', 6, R3(ADDSW, 3, 2, 0, 24), 0x7fffffff, 128],
+    ['subs x3, x2, x0, lsl #1; b.vc', 7, R3(SUBSX, 3, 2, 0, 1), -(1n << 63n) + 198n, 100],
+    ['subs w3, w2, w0, uxtb #1; b.hi', 8, R3(SUBSW | UXTB, 3, 2, 0, 1), 200, 100],
+    ['adds x3, x2, w0, uxtw #1; b.ls', 9, R3(ADDSX | UXTW, 3, 2, 0, 1), -200, 101],
+    ['adds x3, x2, x0, lsl #56; b.ge', 10, R3(ADDSX, 3, 2, 0, 56), 0, 128],
+    ['adds w3, w0, w2, sxth #1; b.lt', 11, R3(ADDSW | SXTH, 3, 0, 2, 1), 0xffce, 100],
+    ['adds x3, x2, w0, sxtb #1; b.gt', 12, R3(ADDSX | SXTB, 3, 2, 0, 1), 0, 128],
+    ['subs x3, x0, w2, uxtw #1; b.le', 13, R3(SUBSX | UXTW, 3, 0, 2, 1), 0x1_0000_0032, 101],
+  ] as const)('%s', async (_name, cond, op, x2, iterations) => {
+    const r = await ways.run((core) => {
+      using e = core.newEngine();
+      e.map(CODE, 4096, RWX);
+      e.write(CODE, w32([ADDXI(0, 0, 1), op, BCOND(cond, -8), BRK]));
+      using cpu = e.newCpu();
+      cpu.state.pc = BigInt(CODE);
+      cpu.state.setX(2, x2);
+      cpu.state.pstate = 0xf0000000; // No add or subtract can leave both N and Z set.
+      return { event: cpu.run({ budget }), iterations: cpu.state.x(0), state: cpu.state.save() };
+    });
+    expect(r.interp.result.event).toMatchObject(budget ? { kind: 'yield', reason: 'budget' } : { kind: 'fault', fault: 'brk' });
+    expect(r.interp.result.iterations).toBe(BigInt(budget ? Math.ceil(budget / 3) : iterations));
+    for (const way of WAYS) expect(r[way].result, way).toEqual(r.interp.result);
+  });
+});
+
 const activation = 1 << 20;
 test.for([activation - 1, activation, activation + 1, 3 * activation, 0])('a single-page loop re-enters compiled code within one run, budget %i', async (budget, { ways }) => {
   const total = 4 * activation;
@@ -319,6 +378,8 @@ test.for([activation - 1, activation, activation + 1, 3 * activation, 0])('a sin
   for (const way of WAYS) expect(r[way].result.stop, way).toEqual(stop);
   expect(r.jit0.result.stats.entries).toBeGreaterThanOrEqual(Math.floor(Number(stop.ran) / activation));
   expect(r.jit0.result.stats.insns).toBe(Number(stop.ran));
+  // The page dispatcher and the guest loop each have their own loop label.
+  expect(pageOpcodes(ways.recorded[0].code).filter(op => op === 0x03)).toHaveLength(2);
 });
 
 // The store to the guest's own code is where an activation of compiled code reaches its bound. With a page compiled at once, compiled code
@@ -479,6 +540,24 @@ test.for(['veneer', 'callee', 'unmap', 'fault', 'lr', 'store', 'self', 'protect'
   }
   expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
   expect(s.x(0)).toBe(42n);
+});
+
+test('short call must follow LR after post-index writeback', ({ core }) => {
+  using e = core.newEngine();
+  e.mapDirect(CODE, 8192, RWX);
+  e.write(CODE, w32([BL(4096), BRK, NOP, BRK]));
+  e.write(P(1), w32([0xf84087c0, RET])); // ldr x0, [x30], #8
+  using cpu = e.newCpu();
+  const run = (): void => {
+    cpu.state.pc = BigInt(CODE);
+    expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk' });
+    expect(cpu.state.x(30)).toBe(BigInt(CODE + 12));
+    expect(cpu.state.pc).toBe(BigInt(CODE + 12));
+  };
+  run();
+  e.jitEnable({ threshold: 0 });
+  run();
+  expect(e.jitStats().pagesCompiled).toBeGreaterThan(0);
 });
 
 test.for([

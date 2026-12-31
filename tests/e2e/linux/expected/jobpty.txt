@@ -1,0 +1,14 @@
+Ctrl-Z = 0x147f
+foreground unchanged = yes
+bg restart = 0x157f
+background read = 0x157f
+TOSTOP write = 0x167f
+foreground retry = yes
+handler = 18
+interrupted read = EINTR
+after CONT = 0x0
+handler = 18
+after CONT = 0x157f
+handler = 18
+restarted read = 2
+exit 0

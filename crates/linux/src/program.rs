@@ -1,8 +1,9 @@
 use crate::host::{Host, ARMU_HOST_SEEK_SET};
 use armuser_core::ffi::ARMU_OK;
 use armuser_elf::ElfSource;
-use std::cell::{Cell, OnceCell};
-use std::ffi::c_void;
+use armuser_linux_logic::io::byte_count;
+use core::cell::{Cell, OnceCell};
+use core::ffi::c_void;
 
 // Large enough that reading a program twice takes few host calls, and small beside the memory of a process.
 pub(crate) const PIECE: usize = 256 * 1024;
@@ -15,10 +16,10 @@ const INTERPRETER_MAX: u64 = 1 << 16;
 // Whether the program header table is longer than the 65536 bytes a kernel takes.
 pub(crate) fn headers_too_long(file: &dyn ElfSource) -> bool {
     let head = head(file, 64);
-    let word = |at: usize| head.get(at..at + 2).and_then(|b| b.try_into().ok()).map_or(0, |b| u32::from(u16::from_le_bytes(b)));
+    let word = |at: usize| head.get(at..).and_then(|tail| tail.first_chunk::<2>()).map_or(0, |b| u32::from(u16::from_le_bytes(*b)));
     // e_phentsize and e_phnum, where ELF32 and ELF64 have them.
     let (size, count) = if head.get(4) == Some(&1) { (word(42), word(44)) } else { (word(54), word(56)) };
-    u64::from(size) * u64::from(count) > 1 << 16
+    u64::from(size).saturating_mul(u64::from(count)) > 1 << 16
 }
 
 pub(crate) fn head(file: &dyn ElfSource, n: usize) -> Vec<u8> {
@@ -56,7 +57,7 @@ fn native(file: &dyn ElfSource) -> Result<Option<(u64, u64)>, ()> {
         return Err(());
     }
     let path = armuser_elf::interpreter_path(&bytes)?;
-    Ok(Some((at, path.len() as u64)))
+    Ok(Some((at, byte_count(path.len()))))
 }
 
 // Only the first piece is kept, where an ordinary file has its headers: a start makes no copy of the file.
@@ -72,7 +73,7 @@ pub(crate) struct ProgramFile {
 impl ProgramFile {
     // Takes ownership of hfd. head is the start of the file.
     pub(crate) fn new(h: Host, hfd: i32, size: u64, head: Vec<u8>) -> ProgramFile {
-        let whole = head.len() as u64 == size;
+        let whole = byte_count(head.len()) == size;
         if whole {
             h.close(hfd);
         }
@@ -86,15 +87,16 @@ impl ProgramFile {
         if self.position.take() != Some(at) && self.h.seek(hfd, at, ARMU_HOST_SEEK_SET) != at {
             return false;
         }
-        let mut got = 0;
+        let mut got = 0usize;
         while let Some(rest) = out.get_mut(got..).filter(|r| !r.is_empty()) {
             let r = self.h.read(hfd, rest);
             if r <= 0 {
                 return false;
             }
-            got += r as usize;
+            let Some(next) = usize::try_from(r).ok().and_then(|n| got.checked_add(n)) else { return false };
+            got = next;
         }
-        self.position.set(at.checked_add(got as i64));
+        self.position.set(i64::try_from(got).ok().and_then(|n| at.checked_add(n)));
         true
     }
 }
@@ -131,6 +133,7 @@ impl Drop for ProgramFile {
 pub type ArmuProgramReadFn = unsafe extern "C" fn(user: *mut c_void, offset: u64, dst: *mut c_void, n: usize) -> i32;
 
 pub(crate) struct CallerFile {
+    host: Host,
     read: ArmuProgramReadFn,
     user: *mut c_void,
     size: u64,
@@ -142,17 +145,19 @@ impl CallerFile {
     /// # Safety
     /// `read` with `user` is as `armu_linux_program_fn` says for as long as the value lives.
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn new(read: ArmuProgramReadFn, user: *mut c_void, size: u64) -> CallerFile {
-        CallerFile { read, user, size, head: OnceCell::new(), unread: Cell::new(false) }
+    pub(crate) unsafe fn new(host: Host, read: ArmuProgramReadFn, user: *mut c_void, size: u64) -> CallerFile {
+        CallerFile { host, read, user, size, head: OnceCell::new(), unread: Cell::new(false) }
     }
     pub(crate) fn unread(&self) -> bool {
         self.unread.get()
     }
     #[allow(unsafe_code)]
     fn ask(&self, offset: u64, out: &mut [u8]) -> bool {
-        let read = out.chunks_mut(CALLER_PIECE).zip((offset..).step_by(CALLER_PIECE)).all(|(piece, at)| {
+        let read = out.chunks_mut(CALLER_PIECE).enumerate().all(|(index, piece)| {
+            let Some(at) = offset.checked_add(byte_count(index.saturating_mul(CALLER_PIECE))) else { return false };
             // SAFETY: `new` was told that the function takes these: piece is piece.len() writable bytes.
-            unsafe { (self.read)(self.user, at, piece.as_mut_ptr().cast(), piece.len()) == ARMU_OK }
+            let q = crate::source::Callback::Program { read: self.read, user: self.user, offset: at, dst: piece };
+            unsafe { self.host.state().source.callback(q) == ARMU_OK }
         });
         if !read {
             self.unread.set(true);
@@ -174,7 +179,7 @@ impl ElfSource for CallerFile {
     }
     fn held(&self, offset: u64, n: usize) -> Option<&[u8]> {
         let kept = usize::try_from(self.size).unwrap_or(CALLER_PIECE).min(CALLER_PIECE);
-        if offset.checked_add(n as u64).is_none_or(|end| end > kept as u64) {
+        if offset.checked_add(byte_count(n)).is_none_or(|end| end > byte_count(kept)) {
             return None;
         }
         let head = self.head.get_or_init(|| {
@@ -185,5 +190,23 @@ impl ElfSource for CallerFile {
             head
         });
         head.as_slice().held(offset, n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_size_limit_applies_to_both_elf_classes() {
+        for (class, offset) in [(1, 42), (2, 54)] {
+            let mut head = [0; 64];
+            head[4] = class;
+            head[offset..][..4].copy_from_slice(&[0, 1, 0, 1]);
+            assert!(!headers_too_long(&head.as_slice()));
+            head[offset..][2] = 1;
+            assert!(headers_too_long(&head.as_slice()));
+            assert!(!headers_too_long(&head[..offset].as_ref()));
+        }
     }
 }

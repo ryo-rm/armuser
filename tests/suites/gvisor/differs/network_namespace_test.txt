@@ -1,0 +1,8 @@
+network_namespace_test:NetworkNamespaceTest.BindMount  # operation not permitted at network_namespace.cc:420
+network_namespace_test:NetworkNamespaceTest.LinkChangeFlagsLikeLinux  # operation not permitted at network_namespace.cc:310
+network_namespace_test:NetworkNamespaceTest.LoopbackAddressesAddedOnUp  # operation not permitted at network_namespace.cc:135
+network_namespace_test:NetworkNamespaceTest.LoopbackExists  # operation not permitted at network_namespace.cc:58
+network_namespace_test:NetworkNamespaceTest.LoopbackStartsDown  # operation not permitted at network_namespace.cc:109
+network_namespace_test:NetworkNamespaceTest.LoopbackUpAcrossSave  # operation not permitted at network_namespace.cc:348
+network_namespace_test:NetworkNamespaceTest.RecursiveBindMount  # no such file or directory at network_namespace.cc:442
+network_namespace_test:NetworkNamespaceTest.Setns  # no such file or directory at network_namespace.cc:392

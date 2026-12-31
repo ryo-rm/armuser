@@ -1,13 +1,10 @@
+#![forbid(unsafe_code)]
+
 use super::*;
-#[path = "reference16.rs"]
-mod reference16;
-#[path = "reference32.rs"]
-mod reference32;
-#[path = "simd_it.rs"]
-mod simd_it;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Family {
+pub(super) enum Family {
+    Unexpected,
     Data,
     Vfp,
     Neon,
@@ -37,7 +34,7 @@ fn family(op: Op) -> Family {
         Op::Neon(_) => Family::Neon,
         Op::Crc(_) => Family::Crc,
         Op::Sync(_) => Family::Sync,
-        Op::FlatData(_) => unreachable!(),
+        Op::FlatData(_) => Family::Unexpected,
         Op::Data(_) => Family::Data,
         Op::Dsp(_) => Family::Dsp,
         Op::Media(_) => Family::Media,
@@ -76,8 +73,9 @@ const TRAPS: [(u32, u32); 9] = [
     (0xfe10_f000, 0xf810_f000),
 ];
 
-fn placement(w: u32, wide: bool, class: Result<Family, Stop>) -> super::super::classes::ItRule {
+fn placement(w: u32, encoding: Encoding, class: Result<Family, Stop>) -> super::super::classes::ItRule {
     use super::super::classes::ItRule::*;
+    let wide = encoding == Encoding::Wide;
     if !wide {
         match w {
             0xbe00..=0xbeff | 0xde00..=0xdeff | 0xba80..=0xbabf | 0xb640..=0xb65f => return Always,
@@ -137,7 +135,24 @@ fn narrow_valid(h: u32, f: Family) -> bool {
         }
         Family::Data if h >> 8 == 0x44 => (rd, rm) != (15, 15),
         Family::Data if h >> 8 == 0x45 => rd < 15 && rm < 15 && (rd >= 8 || rm >= 8),
-        _ => true,
+        Family::Unexpected
+        | Family::Data
+        | Family::Vfp
+        | Family::Neon
+        | Family::Crc
+        | Family::Sync
+        | Family::Single
+        | Family::Dual
+        | Family::Multiply
+        | Family::Media
+        | Family::Dsp
+        | Family::Branch
+        | Family::ReadTls
+        | Family::System
+        | Family::Table
+        | Family::CompareBranch
+        | Family::Wide
+        | Family::Svc => true,
     }
 }
 
@@ -157,7 +172,7 @@ fn halfwords() {
             None => Err(Stop::Undefined),
         };
         let record = decode(h, false);
-        assert_eq!(record.it_rule, placement(h, false, expected), "{h:04x}");
+        assert_eq!(record.it_rule, placement(h, Encoding::Narrow, expected), "{h:04x}");
         let actual = record.op.map(family);
         assert_eq!(actual, expected, "{h:04x}");
     }
@@ -191,34 +206,49 @@ fn wide_valid(w: u32, f: Family) -> bool {
             (general(t) || word && (t == 13 || s) && !(indexed && w & 0xf00 == 0xe00)) && (!wb || n != t) && (!reg || general(m))
         }
         Family::Multiply => general(d) && general(n) && general(m) && if w >> 23 & 1 != 0 { t != 15 && t != d } else { w & 16 == 0 || t != 15 },
-        Family::Media if w >> 24 == 0xf3 => {
-            let lsb = (w >> 10 & 28) | (w >> 6 & 3);
-            let limit = w & 31;
-            general(d) && if w >> 20 & 15 == 6 { lsb <= limit } else { n != 15 && lsb + limit < 32 }
-        }
-        Family::Media => {
-            general(d)
-                && general(m)
-                && if w >> 24 == 0xfb {
-                    general(n)
-                } else if w >> 23 & 1 != 0 {
-                    n == m
-                } else {
-                    true
-                }
-        }
-        Family::Data if w >> 24 == 0xfa => general(n) && general(d) && general(m),
-        Family::Data if w & 0xfa000000 == 0xf2000000 => d != 15,
-        Family::Data => {
-            let opcode = w >> 21 & 15;
-            let immediate = w >> 28 == 15;
-            let test = s && d == 15 && matches!(opcode, 0 | 4 | 8 | 13);
-            let mov = n == 15 && matches!(opcode, 2 | 3);
-            let valid_literal = !immediate || w & (1 << 26) != 0 || w & 0x4000 != 0 || w & 0x3000 == 0 || w & 255 != 0;
-            (n != 15 || mov) && (d != 15 || test) && (immediate || general(m)) && valid_literal
-        }
-        _ => false,
+        Family::Media => media_valid(w),
+        Family::Data => data_valid(w),
+        Family::Unexpected
+        | Family::Vfp
+        | Family::Neon
+        | Family::Sync
+        | Family::Dsp
+        | Family::Exchange
+        | Family::System
+        | Family::It
+        | Family::CompareBranch
+        | Family::Svc => false,
     }
+}
+
+fn media_valid(w: u32) -> bool {
+    let [n, d, m] = [16, 8, 0].map(|s| w >> s & 15u32);
+    if d == 15 {
+        return false;
+    }
+    if w >> 24 == 0xf3 {
+        let lsb = (w >> 10 & 28) | (w >> 6 & 3);
+        let limit = w & 31;
+        return if w >> 20 & 15 == 6 { lsb <= limit } else { n != 15 && lsb + limit < 32 };
+    }
+    m != 15 && if w >> 24 == 0xfb { n != 15 } else { w >> 23 & 1 == 0 || n == m }
+}
+
+fn data_valid(w: u32) -> bool {
+    let [n, d, m] = [16, 8, 0].map(|s| w >> s & 15u32);
+    if w >> 24 == 0xfa {
+        return ![n, d, m].contains(&15);
+    }
+    if w & 0xfa000000 == 0xf2000000 {
+        return d != 15;
+    }
+    let s = w & (1 << 20) != 0;
+    let opcode = w >> 21 & 15;
+    let immediate = w >> 28 == 15;
+    let test = s && d == 15 && matches!(opcode, 0 | 4 | 8 | 13);
+    let mov = n == 15 && matches!(opcode, 2 | 3);
+    let valid_literal = !immediate || w & (1 << 26) != 0 || w & 0x4000 != 0 || w & 0x3000 == 0 || w & 255 != 0;
+    (n != 15 || mov) && (d != 15 || test) && (immediate || m != 15) && valid_literal
 }
 
 // The reference masks omit a few operand-dependent holes and encode required
@@ -250,38 +280,12 @@ fn unallocated_stop(w: u32) -> Option<Stop> {
 
 #[test]
 #[ignore = "all Thumb-2 halfword pairs with a wide prefix"]
-fn words() {
+fn words() -> Result<(), Stop> {
     for hi in 0xe800..=0xffff {
         let mut expected = [None; 65536];
-        for &(mask, value, f) in reference32::ROWS.iter().chain(&[(0xffff0fff, 0xee1d0f70, Family::ReadTls)]) {
-            if hi & (mask >> 16) != value >> 16 {
-                continue;
-            }
-            let free = !mask & 65535;
-            let mut subset = free;
-            loop {
-                let lo = (value & 65535) | subset;
-                let class = if wide_valid(hi << 16 | lo, f) {
-                    Ok(f)
-                } else if f == Family::ReadTls {
-                    Err(Stop::Unsupported)
-                } else if f == Family::Hint || f == Family::Branch || f == Family::Crc && [16, 8, 0].iter().any(|&s| (hi << 16 | lo) >> s & 15 == 15)
-                {
-                    Err(Stop::Undefined)
-                } else {
-                    Err(Stop::Unpredictable)
-                };
-                let slot = &mut expected[lo as usize];
-                assert!(slot.is_none() || *slot == Some(class));
-                *slot = Some(class);
-                if subset == 0 {
-                    break;
-                }
-                subset = (subset - 1) & free;
-            }
-        }
-        for (lo, reference) in expected.into_iter().enumerate() {
-            let word = hi << 16 | lo as u32;
+        fill(hi, &mut expected)?;
+        for (lo, reference) in (0u32..).zip(expected) {
+            let word = hi << 16 | lo;
             let scalar = matches!(hi >> 8, 0xec..=0xee | 0xfe).then(|| super::super::vfp::oracle::classify(word, true)).flatten();
             let reference = super::super::encoding::system(word, true)
                 .map(|r| r.map(|_| Family::System))
@@ -305,9 +309,40 @@ fn words() {
             let expected = scalar.map(|r| r.map(|()| Family::Vfp)).or(reference).unwrap_or_else(|| unallocated(word));
             let record = decode(word, true);
             assert_eq!(record.op.map(family), expected, "{word:08x}");
-            assert_eq!(record.it_rule, placement(word, true, expected), "{word:08x}");
+            assert_eq!(record.it_rule, placement(word, Encoding::Wide, expected), "{word:08x}");
         }
     }
+    Ok(())
+}
+
+fn fill(hi: u32, expected: &mut [Option<Result<Family, Stop>>; 65536]) -> Result<(), Stop> {
+    for &(mask, value, f) in reference32::ROWS.iter().chain(&[(0xffff0fff, 0xee1d0f70, Family::ReadTls)]) {
+        if hi & (mask >> 16) != value >> 16 {
+            continue;
+        }
+        let free = !mask & 65535;
+        let mut subset = free;
+        loop {
+            let lo = (value & 65535) | subset;
+            let class = if wide_valid(hi << 16 | lo, f) {
+                Ok(f)
+            } else if f == Family::ReadTls {
+                Err(Stop::Unsupported)
+            } else if f == Family::Hint || f == Family::Branch || f == Family::Crc && [16, 8, 0].iter().any(|&s| (hi << 16 | lo) >> s & 15 == 15) {
+                Err(Stop::Undefined)
+            } else {
+                Err(Stop::Unpredictable)
+            };
+            let slot = expected.get_mut(crate::bits::index(lo)).ok_or(Stop::Undefined)?;
+            assert!(slot.is_none() || *slot == Some(class));
+            *slot = Some(class);
+            if subset == 0 {
+                break;
+            }
+            subset = (subset - 1) & free;
+        }
+    }
+    Ok(())
 }
 
 #[test]

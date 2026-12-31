@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, vi } from 'vitest';
 import { linuxTest as test } from './fixtures.ts';
 import { MemoryFs, spawn, type SpawnOptions } from '@armuser/linux/host-memory';
-import { B_SELF, SVC, floodElf, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
+import { B_SELF, SVC, duplicateSharedMapping, floodElf, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
 import {
   BLOCK, SIZE, adr, exitsOnSigterm, ignoresSigterm, parks, writesThenComputes, SUB_X1_SP_4096, alternates, b, cat, cbz, collect, counted, counting, failing, turn, killsItself, readsData, rootWith, text, writesEnv, writesMuch, writesName, writesOnce,
 } from './spawn_guests.ts';
@@ -117,8 +117,7 @@ describe('spawn', () => {
     });
 
     t('is a stop, by name, for a system call that is not implemented', async ({ base }) => {
-      // mremap(0x10000, 0, 4096, 0): an old size of 0, which the layer does not have.
-      const unsupported = tinyElf([movz(0, 0), movk(0, 1, 1), movz(1, 0), movz(2, 4096), movz(3, 0), movz(8, 216), SVC]);
+      const unsupported = tinyElf(duplicateSharedMapping());
       expect(await start(base, unsupported).outcome).toMatchObject({ kind: 'stop', reason: 'unimplemented' });
     });
 
@@ -629,16 +628,16 @@ describe('spawn', () => {
       expect(await child.outcome).toMatchObject({ signal: 'SIGKILL' });
     });
 
-    t('refuses what is not a signal, and the signals that stop a process', async ({ base }) => {
+    t('checks signal names and accepts job control signals once running', async ({ base }) => {
       const child = start(base, parks());
       expect(() => child.kill(65)).toThrow(RangeError);
       expect(() => child.kill(1.5)).toThrow(RangeError);
       expect(() => child.kill('NOPE')).toThrow(TypeError);
       expect(() => child.kill({} as never)).toThrow(TypeError);
-      expect(() => child.kill('SIGSTOP')).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_UNIMPL' }));
+      expect(() => child.kill('SIGSTOP')).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_UNIMPL', message: expect.stringContaining('before the program loads') }));
       await ready(child);
-      expect(() => child.kill('SIGSTOP')).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_UNIMPL' }));
-      expect(() => child.kill('SIGTSTP')).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_UNIMPL' }));
+      expect(child.kill('SIGSTOP')).toBe(true);
+      expect(child.kill('SIGTSTP')).toBe(true);
       child.kill('SIGKILL');
       await child.outcome;
     });

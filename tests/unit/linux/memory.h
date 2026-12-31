@@ -28,7 +28,10 @@ inline void reserve_over_a_lazy_area(Guest &c, uint64_t base, uint64_t area, uin
   c.sys(NR_brk, {base - kPage});
   c.sys(NR_mmap, {0, area, 3, 0x22, ~0ull, 0});
   touch_pages(c, kLazyHi - area, area / kPage);
-  c.sys(NR_mmap, {base, reserved, 0, 0x22 | 0x100000, ~0ull, 0});
+  // Small MAP_DENYWRITE reservations stay direct, so opening them exercises the relocation of lent pages.
+  constexpr uint64_t chunk = kMiB - kPage;
+  for (uint64_t off = 0; off < reserved; off += chunk)
+    c.sys(NR_mmap, {base + off, std::min(chunk, reserved - off), 0, 0x22 | 0x100000 | 0x800, ~0ull, 0});
 }
 // The pages of the lazy area of `area` bytes that no longer hold what touch_pages stored, as the first process reads them.
 inline uint64_t damaged_pages(const Proc &g, uint64_t area) {

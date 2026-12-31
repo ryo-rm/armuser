@@ -1,0 +1,6 @@
+pty_test:BasicPtyTest.DefaultPtmxMode  # operation not permitted at pty.cc:594
+pty_test:BasicPtyTest.NewInstance  # operation not permitted at pty.cc:499
+pty_test:SetModeTest.SetMode/Default  # operation not permitted at pty.cc:551
+pty_test:SetModeTest.SetMode/Gid  # operation not permitted at pty.cc:551
+pty_test:SetModeTest.SetMode/Mode  # operation not permitted at pty.cc:551
+pty_test:SetModeTest.SetMode/Uid  # operation not permitted at pty.cc:551

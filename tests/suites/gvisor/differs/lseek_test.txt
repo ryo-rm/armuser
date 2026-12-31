@@ -1,0 +1,4 @@
+lseek_test:LseekTest.SeekDataAndSeekHoleFallocateTmpfs  # assertion failed at lseek.cc:501
+lseek_test:LseekTest.SeekDataAndSeekHoleMmapFaultTmpfs  # assertion failed at lseek.cc:567
+lseek_test:LseekTest.SeekDataAndSeekHoleTmpfs  # assertion failed at lseek.cc:287
+lseek_test:LseekTest.SeekDataAndSeekHoleWriteOnlyFD  # assertion failed at lseek.cc:465

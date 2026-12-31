@@ -1,0 +1,21 @@
+fpcr = yes
+bss = 3
+data = 4
+heap = 77
+ro = 11
+thread keeps registers = yes
+thread sees low = 21
+low = 99
+child = 0
+private = 1
+shared = 60
+bss0 = 0
+exec argc = 2
+exec data = 5
+again = 1
+vfork child = 768
+data1 = 66
+vfork map = 5
+low heap = 77
+write ro = EFAULT
+exit 0

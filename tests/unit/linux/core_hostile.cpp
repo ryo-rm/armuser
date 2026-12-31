@@ -77,8 +77,16 @@ TEST_CASE("test_a_note_of_armuser_that_does_not_decode_is_refused") {
     vm_many.insert(vm_many.end(), e.begin(), e.end());
   }
   const std::vector<Case> cases = {
-      {"more threads than a process has", [&](Bytes &d) { for (int i = 0; i < 257; i++) d = with_appended(d, kTagThread, Bytes(thread.begin(), thread.begin() + 80)); }, ARMU_ERR_FORMAT},
+      {"more threads than a process has", [&](Bytes &d) { for (int i = 0; i < 1537; i++) d = with_appended(d, kTagThread, Bytes(thread.begin(), thread.begin() + 80)); }, ARMU_ERR_FORMAT},
       {"signal information that is no whole number of entries", [](Bytes &d) { d = with_appended(d, kTagSiginfo, Bytes(41, 0)); }, ARMU_ERR_FORMAT},
+      {"more than 64 signal records for one thread", [](Bytes &d) {
+         Bytes extra(64 * 40);
+         for (unsigned i = 0; i < 64; ++i) {
+           put_le(extra, i * 40, 1, 4);
+           put_le(extra, i * 40 + 4, i + 1, 4);
+         }
+         d = with_appended(d, kTagSiginfo, extra);
+       }, ARMU_ERR_FORMAT},
       {"more mappings than a process has", [&](Bytes &d) { d = with_record(d, kTagVm, 0, vm_many); }, ARMU_ERR_FORMAT},
       {"descriptors that are no whole number of entries", [](Bytes &d) { d = with_appended(d, kTagFd, Bytes(17, 0)); }, ARMU_ERR_FORMAT},
       {"scheduler counters short of seven", replace(kTagSched, pairs_of({{0, 0}, {0, 0}, {0, 0}})), ARMU_ERR_FORMAT},
@@ -90,6 +98,9 @@ TEST_CASE("test_a_note_of_armuser_that_does_not_decode_is_refused") {
       {"a range list without its number", [](Bytes &d) { d = with_appended(d, kTagRanges, Bytes(4, 0)); }, ARMU_ERR_FORMAT},
       {"a lent page past 2^32 pages of the block", replace(kTagLent, pairs_of({{0x10000000, 1ull << 32}})), ARMU_ERR_FORMAT},
       {"clock pairs short of five", replace(kTagClock, pairs_of({{0, 0}, {0, 0}})), ARMU_ERR_FORMAT},
+      {"a second count of tasks", [](Bytes &d) { d = with_appended(d, kTagTasks, pairs_of({{1, 100}})); }, ARMU_ERR_FORMAT},
+      {"a zero count of tasks", replace(kTagTasks, pairs_of({{0, 100}})), ARMU_ERR_FORMAT},
+      {"a last pid at pid_max", replace(kTagTasks, pairs_of({{1, 1 << 22}})), ARMU_ERR_FORMAT},
       // A later version adds tags: a record of a tag the decoder does not know is skipped.
       {"a record of a tag no version has yet", [](Bytes &d) { d = with_appended(d, 99, Bytes(24, 7)); }, ARMU_OK},
   };
@@ -165,6 +176,7 @@ TEST_CASE("test_a_note_of_armuser_that_names_what_no_process_has_is_refused") {
       {"an alternate stack of no size at an address", field(kTagThread, 0, 24, 0x10000, 8), ARMU_ERR_FORMAT},
       // What the start takes when the note leaves it out: the defaults of a new process.
       {"no clock", drop(kTagClock), ARMU_OK},
+      {"no task counters", drop(kTagTasks), ARMU_OK},
       {"no signal actions", drop(kTagSigactions), ARMU_OK},
       {"signal actions of another size", [](Bytes &d) { Bytes a = payload_of(d, kTagSigactions); a.resize(64 * 32); d = with_record(d, kTagSigactions, 0, a); }, ARMU_OK},
       // A descriptor named twice: the second wins, as dup2 onto it would have it.
@@ -404,6 +416,17 @@ TEST_CASE("test_a_foreign_core_without_some_standard_notes_starts_from_the_rest"
   }
 }
 
+TEST_CASE("test_a_core_with_duplicate_process_notes_is_refused") {
+  const Bytes core = rich_core();
+  for (const auto &note : notes_of(core)) {
+    if (note.name != "ARMUSER" && note.type != kNtPrpsinfo) continue;
+    auto notes = notes_of(core);
+    notes.push_back(note);
+    Run s;
+    CHECK_EQ(s.start(with_notes(core, notes)), ARMU_ERR_FORMAT);
+  }
+}
+
 // A core of another kernel of a process that grew its break: the heap of the started run is that segment, and brk answers as in the run that wrote it.
 TEST_CASE("test_a_foreign_core_finds_the_heap_among_its_segments") {
   Guest c;
@@ -463,7 +486,8 @@ Bytes two_thread_core() {
 
 // The threads of a core of another kernel: each takes its thread id, a thread of none takes the pid, and two threads of one id are refused.
 TEST_CASE("test_a_foreign_core_of_two_threads_gives_each_its_id") {
-  const Bytes core = foreign(two_thread_core());
+  const Bytes original = two_thread_core();
+  const Bytes core = foreign(original);
   const core_reader::Core parsed(core);
   REQUIRE_EQ(parsed.of(core_reader::NT_PRSTATUS).size(), 2u);
   {
@@ -480,6 +504,10 @@ TEST_CASE("test_a_foreign_core_of_two_threads_gives_each_its_id") {
     return with_notes(core, notes);
   };
   const int64_t first = (int64_t) core_reader::prstatus_pid(*parsed.of(core_reader::NT_PRSTATUS)[0]);
+  for (const auto &input : {second_tid(1), with_note(original, field(kTagThread, 1, 0, 1, 8))}) {
+    Run s;
+    CHECK_EQ(s.start(input), ARMU_ERR_FORMAT);
+  }
   for (uint32_t tid : {0u, (uint32_t) first}) {
     Run s;
     CAPTURE(tid);
@@ -534,14 +562,14 @@ TEST_CASE("test_a_core_with_segments_or_counts_a_process_does_not_have_is_refuse
     CHECK_NE(s.message().find("past the largest offset"), std::string::npos);
     CHECK_EQ(s.file.outside, 0u);
   }
-  // More threads than a process of the layer has: 257 notes NT_PRSTATUS.
+  // More threads than a process of the layer has: 1537 notes NT_PRSTATUS.
   {
     std::vector<Note> notes = notes_of(core);
     const Note prstatus = notes[0];
     REQUIRE_EQ(prstatus.type, kNtPrstatus);
-    for (int i = 0; i < 256; i++) notes.push_back(prstatus);
+    for (int i = 0; i < 1536; i++) notes.push_back(prstatus);
     Run s;
-    CHECK_EQ(s.start(with_notes(core, notes)), ARMU_ERR_UNIMPL);
+    CHECK_EQ(s.start(with_notes(core, notes)), ARMU_ERR_FORMAT);
     CHECK_NE(s.message().find("threads"), std::string::npos);
   }
   // More segments than a process of the layer maps: 65547 empty segments in order, numbered with PN_XNUM.
@@ -574,14 +602,14 @@ TEST_CASE("test_a_core_with_segments_or_counts_a_process_does_not_have_is_refuse
   {
     std::vector<Note> notes;
     for (const Note &n : notes_of(core))
-      if (!(n.name == "CORE" && n.type == kNtAuxv)) notes.push_back(n);
+      if (!(n.name == "CORE" && n.type == kNtFile)) notes.push_back(n);
     Bytes b = with_notes(core, notes);
     const uint64_t phoff = core_reader::le(b, 32, 8), filesz = core_reader::le(b, phoff + 32, 8);
     const uint64_t big = (64ull << 20) + 4;
     Bytes h(20, 0);
     put_le(h, 0, 5, 4);
     put_le(h, 4, big, 4);
-    put_le(h, 8, kNtAuxv, 4);
+    put_le(h, 8, kNtFile, 4);
     memcpy(h.data() + 12, "CORE", 4);
     b.insert(b.end(), h.begin(), h.end());
     put_le(b, phoff + 32, filesz + 20 + big, 8);

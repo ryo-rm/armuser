@@ -21,4 +21,4 @@ npm run dev
 
 A GET to the local Worker returns `hello from armuser` from the guest. `cloudflare.config.ts` defines the Worker and its `ASSETS` binding. `wrangler.config.ts` sets `./assets` as the input directory.
 
-The tests run `armuser --write-assets`, `scripts/snapshot.mjs` and `src/index.ts` in workerd; nothing runs `npm run dev` or `npm run deploy`.
+The tests run `armuser --write-assets`, `npm run snapshot` and `src/index.ts` in workerd; nothing runs `npm run dev` or `npm run deploy`.

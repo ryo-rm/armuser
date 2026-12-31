@@ -1,0 +1,9 @@
+mempolicy_test:MempolicyTest.CheckDefaultPolicy  # function not implemented at mempolicy.cc:91
+mempolicy_test:MempolicyTest.EmptyNodemaskOnSet  # function not implemented at mempolicy.cc:170
+mempolicy_test:MempolicyTest.GetMempolicyCanOmitPointers  # function not implemented at mempolicy.cc:241
+mempolicy_test:MempolicyTest.GetMempolicyNextInterleaveNode  # function not implemented at mempolicy.cc:256
+mempolicy_test:MempolicyTest.GetMempolicyQueryNodeForAddress  # function not implemented at mempolicy.cc:215
+mempolicy_test:MempolicyTest.Mbind  # function not implemented at mempolicy.cc:274
+mempolicy_test:MempolicyTest.PolicyPreservedAfterSetMempolicy  # function not implemented at mempolicy.cc:100
+mempolicy_test:MempolicyTest.QueryAvailableNodes  # function not implemented at mempolicy.cc:189
+mempolicy_test:MempolicyTest.SetMempolicyRejectsInvalidInputs  # function not implemented at mempolicy.cc:142

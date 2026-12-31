@@ -1,0 +1,7 @@
+fifo_test:FifoTest.Fifo  # operation not permitted at fifo.cc:76
+fifo_test:FifoTest.FifoOpenRDWR  # operation not permitted at fifo.cc:236
+fifo_test:FifoTest.FifoOtrunc  # operation not permitted at fifo.cc:142
+fifo_test:FifoTest.FifoTruncNoOp  # operation not permitted at fifo.cc:169
+fifo_test:FifoTest.HangupDependsOnWhenReaderOpened  # operation not permitted at fifo.cc:103
+fifo_test:FifoTest.MknodAtFIFO  # operation not permitted at fifo.cc:66
+fifo_test:FifoTest.OpenBlockedAndInterrupted  # operation not permitted at fifo.cc:227

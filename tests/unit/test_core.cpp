@@ -2238,6 +2238,35 @@ TEST_CASE("test_a_page_that_ran_from_end_to_end_costs_32_bytes_a_word") {
   fx_free(&f);
 }
 
+TEST_CASE("test_a_store_to_a_mapped_page_that_became_code_drops_the_old_instruction") {
+  Fx f; fx_new(&f);
+  REQUIRE_EQ(armu_mem_map(f.e, kPg, 8192, kRWX, NULL), ARMU_OK);
+  const uint64_t target = kPg + 4096;
+  put(&f, kPg, 0xb9000022);  // str w2, [x1]
+  put(&f, kPg + 4, b_to(4096 - 4));
+  put(&f, target + 4, kSvc);
+  f.st->x[1] = target;
+  // The first store finds no decoded code at the destination. The branch publishes a page there.
+  for (uint32_t n = 1; n <= 3; ++n) {
+    f.st->x[2] = movz_x0(n);
+    f.st->pc = kPg;
+    REQUIRE_EQ(armu_cpu_run(f.c, 0, 0, &f.ev), ARMU_OK);
+    CHECK_EQ(f.ev.kind, ARMU_EV_SYSCALL);
+    CHECK_EQ(f.st->x[0], n);
+  }
+  // Remember both pages without a store between them, then revoke execute on the first.
+  f.st->pc = kPg + 4;
+  REQUIRE_EQ(armu_cpu_run(f.c, 0, 0, &f.ev), ARMU_OK);
+  REQUIRE_EQ(f.ev.kind, ARMU_EV_SYSCALL);
+  REQUIRE_EQ(armu_mem_protect(f.e, kPg, 4096, kRW), ARMU_OK);
+  f.st->pc = kPg + 4;
+  REQUIRE_EQ(armu_cpu_run(f.c, 0, 0, &f.ev), ARMU_OK);
+  CHECK_EQ(f.ev.kind, ARMU_EV_FAULT);
+  CHECK_EQ(f.ev.code, ARMU_FAULT_FETCH | ARMU_FAULT_PROT);
+  CHECK_EQ(f.ev.addr, kPg + 4);
+  fx_free(&f);
+}
+
 // Code that a running cpu drops is freed when the cpu has passed a check point or ended its run (mem.h): here the cpu drops its own page
 // with ic ivau and runs on in it, decoded again, to the end of its run. What the engine holds then is the page once.
 TEST_CASE("test_code_a_running_cpu_dropped_is_freed_when_its_run_ends") {

@@ -1,0 +1,8 @@
+still linked = 0
+stopped member HUP CONT = 3
+running member HUP CONT = 3
+no stopped member = 0
+no stopped peer = 0
+setsid = 0x0
+setpgid = 0x0
+exit 0

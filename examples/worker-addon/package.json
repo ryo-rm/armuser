@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "assets": "node scripts/assets.mjs",
+    "assets": "node -e \"require('node:fs').copyFileSync(process.argv[1], 'src/argon2.bin')\" --",
     "dev": "cf dev",
     "build": "cf build",
     "deploy": "cf deploy",
@@ -11,7 +11,7 @@
     "test": "npm run typecheck && tsc -p test && vitest run"
   },
   "dependencies": {
-    "@armuser/node-api": "^2.3.0"
+    "@armuser/node-api": "^2.4.0"
   },
   "overrides": {
     "miniflare@5.20261127.1-beta": { "ws": "8.23.1" }

@@ -158,7 +158,7 @@ fn loads_and_stores_in_the_direct_region() {
 // The slow side: the page map, an access that crosses from one extent into the next, permissions, top-byte ignore, and the memory hook.
 static HOOKED: AtomicU64 = AtomicU64::new(0);
 extern "C" fn hook(_user: *mut c_void, _c: *mut RawCpu, kind: u32, _addr: u64, size: u32, _value: u64) {
-    HOOKED.fetch_add(((kind as u64) << 32) | size as u64, Ordering::SeqCst);
+    HOOKED.fetch_add((u64::from(kind) << 32) | u64::from(size), Ordering::SeqCst);
 }
 #[test]
 fn loads_and_stores_on_the_page_map() {
@@ -184,7 +184,7 @@ fn loads_and_stores_on_the_page_map() {
     assert_eq!(eng.mem_set_hook(Some(MemHook::new(hook, std::ptr::null_mut()))), Ok(()));
     start(&mut cpu, CODE, &[(2, MAP), (3, MAP + 8)]);
     assert!(matches!(cpu.run(0, RunFlags::MEM_HOOK).expect("a run"), Event::Syscall { .. }));
-    assert_eq!(HOOKED.load(Ordering::SeqCst), ((ARMU_MEM_HOOK_READ as u64 + ARMU_MEM_HOOK_WRITE as u64) << 32) | 16);
+    assert_eq!(HOOKED.load(Ordering::SeqCst), ((u64::from(ARMU_MEM_HOOK_READ) + u64::from(ARMU_MEM_HOOK_WRITE)) << 32) | 16);
     // unmap and protect change what the next run sees
     assert_eq!(eng.protect(MAP, P, Prot::R), Ok(()));
     assert_eq!(eng.unmap(MAP + P, P), Ok(()));
@@ -204,7 +204,7 @@ extern "C" fn reading_hook(_user: *mut c_void, c: *mut RawCpu, kind: u32, _addr:
     let (pc, x5, v1) = unsafe { ((*st).pc, (*st).x[5], (*st).v[1][0]) };
     let k = if kind == ARMU_MEM_HOOK_READ { 0 } else { 2 };
     SEEN[k].store(pc, Ordering::SeqCst);
-    SEEN[k + 1].store(x5 ^ v1 as u64, Ordering::SeqCst);
+    SEEN[k + 1].store(x5 ^ u64::from(v1), Ordering::SeqCst);
 }
 #[test]
 fn a_memory_hook_reads_the_registers_of_the_running_cpu() {
@@ -272,7 +272,7 @@ fn floating_point() {
     // fmov d1, #1.5; fmov d2, #2.0; fadd d0, d1, d2; fmul d3, d0, d2; scvtf d4, x5; fcvtzs x6, d3; svc #0
     load(&eng, CODE, &[0x1e6f1001, 0x1e601002, 0x1e622820, 0x1e620803, 0x9e6200a4, 0x9e780066, SVC]);
     let mut cpu = eng.new_cpu().expect("a cpu");
-    start(&mut cpu, CODE, &[(5, (-3i64) as u64)]);
+    start(&mut cpu, CODE, &[(5, (-3i64).cast_unsigned())]);
     assert!(matches!(run(&mut cpu), Event::Syscall { .. }));
     let st = cpu.state();
     let d = |n: usize| f64::from_le_bytes(st.v[n][..8].try_into().expect("8 bytes"));

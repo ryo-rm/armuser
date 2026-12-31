@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { expect } from 'vitest';
 import type { AotPage, Core, CoreEvent, Engine } from '@armuser/core';
 import { coreTest as test } from '../fixtures.ts';
-import { trapAccessHelpers } from '../../../../tests/support/aot.ts';
+import { countAccessHelpers, trapAccessHelpers } from '../../../../tests/support/aot.ts';
 import { WAYS, core as makeCore, install, installed, words } from './driver.ts';
 
 const CODE = 0x10000, DIRECT = 0x100000, MAPPED = 0x200000, FRAMES = 0x300000, PAGE = 0x1000;
@@ -76,7 +76,7 @@ function pageMap(e: Engine): void {
 const MAP_EDGES = [MAPPED, MAPPED + PAGE, MAPPED + 2 * PAGE, MAPPED + 3 * PAGE, MAPPED + 4 * PAGE];
 
 // What the tests reach below the package's API (engines.test.ts): the exports, the allocator and the address of an engine.
-type Raw = { x: Record<string, (...a: unknown[]) => unknown>; memory: WebAssembly.Memory; wide: boolean; malloc(n: number): number; big(n: number): number | bigint };
+type Raw = { x: Record<string, (...a: unknown[]) => unknown>; memory: WebAssembly.Memory; wide: boolean; malloc(n: number): number; release(p: number): void; big(n: number): number | bigint };
 const raw = (core: Core): Raw => core as unknown as Raw;
 // A frame region of 4 pages whose last has no frame (armu_mem_map_frames, prot R | W).
 function frames(core: Core, e: Engine): void {
@@ -218,6 +218,80 @@ test.for(['direct', 'mapped'])('every store over compiled %s code agrees with th
   expect(run(await makeCore(module, 0))).toEqual(run(await makeCore(oracleModule, null)));
 });
 
+test('recorded code reuses both mapped translations beside a frame region', async ({ module, aotModule }) => {
+  const pages: AotPage[] = [];
+  const run = (core: Core, aot?: WebAssembly.Module[]): number => {
+    using e = core.newEngine({ aot });
+    frames(core, e);
+    e.map(CODE, PAGE, { read: true, execute: true });
+    e.map(MAPPED, PAGE, RW);
+    // Prime both tables, then copy the first word to the next through the remembered page.
+    e.write(CODE, new Uint8Array(new Uint32Array([0x14000001, 0xf9000002, 0xf9400001, 0xf9000401, 0xf9400403, 0xd4200000]).buffer));
+    using cpu = e.newCpu();
+    cpu.state.setX(0, MAPPED);
+    cpu.state.setX(2, 37);
+    cpu.state.pc = BigInt(CODE);
+    expect(cpu.run()).toMatchObject({ fault: 'brk' });
+    expect(cpu.state.x(3)).toBe(37n);
+    return e.jitStats().aotMatches;
+  };
+  run(await makeCore(module, 0, pages));
+  const core = await makeCore(aotModule, null);
+  const r = raw(core), counter = r.malloc(4);
+  try {
+    new DataView(r.memory.buffer).setUint32(counter, 0, true);
+    const aot = install(pages.map((p) => ({ ...p, code: countAccessHelpers(p.code, counter, r.wide) })));
+    expect(run(core, aot)).toBeGreaterThan(0);
+    expect(new DataView(r.memory.buffer).getUint32(counter, true)).toBe(2);
+  } finally {
+    r.release(counter);
+  }
+});
+
+test('a remembered store beside a frame region checks the whole address, permissions and newly decoded code', async ({ ways }) => {
+  const runs = await ways.run((core) => {
+    using e = core.newEngine();
+    frames(core, e);
+    e.map(CODE, PAGE, { read: true, execute: true });
+    e.map(MAPPED, PAGE, { ...RW, execute: true });
+    // b next, str x2, [x0], brk
+    e.write(CODE, new Uint8Array(new Uint32Array([0x14000001, 0xf9000002, 0xd4200000]).buffer));
+    using cpu = e.newCpu();
+    const store = (addr: number, value: bigint): CoreEvent => {
+      cpu.state.setX(0, addr);
+      cpu.state.setX(2, value);
+      cpu.state.pc = BigInt(CODE);
+      return cpu.run();
+    };
+    const execute = (): bigint => {
+      cpu.state.pc = BigInt(MAPPED);
+      expect(cpu.run()).toMatchObject({ fault: 'brk' });
+      return cpu.state.x(1);
+    };
+    // Prime the write entry before the first fetch of mov x1, #7 followed by brk.
+    expect(store(MAPPED, 0xd4200000d28000e1n)).toMatchObject({ fault: 'brk' });
+    expect(execute()).toBe(7n);
+    expect(store(MAPPED, 0xd4200000d2800121n)).toMatchObject({ fault: 'brk' });
+    expect(execute()).toBe(9n);
+
+    const data = MAPPED + PAGE;
+    e.map(data, PAGE, RW);
+    expect(store(data + PAGE - 8, 1n)).toMatchObject({ fault: 'brk' });
+    const crossing = store(data + PAGE - 4, 2n);
+    const alias = store(data + 2 ** 32, 3n);
+    e.protect(data, PAGE, { read: true });
+    const denied = store(data, 4n);
+    const bytes = e.read(data + PAGE - 8, 8);
+    e.unmap(data, PAGE);
+    const absent = store(data, 5n);
+    for (const ev of [crossing, alias, absent]) expect(ev).toMatchObject({ fault: 'write', protection: false });
+    expect(denied).toMatchObject({ fault: 'write', protection: true });
+    return { crossing, alias, denied, bytes, absent };
+  });
+  expect(runs.aot.stats.aotMatched).toBeGreaterThan(0);
+  for (const way of WAYS) expect(runs[way].result, way).toEqual(runs.interp.result);
+});
+
 test.for(['frames', 'page map'])('short call crossing a page on %s', (mapping, { core }) => {
   using e = core.newEngine();
   if (mapping === 'frames') frames(core, e);
@@ -245,4 +319,44 @@ test.for(['frames', 'page map'])('short call crossing a page on %s', (mapping, {
   expect(run(edge)).toBe(0x1700000011n);
   expect(e.jitStats().links - before.links).toBe(2);
   expect(e.jitStats().insns - before.insns).toBe(3);
+});
+
+test('consecutive vector transfers stop at the first fault with only prior writebacks', async ({ ways }) => {
+  const edge = DIRECT + PAGE;
+  const transfers = [
+    [0x4c9f7801, 16, 0], // st1 {v1.4s}, [x0], #16
+    ...[4, 8, 16].flatMap((size, i) => {
+      const single = [0xbd000001, 0xfd000001, 0x3d800001][i];
+      const pair = 0x2d000801 | (i << 30);
+      return [
+        [single, size, 1 << 10], [pair, size * 2, 2 << 15], // contiguous offsets
+        [(single & ~0x01000000) | (size << 12) | 0x400, size, 0], // post-index
+        [pair ^ 0x01810000, size * 2, 0],
+      ];
+    }),
+  ];
+  for (const [store, size, stride] of transfers) for (const word of [store, store | 0x400000]) {
+    const ops = Array.from({ length: 4 }, (_, j) => word + j * stride);
+    const program = Buffer.from(new Uint32Array([...ops, 0xd4200000]).buffer);
+    const r = await ways.run((c) => {
+      using e = c.newEngine();
+      e.map(CODE, PAGE, { read: true, execute: true });
+      e.write(CODE, program);
+      e.mapDirect(DIRECT, PAGE, RW);
+      e.map(edge, PAGE, {});
+      using cpu = e.newCpu();
+      return [4 * size, 3 * size, 2 * size - 1, size, 0].map((left) => {
+        e.write(edge - 128, new Uint8Array(words(32, left).buffer));
+        for (const v of [1, 2]) cpu.state.setV(v, new Uint8Array(16).fill(v));
+        cpu.state.setX(0, edge - left);
+        cpu.state.pc = BigInt(CODE);
+        const event = cpu.run();
+        expect(event).toMatchObject(left === 4 * size ? { fault: 'brk' } : { fault: word & 0x400000 ? 'read' : 'write', protection: true });
+        return { event, state: Buffer.from(cpu.state.save()), data: Buffer.from(e.read(edge - 128, 128)) };
+      });
+    });
+    expect(r.jit0.stats.compiled).toBeGreaterThan(0);
+    expect(r.aot.stats.aotMatched).toBeGreaterThan(0);
+    for (const way of WAYS) expect(r[way].result, way).toEqual(r.interp.result);
+  }
 });

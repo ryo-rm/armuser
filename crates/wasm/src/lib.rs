@@ -1,9 +1,9 @@
 // WebAssembly entry of the Linux layer. The armu_host table is filled with the imports that host_imports.js forwards to the embedder's host object.
 // core::arch::wasm64 (memory.grow of the plain module) is unstable; the wasm64 build already needs the nightly and -Zbuild-std.
-#![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
+#![cfg_attr(all(target_arch = "wasm64", target_os = "unknown"), feature(simd_wasm64))]
 use armuser_core::ffi::armu_strerror;
 use armuser_core::ffi::{ARMU_ERR_BUSY, ARMU_ERR_FORMAT, ARMU_ERR_HOST, ARMU_ERR_NOMEM, ARMU_ERR_STATE, ARMU_ERR_UNIMPL, ARMU_OK};
-use armuser_linux::host::{ArmuHost, ArmuHostIoctlCall, ArmuHostStat, ArmuHostStatfs};
+use armuser_linux::host::{ArmuHost, ArmuHostIoctlCall, ArmuHostKillCall, ArmuHostProcessExit, ArmuHostStat, ArmuHostStatfs};
 use armuser_linux::{
     armu_linux_after_restore, armu_linux_charged, armu_linux_drop_code_cache, armu_linux_exec, armu_linux_exec_read, armu_linux_first_touch_chain,
     armu_linux_first_touch_totals, armu_linux_free, armu_linux_memory_mapping_name, armu_linux_memory_mappings, armu_linux_memory_process,
@@ -67,6 +67,9 @@ extern "C" {
     fn armu_host_recvfrom(fd: i32, name: *mut u8, name_len: usize, buf: *mut c_void, n: usize) -> i32;
     fn armu_host_ioctl(fd: i32, call: *const ArmuHostIoctlCall) -> i32;
     fn armu_host_mappable(fd: i32, offset: u64, len: u64, prot: u32) -> i32;
+    fn armu_host_kill(call: *const c_void) -> i32;
+    fn armu_host_job_change(pid: i32, pgid: i32, wstatus: u32);
+    fn armu_host_process_exit(event: *const c_void);
 }
 
 // Not of the host table: the page source of a run that has one (linux.h, armu_page_source_fn, without its user argument). The embedder writes the
@@ -193,6 +196,25 @@ unsafe extern "C" fn h_ioctl(_: *mut c_void, fd: i32, call: *const ArmuHostIoctl
 unsafe extern "C" fn h_mappable(_: *mut c_void, fd: i32, offset: u64, len: u64, prot: u32) -> i32 {
     armu_host_mappable(fd, offset, len, prot)
 }
+unsafe extern "C" fn h_kill(_: *mut c_void, call: *const ArmuHostKillCall) -> i32 {
+    const _: () = assert!(core::mem::size_of::<ArmuHostKillCall>() >= 28);
+    armu_host_kill(call.cast())
+}
+
+unsafe extern "C" fn h_job_change(_: *mut c_void, pid: i32, pgid: i32, wstatus: u32) {
+    armu_host_job_change(pid, pgid, wstatus)
+}
+
+unsafe extern "C" fn h_process_exit(_: *mut c_void, event: *const ArmuHostProcessExit) {
+    #[cfg(target_family = "wasm")]
+    const _: () = {
+        assert!(core::mem::offset_of!(ArmuHostProcessExit, fault_address) == 24);
+        assert!(core::mem::offset_of!(ArmuHostProcessExit, comm) == 40);
+        assert!(core::mem::offset_of!(ArmuHostProcessExit, thread_comm) == 56);
+        assert!(core::mem::size_of::<ArmuHostProcessExit>() >= 72);
+    };
+    armu_host_process_exit(event.cast())
+}
 
 struct Table(ArmuHost);
 unsafe impl Sync for Table {} // user is null and never dereferenced
@@ -230,6 +252,9 @@ static HOST: Table = Table(ArmuHost {
     recvfrom: Some(h_recvfrom),
     ioctl: Some(h_ioctl),
     mappable: Some(h_mappable),
+    kill: Some(h_kill),
+    job_change: Some(h_job_change),
+    process_exit: Some(h_process_exit),
     ..ArmuHost::EMPTY
 });
 
@@ -273,6 +298,85 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
     groups_len: u32,
     #[cfg(armuser_shared_memory)] processors: u32,
 ) -> *mut ArmuLinux {
+    #[cfg(not(armuser_shared_memory))]
+    let processors = 1;
+    armu_wasm_linux_new_with_reported_memory(
+        mem_mib,
+        code_chunk_insns,
+        first_touch_frames,
+        exact_budget,
+        hostcall_region_size,
+        profile_period,
+        profile_limit,
+        host_devices,
+        uid,
+        gid,
+        cwd,
+        groups,
+        groups_len,
+        processors,
+        0,
+    )
+}
+
+// Keep the original entry for callers that do not supply the final i64: WebAssembly needs a BigInt for it.
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_new_with_reported_memory(
+    mem_mib: u32,
+    code_chunk_insns: u32,
+    first_touch_frames: u32,
+    exact_budget: u32,
+    hostcall_region_size: u64,
+    profile_period: u64,
+    profile_limit: u64,
+    host_devices: u32,
+    uid: u32,
+    gid: u32,
+    cwd: *const c_char,
+    groups: *const u32,
+    groups_len: u32,
+    processors: u32,
+    reported_memory_bytes: u64,
+) -> *mut ArmuLinux {
+    armu_wasm_linux_new_with_options(
+        mem_mib,
+        code_chunk_insns,
+        first_touch_frames,
+        exact_budget,
+        hostcall_region_size,
+        profile_period,
+        profile_limit,
+        host_devices,
+        uid,
+        gid,
+        cwd,
+        groups,
+        groups_len,
+        processors,
+        reported_memory_bytes,
+        0,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_new_with_options(
+    mem_mib: u32,
+    code_chunk_insns: u32,
+    first_touch_frames: u32,
+    exact_budget: u32,
+    hostcall_region_size: u64,
+    profile_period: u64,
+    profile_limit: u64,
+    host_devices: u32,
+    uid: u32,
+    gid: u32,
+    cwd: *const c_char,
+    groups: *const u32,
+    groups_len: u32,
+    processors: u32,
+    reported_memory_bytes: u64,
+    monotonic_passthrough: u32,
+) -> *mut ArmuLinux {
     let cfg = ArmuLinuxConfig {
         host: &HOST.0,
         memory_bytes: (mem_mib as u64) << 20,
@@ -288,8 +392,9 @@ pub unsafe extern "C" fn armu_wasm_linux_new(
         cwd,
         groups,
         groups_len,
-        #[cfg(armuser_shared_memory)]
-        processors,
+        processors: if cfg!(armuser_shared_memory) { processors } else { 1 },
+        reported_memory_bytes,
+        monotonic_passthrough: u64::from(monotonic_passthrough),
         ..ArmuLinuxConfig::default()
     };
     let mut p: *mut ArmuLinux = std::ptr::null_mut();
@@ -426,13 +531,13 @@ pub unsafe extern "C" fn armu_wasm_linux_free(p: *mut ArmuLinux) {
     armu_linux_free(p)
 }
 
-// The call that follows a restore of a snapshot (linux.h, "Snapshot and restore"): 0, or -1 if p is null or the host has no monotonic clock.
+// As for exec, 1 means ARMU_ERR_FORMAT. Other failures keep their original -1.
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_after_restore(p: *mut ArmuLinux) -> i32 {
-    if armu_linux_after_restore(p) == ARMU_OK {
-        0
-    } else {
-        -1
+    match armu_linux_after_restore(p) {
+        ARMU_OK => 0,
+        ARMU_ERR_FORMAT => 1,
+        _ => -1,
     }
 }
 
@@ -566,6 +671,39 @@ pub unsafe extern "C" fn armu_wasm_linux_conn_shutdown(p: *mut ArmuLinux, conn: 
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_conn_close(p: *mut ArmuLinux, conn: i32) -> i32 {
     armuser_linux::armu_linux_conn_close(p, conn)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_open_stdio(p: *mut ArmuLinux, rows: u32, columns: u32) -> i32 {
+    armuser_linux::armu_linux_pty_master_open_stdio(p, rows, columns)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_write(p: *mut ArmuLinux, master: i32, buf: *const u8, n: usize) -> i32 {
+    armuser_linux::armu_linux_pty_master_write(p, master, buf, n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_read(p: *mut ArmuLinux, master: i32, buf: *mut u8, n: usize) -> i32 {
+    armuser_linux::armu_linux_pty_master_read(p, master, buf, n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_poll(p: *mut ArmuLinux, master: i32, events: u32) -> i32 {
+    armuser_linux::armu_linux_pty_master_poll(p, master, events)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_resize(p: *mut ArmuLinux, master: i32, rows: u32, columns: u32) -> i32 {
+    armuser_linux::armu_linux_pty_master_resize(p, master, rows, columns)
+}
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_close(p: *mut ArmuLinux, master: i32) -> i32 {
+    armuser_linux::armu_linux_pty_master_close(p, master)
+}
+
+/// # Safety
+/// The handle follows the contract of `armu_linux_pty_master_poll` in linux.h.
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_pty_master_ended(p: *mut ArmuLinux, master: i32, stop: u32) -> i32 {
+    armuser_linux::pty_master_ended(p, master, stop)
 }
 
 // The memory report and the record of first touches (linux.h, "Memory report" and "First touch"), with the sizes and indices as 32-bit numbers and the

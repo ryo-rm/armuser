@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { expect } from 'vitest';
 import { spawn } from '@armuser/linux/host-memory';
-import { built } from '../../../tests/support/built.ts';
+import { built } from '../../../tests/support/pinned.ts';
 import { linuxTest } from './fixtures.ts';
 import { collect, rootWith, text } from './spawn_guests.ts';
 

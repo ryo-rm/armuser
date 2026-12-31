@@ -1,57 +1,80 @@
-// Floating-point unary instructions on vectors and scalars, in single and double precision: FABS, FNEG, FSQRT, the estimates FRECPE and FRSQRTE (vector and scalar),
-// FRECPX (scalar), and the integer estimates URECPE and URSQRTE.
-// The estimates are the architected 8-bit (9-bit for the integer forms) approximations (RecipEstimate, RecipSqrtEstimate of Arm DDI 0487). Both come from an integer function of the leading bits, so they are exact
-// on every host. A NaN operand is quieted (IOC when it was signalling; the default NaN under FPCR.DN), a zero gives an infinity and DZC, and a reciprocal too
-// large for the format overflows (OFC and IXC, an infinity or the largest finite number as FPCR.RMode says). Under FPCR.FZ a denormal operand is a zero (IDC)
-// and a reciprocal estimate below the smallest normal number is a zero with UFC. FABS and FNEG only move the sign bit, as the scalar forms do.
-use crate::vmem::Mem;
+#![forbid(unsafe_code)]
+
+use crate::bits::{byte, field, low32, operand, Reg};
 use crate::decode::{Insn, Op, EMPTY};
 use crate::features::Feat;
-use crate::fp::{bias, dnan, expm, fbits, frac, fz, isinf, isnan, iszero, nan_result, overflows_to_inf, rmode, sign};
+use crate::fp::{bias, dnan, expm, fbits, frac, fz, isinf, isnan, iszero, nan_result, overflows_to_inf, rmode, sign, Precision};
+use crate::simd_operands::Shape;
 use crate::state::*;
+use crate::vmem::Mem;
 
 pub const REPORTS: &[Feat] = &[];
 pub const ENDS_BLOCK: bool = false;
 pub const TOP: u32 = super::top(&[0x0e, 0x1e]);
 
-// Insn: a = the kind below, b = 1 for double precision, c = 1 for a 128-bit vector, imm = 1 for the scalar forms, rn and rd.
+#[cfg(feature = "jit")]
 pub(crate) const FABS: u8 = 0;
+#[cfg(feature = "jit")]
 pub(crate) const FNEG: u8 = 1;
-const FRECPE: u8 = 2;
-const FRSQRTE: u8 = 3;
+#[cfg(all(feature = "jit", feature = "wasm-float"))]
 pub(crate) const FSQRT: u8 = 4;
-const URECPE: u8 = 5;
-const URSQRTE: u8 = 6;
-const FRECPX: u8 = 7;
 
+operand!(Kind, 7, Abs = 0, Neg = 1, Recip = 2, Rsqrt = 3, Sqrt = 4, UnsignedRecip = 5, UnsignedRsqrt = 6, Exponent = 7);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unary {
+    pub(crate) rd: Reg,
+    pub(crate) rn: Reg,
+    pub(crate) shape: Shape,
+    pub(crate) precision: Precision,
+    pub(crate) kind: Kind,
+}
+impl Unary {
+    fn decode(w: u32) -> Option<Result<Self, &'static str>> {
+        let vector = w & 0x9f3e_0c00 == 0x0e20_0800;
+        let scalar = w & 0xdf3e_0c00 == 0x5e20_0800;
+        if !vector && !scalar {
+            return None;
+        }
+        let precision = Precision::new(byte(w, 22, 1));
+        let shape = if scalar { Shape::Scalar } else { Shape::vector(byte(w, 30, 1)) };
+        let (u, hi, opcode) = (field(w, 29, 1), field(w, 23, 1), field(w, 12, 5));
+        let (kind, name) = match (opcode, u, hi) {
+            (0x0f, 0, 1) if vector => (Kind::Abs, "FABS (vector, 1D reserved)\0"),
+            (0x0f, 1, 1) if vector => (Kind::Neg, "FNEG (vector, 1D reserved)\0"),
+            (0x1d, 0, 1) => (Kind::Recip, "FRECPE (1D reserved)\0"),
+            (0x1d, 1, 1) => (Kind::Rsqrt, "FRSQRTE (1D reserved)\0"),
+            (0x1f, 1, 1) if vector => (Kind::Sqrt, "FSQRT (vector, 1D reserved)\0"),
+            (0x1f, 0, 1) if scalar => (Kind::Exponent, ""),
+            (0x1c, 0, 1) if vector && precision == Precision::Single => (Kind::UnsignedRecip, ""),
+            (0x1c, 1, 1) if vector && precision == Precision::Single => (Kind::UnsignedRsqrt, ""),
+            _ => return None,
+        };
+
+        if shape == Shape::D64 && precision == Precision::Double {
+            return Some(Err(name));
+        }
+        Some(Ok(Self { rd: Reg::new(byte(w, 0, 5)), rn: Reg::new(byte(w, 5, 5)), shape, precision, kind }))
+    }
+    fn store(self) -> Insn {
+        Insn {
+            op: Op::VEC_FP_UNARY,
+            rd: self.rd.number(),
+            rn: self.rn.number(),
+            a: self.kind.code(),
+            b: self.precision.code(),
+            c: u8::from(self.shape != Shape::D64),
+            imm: i64::from(self.shape == Shape::Scalar),
+            ..EMPTY
+        }
+    }
+    #[inline]
+    pub(crate) fn of(i: &Insn) -> Self {
+        Self { rd: Reg::new(i.rd), rn: Reg::new(i.rn), kind: Kind::new(i.a), precision: Precision::new(i.b), shape: Shape::of(i.imm, i.c) }
+    }
+}
 pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
-    let vector = (w & 0x9f3e_0c00) == 0x0e20_0800;
-    let scalar = (w & 0xdf3e_0c00) == 0x5e20_0800;
-    if !vector && !scalar {
-        return None;
-    }
-    let (u, hi, dbl, opcode) = ((w >> 29) & 1, (w >> 23) & 1, ((w >> 22) & 1) as u8, (w >> 12) & 31);
-    let mut i = Insn { op: Op::VEC_FP_UNARY, rd: (w & 31) as u8, rn: ((w >> 5) & 31) as u8, b: dbl, c: ((w >> 30) & 1) as u8, imm: scalar as i64, ..EMPTY };
-    let (kind, name) = match (opcode, u, hi) {
-        (0x0f, 0, 1) if vector => (FABS, "FABS (vector, 1D reserved)\0"),
-        (0x0f, 1, 1) if vector => (FNEG, "FNEG (vector, 1D reserved)\0"),
-        (0x1d, 0, 1) => (FRECPE, "FRECPE (1D reserved)\0"),
-        (0x1d, 1, 1) => (FRSQRTE, "FRSQRTE (1D reserved)\0"),
-        (0x1f, 1, 1) if vector => (FSQRT, "FSQRT (vector, 1D reserved)\0"),
-        (0x1f, 0, 1) if scalar => (FRECPX, ""),
-        (0x1c, 0, 1) if vector && dbl == 0 => (URECPE, ""),
-        (0x1c, 1, 1) if vector && dbl == 0 => (URSQRTE, ""),
-        _ => return None,
-    };
-    i.a = kind;
-    // The vector forms of the floating-point kinds have no 1D arrangement; the integer ones have no doubleword.
-    if vector && i.c == 0 && dbl == 1 {
-        return Some(Err(name));
-    }
-    if kind == URECPE || kind == URSQRTE {
-        i.b = 0;
-    }
-    Some(Ok(i))
+    Unary::decode(w).map(|r| r.map(Unary::store))
 }
 
 // The 8-bit estimate of 1 / x for x in [256, 511] read as 0.5 <= x / 512 < 1: the result lies in [256, 511].
@@ -83,11 +106,14 @@ const fn rsqrt_root(a: u32) -> u32 {
 const RSQRT: [u16; 384] = {
     let mut t = [0u16; 384];
     let mut x = 128u32;
-    while x < 512 {
+    let mut tail = t.as_mut_slice();
+    while let Some((entry, rest)) = tail.split_first_mut() {
         let a = if x < 256 { 2 * x + 1 } else { 2 * (x & !1) + 2 };
         let c = rsqrt_root(a);
         let c = if c < 513 { 513 } else { c };
-        t[(x - 128) as usize] = (c / 2) as u16;
+        let [a, b, ..] = (c / 2).to_le_bytes();
+        *entry = u16::from_le_bytes([a, b]);
+        tail = rest;
         x += 1;
     }
     t
@@ -96,8 +122,8 @@ const RSQRT: [u16; 384] = {
 #[inline(always)]
 pub(crate) fn rsqrt_estimate(x: u32) -> u32 {
     // Callers pass x in [128, 511]; the saturated 0 for anything else cannot be reached.
-    match x.checked_sub(128).and_then(|i| RSQRT.get(i as usize)) {
-        Some(&e) => e as u32,
+    match x.checked_sub(128).and_then(|i| RSQRT.get(crate::bits::index(i))) {
+        Some(&e) => u32::from(e),
         None => 0,
     }
 }
@@ -113,9 +139,9 @@ pub(crate) struct Lead {
 pub(crate) fn lead(e: u32, f: u64, fbits: u32, bias: i32) -> Lead {
     let sig = f | if e == 0 { 0 } else { 1u64 << fbits };
     let p = 63u32.saturating_sub(sig.leading_zeros()); // place of the leading one
-    // The unit of f is 2^(1 - bias - fbits) for a subnormal and for the smallest normal exponent alike.
-    let exp = e.max(1) as i32 - bias - fbits as i32 + p as i32;
-    let top8 = (if p >= 8 { sig >> (p - 8) } else { sig << (8 - p) } & 255) as u32;
+                                                       // The unit of f is 2^(1 - bias - fbits) for a subnormal and for the smallest normal exponent alike.
+    let exp = e.max(1).cast_signed() - bias - fbits.cast_signed() + p.cast_signed();
+    let top8 = low32(if p >= 8 { sig >> (p - 8) } else { sig << (8 - p) } & 255);
     Lead { exp, top8 }
 }
 
@@ -124,13 +150,13 @@ pub(crate) fn lead(e: u32, f: u64, fbits: u32, bias: i32) -> Lead {
 // is the same value as a subnormal: the significand with its leading one moves down by the missing powers of two.
 #[inline(always)]
 pub(crate) fn recip_fields(l: &Lead, fbits: u32, bias: i32) -> Option<u64> {
-    let fraction = (recip_estimate(256 | l.top8) & 255) as u64;
+    let fraction = u64::from(recip_estimate(256 | l.top8) & 255);
     let sig = (1u64 << fbits) | (fraction << (fbits - 8));
     let biased = bias - 1 - l.exp;
     if biased > 2 * bias {
         return None;
     }
-    Some(if biased >= 1 { ((biased as u64) << fbits) | (sig & ((1u64 << fbits) - 1)) } else { sig >> (1 - biased).clamp(0, 63) })
+    Some(if biased >= 1 { (u64::from(biased.cast_unsigned()) << fbits) | (sig & ((1u64 << fbits) - 1)) } else { sig >> (1 - biased).clamp(0, 63) })
 }
 
 // The exponent and fraction fields of the estimate of 1 / sqrt(x). x is scaled by an even power of two into [0.25, 1): [0.5, 1) when exp is odd, [0.25, 0.5)
@@ -140,14 +166,14 @@ pub(crate) fn recip_fields(l: &Lead, fbits: u32, bias: i32) -> Option<u64> {
 pub(crate) fn rsqrt_fields(l: &Lead, fbits: u32, bias: i32) -> u64 {
     let odd = l.exp & 1;
     let scaled = if odd == 1 { 256 | l.top8 } else { 128 | (l.top8 >> 1) };
-    let fraction = (rsqrt_estimate(scaled) & 255) as u64;
+    let fraction = u64::from(rsqrt_estimate(scaled) & 255);
     let biased = bias - ((l.exp + 2 - odd) >> 1);
-    ((biased as u64) << fbits) | (fraction << (fbits - 8))
+    (u64::from(biased.cast_unsigned()) << fbits) | (fraction << (fbits - 8))
 }
 
 #[inline(always)]
-fn exp_of<const D: bool>(u: u64) -> i32 {
-    ((u & expm::<D>()) >> fbits::<D>()) as i32
+fn exp_of<const D: bool>(u: u64) -> u32 {
+    low32((u & expm::<D>()) >> fbits::<D>())
 }
 
 // The NaN result for a NaN operand.
@@ -169,7 +195,7 @@ fn frecpe<const D: bool>(u: u64, fl: &mut u32) -> u64 {
         *fl |= FPSR_DZC;
         return s | expm::<D>();
     }
-    match recip_fields(&lead(exp_of::<D>(u) as u32, u & frac::<D>(), fbits::<D>(), bias::<D>()), fbits::<D>(), bias::<D>()) {
+    match recip_fields(&lead(exp_of::<D>(u), u & frac::<D>(), fbits::<D>(), bias::<D>()), fbits::<D>(), bias::<D>()) {
         Some(r) if (r & expm::<D>()) == 0 && (*fl & FPCR_FZ) != 0 => {
             *fl |= FPSR_UFC;
             s
@@ -200,7 +226,7 @@ fn frsqrte<const D: bool>(u: u64, fl: &mut u32) -> u64 {
     if isinf::<D>(u) {
         return 0;
     }
-    rsqrt_fields(&lead(exp_of::<D>(u) as u32, u & frac::<D>(), fbits::<D>(), bias::<D>()), fbits::<D>(), bias::<D>())
+    rsqrt_fields(&lead(exp_of::<D>(u), u & frac::<D>(), fbits::<D>(), bias::<D>()), fbits::<D>(), bias::<D>())
 }
 
 fn frecpx<const D: bool>(u: u64, fl: &mut u32) -> u64 {
@@ -208,67 +234,70 @@ fn frecpx<const D: bool>(u: u64, fl: &mut u32) -> u64 {
     if isnan::<D>(u) {
         return quieted::<D>(u, fl);
     }
-    let e = exp_of::<D>(u) as u64;
+    let e = u64::from(exp_of::<D>(u));
     let all = expm::<D>() >> fbits::<D>();
     // the exponent inverted; a zero or subnormal operand gives the largest finite exponent
     let re = if e == 0 { all - 1 } else { !e & all };
     (u & sign::<D>()) | (re << fbits::<D>())
 }
 
-// One element of a floating-point kind.
-#[inline(always)]
-fn element<const D: bool>(kind: u8, u: u64, fl: &mut u32) -> u64 {
-    match kind {
-        FABS => u & !sign::<D>(),
-        FNEG => u ^ sign::<D>(),
-        FRECPE => frecpe::<D>(u, fl),
-        FRSQRTE => frsqrte::<D>(u, fl),
-        FSQRT => crate::fp::sqrt::<D>(u, fl),
-        _ => frecpx::<D>(u, fl),
-    }
-}
-
-fn integer_element(kind: u8, x: u64) -> u64 {
-    let x = x as u32;
-    let r = if kind == URECPE {
-        if x >> 31 == 0 {
-            u32::MAX
-        } else {
-            recip_estimate(x >> 23) << 23
+impl Unary {
+    #[inline(always)]
+    fn map(self, (lo, hi): (u64, u64), mut op: impl FnMut(u64) -> u64) -> (u64, u64) {
+        match self.precision {
+            Precision::Double => (op(lo), if self.shape == Shape::Q128 { op(hi) } else { 0 }),
+            Precision::Single => {
+                let mut half = |v: u64| op(u64::from(low32(v))) | (op(v >> 32) << 32);
+                match self.shape {
+                    Shape::Q128 => (half(lo), half(hi)),
+                    Shape::D64 => (half(lo), 0),
+                    Shape::Scalar => (op(u64::from(low32(lo))), 0),
+                }
+            }
         }
-    } else if x >> 30 == 0 {
-        u32::MAX
-    } else {
-        rsqrt_estimate(x >> 23) << 23
-    };
-    r as u64
-}
-
-#[inline(never)]
-fn run(i: &Insn, st: &mut CpuState) -> Flow {
-    let q = u128::from_le_bytes(vr(st, i.rn));
-    let d = i.b != 0;
-    let width = if d { 64 } else { 32 };
-    let lanes = if i.imm != 0 { 1 } else { (if i.c != 0 { 128 } else { 64 }) / width };
-    let mask = if d { u64::MAX } else { 0xffff_ffff };
-    let (mut out, mut fl) = (0u128, fp_env(st));
-    for k in 0..lanes {
-        let x = ((q >> (k * width)) as u64) & mask;
-        let r = if i.a == URECPE || i.a == URSQRTE {
-            integer_element(i.a, x)
-        } else if d {
-            element::<true>(i.a, x, &mut fl)
-        } else {
-            element::<false>(i.a, x, &mut fl)
-        };
-        out |= ((r & mask) as u128) << (k * width);
     }
-    fp_done(st, fl);
-    vw(st, i.rd, out.to_le_bytes());
-    Flow::Next
+
+    #[inline(always)]
+    fn execute(self, st: &mut CpuState) {
+        let input = st.v_pair(self.rn);
+        let mut fl = fp_env(st);
+        let mask = match self.precision {
+            Precision::Single => 0x8000_0000_8000_0000,
+            Precision::Double => 1 << 63,
+        };
+        let sign_op = |remove: u64, toggle: u64| {
+            let f = |v| (v & !remove) ^ toggle;
+            (f(input.0), if self.shape == Shape::Q128 { f(input.1) } else { 0 })
+        };
+        let double = self.precision == Precision::Double;
+        let result = match self.kind {
+            Kind::Abs => sign_op(mask, 0),
+            Kind::Neg => sign_op(0, mask),
+            Kind::UnsignedRecip => self.map(input, |x| u64::from(if x >> 31 == 0 { u32::MAX } else { recip_estimate(low32(x) >> 23) << 23 })),
+            Kind::UnsignedRsqrt => self.map(input, |x| u64::from(if x >> 30 == 0 { u32::MAX } else { rsqrt_estimate(low32(x) >> 23) << 23 })),
+            Kind::Recip => self.map(input, |x| if double { frecpe::<true>(x, &mut fl) } else { frecpe::<false>(x, &mut fl) }),
+            Kind::Rsqrt => self.map(input, |x| if double { frsqrte::<true>(x, &mut fl) } else { frsqrte::<false>(x, &mut fl) }),
+            Kind::Sqrt => self.map(input, |x| if double { crate::fp::sqrt::<true>(x, &mut fl) } else { crate::fp::sqrt::<false>(x, &mut fl) }),
+            Kind::Exponent => self.map(input, |x| if double { frecpx::<true>(x, &mut fl) } else { frecpx::<false>(x, &mut fl) }),
+        };
+        if matches!(self.kind, Kind::Recip | Kind::Rsqrt | Kind::Sqrt | Kind::Exponent) {
+            fp_done(st, fl);
+        }
+        st.set_v_pair(self.rd, result);
+    }
 }
 
 #[inline(always)]
 pub fn exec(i: &Insn, st: &mut CpuState, _m: &mut Mem) -> Flow {
-    run(i, st)
+    Unary::of(i).execute(st);
+    Flow::Next
+}
+
+#[test]
+fn unary_operands_round_trip() -> Result<(), &'static str> {
+    for w in [0x0ea0_f820, 0x4ee0_f820, 0x5ee1_d820, 0x2ea1_c820, 0x5ee1_f820] {
+        let op = Unary::decode(w).ok_or("missing unary")??;
+        assert_eq!(Unary::of(&op.store()), op);
+    }
+    Ok(())
 }

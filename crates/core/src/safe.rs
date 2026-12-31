@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // The types of the safe API that carry no unsafe code: errors, flags, events and feature sets. `Engine`, `Cpu` and `FrameTable`,
 // which hold the unsafe code the safe API rests on, are in engine.rs.
 use crate::api::{strerror, SET_WORDS};
@@ -246,7 +248,7 @@ pub(crate) fn event(raw: &RawEvent) -> Result<Event, Error> {
             ARMU_YIELD_STOP_REQUEST => YieldReason::StopRequest,
             _ => return Err(unknown()),
         }),
-        ARMU_EV_SYSCALL => Event::Syscall { imm: raw.code as u16 },
+        ARMU_EV_SYSCALL => Event::Syscall { imm: crate::bits::low16(u64::from(raw.code)) },
         ARMU_EV_HOSTCALL => Event::Hostcall { addr: raw.addr },
         ARMU_EV_FAULT => Event::Fault {
             fault: fault_kind(raw.code & ARMU_FAULT_KIND_MASK).ok_or_else(unknown)?,
@@ -294,29 +296,40 @@ impl Features {
     // The set of the first word, as the core's own lists hold it.
     pub(crate) fn of(word0: u64) -> Features {
         let mut set = [0u64; SET_WORDS];
-        set[0] = word0;
+        if let Some(first) = set.first_mut() {
+            *first = word0;
+        }
         Features(set)
     }
 }
 impl BitOr for Features {
     type Output = Features;
     /// The union.
-    fn bitor(self, other: Features) -> Features {
-        Features(core::array::from_fn(|i| self.0[i] | other.0[i]))
+    fn bitor(mut self, other: Features) -> Features {
+        for (word, rhs) in self.0.iter_mut().zip(other.0) {
+            *word |= rhs;
+        }
+        self
     }
 }
 impl BitAnd for Features {
     type Output = Features;
     /// The intersection.
-    fn bitand(self, other: Features) -> Features {
-        Features(core::array::from_fn(|i| self.0[i] & other.0[i]))
+    fn bitand(mut self, other: Features) -> Features {
+        for (word, rhs) in self.0.iter_mut().zip(other.0) {
+            *word &= rhs;
+        }
+        self
     }
 }
 impl Sub for Features {
     type Output = Features;
     /// The features of this set that are not in `other`.
-    fn sub(self, other: Features) -> Features {
-        Features(core::array::from_fn(|i| self.0[i] & !other.0[i]))
+    fn sub(mut self, other: Features) -> Features {
+        for (word, rhs) in self.0.iter_mut().zip(other.0) {
+            *word &= !rhs;
+        }
+        self
     }
 }
 

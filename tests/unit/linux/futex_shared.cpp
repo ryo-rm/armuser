@@ -291,3 +291,46 @@ TEST_CASE("test_the_robust_locks_of_a_process_that_ends_are_handed_on") {
     CHECK_EQ(g.host.out, kHandedOn);
   }
 }
+
+TEST_CASE("test_wake_and_requeue_settle_a_stopped_futex_wait_only_once") {
+  for (bool early : {false, true}) {
+    for (bool requeue : {false, true}) {
+      Guest c;
+      map_shared(c);
+      c.fork();
+      c.sys(NR_futex, {kAt, kFutexWait, 0, kBuf}, 19);
+      store(c, 19, kResult);
+      c.finish().parent();
+      c.sys(NR_read, {0, kBuf + 32, 1});
+      if (requeue) {
+        c.sys(NR_futex, {kAt, 3, 0, 1, kLock}, 20);
+        futex_wake(c, kLock, 1, 19);
+      } else {
+        futex_wake(c, kAt, 1, 19);
+      }
+      wait_child(c);
+      c.sys(NR_write, {1, kResult, 8}).finish();
+      Proc g;
+      g.start(c, kSmallMem);
+      const uint64_t timeout[2] = {1, 0};
+      g.put(kBuf, timeout, sizeof timeout);
+      g.host.in_open = true;
+      g.host.sleep_again = true;
+      REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+      REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+      REQUIRE_EQ(armu_linux_send_signal(g.p, kFirstChild, 0, 19), ARMU_OK);
+      REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+      CHECK_EQ(g.out.timeout_ns, -1);
+      if (!early) g.host.now_ns += 2000000000ll;
+      g.host.in = "x";
+      REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+      if (early) g.host.now_ns += 2000000000ll;
+      REQUIRE_EQ(armu_linux_send_signal(g.p, kFirstChild, 0, 18), ARMU_OK);
+      REQUIRE_EQ(g.step(0), ARMU_LINUX_EXIT);
+      CHECK_EQ(g.x(19), early ? 1 : 0);
+      if (requeue) CHECK_EQ(g.x(20), early ? 1 : 0);
+      const int64_t result = early ? 0 : -110;
+      CHECK_EQ(g.host.out, std::string(reinterpret_cast<const char *>(&result), sizeof result));
+    }
+  }
+}

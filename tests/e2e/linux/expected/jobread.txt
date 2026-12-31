@@ -1,0 +1,11 @@
+sleeping
+stopped
+read = 1
+EINTR = 0
+blocked CONT resumed = yes
+sleeping
+stopped
+read = 1
+EINTR = 0
+ignored CONT resumed = yes
+exit 0

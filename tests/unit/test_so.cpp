@@ -1,4 +1,4 @@
-// Tests of the loader of shared objects (include/armuser/so.h) on the libraries of tests/so, which tests/so/build.cmake builds: what the loader
+// Tests of the loader of shared objects (include/armuser/so.h) on the libraries of tests/so, which tests/e2e/linux/CMakeLists.txt builds: what the loader
 // links runs on the core, a damaged file fails by name, and the loader agrees with the dynamic linker of a C library that links the same files inside the Linux layer.
 #include <inttypes.h>
 #include <stdio.h>
@@ -1777,6 +1777,7 @@ const armu_host kFiles = {
   nullptr, nullptr, nullptr,   // no streams
   nullptr, nullptr, nullptr,   // no datagrams
   nullptr, nullptr,            // no devices of the host
+  nullptr, nullptr, nullptr, nullptr,
 };
 
 // The names the program's objects go by, in the order both linkers load them: the program, then what it needs, object after object.
@@ -1935,7 +1936,7 @@ TEST_CASE("test_the_loader_agrees_with_the_dynamic_linker_of_a_c_library") {
 
 }  // namespace
 
-// usage: armuser_so_unit [DOCTEST OPTIONS] DIRECTORY, the directory of the libraries that tests/so/build.cmake built.
+// usage: armuser_so_unit [DOCTEST OPTIONS] DIRECTORY, the directory of the libraries that tests/e2e/linux/CMakeLists.txt built.
 int main(int argc, char **argv) {
   doctest::Context context(argc, argv);
   if (argc > 1 && argv[argc - 1][0] != '-') g_dir = argv[argc - 1];

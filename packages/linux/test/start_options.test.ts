@@ -7,10 +7,45 @@ import { withExports } from './patched_module.ts';
 import { memoryHost } from '@armuser/linux/host-memory';
 import { run, start, type Host, type RunOptions } from '@armuser/linux';
 import { HOST_KINDS, failing } from '../../../tests/support/hosts.ts';
-import { CROSSING_CAT, EXIT_ZERO, FORKED_CAT, LINK, elfWithInterpreter, sleeper, stepPastYields } from './step_guests.ts';
+import { CROSSING_CAT, EXIT_ZERO, FORKED_CAT, LINK, MEMORY_INFO, elfWithInterpreter, sleeper, stepPastYields } from './step_guests.ts';
 
 // The host with the functions of the table that the test names taken away: a host object is the table.
 const without = <H extends Host>(host: H, ...names: string[]): H => new Proxy(host, { get: (target, name) => (names.includes(name as string) ? undefined : Reflect.get(target, name)) });
+
+test.for([0, 1024, 8 * 2 ** 30])('reportedMemoryBytes = %i changes only what the guest sees', async (reportedMemoryBytes, { module }) => {
+  const chunks: Buffer[] = [], memoryBytes = 16 << 20;
+  const host = memoryHost({ stdout: bytes => chunks.push(Buffer.from(bytes)) });
+  using session = await start({ module, host, elf: MEMORY_INFO, argv: ['guest'], memoryBytes, reportedMemoryBytes });
+  expect(session.step()).toMatchObject({ kind: 'exit', code: 0 });
+  const run = session.memoryReport().run;
+  expect(run.memoryBytes).toBe(memoryBytes);
+  const total = reportedMemoryBytes || memoryBytes, free = Math.max(0, total - run.heldBytes);
+  const out = Buffer.concat(chunks);
+  expect(out.readBigUInt64LE(32)).toBe(BigInt(total));
+  expect(out.readBigUInt64LE(40)).toBe(BigInt(free));
+  const info = out.toString('ascii', 112);
+  for (const [name, value] of Object.entries({ MemTotal: total, MemFree: free, MemAvailable: free })) {
+    expect(info).toMatch(new RegExp(`^${name}:\\s+${value / 1024} kB$`, 'm'));
+  }
+});
+
+test('reportedMemoryBytes rejects invalid sizes and requires module support only for an override', async ({ moduleBytes }) => {
+  const module = withExports(moduleBytes, entries => entries.filter(e => e.name !== 'armu_wasm_linux_new_with_reported_memory'));
+  const options = { module, host: memoryHost(), elf: EXIT_ZERO, argv: ['guest'] };
+  for (const reportedMemoryBytes of [-1, 0.5, 2 ** 53]) {
+    await expect(start({ ...options, reportedMemoryBytes })).rejects.toThrow(RangeError);
+  }
+  await expect(run({ ...options, reportedMemoryBytes: 0 })).resolves.toEqual({ kind: 'exit', code: 0 });
+  await expect(start({ ...options, reportedMemoryBytes: 2 ** 30 })).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
+});
+
+test('monotonicPassthrough requires a boolean and module support for the opt-in', async ({ moduleBytes }) => {
+  const module = withExports(moduleBytes, entries => entries.filter(e => e.name !== 'armu_wasm_linux_new_with_options'));
+  const options = { module, host: memoryHost(), elf: EXIT_ZERO, argv: ['guest'] };
+  await expect(start({ ...options, monotonicPassthrough: 1 as never })).rejects.toThrow(TypeError);
+  await expect(run({ ...options, monotonicPassthrough: false })).resolves.toEqual({ kind: 'exit', code: 0 });
+  await expect(start({ ...options, monotonicPassthrough: true })).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
+});
 
 test('a module without the direct mmap entry runs with the default and refuses the opt-in', async ({ moduleBytes }) => {
   const module = withExports(moduleBytes, (entries) => entries.filter((e) => e.name !== 'armu_wasm_linux_set_direct_mmap'));

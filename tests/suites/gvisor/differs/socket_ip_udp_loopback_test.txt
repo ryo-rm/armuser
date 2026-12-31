@@ -1,0 +1,2 @@
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/0  # resource temporarily unavailable at socket_ip_udp_generic.cc:617
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/3  # resource temporarily unavailable at socket_ip_udp_generic.cc:617

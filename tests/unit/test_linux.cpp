@@ -2,6 +2,8 @@
 // each group of system calls are in linux/.
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "linux_fixture.h"
+#include "linux/memory.h"
+#include "linux/page_source.h"
 #include "thread_wait.h"
 
 TEST_CASE("test_hwcaps_name_the_features_the_core_reports") {
@@ -247,6 +249,12 @@ TEST_CASE("test_dup3_and_fcntl_share_the_file_and_set_close_on_exec") {
 TEST_CASE("test_brk_and_mmap_hand_out_zeroed_pages_and_munmap_returns_them") {
   Proc g;
   Guest c;
+  // Fault in the pages before dirtying them through the engine.
+  for (uint64_t at : {kBrk0, kStackLo - 0x6000}) {
+    peek(c, at, 10);
+    peek(c, at + kPage, 10);
+  }
+  c.spin();
   c.sys(NR_brk, {0}, 19)
       .sys(NR_brk, {kBrk0 + 0x2000}, 20)
       .sys(NR_brk, {kTop}, 21)                                   // beyond the room: the break stays
@@ -255,15 +263,17 @@ TEST_CASE("test_brk_and_mmap_hand_out_zeroed_pages_and_munmap_returns_them") {
       .sys(NR_munmap, {kStackLo - 0x2000, 0x1000}, 24)           // the middle page of the first area
       .sys(NR_mmap, {0, 0x1000, 3, 0x22, ~0ull, 0}, 25)          // the hole is handed out again
       .sys(NR_mmap, {kBrk0, 0x1000, 3, 0x32, ~0ull, 0}, 26)      // fixed, over the brk heap
-      .sys(NR_munmap, {0, 0x1000}, 0)                            // outside the mmap areas: stops
+      .sys(NR_munmap, {0, 0x1000}, 27)                           // no mapping here
       .finish();
   g.start(c);
+  to_pause(g, c);
   const std::vector<uint8_t> dirt(0x2000, 0xff);
   g.put(kBrk0, dirt.data(), dirt.size());                        // the brk pages must come back zeroed
   g.put(kStackLo - 0x6000, dirt.data(), dirt.size());
+  resume(g);
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented munmap of [0x0, 0x1000): outside the mmap areas");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(27), 0);
   CHECK_EQ(g.x(19), kBrk0);
   CHECK_EQ(g.x(20), kBrk0 + 0x2000);
   CHECK_EQ(g.x(21), kBrk0 + 0x2000);
@@ -406,19 +416,23 @@ TEST_CASE("test_renameat_and_renameat2_move_a_path") {
   Proc g;
   g.host.add("/", true);
   g.host.add("/a", false, "data");
+  g.host.add("/c", false);
   Guest c;
   c.sys(NR_renameat, {kAtFdcwd, kPath, kAtFdcwd, kPath2}, 19)
       .sys(NR_renameat2, {kAtFdcwd, kPath2, kAtFdcwd, kPath, 0}, 20)
       .sys(NR_renameat, {kAtFdcwd, kPath + 0x80, kAtFdcwd, kPath2}, 21)   // missing
-      .sys(NR_renameat2, {kAtFdcwd, kPath, kAtFdcwd, kPath2, 2}, 0)       // RENAME_EXCHANGE
+      .sys(NR_renameat2, {kAtFdcwd, kPath, kAtFdcwd, kPath2, 2}, 22)      // missing exchange target
+      .sys(NR_renameat2, {kAtFdcwd, kPath, kAtFdcwd, kPath + 0xc0, 2}, 0)
       .finish();
   g.start(c);
   g.put_str(kPath, "/a");
   g.put_str(kPath2, "/b");
   g.put_str(kPath + 0x80, "/none");
+  g.put_str(kPath + 0xc0, "/c");
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_STOP);
   CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented renameat2 flags 0x2 (RENAME_EXCHANGE)");
+  CHECK_EQ(g.x(22), -kEnoent);
   CHECK_EQ(g.x(19), 0);
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.x(21), -kEnoent);
@@ -640,26 +654,19 @@ TEST_CASE("test_sysinfo_reports_the_guest_memory") {
 
 
 
-TEST_CASE("test_munmap_mmap_and_brk_ranges_that_wrap_return_errno_or_stop") {
+TEST_CASE("test_munmap_ranges_outside_user_space_return_einval") {
   Proc g;
   Guest c;
-  c.sys(NR_munmap, {kStackLo, ~0ull}, 19)                       // addr + len wraps
-      .sys(NR_munmap, {0xfffffffffffff000ull, 0x2000}, 20)      // wraps past the top
-      .sys(NR_munmap, {0xffffffffffffe000ull, 0x1000}, 21)      // does not wrap, but no mmap area lies there: a named stop
-      .sys(NR_mmap, {0, ~0ull, 3, 0x22, ~0ull, 0}, 22)
-      .sys(NR_mmap, {0xfffffffffffff000ull, 0x1000, 3, 0x32, ~0ull, 0}, 23)
-      .sys(NR_mmap, {0, 0xfffffffffffff001ull, 3, 0x22, ~0ull, 0}, 24)
-      .sys(NR_brk, {~0ull}, 25)
-      .sys(NR_brk, {0}, 26)
-      .sys(NR_brk, {kStackLo + 1}, 27)
+  c.sys(NR_munmap, {kStackLo, ~0ull}, 19)
+      .sys(NR_munmap, {0xfffffffffffff000ull, 0x2000}, 20)
+      .sys(NR_munmap, {0xffffffffffffe000ull, 0x1000}, 21)
       .finish();
   g.start(c);
   g.run();
-  // The third munmap is outside the mmap areas: a named stop, so the run ends before the later calls.
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), -kEinval);
   CHECK_EQ(g.x(20), -kEinval);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented munmap of [0xffffffffffffe000, 0xfffffffffffff000): outside the mmap areas");
+  CHECK_EQ(g.x(21), -kEinval);
 }
 
 TEST_CASE("test_mmap_and_brk_with_huge_arguments_return_errno_and_keep_the_break") {
@@ -719,7 +726,7 @@ TEST_CASE("test_read_write_and_vectors_with_lengths_past_the_end_return_what_fit
   CHECK_EQ(g.x(26), -kEfault);
   CHECK_EQ(g.x(27), -kEfault);
   CHECK_EQ(g.x(28), -kEbadf);
-  CHECK_EQ(g.x(29), -kEbadf);
+  CHECK_EQ(g.x(29), 0);  // The low word names the empty standard input.
 }
 
 TEST_CASE("test_pointers_at_the_end_of_memory_and_unterminated_paths_return_efault_or_enametoolong") {
@@ -787,8 +794,8 @@ TEST_CASE("test_system_calls_with_out_of_range_numbers_return_errno") {
   g.put(kBuf, act, sizeof act);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
-  CHECK_EQ(g.x(19), -kEbadf);
-  CHECK_EQ(g.x(20), -kEbadf);
+  CHECK_EQ(g.x(19), 0);  // close(0)
+  CHECK_EQ(g.x(20), 0);  // dup3(1, 0, 0)
   CHECK_EQ(g.x(21), -kEinval);
   CHECK_EQ(g.x(22), -kEinval);
   CHECK_EQ(g.x(23), -kEfault);
@@ -798,7 +805,7 @@ TEST_CASE("test_system_calls_with_out_of_range_numbers_return_errno") {
   CHECK_EQ(g.x(27), kBrk0 - kBuf);                         // up to the first page that is not mapped
   CHECK_EQ(g.x(28), 8);
   CHECK_EQ(g.x(29), -kEfault);
-  CHECK_EQ(g.x(30), -kEinval);   // "/f" is not a link
+  CHECK_EQ(g.x(30), -kEinval);   // The signed buffer size is negative.
   CHECK_EQ(g.x(18), -kErange);
 }
 
@@ -815,11 +822,14 @@ TEST_CASE("test_sleeps_of_times_that_overflow_do_not_trap") {
   g.put_str(kPath, "/f");
   const int64_t big[2] = {INT64_MAX, 999999999};
   g.put(kIov, big, sizeof big);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
   g.run();
-  // A sleep to a point or for a time past what the clock can count has no deadline: no time ends it, and the host is not asked to sleep through
-  // the end of its clock. The step returns as one that waits for the host alone.
-  CHECK_EQ(g.result, ARMU_LINUX_WAIT);
+  // A time beyond the clock has no deadline. Only an outside signal can end this sleep.
+  REQUIRE_EQ(g.result, ARMU_LINUX_WAIT);
   CHECK_EQ(g.out.timeout_ns, -1);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 0), ARMU_OK);
+  CHECK_EQ(g.step(), ARMU_LINUX_STOP);
+  CHECK_EQ(g.out.reason, ARMU_STOP_DEADLOCK);
   CHECK_EQ(g.host.slept_ns, 0);
   CHECK_EQ(g.x(22), -kEfault);
 }
@@ -847,17 +857,17 @@ TEST_CASE("test_io_uring_setup_answers_as_a_kernel_with_io_uring_disabled_does")
   CHECK_EQ(g.x(20), -1);
 }
 
-// The layer reports Linux 5.10 (linux.h). A call added after it answers ENOSYS, as a 5.10 kernel does, whatever the arguments are, so that a program
-// that probes for it goes on without it. The numbers are those of the pinned table: epoll_pwait2 (5.11), landlock_add_rule (5.13), futex_waitv (5.16),
+// The layer reports Linux 5.10 (linux.h). A later call without a backport answers ENOSYS whatever the arguments are, so that a program
+// that probes for it goes on without it. The numbers are those of the pinned table: landlock_add_rule (5.13), futex_waitv (5.16),
 // cachestat (6.5), fchmodat2 (6.6), mseal (6.10).
 TEST_CASE("test_a_call_added_after_the_baseline_kernel_answers_enosys") {
   Proc g;
   Guest c;
-  c.sys(NR_epoll_pwait2, {}, 19).sys(NR_landlock_add_rule, {~0ull, 1, kBuf}, 20).sys(NR_futex_waitv, {}, 21).sys(NR_cachestat, {}, 22).sys(NR_fchmodat2, {}, 23).sys(NR_mseal, {}, 24).finish();
+  c.sys(NR_landlock_add_rule, {~0ull, 1, kBuf}, 20).sys(NR_futex_waitv, {}, 21).sys(NR_cachestat, {}, 22).sys(NR_fchmodat2, {}, 23).sys(NR_mseal, {}, 24).finish();
   g.start(c);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
-  for (int r = 19; r <= 24; r++) CHECK_EQ(g.x(r), -38);
+  for (int r = 20; r <= 24; r++) CHECK_EQ(g.x(r), -38);
 }
 
 // A call the baseline kernel has but the layer does not implement stops by name, whether its row is out of scope (mount) or todo (inotify_init1). process_madvise
@@ -1141,6 +1151,7 @@ TEST_CASE("test_munmap_of_a_range_that_wraps_only_when_rounded_up_to_a_page_retu
 // An ET_EXEC file with a second PT_LOAD of p_memsz 0 whose p_filesz is 16 and p_vaddr is vaddr.
 int32_t exec_with_empty_segment(Proc &g, uint64_t vaddr) {
   Guest c;
+  peek(c, vaddr, 10);
   c.finish();
   const std::vector<uint8_t> one = elf_of(c.code);
   std::vector<uint8_t> file(one.begin(), one.begin() + 64);
@@ -1163,6 +1174,7 @@ int32_t exec_with_empty_segment(Proc &g, uint64_t vaddr) {
 TEST_CASE("test_a_segment_with_no_memory_size_is_skipped_and_its_file_bytes_are_not_copied") {
   Proc inside;
   CHECK_EQ(exec_with_empty_segment(inside, 0x800000), ARMU_OK);     // inside guest memory, outside the image
+  REQUIRE_EQ(inside.step(), ARMU_LINUX_EXIT);
   const std::vector<uint8_t> at = inside.get(0x800000, 16);
   for (uint8_t b : at) CHECK_EQ(b, 0);
   Proc outside;
@@ -1170,19 +1182,21 @@ TEST_CASE("test_a_segment_with_no_memory_size_is_skipped_and_its_file_bytes_are_
 }
 
 TEST_CASE("test_a_new_process_sees_zeroed_memory_below_the_image") {
+  Guest c;
+  for (uint64_t at : {armu::lnx::kGuestLo, (uint64_t) 0x300000})
+    for (uint64_t off = 0; off < kMiB; off += kPage) peek(c, at + off, 10);
+  c.finish();
   {
     Proc a;
-    Guest c;
-    c.finish();
     a.start(c);
+    REQUIRE_EQ(a.step(), ARMU_LINUX_EXIT);
     const std::vector<uint8_t> dirt(1 << 20, 0xab);
     a.put(armu::lnx::kGuestLo, dirt.data(), dirt.size());
     a.put(0x300000, dirt.data(), dirt.size());
   }
   Proc b;
-  Guest c;
-  c.finish();
   b.start(c);
+  REQUIRE_EQ(b.step(), ARMU_LINUX_EXIT);
   for (uint64_t at : {armu::lnx::kGuestLo, (uint64_t) 0x300000}) {
     const std::vector<uint8_t> v = b.get(at, 1 << 20);
     size_t dirty = 0;
@@ -1245,8 +1259,8 @@ TEST_CASE("test_a_nonblocking_pipe_returns_eagain_and_a_short_write_goes_in_whol
       .sys(NR_write, {4, 0x900000, 1ull << 40}, 21)    // takes what the pipe holds: 65536 bytes
       .sys(NR_write, {4, kPath, 1}, 22)                // full
       .sys(NR_read, {3, kTop - 4, 1ull << 40}, 23)     // only 4 bytes of buffer exist
-      .sys(NR_write, {4, kPath, 4096}, 24)             // at most PIPE_BUF bytes: whole or not at all, and 4 bytes of room are not enough
-      .sys(NR_write, {4, kPath, 4097}, 25)             // more than PIPE_BUF: the part that fits
+      .sys(NR_write, {4, kPath, 4096}, 24)             // the fault left the first page in the pipe
+      .sys(NR_write, {4, kPath, 4097}, 25)             // no slot for a larger write either
       .sys(NR_fcntl, {3, 1}, 26)                       // F_GETFD: close-on-exec
       .sys(NR_fcntl, {3, 3}, 27)                       // F_GETFL: O_NONBLOCK
       .sys(NR_fcntl, {3, 4, 0}, 28)                    // F_SETFL: blocking again
@@ -1259,16 +1273,16 @@ TEST_CASE("test_a_nonblocking_pipe_returns_eagain_and_a_short_write_goes_in_whol
   CHECK_EQ(g.x(20), -kEagain);
   CHECK_EQ(g.x(21), 65536);
   CHECK_EQ(g.x(22), -kEagain);
-  CHECK_EQ(g.x(23), 4);
+  CHECK_EQ(g.x(23), -kEfault);
   CHECK_EQ(g.x(24), -kEagain);
-  CHECK_EQ(g.x(25), 4);
+  CHECK_EQ(g.x(25), -kEagain);
   CHECK_EQ(g.x(26), 1);
   CHECK_EQ(g.x(27), kONonblock);
   CHECK_EQ(g.x(28), 0);
   CHECK_EQ(g.x(29), 0);
 }
 
-TEST_CASE("test_pipe_calls_with_bad_pointers_and_wrapping_ranges_return_efault_or_what_fits") {
+TEST_CASE("test_pipe_faults_do_not_enqueue_partial_pages") {
   Proc g;
   Guest c;
   c.sys(NR_pipe2, {0, 0}, 19)
@@ -1279,7 +1293,7 @@ TEST_CASE("test_pipe_calls_with_bad_pointers_and_wrapping_ranges_return_efault_o
       .sys(NR_write, {4, kTop - 2, 16}, 24)            // two bytes exist
       .sys(NR_read, {3, 8, 16}, 25)
       .sys(NR_read, {3, ~0ull - 2, 16}, 26)
-      .sys(NR_writev, {4, kIov, 3}, 27)                // the second element is outside memory: the first goes in
+      .sys(NR_writev, {4, kIov, 3}, 27)                // the second element faults in the first page
       .sys(NR_writev, {4, kTop - 8, 2}, 28)            // the vector itself is outside memory
       .sys(NR_readv, {3, kIov + 0x100, 2}, 29)
       .sys(NR_sendfile, {4, 3, 0, 16}, 30)             // a pipe is no input of sendfile
@@ -1298,13 +1312,12 @@ TEST_CASE("test_pipe_calls_with_bad_pointers_and_wrapping_ranges_return_efault_o
   CHECK_EQ(g.get32(kBuf + 4), 4);
   CHECK_EQ(g.x(22), -kEfault);
   CHECK_EQ(g.x(23), -kEfault);
-  CHECK_EQ(g.x(24), 2);
-  CHECK_EQ(g.x(25), -kEfault);
+  CHECK_EQ(g.x(24), -kEfault);
+  CHECK_EQ(g.x(25), -kEagain);                         // empty pipe, before the copy
   CHECK_EQ(g.x(26), -kEfault);
-  CHECK_EQ(g.x(27), 3);
+  CHECK_EQ(g.x(27), -kEfault);
   CHECK_EQ(g.x(28), -kEfault);
-  CHECK_EQ(g.x(29), 5);                                // the two bytes from the end of memory, then "abc"
-  { const std::string t = text(g, kBuf + 96, 4); CHECK_EQ(std::string(t.c_str()), "abc"); }
+  CHECK_EQ(g.x(29), -kEagain);
   CHECK_EQ(g.x(30), -kEinval);
 }
 
@@ -1319,9 +1332,10 @@ TEST_CASE("test_ppoll_reports_pipes_and_host_files_and_checks_its_arguments") {
       .sys(NR_ppoll, {kIov + 0x100, 0, kBuf + 0x100, 0}, 21)
       .sys(NR_ppoll, {8, 1, 0, 0}, 22)
       .sys(NR_ppoll, {kTop - 8, 2, 0, 0}, 23)
-      .sys(NR_ppoll, {kIov, 1ull << 61, 0, 0}, 24)         // 8 * n wraps
+      .sys(NR_ppoll, {kIov, 1ull << 61, kBuf + 0x100, 0}, 24)  // nfds is an unsigned int, so this polls no entries
       .sys(NR_ppoll, {kIov + 0x200, 1, 8, 0}, 25)          // nothing ready and the timeout is outside memory
       .sys(NR_ppoll, {kIov + 0x200, 1, kBuf + 0x110, 0}, 26)
+      .sys(NR_ppoll, {kIov, 0xffffffff, 0, 0}, 27)         // exceeds the descriptor limit
       .finish();
   g.start(c);
   // struct pollfd: fd, events, revents. POLLIN is 1, POLLOUT 4.
@@ -1346,18 +1360,21 @@ TEST_CASE("test_ppoll_reports_pipes_and_host_files_and_checks_its_arguments") {
   CHECK_EQ(g.x(21), 0);
   CHECK_EQ(g.x(22), -kEfault);
   CHECK_EQ(g.x(23), -kEfault);
-  CHECK_EQ(g.x(24), -kEinval);
+  CHECK_EQ(g.x(24), 0);
   CHECK_EQ(g.x(25), -kEfault);
+  CHECK_EQ(g.x(27), -kEinval);
 }
 
-TEST_CASE("test_pipe2_with_an_unknown_flag_stops_by_name") {
+TEST_CASE("test_pipe2_rejects_unknown_flags_and_stops_for_packet_mode") {
   Proc g;
   Guest c;
-  c.sys(NR_pipe2, {kBuf, 040000}, 19).finish();        // O_DIRECT: packet mode
+  c.sys(NR_pipe2, {kBuf, 040000}, 19)                   // O_DIRECTORY
+      .sys(NR_pipe2, {kBuf, 0200000}, 20).finish();    // O_DIRECT: packet mode
   g.start(c);
   g.run();
+  CHECK_EQ(g.x(19), -kEinval);
   CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented pipe2 flags 040000");
+  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented pipe2 flags 0200000 (O_DIRECT)");
 }
 
 TEST_CASE("test_a_write_to_a_pipe_without_a_reader_fails_with_epipe_when_sigpipe_is_ignored") {
@@ -1848,14 +1865,28 @@ TEST_CASE("test_sa_expose_tagbits_is_read_back_cleared") {
   CHECK_EQ(g.get64(kBuf + 0x208), 0x04000000);
 }
 
-TEST_CASE("test_a_stop_signal_stops_by_name") {
+TEST_CASE("test_a_stopped_job_without_a_signal_source_deadlocks") {
   Proc h;
   Guest d;
-  d.sys(NR_kill, {100, 20}, 20).finish();                  // SIGTSTP
+  d.sys(NR_kill, {100, 19}, 20).finish();                  // SIGSTOP
   h.start(d);
   h.run();
   CHECK_EQ(h.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(h.p)), "unimplemented signal 20: stopping a process");
+  CHECK_EQ(h.out.reason, (uint32_t) ARMU_STOP_DEADLOCK);
+}
+
+TEST_CASE("test_only_a_nonorphaned_job_stops_on_default_job_control_signals") {
+  for (uint64_t sig : {20, 21, 22}) {
+    Proc g;
+    Guest c;
+    c.sys(NR_kill, {0, sig}).sys(NR_write, {1, kBuf, 1}).fork().sys(NR_setpgid, {0, 0}).sys(NR_kill, {0, sig}).finish()
+        .parent().sys(NR_wait4, {~0ull, 0, 0, 0}).finish();
+    g.start(c);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_STOP);
+    CHECK_EQ(g.out.reason, (uint32_t) ARMU_STOP_DEADLOCK);
+    CHECK_EQ(g.host.out.size(), 1u);
+  }
 }
 
 TEST_CASE("test_a_signal_frame_that_does_not_fit_and_a_return_without_a_frame_end_the_process") {
@@ -2077,7 +2108,7 @@ TEST_CASE("test_mremap_moves_grows_and_shrinks_an_area_and_checks_its_arguments"
   CHECK_EQ(g.x(24), -kEfault);
   CHECK_EQ(g.x(25), -kEinval);
   CHECK_EQ(g.x(26), -kEinval);
-  CHECK_EQ(g.x(27), -kEfault);
+  CHECK_EQ(g.x(27), -kEinval);
   CHECK_EQ(g.x(28), -kEinval);   // larger than any address space
 }
 
@@ -2201,6 +2232,7 @@ TEST_CASE("test_the_monotonic_clock_goes_on_after_a_restore_whatever_the_new_hos
   const uint64_t spin = c.here();
   c.spin().sys(NR_clock_gettime, {1, kBuf + 16}).finish();
   g.start(c);
+  g.host.now_ns += 5000000000ll;
   stop_at_spin(g);
   g.host.now_ns = 1000000000ll;   // the new host's clock has another origin
   CHECK_EQ(armu_linux_after_restore(g.p), ARMU_OK);

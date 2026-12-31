@@ -4,9 +4,8 @@ import { vi } from 'vitest';
 import { loadCore } from '@armuser/core';
 import { test as base } from '../../../tests/support/fixtures.ts';
 import { FEATURES_JSON, pinned } from '../../../tests/support/pinned.ts';
-import { implications } from '../../../tools/features_ast.ts';
 import { Ways } from './jit/driver.ts';
-import { mandatory } from './mandatory.ts';
+import { implications, mandatory } from './mandatory.ts';
 
 export const coreTest = base
   .extend('buildBytes', { scope: 'worker' }, ({ jit }) => (name: string) => fs.readFileSync(path.resolve(jit.dir, name)))

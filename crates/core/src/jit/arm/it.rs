@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+use crate::jit::wasm::*;
+
 use super::*;
 
 fn next(it: u8) -> u8 {
@@ -12,7 +15,7 @@ impl Arm<'_, '_> {
     pub(super) fn arm_set_it(&mut self, it: u8) {
         self.get(ST);
         self.i32c(i64::from(it));
-        self.mem(0x3a, a32::IT_OFFSET);
+        self.mem(I32_STORE8, a32::IT_OFFSET);
     }
 
     pub(super) fn arm_it(&mut self, words: &[u32; PAGE_WORDS], mut it: u8, features: u64) {
@@ -36,7 +39,7 @@ impl Arm<'_, '_> {
             if cfg!(armuser_a32_replay) {
                 self.ret(LEAVE);
             } else {
-                self.e.i32c(self.at as i64 + 1);
+                self.e.i32c(i64::from(offset(self.at)) + 1);
                 self.set(K);
                 self.br_loop();
             }
@@ -46,7 +49,7 @@ impl Arm<'_, '_> {
     // Private paths enter with architectural ITSTATE zero. Materialize the current position only
     // on exits that need it. A taken last branch can then use the ordinary jump or exchange unchanged.
     fn arm_it_step(&mut self, words: &[u32; PAGE_WORDS], it: u8, features: u64) -> Option<usize> {
-        let (bits, len) = instruction(words, self.at, true);
+        let (bits, len) = instruction(words, self.at, Mode::Thumb);
         let end = self.at + len;
         if end > 4096 && !cfg!(armuser_a32_replay) {
             self.arm_set_it(it);
@@ -59,7 +62,7 @@ impl Arm<'_, '_> {
         let inline = if end <= 4096 && i.predicated(it) {
             self.arm_page_end(end);
             self.arm_condition(it >> 4);
-            let inline = self.arm_op(i, true, bits, features);
+            let inline = self.arm_op(i, (Mode::Thumb, bits), features);
             if it >> 4 < 14 {
                 self.end();
             }
@@ -77,19 +80,19 @@ impl Arm<'_, '_> {
     #[cfg(armuser_a32_replay)]
     pub(super) fn arm_replay_it(&mut self, words: &[u32; PAGE_WORDS], entry: u32, features: u64) {
         self.get(ST);
-        self.mem(0x2d, a32::IT_OFFSET);
-        self.block(0x04);
+        self.mem(I32_LOAD8_U, a32::IT_OFFSET);
+        self.block(IF);
         let it = self.replay_it;
-        if it != 0 && self.at == entry as usize & !1 {
+        if it != 0 && self.at == crate::bits::index(entry) & !1 {
             self.get(ST);
-            self.mem(0x2d, a32::IT_OFFSET);
+            self.mem(I32_LOAD8_U, a32::IT_OFFSET);
             self.i32c(i64::from(it));
-            self.op(0x46);
-            self.block(0x04);
+            self.op(I32_EQ);
+            self.block(IF);
             self.arm_set_it(0);
             if let Some(len) = self.arm_it_step(words, it, features) {
                 self.arm_set_it(next(it));
-                self.arm_exit(len as u32, 1);
+                self.arm_exit(offset(len), 1);
                 self.ret(LEAVE);
             }
             self.end();

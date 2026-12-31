@@ -83,6 +83,35 @@ TEST_CASE("test_a_webassembly_build_without_shared_memory_attaches_no_worker") {
   CHECK_EQ(armu_linux_workers_attached(g.p), 0u);
 }
 #else
+TEST_CASE("test_a_worker_retries_a_load_before_delivering_a_signal_after_a_file_fetch") {
+  Proc g;
+  constexpr uint64_t far = 16 * 4096;
+  g.host.add("/data", false, std::string(far + 4096, 'a'));
+  g.host.late.insert("/data");
+  g.host.late_from = far;
+  Guest c;
+  c.sys(NR_openat, {~99ull, kPath, 0, 0});
+  c.sys(NR_mmap, {0, far + 4096, 1, 1, 3, 0}, 19);
+  c.raw({0x91404274u});  // add x20, x19, #0x10000
+  const uint64_t load = c.here();
+  c.raw({0x39400295u});  // ldrb w21, [x20]
+  c.finish();
+  g.start(c);
+  g.put_str(kPath, "/data");
+  Workers w(g.p, 1);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_FETCH);
+  REQUIRE_EQ(g.p->st->pc, load);
+  // The first touch must ask again before a new turn can deliver SIGTERM.
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 15), ARMU_OK);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_FETCH);
+  CHECK_EQ(g.p->st->pc, load);
+  const auto reads = g.host.file_reads;
+  g.host.late.clear();
+  CHECK_EQ(g.step(), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 15);
+  CHECK_GT(g.host.file_reads, reads);
+}
+
 TEST_CASE("test_workers_attach_again_once_every_worker_has_returned_from_a_stop") {
   Proc g;
   armu_linux_config cfg = config_for(&g.table);
@@ -164,9 +193,10 @@ std::vector<uint8_t> threads_guest() {
 }
 
 // A run of the guest with the arguments, told of 4 processors.
-void start_guest(Proc &g, const std::vector<const char *> &args) {
+void start_guest(Proc &g, const std::vector<const char *> &args, uint64_t period = 0) {
   armu_linux_config cfg = config_for(&g.table);
   cfg.processors = 4;
+  cfg.profile_period = period;
   REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
   const std::vector<uint8_t> file = threads_guest();
   std::vector<const char *> argv = args;
@@ -290,6 +320,58 @@ TEST_CASE("test_calls_handled_beside_workers_run_while_other_slices_run") {
   else skipped_for_cores = true;
 }
 
+TEST_CASE("process_exit_names_the_leader_and_the_thread_that_took_the_signal") {
+  static std::thread::id stepping;
+  static int calls;
+  for (int n : {0, 1, 4}) {
+    for (bool leader_exits : {false, true}) {
+      CAPTURE(n);
+      CAPTURE(leader_exits);
+      Proc g;
+      calls = 0;
+      stepping = std::this_thread::get_id();
+      static armu_host_process_exit event;
+      g.table.process_exit = [](void *, const armu_host_process_exit *e) {
+        CHECK(std::this_thread::get_id() == stepping);
+        REQUIRE_EQ(e->size, sizeof *e);
+        event = *e;
+        ++calls;
+      };
+      Guest c;
+      c.sys(NR_prctl, {15, kPath});   // PR_SET_NAME
+      thread(c, 19, kStacks).sys(NR_prctl, {15, kPath2});
+      if (leader_exits) c.sys(NR_futex, {kBuf, kFutexWait, 0, 0});
+      c.mov(9, 8);
+      c.raw({ldr(0, 9, 0)}).parent();
+      if (leader_exits) c.sys(NR_exit, {4});
+      else c.spin();
+      g.start(c);
+      g.put_str(kPath, "leader");
+      g.put_str(kPath2, "thread-123456789");
+      Workers workers(g.p, n);
+      if (leader_exits) {
+        REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+        REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+        CHECK_EQ(calls, 0);
+        REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 101, 11), ARMU_OK);
+      }
+      REQUIRE_EQ(g.step(), ARMU_LINUX_SIGNAL);
+      CHECK_EQ(g.out.signal, 11);
+      REQUIRE_EQ(calls, 1);
+      CHECK_EQ(event.pid, 100);
+      CHECK_EQ(event.tid, 101);
+      CHECK_EQ(event.wstatus, 11);
+      CHECK_EQ(event.signal_code, leader_exits ? -6 : 1);
+      CHECK_EQ(event.fault_address, leader_exits ? 0 : 8);
+      CHECK_EQ(event.sender_pid, 0);
+      CHECK_EQ(event.sender_uid, 0);
+      CHECK_EQ(std::string(event.comm), "leader");
+      CHECK_EQ(std::string(event.thread_comm), "thread-12345678");
+      if (n) CHECK_GT(counts_of(g.p).slices, 0u);
+    }
+  }
+}
+
 TEST_CASE("test_a_fault_in_a_thread_on_a_worker_ends_the_program_by_sigsegv") {
   Proc g;
   CHECK_GT(run_guest(g, {"threads", "crash"}, 2).slices, 0u);
@@ -351,6 +433,23 @@ TEST_CASE("test_threads_on_workers_touch_a_page_without_memory") {
   CHECK_EQ(g.status, 0);
 }
 
+TEST_CASE("test_a_worker_returns_through_the_signal_frame_trampoline") {
+  Guest c;
+  // The test ELF has an executable stack. Return through a frame on a non-executable one.
+  c.sys(NR_mmap, {kLazy, 65536, 3, 0x32, ~0ull, 0});
+  c.raw({0x9140401fu});   // add sp, x0, #16, lsl #12
+  c.sys(NR_rt_sigaction, {10, kBuf, 0, 8}).sys(NR_kill, {100, 10}).finish();
+  const uint64_t action[4] = {c.here(), 0, 0, 0};
+  store(c, 0, kRec);
+  c.raw({kRet});
+  Proc g;
+  g.start(c);
+  g.put(kBuf, action, sizeof action);
+  Workers w(g.p, 1);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.get64(kRec), 10);
+}
+
 TEST_CASE("test_a_signal_from_outside_reaches_a_thread_that_ran_on_a_worker") {
   constexpr uint32_t kSigusr1 = 10;
   Proc g;
@@ -363,6 +462,83 @@ TEST_CASE("test_a_signal_from_outside_reaches_a_thread_that_ran_on_a_worker") {
   CHECK_EQ(g.out.signal, int32_t(kSigusr1));
   w.stop();
   for (int32_t r : w.results) CHECK_EQ(r, ARMU_OK);
+}
+
+TEST_CASE("test_a_directed_stop_freezes_siblings_on_workers") {
+  for (int n : {1, 4}) {
+    Proc g;
+    start_guest(g, {"threads", "compute"}, n == 4 ? 10007 : 0);
+    Workers w(g.p, n);
+    REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+    do {
+      REQUIRE_EQ(g.step(1 << 16), ARMU_LINUX_YIELD);
+    } while (armu_linux_send_signal(g.p, 0, 103, 0) == ARMU_ERR_ARG);
+    REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 103, 19), ARMU_OK);
+    REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+    const auto before = counts_of(g.p).slices;
+    CHECK_GT(before, 0u);
+    const auto output = g.host.out;
+    REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+    CHECK_EQ(counts_of(g.p).slices, before);
+    CHECK_EQ(g.host.out, output);
+    REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 18), ARMU_OK);
+    if (n == 4) {
+      REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 102, 9), ARMU_OK);
+      CHECK_EQ(g.step(0), ARMU_LINUX_SIGNAL);
+      CHECK_EQ(g.out.signal, 9);
+    } else {
+      CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+      CHECK_EQ(g.host.out, kComputed);
+    }
+  }
+}
+
+TEST_CASE("test_kill_overtakes_a_worker_exit_group_posted_before_a_job_stop") {
+  for (bool kill : {false, true}) {
+    Proc g;
+    Guest c;
+    c.fork(0, 0x10f00).sys(NR_exit, {0}).parent().sys(NR_exit_group, {42});
+    g.start(c);
+    REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+    REQUIRE_EQ(g.step(128), ARMU_LINUX_YIELD);  // clone
+    Workers w(g.p, 1);
+    // The branch and three instructions through svc exhaust the budget. The
+    // worker has returned the parent's cpu but the sibling has the next turn.
+    REQUIRE_EQ(g.step(4), ARMU_LINUX_YIELD);
+    REQUIRE_EQ(g.p->st->pc, c.here());
+    REQUIRE_EQ(g.x(8), NR_exit_group);
+    REQUIRE_EQ(counts_of(g.p).slices, 1u);
+    REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 101, 19), ARMU_OK);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    REQUIRE_EQ(g.p->st->pc, c.here());
+    REQUIRE_EQ(counts_of(g.p).slices, 1u);
+    REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 18), ARMU_OK);
+    if (kill) REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 100, 9), ARMU_OK);
+    CHECK_EQ(g.step(), kill ? ARMU_LINUX_SIGNAL : ARMU_LINUX_EXIT);
+    if (kill) CHECK_EQ(g.out.signal, 9);
+    else CHECK_EQ(g.status, 42);
+  }
+}
+
+TEST_CASE("test_a_worker_job_stops_and_a_kill_wins_over_continue") {
+  Proc g;
+  start_guest(g, {"threads", "count"});
+  Workers w(g.p, 1);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+  for (int i = 0; i < 3; i++) REQUIRE_EQ(g.step(1), ARMU_LINUX_YIELD);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 19), ARMU_OK);
+  REQUIRE_EQ(g.step(1), ARMU_LINUX_YIELD);
+  const auto before = counts_of(g.p).slices;
+  for (int i = 0; i < 2; i++) {
+    REQUIRE_EQ(g.step(1), ARMU_LINUX_WAIT);
+    CHECK_EQ(g.out.timeout_ns, -1);
+    CHECK_EQ(armu_linux_charged(g.p), 0u);
+    CHECK_EQ(counts_of(g.p).slices, before);
+  }
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 9), ARMU_OK);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 18), ARMU_OK);
+  CHECK_EQ(g.step(1), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 9);
 }
 
 TEST_CASE("test_threads_that_all_wait_with_workers_attached_stop_as_a_deadlock") {

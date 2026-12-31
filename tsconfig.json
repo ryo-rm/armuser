@@ -1,0 +1,4 @@
+{
+  "extends": "./packages/tsconfig.test.json",
+  "include": [".github/*.ts", "cmake/*.ts", "tests/difftest/a32/*.ts", "tests/e2e/linux/oracle.ts", "tests/suites/*.ts"]
+}

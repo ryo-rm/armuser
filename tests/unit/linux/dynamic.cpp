@@ -1,11 +1,11 @@
 // Tests of programs with an interpreter and of file-backed memory. The tests use the host table, assembler and process fixture of linux_fixture.h.
 #include "../linux_fixture.h"
 #include "dynamic.h"
+#include "memory.h"
 #include "threads.h"
 
 namespace {
 
-constexpr uint64_t kMainBase = 0x410000;   // a position-independent program goes one sixteenth into the memory, aligned to 64 KiB
 constexpr uint64_t kAtBase = 7, kAtEntry = 9, kAtPhdr = 3, kAtPhent = 4, kAtPhnum = 5;
 constexpr int64_t kEnodev = 19;
 
@@ -29,13 +29,35 @@ TEST_CASE("test_a_program_with_an_interpreter_starts_in_the_interpreter_with_the
   const uint64_t base = auxv(g, kAtBase);
   CHECK_EQ(base % 0x10000, 0);
   CHECK_EQ(base + 0x1000 <= kStackLo && base + 0x20000 > kStackLo, true);   // the top of the free space below the stack
-  CHECK_EQ(auxv(g, kAtEntry), kMainBase + entry);
-  CHECK_EQ(auxv(g, kAtPhdr), kMainBase + 64);
+  const uint64_t program = auxv(g, kAtEntry) - entry;
+  CHECK_EQ(program % 0x10000, 0);
+  CHECK_EQ(program >= kMemSize / 16 && program + 0x1000 <= (32ull << 20) && program < base, true);
+  CHECK_EQ(auxv(g, kAtPhdr), program + 64);
   CHECK_EQ(auxv(g, kAtPhent), 56);
   CHECK_EQ(auxv(g, kAtPhnum), 2);
-  CHECK_EQ(g.x(19), kMainBase + 0x1000);       // the heap starts after the program
+  CHECK_EQ(g.x(19), program + 0x1000);       // the heap starts after the program
   CHECK_EQ(g.x(20), base - 0x1000);            // a mapping goes below the interpreter
 }
+
+#ifndef __EMSCRIPTEN__
+TEST_CASE("test_low_hints_below_a_position_independent_program") {
+  Proc g;
+  Guest c;
+  c.sys(NR_mmap, {32ull << 20, 256ull << 20, 3, 0x22, ~0ull, 0}, 19)
+      .sys(NR_memfd_create, {511ull << 20, 0}, 20)
+      .sys(NR_mmap, {544ull << 20, 4096, 1, 1, 3, 0}, 21)
+      .sys(NR_mmap, {0x6fe70000, 0x7639c000 - 0x6fe70000, 3, 0x32, ~0ull, 0}, 22)
+      .finish();
+  REQUIRE_EQ(g.exec_file(dyn_elf(c.code, nullptr), 512ull << 20), ARMU_OK);
+  g.put_str(511ull << 20, "pages");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 32ull << 20);
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(g.x(21), 544ull << 20);
+  CHECK_EQ(g.x(22), 0x6fe70000);
+}
+#endif
 
 TEST_CASE("test_a_static_program_has_no_interpreter_base") {
   Proc g;
@@ -230,25 +252,30 @@ TEST_CASE("test_mmap_of_a_file_opened_before_a_restore_reads_that_file") {
   CHECK_EQ(memcmp(g.get((uint64_t) g.x(22), 4).data(), "aaaa", 4), 0);
 }
 
-// A shared mapping at a fixed address inside the direct region is a copy made by mmap, so what would go around it stops the run by name: writing the
-// mapping (mmap, mprotect), and writing the file while the mapping lives. Once it is unmapped the file can be written.
-TEST_CASE("test_a_shared_mapping_of_a_file_that_can_be_written_stops_by_name") {
+TEST_CASE("test_a_fixed_shared_file_mapping_in_the_direct_region_tracks_the_file") {
   Proc g;
   g.host.add("/f", false, "file");
   Guest c;
-  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)                       // fd 3, read and write
-      .sys(NR_mmap, {0x1000000, 0x1000, 3, 0x11, 3, 0}, 20)                      // MAP_SHARED, PROT_WRITE
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
+      .sys(NR_mmap, {0x1000000, 0x1000, 3, 0x11, 3, 0}, 20)
+      .sys(NR_mmap, {0x1100000, 0x1000, 1, 1, 3, 0}, 21);
+  poke(c, 0x1000000, '/');
+  c.sys(NR_write, {1, 0x1100000, 4}, 22)
       .finish();
   g.start(c);
   g.put_str(kPath, "/f");
   g.run();
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented mmap at a fixed address inside the direct region: a shared mapping of a file that can be written");
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 0x1000000);
+  CHECK_EQ(g.x(21), 0x1100000);
+  CHECK_EQ(g.host.out, "/ile");
 }
 
+// Without a stable file identity a shared mapping is a copy.
 TEST_CASE("test_mprotect_to_writing_a_shared_mapping_of_a_file_stops_by_name") {
   Proc g;
   g.host.add("/f", false, "file");
+  g.host.files["/f"].file_identity = 0;
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
       .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 20)              // MAP_SHARED, PROT_READ
@@ -265,6 +292,7 @@ TEST_CASE("test_mprotect_to_writing_a_shared_mapping_of_a_file_stops_by_name") {
 TEST_CASE("test_a_write_to_a_file_that_a_shared_mapping_holds_stops_by_name_until_it_is_unmapped") {
   Proc g;
   g.host.add("/f", false, "file");
+  g.host.files["/f"].file_identity = 0;
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
       .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 20)
@@ -286,6 +314,7 @@ TEST_CASE("test_a_write_to_a_file_that_a_shared_mapping_holds_stops_by_name_unti
 TEST_CASE("test_a_write_to_a_mapped_file_whose_name_was_removed_stops_by_name") {
   Proc g;
   g.host.add("/f", false, "file");
+  g.host.files["/f"].file_identity = 0;
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
       .sys(NR_mmap, {0x1000000, 0x1000, kProtRead, 0x11, 3, 0}, 20)
@@ -303,6 +332,7 @@ TEST_CASE("test_a_write_to_a_mapped_file_whose_name_was_removed_stops_by_name") 
 TEST_CASE("test_a_write_to_a_mapped_file_that_a_rename_replaced_stops_by_name") {
   Proc g;
   g.host.add("/f", false, "file");
+  g.host.files["/f"].file_identity = 0;
   g.host.add("/other", false, "other");
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0}, 19)
@@ -345,6 +375,7 @@ TEST_CASE("test_a_truncating_open_of_a_mapped_file_through_a_link_stops_by_name"
   Proc g;
   g.host.add("/d", true);
   g.host.add("/d/f", false, "file");
+  g.host.files["/d/f"].file_identity = 0;
   g.host.files["/via"] = Node{false, "d", g.host.inos++, true};
   Guest c;
   c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19)

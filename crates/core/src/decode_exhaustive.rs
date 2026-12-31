@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // Exhaustive check of the decoder: every one of the 2^32 instruction words, at two values of pc. Run by the `rust-proofs` job of `.github/workflows/ci.yml` (it takes minutes):
 //   cargo test --release -p armuser-core -- --ignored --nocapture exhaustive
 // That step builds it with overflow checks and debug assertions on, so an arithmetic overflow or a failed debug assertion in the decoder is a panic here.
@@ -20,6 +22,7 @@
 //      of such a word is a reserved encoding, undefined on every CPU (SIGILL).
 // Not checked here: that an accepted word executes as the architecture says (the differential test against hardware does that).
 extern crate std;
+use crate::bits::index;
 use crate::classes;
 use crate::decode::{decode, decode_rest, Insn, Op};
 use crate::generated::a64_encodings::{ENCODINGS, MID, START};
@@ -27,7 +30,8 @@ use std::collections::BTreeMap;
 use std::string::String;
 use std::vec::Vec;
 
-type ClassDecode = fn(u32, u64) -> Option<Result<Insn, &'static str>>;
+type Decoded = Result<Insn, &'static str>;
+type ClassDecode = fn(u32, u64) -> Option<Decoded>;
 macro_rules! class_table {
     ($($op:ident $module:ident,)*) => {
         // name, decode, TOP. The decoders are called here whatever TOP says: this is the walk of the whole list that decode is compared with.
@@ -54,27 +58,43 @@ const PC_RELATIVE: &[Op] = &[Op::B, Op::BL, Op::BCOND, Op::CBZ, Op::TBZ, Op::MOV
 const PC_A: u64 = 0x0000_0000_0040_1000;
 const PC_B: u64 = 0x0000_7fff_1234_5ffc;
 
-fn fields(i: &Insn) -> (u16, [u8; 8], i64, i64) {
-    (i.op as u16, [i.rd, i.rn, i.rm, i.ra, i.sf, i.a, i.b, i.c], i.imm, i.imm2)
-}
-fn same(a: &Result<Insn, &'static str>, b: &Result<Insn, &'static str>) -> bool {
-    match (a, b) {
-        (Ok(x), Ok(y)) => fields(x) == fields(y),
-        (Err(x), Err(y)) => x == y,
-        _ => false,
-    }
+type Cube = (u32, u32);
+
+#[derive(Default)]
+struct Cubes {
+    inside: Vec<Cube>,
+    outside: Vec<Cube>,
 }
 
-// 0 allocated in scope, -2 only leaves outside the scope, -1 unallocated: the meaning of spec_class in decode.rs, computed from the cubes in `inside`
-// and `outside` (indices into ENCODINGS).
-fn class_of(w: u32, inside: &[usize], outside: &[usize]) -> i32 {
-    let hit = |list: &[usize]| list.iter().any(|&k| w & ENCODINGS[k].0 == ENCODINGS[k].1);
-    if hit(inside) {
-        0
-    } else if hit(outside) {
-        -2
-    } else {
-        -1
+impl Cubes {
+    // Walk every cube once, independent of the decoder's bucket lookup.
+    fn all() -> Result<Self, &'static str> {
+        let mut cubes = Self::default();
+        for (b, (&[start, end], mid)) in START.array_windows().zip(MID).enumerate() {
+            let (s, m, e) = (index(start), index(mid), index(end));
+            assert!(s <= m && m <= e && e <= ENCODINGS.len(), "bucket {b} of the encoding table is out of order");
+            cubes.inside.extend_from_slice(ENCODINGS.get(s..m).ok_or("invalid in-scope range")?);
+            cubes.outside.extend_from_slice(ENCODINGS.get(m..e).ok_or("invalid out-of-scope range")?);
+        }
+        assert_eq!(START.last().copied().map(index), Some(ENCODINGS.len()));
+        Ok(cubes)
+    }
+
+    fn matching_high(&self, hi: u32) -> Self {
+        let fits = |&(mask, value): &Cube| ((hi << 16) ^ value) & mask & 0xffff_0000 == 0;
+        Self { inside: self.inside.iter().copied().filter(fits).collect(), outside: self.outside.iter().copied().filter(fits).collect() }
+    }
+
+    // 0 allocated in scope, -2 only leaves outside the scope, -1 unallocated, as in spec_class.
+    fn class_of(&self, w: u32) -> i32 {
+        let hit = |list: &[Cube]| list.iter().any(|&(mask, value)| w & mask == value);
+        if hit(&self.inside) {
+            0
+        } else if hit(&self.outside) {
+            -2
+        } else {
+            -1
+        }
     }
 }
 
@@ -117,113 +137,104 @@ impl Tally {
             }
         }
     }
-}
 
-// The words hi << 16 | 0..=0xffff.
-fn block(hi: u32, inside_all: &[usize], outside_all: &[usize], t: &mut Tally, first: &mut Vec<Result<Insn, &'static str>>) {
-    // The cubes that can match a word with these upper 16 bits. A different route to the same answer as the bucket index of spec_class.
-    let fits = |k: &usize| ((hi << 16) ^ ENCODINGS[*k].1) & ENCODINGS[*k].0 & 0xffff_0000 == 0;
-    let inside: Vec<usize> = inside_all.iter().copied().filter(fits).collect();
-    let outside: Vec<usize> = outside_all.iter().copied().filter(fits).collect();
-    first.clear();
-    for lo in 0..=0xffffu32 {
-        let w = (hi << 16) | lo;
-        let r = decode(w, PC_A);
-        t.words += 1;
-        let class = class_of(w, &inside, &outside);
-        match (&r, class) {
-            (Ok(_), 0) => t.accepted += 1,
-            (Err(e), -2) if e.starts_with("outside the feature list") => t.out_of_scope += 1,
-            (Err(e), -1) if e.starts_with("unallocated") => t.unallocated += 1,
+    fn check_table(&mut self, w: u32, r: &Decoded, class: i32) {
+        match (r, class) {
+            (Ok(_), 0) => self.accepted += 1,
+            (Err(e), -2) if e.starts_with("outside the feature list") => self.out_of_scope += 1,
+            (Err(e), -1) if e.starts_with("unallocated") => self.unallocated += 1,
             (Err(e), 0) if e.contains("unclassified") || e.contains("undecodable") || e.contains("not implemented") => {
-                t.error(std::format!("{w:08x}: a word of the feature list that the decoder has no case for: {e}"))
+                self.error(std::format!("{w:08x}: a word of the feature list that the decoder has no case for: {e}"))
             }
-            (Err(e), 0) if !e.starts_with("outside the feature list") && !e.starts_with("unallocated") => t.rejected_in_scope += 1,
-            _ => t.error(std::format!("{w:08x}: table class {class} but decode gives {:?}", r.as_ref().map(|i| i.op.name()))),
+            (Err(e), 0) if !e.starts_with("outside the feature list") && !e.starts_with("unallocated") => self.rejected_in_scope += 1,
+            _ => self.error(std::format!("{w:08x}: table class {class} but decode gives {:?}", r.as_ref().map(|i| i.op.name()))),
         }
-        // pc
+    }
+
+    fn check_pc(&mut self, w: u32, r: &Decoded) {
         let rb = decode(w, PC_B);
-        match (&r, &rb) {
+        match (r, &rb) {
             (Ok(x), Ok(y)) if x.op == y.op => {
-                if fields(x) != fields(y) && !PC_RELATIVE.contains(&x.op) {
-                    t.error(std::format!("{w:08x}: {} depends on pc", x.op.name()));
+                if x != y && !PC_RELATIVE.contains(&x.op) {
+                    self.error(std::format!("{w:08x}: {} depends on pc", x.op.name()));
                 }
             }
             (Err(x), Err(y)) if x == y => {}
-            _ => t.error(std::format!("{w:08x}: acceptance, operation or reject text depends on pc")),
+            _ => self.error(std::format!("{w:08x}: acceptance, operation or reject text depends on pc")),
         }
-        // classes
-        if class == 0 {
-            let mut owner: Option<&'static str> = None;
-            for &(name, f, top) in CLASSES {
-                let c = f(w, PC_A);
-                if c.is_none() {
-                    continue;
-                }
-                if top >> ((w >> 24) & 31) & 1 == 0 {
-                    t.error(std::format!("{w:08x}: the class {name} claims it, and its TOP leaves out {:#04x}", (w >> 24) & 31));
-                }
-                if let Some(o) = owner {
-                    t.error(std::format!("{w:08x}: claimed by the classes {o} and {name}"));
-                    continue;
-                }
-                owner = Some(name);
-                *t.by_class.entry(name).or_default() += 1;
-                if !same(c.as_ref().unwrap(), &r) {
-                    t.error(std::format!("{w:08x}: decode does not return what its class {name} returns"));
-                }
-                if let Ok(old) = decode_rest(w, PC_A) {
-                    let e = t.shadowed.entry((name, old.op.name())).or_insert((0, w, w));
-                    *e = (e.0 + 1, e.1.min(w), e.2.max(w));
-                }
-            }
-            if owner.is_none() && !same(&decode_rest(w, PC_A), &r) {
-                t.error(std::format!("{w:08x}: no class claims it, yet decode differs from decode_rest"));
-            }
-        }
-        first.push(r);
     }
-    // Again, last word first.
-    for lo in (0..=0xffffu32).rev() {
-        let w = (hi << 16) | lo;
-        if !same(&decode(w, PC_A), &first[lo as usize]) {
-            t.error(std::format!("{w:08x}: a second decode gives a different result"));
+
+    fn check_classes(&mut self, w: u32, r: &Decoded) {
+        let mut owner: Option<&'static str> = None;
+        for &(name, f, top) in CLASSES {
+            let Some(c) = f(w, PC_A) else { continue };
+            if top >> ((w >> 24) & 31) & 1 == 0 {
+                self.error(std::format!("{w:08x}: the class {name} claims it, and its TOP leaves out {:#04x}", (w >> 24) & 31));
+            }
+            if let Some(o) = owner {
+                self.error(std::format!("{w:08x}: claimed by the classes {o} and {name}"));
+                continue;
+            }
+            owner = Some(name);
+            *self.by_class.entry(name).or_default() += 1;
+            if &c != r {
+                self.error(std::format!("{w:08x}: decode does not return what its class {name} returns"));
+            }
+            if let Ok(old) = decode_rest::<false>(w, PC_A) {
+                let e = self.shadowed.entry((name, old.op.name())).or_insert((0, w, w));
+                *e = (e.0 + 1, e.1.min(w), e.2.max(w));
+            }
         }
+        if owner.is_none() && &decode_rest::<false>(w, PC_A) != r {
+            self.error(std::format!("{w:08x}: no class claims it, yet decode differs from decode_rest"));
+        }
+    }
+
+    fn block(&mut self, hi: u32, cubes: &Cubes, first: &mut Vec<Decoded>) {
+        let matching = cubes.matching_high(hi);
+        first.clear();
+        for lo in 0..=0xffffu32 {
+            let w = (hi << 16) | lo;
+            let r = decode(w, PC_A);
+            self.words += 1;
+            let class = matching.class_of(w);
+            self.check_table(w, &r, class);
+            self.check_pc(w, &r);
+            if class == 0 {
+                self.check_classes(w, &r);
+            }
+            first.push(r);
+        }
+        for (lo, r) in (0..=0xffffu32).rev().zip(first.iter().rev()) {
+            let w = (hi << 16) | lo;
+            if &decode(w, PC_A) != r {
+                self.error(std::format!("{w:08x}: a second decode gives a different result"));
+            }
+        }
+    }
+
+    fn half(half: u32, cubes: &Cubes) -> Self {
+        let mut t = Self::default();
+        let mut first = Vec::with_capacity(0x10000);
+        for hi in (half << 15)..((half + 1) << 15) {
+            t.block(hi, cubes, &mut first);
+        }
+        t
     }
 }
 
 #[test]
 #[ignore = "minutes: run by the rust-proofs job"]
-fn exhaustive() {
-    // Every cube once, whatever bucket holds it.
-    let (mut inside, mut outside): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-    for b in 0..16 {
-        let (s, m, e) = (START[b] as usize, MID[b] as usize, START[b + 1] as usize);
-        assert!(s <= m && m <= e && e <= ENCODINGS.len(), "bucket {b} of the encoding table is out of order");
-        inside.extend(s..m);
-        outside.extend(m..e);
-    }
-    assert!(START[16] as usize == ENCODINGS.len());
-    let halves: Vec<Tally> = std::thread::scope(|s| {
-        let (inside, outside) = (&inside, &outside);
-        let hs: Vec<_> = (0..2u32)
-            .map(|half| {
-                s.spawn(move || {
-                    let mut t = Tally::default();
-                    let mut first = Vec::with_capacity(0x10000);
-                    for hi in (half << 15)..((half + 1) << 15) {
-                        block(hi, inside, outside, &mut t, &mut first);
-                    }
-                    t
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().expect("a decode panicked")).collect()
-    });
+fn exhaustive() -> Result<(), &'static str> {
+    let cubes = Cubes::all()?;
     let mut t = Tally::default();
-    for h in halves {
-        t.merge(h);
-    }
+    std::thread::scope(|s| {
+        let cubes = &cubes;
+        let workers = [0, 1].map(|half| s.spawn(move || Tally::half(half, cubes)));
+        for worker in workers {
+            t.merge(worker.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+    });
     for (&(class, old), &(n, lo, hi)) in &t.shadowed.clone() {
         std::println!("shadowed: {n} words of class {class} that decode_rest accepts as {old} ({lo:08x}..={hi:08x})");
         if !SHADOWED.contains(&(class, old, n)) {
@@ -252,4 +263,5 @@ fn exhaustive() {
     );
     assert!(t.words == 1 << 32, "not every word was checked");
     assert!(t.nerrors == 0, "{} errors", t.nerrors);
+    Ok(())
 }

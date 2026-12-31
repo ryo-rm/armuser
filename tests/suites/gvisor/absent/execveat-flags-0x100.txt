@@ -1,0 +1,6 @@
+exec_test:ExecveatTest.BasicWithCloexecFD
+exec_test:ExecveatTest.SymlinkNoFollowAndEmptyPath
+exec_test:ExecveatTest.SymlinkNoFollowIgnoreSymlinkAncestor
+exec_test:ExecveatTest.SymlinkNoFollowWithAbsolutePath
+exec_test:ExecveatTest.SymlinkNoFollowWithNormalFile
+exec_test:ExecveatTest.SymlinkNoFollowWithRelativePath

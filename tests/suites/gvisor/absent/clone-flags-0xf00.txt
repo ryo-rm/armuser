@@ -1,0 +1,6 @@
+wait_test:Waiters/WaitSpecificChildTest.CloneNoSIGCHLD/0
+wait_test:Waiters/WaitSpecificChildTest.CloneNoSIGCHLD/1
+wait_test:Waiters/WaitSpecificChildTest.CloneWCLONE/0
+wait_test:Waiters/WaitSpecificChildTest.CloneWCLONE/1
+wait_test:Waiters/WaitSpecificChildTest.WALL/0
+wait_test:Waiters/WaitSpecificChildTest.WALL/1

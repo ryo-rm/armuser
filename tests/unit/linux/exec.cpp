@@ -55,6 +55,40 @@ void start_caller(Proc &g, const Guest &c) {
   g.put_str(kPath, "/big");
 }
 
+TEST_CASE("process_exit_reports_each_wait_status_once_across_exec") {
+  static armu_linux *run;
+  static std::vector<uint32_t> words;
+  for (bool old : {true, false}) {
+    Proc g;
+    words.clear();
+    if (old) g.table.size = offsetof(armu_host, process_exit);
+    g.table.process_exit = [](void *, const armu_host_process_exit *event) {
+      CHECK_EQ(armu_linux_send_signal(run, 0, 0, 18), ARMU_ERR_BUSY);
+      REQUIRE_EQ(event->size, sizeof *event);
+      CHECK_EQ(event->pid, words.empty() ? 101 : 100);
+      CHECK_EQ(event->tid, 0);
+      CHECK_EQ(event->signal_code, 0);
+      CHECK_EQ(event->fault_address, 0);
+      CHECK_EQ(event->sender_pid, 0);
+      CHECK_EQ(event->sender_uid, 0);
+      CHECK_EQ(std::string(event->comm), event->pid == 101 ? "big" : "guest");
+      CHECK_EQ(std::string(event->thread_comm), "");
+      words.push_back(event->wstatus);
+    };
+    Guest c;
+    c.fork().sys(NR_execve, {kPath, 0, 0}).finish().parent()
+        .sys(NR_wait4, {101, kBuf, 0, 0}, 19).sys(NR_exit, {12});
+    start_caller(g, c);
+    run = g.p;
+    REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), 101);
+    CHECK_EQ(g.get32(kBuf), 7u << 8);
+    const std::vector<uint32_t> expected = {g.get32(kBuf), 12u << 8};
+    CHECK_EQ(words, old ? std::vector<uint32_t>{} : expected);
+  }
+}
+
 TEST_CASE("test_execve_reads_a_large_program_in_pieces") {
   Proc g;
   start_caller(g, caller());

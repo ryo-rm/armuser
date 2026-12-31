@@ -1,0 +1,7 @@
+shared and directed stops pending = yes
+directed CONT clears stops = yes
+stop clears both CONTs = yes
+ignored CONT clears stop = yes
+blocked CONT resumed = yes
+ignored CONT resumed = yes
+exit 0

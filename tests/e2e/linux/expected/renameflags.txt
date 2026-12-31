@@ -1,0 +1,9 @@
+target with slash = EEXIST
+target link = EEXIST
+missing source = ENOENT
+missing exchange source = ENOENT
+missing exchange target = ENOENT
+exchange same name = 0
+upper flag bits = 0
+no replacement = EEXIST
+exit 0

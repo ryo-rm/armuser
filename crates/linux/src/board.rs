@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // The board that armu_linux_step and the host threads in armu_linux_worker_run share (linux.h). A worker holds one slot. The stepping thread puts a
 // cpu and a budget in a free slot of an attached worker; the worker runs the cpu, writes what ended the run into the slot and posts it; the stepping
 // thread takes it and frees the slot. Every slot, and every change of its state, is under the one lock of the board: a side looks at the states under
@@ -16,13 +17,15 @@
 // A WebAssembly build without shared memory has no workers (Board::work): what only they use is unused there.
 #![cfg_attr(all(target_family = "wasm", not(armuser_shared_memory)), allow(dead_code))]
 use armuser_core::ffi::{RawEvent, ARMU_EV_YIELD, ARMU_YIELD_STOP_REQUEST};
-use std::sync::atomic::Ordering;
+use core::sync::atomic::Ordering;
 // Loom's lock, condition variables and atomic under cfg(loom), where tests/loom/board.rs explores the interleavings of the board.
+#[cfg(not(loom))]
+use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::time::Duration;
 #[cfg(loom)]
 use loom::sync::{atomic::AtomicU32, atomic::AtomicU64, Condvar, Mutex, MutexGuard};
 #[cfg(not(loom))]
-use std::sync::{atomic::AtomicU32, atomic::AtomicU64, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 // The workers a run can have at a time.
 pub(crate) const SLOTS: usize = 64;
@@ -45,35 +48,40 @@ const PROBE: u32 = 8;
 #[cfg(not(loom))]
 const TRIES: u32 = 200;
 
+enum Spin {
+    Changed,
+    Expired,
+}
+
 // Spins until `changed` or for SPIN (LOOKS without a clock); whether it changed. Under Loom it does not spin: the condition variables decide.
 #[cfg(all(not(loom), not(all(target_family = "wasm", target_os = "unknown"))))]
-fn spin_until(changed: impl Fn() -> bool) -> bool {
+fn spin_until(changed: impl Fn() -> bool) -> Spin {
     let start = std::time::Instant::now();
     loop {
         for _ in 0..64 {
             if changed() {
-                return true;
+                return Spin::Changed;
             }
-            std::hint::spin_loop();
+            core::hint::spin_loop();
         }
         if start.elapsed() >= SPIN {
-            return false;
+            return Spin::Expired;
         }
     }
 }
 #[cfg(all(not(loom), target_family = "wasm", target_os = "unknown"))]
-fn spin_until(changed: impl Fn() -> bool) -> bool {
+fn spin_until(changed: impl Fn() -> bool) -> Spin {
     for _ in 0..LOOKS {
         if changed() {
-            return true;
+            return Spin::Changed;
         }
-        std::hint::spin_loop();
+        core::hint::spin_loop();
     }
-    false
+    Spin::Expired
 }
 #[cfg(loom)]
-fn spin_until(_changed: impl Fn() -> bool) -> bool {
-    false
+fn spin_until(_changed: impl Fn() -> bool) -> Spin {
+    Spin::Expired
 }
 
 // When a wait began, to tell whether it ended within SPIN. Under Loom, and without a clock, no wait does (Pace does not ask there).
@@ -119,9 +127,9 @@ impl<const WITHOUT_CLOCK: bool> Pace<WITHOUT_CLOCK> {
     }
 
     // The spin of this wait saw the hand-off or not.
-    fn spun(&mut self, saw: bool) {
+    fn spun(&mut self, saw: Spin) {
         if WITHOUT_CLOCK {
-            self.quick = saw;
+            self.quick = matches!(saw, Spin::Changed);
         }
     }
 
@@ -186,6 +194,23 @@ struct Slot<C> {
     tid: i64,         // the thread of the cpu: the stepping thread's own note
     stop_asked: bool, // stop_all asked the cpu to stop since it was assigned
     ended: Ended,
+}
+
+#[cfg(any(not(target_family = "wasm"), armuser_shared_memory))]
+impl<C: Cpu> Slot<C> {
+    fn finish(&mut self, ended: Ended, cpu: Option<&C>) {
+        self.ended = ended;
+        // A stop asked during the run that another event beat is still pending in the core: this run returns it without executing an
+        // instruction (cpu.h). stop_all asks only under the lock, which this side holds, so no request can follow.
+        if self.stop_asked && !ended.stopped() {
+            if let Some(c) = cpu {
+                if !c.run(1).stopped() {
+                    self.ended = Ended { result: armuser_core::ffi::ARMU_ERR_STATE, ..Ended::default() };
+                }
+            }
+        }
+        self.state = State::Posted;
+    }
 }
 
 struct Slots<C> {
@@ -255,7 +280,7 @@ impl<C: Cpu> Board<C> {
             match self.lock.try_lock() {
                 Ok(b) => return b,
                 Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                Err(std::sync::TryLockError::WouldBlock) => core::hint::spin_loop(),
             }
         }
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -267,7 +292,7 @@ impl<C: Cpu> Board<C> {
     }
 
     // Gives the cpu of thread tid to a free worker for a run of budget instructions. False when every attached worker has a cpu.
-    pub(crate) fn assign(&self, cpu: C, budget: u64, tid: i64) -> bool {
+    pub(super) fn assign(&self, cpu: C, budget: u64, tid: i64) -> bool {
         let mut b = self.hold();
         let Some(i) = b.slots.iter().position(|s| s.attached && s.state == State::Free) else { return false };
         let Some(s) = b.slots.get_mut(i) else { return false };
@@ -346,7 +371,7 @@ impl<C: Cpu> Board<C> {
             drop(b);
             let changed = spin_until(|| self.posts.load(Ordering::Relaxed) != seen);
             b = self.hold();
-            if !changed {
+            if matches!(changed, Spin::Expired) {
                 break;
             }
         }
@@ -408,62 +433,65 @@ impl<C: Cpu> Board<C> {
         // The worker spins for its next assignment only while one has come soon after it began to wait.
         let mut pace = SidePace::FIRST;
         loop {
-            let mut began_wait = false;
-            // A worker leaves only with no cpu to run: the stepping thread never waits for a slot that nobody holds.
-            let (cpu, budget) = loop {
-                let leaving = b.leaving;
-                let Some(s) = b.slots.get_mut(i) else { return ARMU_ERR_STATE };
-                if s.state == State::Assigned {
-                    s.state = State::Running;
-                    break (s.cpu.clone(), s.budget);
-                }
-                if leaving {
-                    // The last worker to leave ends the stop: the board takes workers again.
-                    s.attached = false;
-                    b.leaving = self.attached.fetch_sub(1, Ordering::Relaxed) > 1;
-                    return ARMU_OK;
-                }
-                if !began_wait {
-                    began_wait = true;
-                    if pace.spins() {
-                        let Some(g) = self.gens.get(i) else { return ARMU_ERR_STATE };
-                        let seen = g.load(Ordering::Relaxed);
-                        drop(b);
-                        let saw = spin_until(|| g.load(Ordering::Relaxed) != seen);
-                        b = self.hold();
-                        pace.spun(saw);
-                        continue;
-                    }
-                }
-                let Some(w) = self.work.get(i) else { return ARMU_ERR_STATE };
-                let began = Began::now();
-                b = w.wait(b).unwrap_or_else(|e| e.into_inner());
-                pace.slept(&began);
+            let (cpu, budget) = match self.assignment(b, i, &mut pace) {
+                Ok(Some(job)) => job,
+                Ok(None) => return ARMU_OK,
+                Err(code) => return code,
             };
-            b.running += 1;
-            b.most = b.most.max(b.running);
-            self.busy.store(b.running, Ordering::Relaxed);
-            drop(b);
             let ended = cpu.as_ref().map_or(Ended { result: armuser_core::ffi::ARMU_ERR_ARG, ..Ended::default() }, |c| c.run(budget));
             b = self.hold();
-            b.running -= 1;
+            b.running = b.running.saturating_sub(1);
             self.busy.store(b.running, Ordering::Relaxed);
             let Some(s) = b.slots.get_mut(i) else { return ARMU_ERR_STATE };
-            s.ended = ended;
-            // A stop asked during the run that another event beat is still pending in the core: this run returns it without executing an
-            // instruction (cpu.h). stop_all asks only under the lock, which this side holds, so no request can follow.
-            if s.stop_asked && !ended.stopped() {
-                if let Some(c) = &cpu {
-                    if !c.run(1).stopped() {
-                        s.ended = Ended { result: ARMU_ERR_STATE, ..Ended::default() };
-                    }
-                }
-            }
-            s.state = State::Posted;
+            s.finish(ended, cpu.as_ref());
             self.posts.fetch_add(1, Ordering::Release);
             self.posted.notify_one();
         }
     }
+
+    #[cfg(any(not(target_family = "wasm"), armuser_shared_memory))]
+    fn assignment<'a>(&'a self, mut b: MutexGuard<'a, Slots<C>>, i: usize, pace: &mut SidePace) -> Result<Option<(Option<C>, u64)>, i32> {
+        use armuser_core::ffi::ARMU_ERR_STATE;
+        let mut began_wait = false;
+        // A worker leaves only with no cpu to run: the stepping thread never waits for a slot that nobody holds.
+        let (cpu, budget) = loop {
+            let leaving = b.leaving;
+            let Some(s) = b.slots.get_mut(i) else { return Err(ARMU_ERR_STATE) };
+            if s.state == State::Assigned {
+                s.state = State::Running;
+                break (s.cpu.clone(), s.budget);
+            }
+            if leaving {
+                // The last worker to leave ends the stop: the board takes workers again.
+                s.attached = false;
+                b.leaving = self.attached.fetch_sub(1, Ordering::Relaxed) > 1;
+                return Ok(None);
+            }
+            if !began_wait {
+                began_wait = true;
+                if pace.spins() {
+                    let Some(g) = self.gens.get(i) else { return Err(ARMU_ERR_STATE) };
+                    let seen = g.load(Ordering::Relaxed);
+                    drop(b);
+                    let saw = spin_until(|| g.load(Ordering::Relaxed) != seen);
+                    b = self.hold();
+                    pace.spun(saw);
+                    continue;
+                }
+            }
+            let Some(w) = self.work.get(i) else { return Err(ARMU_ERR_STATE) };
+            let began = Began::now();
+            b = w.wait(b).unwrap_or_else(|e| e.into_inner());
+            pace.slept(&began);
+        };
+        b.running = b.running.saturating_add(1);
+        b.most = b.most.max(b.running);
+        self.busy.store(b.running, Ordering::Relaxed);
+        drop(b);
+
+        Ok(Some((cpu, budget)))
+    }
+
     #[cfg(all(target_family = "wasm", not(armuser_shared_memory)))]
     pub(crate) fn work(&self) -> i32 {
         armuser_core::ffi::ARMU_ERR_UNIMPL
@@ -478,6 +506,7 @@ impl<C: Cpu> Board<C> {
 
     // Serialize architecture selection with attachment. A worker sees only the board.
     #[cfg(feature = "aarch32")]
+    #[expect(clippy::fn_params_excessive_bools, reason = "called by the ARM image loader")]
     pub(crate) fn select_arm(&self, arm: bool) -> bool {
         let mut b = self.hold();
         if arm && b.slots.iter().any(|slot| slot.attached) {
@@ -491,8 +520,8 @@ impl<C: Cpu> Board<C> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
     use armuser_core::ffi::{ARMU_ERR_STATE, ARMU_EV_SYSCALL, ARMU_OK};
-    use std::sync::Arc;
 
     // A cpu as cpu.h describes one, for the order of a stop request and the end of a run: a request is kept until a run takes it, and a run that
     // finds one returns ARMU_YIELD_STOP_REQUEST without executing an instruction. Any other run executes instructions and ends at a system call,
@@ -514,30 +543,30 @@ mod tests {
 
     impl FakeCpu {
         fn with<T>(&self, f: impl FnOnce(&mut FakeState) -> T) -> T {
-            let mut st = self.0.state.lock().unwrap();
+            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             let r = f(&mut st);
             self.0.changed.notify_all();
             r
         }
         fn wait(&self, until: impl Fn(&FakeState) -> bool) {
-            let mut st = self.0.state.lock().unwrap();
+            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             while !until(&st) {
-                st = self.0.changed.wait(st).unwrap();
+                st = self.0.changed.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         }
     }
 
     impl Cpu for FakeCpu {
         fn run(&self, _budget: u64) -> Ended {
-            let mut st = self.0.state.lock().unwrap();
-            if std::mem::take(&mut st.pending) {
+            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if core::mem::take(&mut st.pending) {
                 return Ended { result: ARMU_OK, kind: ARMU_EV_YIELD, code: ARMU_YIELD_STOP_REQUEST, ..Ended::default() };
             }
-            st.executed += 1;
+            st.executed = st.executed.saturating_add(1);
             st.inside = true;
             self.0.changed.notify_all();
             while st.until_asked && !st.pending {
-                st = self.0.changed.wait(st).unwrap();
+                st = self.0.changed.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.inside = false;
             Ended { result: ARMU_OK, kind: ARMU_EV_SYSCALL, ..Ended::default() }
@@ -570,7 +599,7 @@ mod tests {
         assert!(board.assign(cpu.clone(), 100, 7));
         cpu.wait(|st| st.inside);
         board.stop_all();
-        let (tid, ended) = board.take().expect("posted");
+        let (tid, ended) = board.take().unwrap();
         assert_eq!((tid, ended.kind, ended.result), (7, ARMU_EV_SYSCALL, ARMU_OK));
         assert!(!cpu.with(|st| st.pending), "the stop is still pending");
         cpu.with(|st| st.until_asked = false);
@@ -589,13 +618,13 @@ mod tests {
         // The slot is assigned and the stop asked under the lock, so the worker finds both when it takes the slot.
         {
             let mut b = board.hold();
-            let s = b.slots.iter_mut().find(|s| s.attached).expect("attached");
+            let s = b.slots.iter_mut().find(|s| s.attached).unwrap();
             (s.cpu, s.budget, s.tid, s.stop_asked, s.state) = (Some(cpu.clone()), 100, 3, true, State::Assigned);
             cpu.request_stop();
             board.work.iter().for_each(Condvar::notify_all);
         }
         board.drain();
-        let (tid, ended) = board.take().expect("posted");
+        let (tid, ended) = board.take().unwrap();
         assert_eq!(tid, 3);
         assert!(ended.stopped());
         assert_eq!(cpu.with(|st| (st.pending, st.executed)), (false, 0));
@@ -657,13 +686,13 @@ mod tests {
     fn without_a_clock_a_side_spins_while_its_spins_see_the_hand_off_and_probes_otherwise() {
         let mut pace = Pace::<true>::FIRST;
         assert!(pace.spins());
-        pace.spun(true);
+        pace.spun(Spin::Changed);
         assert!(pace.spins());
-        pace.spun(false);
+        pace.spun(Spin::Expired);
         pace.slept(&Began::now());
         let spun: Vec<bool> = (0..2 * PROBE).map(|_| pace.spins()).collect();
         assert_eq!(spun.iter().filter(|&&s| s).count(), 2, "{spun:?}");
-        pace.spun(true);
+        pace.spun(Spin::Changed);
         assert!(pace.spins() && pace.spins());
     }
 
@@ -672,9 +701,9 @@ mod tests {
     fn with_a_clock_a_side_spins_while_its_sleeps_end_within_the_spin() {
         let mut pace = Pace::<false>::FIRST;
         assert!(pace.spins());
-        pace.spun(false);
+        pace.spun(Spin::Expired);
         assert!(pace.spins());
-        let long_ago = std::time::Instant::now().checked_sub(Duration::from_secs(1)).expect("a second ago");
+        let long_ago = std::time::Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
         pace.slept(&Began(long_ago));
         assert!((0..2 * PROBE).all(|_| !pace.spins()));
     }

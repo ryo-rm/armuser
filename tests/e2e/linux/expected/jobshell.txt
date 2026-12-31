@@ -1,0 +1,12 @@
+cat & T = yes
+jobs stopped = yes
+fg copied line
+Ctrl-Z stopped = yes
+bg TTIN
+fg EOF
+wait 7 = yes
+kill -STOP T
+kill -CONT running
+stopped again
+kill -9 wait 137 = yes
+exit 0

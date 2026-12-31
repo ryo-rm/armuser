@@ -171,6 +171,13 @@ static bool native_can(uint64_t a, bool write) {
   g_armed = 0;
   return true;
 }
+// The cache maintenance instructions by address that EL0 may run: IC IVAU, DC CVAC, DC CVAU, DC CVAP, DC CVADP and DC CIVAC. CPUs differ in whether these
+// fault on an address that EL0 cannot read: one that treats the operation as a NOP does not translate the address (Arm ARM, DDI 0487, D7.5.9 and D8.15.3).
+static bool may_ignore_address(uint32_t w) {
+  switch (w & ~31u) { case 0xd50b7520: case 0xd50b7a20: case 0xd50b7b20: case 0xd50b7c20: case 0xd50b7d20: case 0xd50b7e20: return true; }
+  return false;
+}
+
 static bool oracle_would_write_outside(Interp &S, const Ctx &in, uint64_t pc0, uint64_t end) {
   memcpy(host_scr(), g_snap, kReg);
   armu_cpu_state *st = interp_state(S, in, g_tp);
@@ -421,12 +428,18 @@ int main(int argc, char **argv) {
       memcpy(g_nat, g_scr, kReg);
       memcpy(g_scr, g_snap, kReg);   // the interpreter runs on the oracle's scratch memory itself
       armu_cpu_state *st = interp_state(I, in, g_tp);
-      std::string diff; char tmp[200]; bool bad = false, timed_out = false;
+      std::string diff; char tmp[200]; bool bad = false, timed_out = false; armu_event stop = {};
       g_armed = 1;
       rc = sigsetjmp(g_jb, 1);
-      if (rc == 0) { if (!interp_run(I, pc0, body_end, &diff, &timed_out)) bad = true; g_armed = 0; }
+      if (rc == 0) { if (!interp_run(I, pc0, body_end, &diff, &timed_out, &stop)) bad = true; g_armed = 0; }
       else { bad = true; snprintf(tmp, sizeof tmp, " interp signal %d%s", rc - 10, rc == 10 + SIGSEGV ? " (SIGSEGV, native did not fault)" : ""); diff += tmp; }
       if (!bad) bad = differs(in, *res, st, g_scr, g_nat, &diff);
+      else if (n == 1 && may_ignore_address((uint32_t) wv[0]) && stop.kind == ARMU_EV_FAULT && stop.code == ARMU_FAULT_READ) {
+        // Counted as on a CPU that faults there. Any other difference is still a failure.
+        const uint32_t rt = wv[0] & 31;
+        const uint64_t address = rt == 31 ? 0 : in.x[rt];
+        if (stop.addr == address && !native_can(address, false) && !differs(in, *res, st, g_scr, g_nat, &diff)) { A.skipped++; continue; }
+      }
       bool record = vf && (nrec < vpc || isnan_case) && (nrec > 0 || (vcount[form] < vper && !vseen.count(form + c[4])));
       if (record) {   // a vector must reproduce in a process that has only the two windows: the sandbox replica has to match the oracle too
         memcpy(host_scr(), g_snap, kReg);

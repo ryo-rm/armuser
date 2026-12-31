@@ -281,7 +281,7 @@ for (const base of [0x9eae0000, 0x9eaf0000]) {
   const r_ = rng('hand', base);
   for (let i = 0; i < 12; i++) tag(base | r_.bits(10), 'hand');
 }
-// cache-maintenance forms (libffi's __clear_cache, libgcc's __aarch64_sync_cache_range): dsb and isb with every CRm (fences in both), dc cvau xt, ic ivau xt (the interpreter has no caches; both fault on an unmapped address, as on hardware)
+// cache-maintenance forms (libffi's __clear_cache, libgcc's __aarch64_sync_cache_range): dsb and isb with every CRm (fences in both), dc cvau xt, ic ivau xt (the interpreter has no caches; both fault on an unmapped address, hardware may)
 for (let crm = 0; crm < 16; crm++) {
   tag(0xd503309f | (crm << 8), 'hand'); tag(0xd50330df | (crm << 8), 'hand');
 }

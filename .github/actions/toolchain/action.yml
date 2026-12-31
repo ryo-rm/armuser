@@ -78,9 +78,11 @@ runs:
       if: inputs.preset != 'none' && (inputs.preset != 'native' || inputs.emscripten == 'true') && inputs.cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: build/ext
+        path: |
+          build/ext
+          !build/ext/suites
         # The preset is in the key: the presets fetch different files, and a key is saved once, so one shared key would freeze on whatever the first job to finish fetched.
-        key: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'cmake/wasmtime.cmake', 'tests/e2e/inputs.cmake') }}
+        key: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'cmake/wasmtime.cmake', 'cmake/generated.cmake', 'tests/difftest/CMakeLists.txt', 'tests/e2e/inputs.cmake') }}
         # An older cache is safe to restore: cmake/fetch.cmake checks every file by its hash and fetches the rest.
         restore-keys: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-
 
@@ -118,7 +120,7 @@ runs:
       env:
         PRESET: ${{ inputs.build }}
         VARIANT: ${{ startsWith(github.job, 'jit') && 'compiled' || 'default' }}
-        CONFIG: ${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/loom/Cargo.lock', 'CMakePresets.json', 'CMakeLists.txt', 'cmake/*.cmake', 'tools/drop_builtin_mem.sh', '.github/actions/toolchain/action.yml') }}
+        CONFIG: ${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'tests/loom/Cargo.lock', 'CMakePresets.json', 'CMakeLists.txt', 'cmake/*.cmake', 'cmake/drop_builtin_mem.ts', '.github/actions/toolchain/action.yml') }}
       run: |
         echo "prefix=cargo-$RUNNER_OS-$RUNNER_ARCH-$PRESET-$VARIANT-$CONFIG-" >> "$GITHUB_OUTPUT"
         git ls-tree HEAD crates examples/core-rust tests/loom | sha256sum | awk '{print "sources=" $1}' >> "$GITHUB_OUTPUT"
@@ -132,32 +134,6 @@ runs:
           build/${{ inputs.build }}/rust-loom
         key: ${{ steps.cargo.outputs.prefix }}${{ steps.cargo.outputs.sources }}
         restore-keys: ${{ steps.cargo.outputs.prefix }}
-
-    - name: Preserve Cargo input times for unchanged sources
-      if: inputs.cache == 'true' && inputs.build != ''
-      shell: bash
-      env:
-        PRESET: ${{ inputs.build }}
-      run: |
-        stamps="build/$PRESET/cargo-inputs"
-        mkdir -p "$stamps"
-        preserve_input_time() {
-          local dir=$1 pattern=$2 stamp="$stamps/${1##*/}" digest
-          digest=$(find "$dir" -type f -name "$pattern" -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
-          if [[ -f "$stamp" && $(<"$stamp") == "$digest" ]]; then
-            find "$dir" -type f -name "$pattern" -exec touch -r "$stamp" {} +
-          else
-            echo "$digest" > "$stamp"
-          fi
-        }
-        for dir in crates/* examples/core-rust tests/loom; do
-          [[ -d "$dir" ]] || continue
-          preserve_input_time "$dir" '*.rs'
-        done
-        if [[ -n ${RUST_NIGHTLY:-} ]]; then
-          sysroot=$(rustc +"$RUST_NIGHTLY" --print sysroot)
-          preserve_input_time "$sysroot/lib/rustlib/src/rust/library" '*'
-        fi
 
     - name: Locate the pnpm store
       if: inputs.cache == 'true' && github.workflow == 'ci' && inputs.preset != 'none'

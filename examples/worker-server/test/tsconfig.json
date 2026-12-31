@@ -1,4 +1,4 @@
 {
   "extends": "../../../packages/tsconfig.test.json",
-  "include": ["setup.ts"]
+  "include": ["setup.ts", "../scripts/snapshot.ts"]
 }

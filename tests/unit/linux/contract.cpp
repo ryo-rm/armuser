@@ -51,7 +51,11 @@ armu_linux_config config_of(const armu_host *table) {
 }  // namespace
 
 TEST_CASE("a_table_without_a_required_function_is_refused_when_the_run_is_made") {
-  CHECK_EQ(kFunctions, 33);
+  CHECK_EQ(kFunctions, 37);
+  CHECK_EQ(offsetof(armu_host, sock_diag), offsetof(armu_host, process_exit) + sizeof(void *));
+  CHECK_EQ(offsetof(armu_host, process_exit), offsetof(armu_host, job_change) + sizeof(void *));
+  CHECK_EQ(offsetof(armu_host, job_change), offsetof(armu_host, kill) + sizeof(void *));
+  CHECK_EQ(offsetof(armu_host, kill), offsetof(armu_host, mappable) + sizeof(void *));
   CHECK_EQ(offsetof(armu_host, sleep), offsetof(armu_host, read) + kSlotSleep * sizeof(void *));
   CHECK_EQ(offsetof(armu_host, link), offsetof(armu_host, read) + kSlotLink * sizeof(void *));
   CHECK_EQ(offsetof(armu_host, poll), offsetof(armu_host, read) + kSlotPoll * sizeof(void *));
@@ -67,6 +71,34 @@ TEST_CASE("a_table_without_a_required_function_is_refused_when_the_run_is_made")
     CHECK_EQ(armu_linux_new(&cfg, &p), optional ? ARMU_OK : ARMU_ERR_ARG);
     CHECK_EQ(p != nullptr, optional);
     armu_linux_free(p);
+  }
+}
+
+TEST_CASE("job_change_is_optional_and_cannot_reenter_the_run") {
+  static armu_linux *run;
+  static std::vector<uint32_t> words;
+  for (bool old : {true, false}) {
+    Proc g;
+    words.clear();
+    if (old) g.table.size = offsetof(armu_host, job_change);
+    g.table.job_change = [](void *, int32_t pid, int32_t pgid, uint32_t word) {
+      CHECK_EQ(pid, 100);
+      CHECK_EQ(pgid, 100);
+      CHECK_EQ(armu_linux_send_signal(run, 0, 0, 18), ARMU_ERR_BUSY);
+      words.push_back(word);
+    };
+    Guest c;
+    c.sys(NR_kill, {100, 19}).finish();
+    g.start(c);
+    run = g.p;
+    REQUIRE_EQ(armu_linux_set_wait_for_signal(run, 1), ARMU_OK);
+    CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+    CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+    CHECK_EQ(armu_linux_send_signal(run, 0, 0, 18), ARMU_OK);
+    CHECK_EQ(words.size(), old ? 0u : 1u);
+    CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+    const std::vector<uint32_t> expected = {0x137f, 0xffff};
+    CHECK_EQ(words, old ? std::vector<uint32_t>{} : expected);
   }
 }
 
@@ -575,7 +607,9 @@ TEST_CASE("the_memory_and_first_touch_reports_are_refused_from_a_host_function")
 // The last member of the configuration ends where the structure does, so a member that a newer header adds makes the structure longer and an older
 // library sees it; the structure begins with its size, which is how a library tells the version of its caller.
 TEST_CASE("the_configuration_ends_with_its_last_member_and_begins_with_its_size") {
-  CHECK_EQ(sizeof(armu_linux_config), 88 + 2 * sizeof(void *) + 8);
+  CHECK_EQ(offsetof(armu_linux_config, reported_memory_bytes), 96 + 2 * sizeof(void *));
+  CHECK_EQ(offsetof(armu_linux_config, monotonic_passthrough), offsetof(armu_linux_config, reported_memory_bytes) + 8);
+  CHECK_EQ(sizeof(armu_linux_config), offsetof(armu_linux_config, monotonic_passthrough) + 8);
   CHECK_EQ(offsetof(armu_linux_config, size), 0);
   CHECK_EQ(offsetof(armu_linux_config, hostcall_region_size), 40);
   CHECK_EQ(offsetof(armu_linux_config, processors), 48);
@@ -616,10 +650,85 @@ TEST_CASE("host_devices_is_validated_only_when_the_configuration_includes_it") {
   REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
 }
 
+TEST_CASE("monotonic_passthrough_sets_the_origin_of_uptime_and_absolute_deadlines") {
+  for (bool old : {true, false}) {
+    Proc g;
+    g.table.sleep = nullptr;
+    g.table.clock = [](void *u, int32_t id) -> int64_t { return id == ARMU_HOST_CLOCK_REALTIME ? 100000000000ll : fk(u).now_ns; };
+    auto cfg = config_of(&g.table);
+    cfg.monotonic_passthrough = 2;
+    CHECK_EQ(armu_linux_new(&cfg, &g.p), ARMU_ERR_ARG);
+    cfg.monotonic_passthrough = 1;
+    if (old) cfg.size = offsetof(armu_linux_config, monotonic_passthrough);
+    REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+    Guest c;
+    c.sys(NR_clock_gettime, {1, kBuf})
+        .sys(NR_clock_gettime, {7, kBuf + 16})
+        .sys(NR_clock_gettime, {0, kBuf + 32})
+        .sys(NR_sysinfo, {kBuf + 64})
+        .sys(NR_openat, {kAtFdcwd, kPath, 0, 0})
+        .sys(NR_read, {3, kBuf + 256, 64}, 19)
+        .sys(NR_openat, {kAtFdcwd, kPath2, 0, 0})
+        .sys(NR_read, {4, kBuf + 512, 1024}, 20)
+        .sys(NR_timerfd_create, {1, 0})
+        .sys(NR_timerfd_settime, {5, 1, kIov, 0}, 21)
+        .sys(NR_timerfd_gettime, {5, kIov + 32}, 22)
+        .sys(NR_clock_nanosleep, {7, 1, kIov + 16, 0})
+        .finish();
+    const auto file = elf_of(c.code);
+    const char *argv[] = {"guest", nullptr};
+    REQUIRE_EQ(armu_linux_exec(g.p, file.data(), file.size(), argv, argv + 1), ARMU_OK);
+    g.put_str(kPath, "/proc/uptime");
+    g.put_str(kPath2, "/proc/stat");
+    const uint64_t spec[4] = {0, 0, 7, 0};
+    g.put(kIov, spec, sizeof spec);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    const uint64_t up = old ? 0 : 5;
+    CHECK_EQ(g.get64(kBuf), up);
+    CHECK_EQ(g.get64(kBuf + 16), up);
+    CHECK_EQ(g.get64(kBuf + 32), 100);
+    CHECK_EQ(g.get64(kBuf + 64), up);
+    REQUIRE_GT(g.x(19), 0);
+    REQUIRE_GT(g.x(20), 0);
+    const auto uptime = g.get(kBuf + 256, g.x(19)), stat = g.get(kBuf + 512, g.x(20));
+    CHECK_EQ(std::string(uptime.begin(), uptime.end()), old ? "0.00 0.00\n" : "5.00 5.00\n");
+    CHECK_NE(std::string(stat.begin(), stat.end()).find(old ? "btime 100\n" : "btime 95\n"), std::string::npos);
+    CHECK_EQ(g.x(21), 0);
+    CHECK_EQ(g.x(22), 0);
+    CHECK_EQ(g.get64(kIov + 48), 7 - up);
+    CHECK_EQ(g.out.timeout_ns, (7 - up) * 1000000000ll);
+  }
+}
+
+TEST_CASE("sysinfo_uses_only_the_reported_memory_included_in_the_configuration") {
+  for (bool old : {true, false}) {
+    Proc g;
+    auto cfg = config_of(&g.table);
+    cfg.reported_memory_bytes = 8ull << 30;
+    if (old) cfg.size = offsetof(armu_linux_config, reported_memory_bytes);
+    REQUIRE_EQ(armu_linux_new(&cfg, &g.p), ARMU_OK);
+    Guest c;
+    c.sys(NR_sysinfo, {kBuf}, 19).finish();
+    const auto file = elf_of(c.code);
+    const char *argv[] = {"guest", nullptr};
+    REQUIRE_EQ(armu_linux_exec(g.p, file.data(), file.size(), argv, argv + 1), ARMU_OK);
+    g.run();
+    REQUIRE_EQ(g.x(19), 0);
+    armu_memory_run report = {};
+    REQUIRE_EQ(armu_linux_memory_run(g.p, &report), ARMU_OK);
+    const uint64_t total = old ? kMemSize : cfg.reported_memory_bytes;
+    CHECK_EQ(g.get64(kBuf + 32), total);
+    CHECK_EQ(g.get64(kBuf + 40), total - report.held_bytes);
+    CHECK_EQ(report.memory_bytes, kMemSize);
+  }
+}
+
 TEST_CASE("the_initializers_set_the_size_and_leave_the_rest_zero") {
   armu_linux_config c = ARMU_LINUX_CONFIG_INIT;
   CHECK_EQ(c.size, sizeof c);
   CHECK_EQ(c.direct_mmap, 0);
+  CHECK_EQ(c.reported_memory_bytes, 0);
+  CHECK_EQ(c.monotonic_passthrough, 0);
   CHECK_EQ((uintptr_t) c.host, 0);
   armu_host h = ARMU_HOST_INIT;
   CHECK_EQ(h.size, sizeof h);

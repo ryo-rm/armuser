@@ -697,13 +697,11 @@ TEST_CASE("test_a_negative_pid_that_names_no_group_or_no_process_to_signal_is_re
   CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, 65), ARMU_ERR_ARG);
   CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, 0), ARMU_OK);               // 0 tells whether the group exists
   CHECK_EQ(armu_linux_send_signal(g.p, -999, 0, 0), ARMU_ERR_ARG);
-  CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, 19), ARMU_ERR_UNIMPL);      // SIGSTOP: nothing is sent to any member
+  CHECK_EQ(armu_linux_send_signal(g.p, -101, 0, 19), ARMU_OK);
   CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
 }
 
-// The initial process takes SIGTSTP in a handler and its child, in the same group, resets it to the default action, which is not implemented: the signal is
-// refused for the group, and the initial process does not take it either.
-TEST_CASE("test_a_group_signal_that_one_member_would_refuse_is_sent_to_no_member") {
+TEST_CASE("test_each_member_of_an_orphaned_group_uses_its_own_disposition") {
   Proc g;
   Guest c;
   c.sys(NR_rt_sigaction, {kSigtstp, kBuf + 0x100, 0, 8});
@@ -716,9 +714,9 @@ TEST_CASE("test_a_group_signal_that_one_member_would_refuse_is_sent_to_no_member
   g.put(kBuf + 0x100, act.data(), 32);
   REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
   REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
-  CHECK_EQ(armu_linux_send_signal(g.p, -100, 0, kSigtstp), ARMU_ERR_UNIMPL);
-  CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
-  CHECK_EQ(g.get64(kSeen + 40), 0);
+  CHECK_EQ(armu_linux_send_signal(g.p, -100, 0, kSigtstp), ARMU_OK);
+  CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
+  CHECK_NE(g.get64(kSeen + 40), 0);
 }
 
 // kill(2) to a group whose members have all exited and were not waited for succeeds and does nothing.
@@ -738,3 +736,20 @@ TEST_CASE("test_a_group_whose_processes_all_exited_and_were_not_waited_for_takes
 }
 
 }  // namespace
+
+TEST_CASE("test_a_stopped_job_does_not_take_the_turn_at_the_call_limit") {
+  Proc g;
+  Guest c;
+  c.fork().sys(NR_kill, {101, 19}).sys(NR_write, {1, kPath, 1}).finish().parent();
+  c.sys(NR_sched_yield, {});
+  for (int i = 0; i < 256; ++i) c.sys(NR_getpid, {});
+  const auto limit = c.here();
+  c.sys(NR_write, {1, kPath2, 1}).sys(NR_wait4, {101, 0, 0, 0}).finish();
+  g.start(c);
+  g.put_str(kPath, "c");
+  g.put_str(kPath2, "p");
+  while (g.p->st->pc != limit) REQUIRE_EQ(g.step(128), ARMU_LINUX_YIELD);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 101, 0, 18), ARMU_OK);
+  CHECK_EQ(g.step(), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.host.out, "pc");
+}

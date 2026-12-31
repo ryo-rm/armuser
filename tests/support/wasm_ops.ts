@@ -9,7 +9,14 @@ export function wasmOps(...modules: Uint8Array[]): { float: boolean; relaxed: nu
   return { float, relaxed: [...relaxed].sort((a, b) => a - b) };
 }
 
-function scan(bytes: Uint8Array, add: () => void, relaxed: (op: number) => void): void {
+/** Instructions in the last function of a recorded page, after its shared helpers. */
+export function pageOpcodes(bytes: Uint8Array): number[] {
+  const ops: number[] = [];
+  scan(bytes, () => {}, () => {}, ops);
+  return ops;
+}
+
+function scan(bytes: Uint8Array, add: () => void, relaxed: (op: number) => void, page?: number[]): void {
   new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>); // valid, so the walk below only has to skip what it does not count
   let at = 8;
   const u = (): number => {
@@ -27,7 +34,10 @@ function scan(bytes: Uint8Array, add: () => void, relaxed: (op: number) => void)
       for (let n = u(); n > 0; n--) {
         const bodyEnd = u() + at;
         for (let groups = u(); groups > 0; groups--) { u(); at++; }
-        while (at < bodyEnd) instruction(add, relaxed, u, () => bytes[at++], (k) => { at += k; });
+        while (at < bodyEnd) {
+          if (n === 1) page?.push(bytes[at]);
+          instruction(add, relaxed, u, () => bytes[at++], (k) => { at += k; });
+        }
       }
     }
     at = end;

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub fn call_chain(pc: u64, fp: u64, out: &mut [u64], mut read: impl FnMut(u64) -> Option<[u8; 16]>) -> usize {
     let Some(first) = out.first_mut() else { return 0 };
     *first = pc;

@@ -14,7 +14,7 @@ function(armu_trace_control family case variant expect order)
     set(log SchedulerLog)
     set(label sched-trace)
     set(allow_prefix FALSE)
-    armu_sched_fault_op(${case})
+    armu_sched_trace_ops(${case})
   endif()
   # file: the model of the shared objects of files, which lies with the other one of mm.
   set(suite ${family})

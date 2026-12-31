@@ -1,93 +1,171 @@
-// Half precision, scalar conversions to and from integers: FCVTNS, FCVTNU, FCVTPS, FCVTPU, FCVTMS, FCVTMU, FCVTAS, FCVTAU, FCVTZS and FCVTZU from a half to a
-// general register (also with fraction bits), SCVTF and UCVTF from a general register to a half (also with fraction bits), and FMOV between a half and a
-// general register. The rounding is half.rs: one rounding of an exact value, for FPCR = 0.
-use crate::vmem::Mem;
+//! Integer, fixed-point and bitwise transfers between a half and a general register.
+#![forbid(unsafe_code)]
+
+use crate::bits::{bit, byte, low16, low32, Reg, Width};
 use crate::decode::{Insn, Op, EMPTY};
 use crate::features::Feat;
+use crate::fp::scalar::{Fixed, Rounding, Signedness};
 use crate::half;
-use crate::state::*;
+use crate::state::{fp_done, CpuState, Flow, FPCR_BITS, FPSR_BITS};
+use crate::vmem::Mem;
 
 pub const REPORTS: &[Feat] = &[];
 pub const ENDS_BLOCK: bool = false;
 pub const TOP: u32 = super::top(&[0x1e]);
 
-// Insn: a = the kind below, b = the rounding of a conversion to an integer (half.rs), c = 1 for an unsigned integer, sf = 64-bit general register,
-// imm = the fraction bits.
 const TO_INT: u8 = 0;
 const FROM_INT: u8 = 1;
 pub(crate) const FMOV_TO: u8 = 2;
 pub(crate) const FMOV_FROM: u8 = 3;
 
-pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
-    // sf 0 0 11110 11, then the integer form (bit 21 set, the six bits below bit 10 zero) or the fixed-point form (bit 21 clear)
-    if (w & 0x7fc0_0000) != 0x1ec0_0000 {
-        return None;
-    }
-    let (rmode, opcode) = ((w >> 19) & 3, (w >> 16) & 7);
-    let mut i = Insn { op: Op::HALF_CONVERT, rd: (w & 31) as u8, rn: ((w >> 5) & 31) as u8, sf: (w >> 31) as u8, c: (opcode & 1) as u8, ..EMPTY };
-    if w & (1 << 21) != 0 {
-        if (w >> 10) & 63 != 0 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Transfer {
+    ToInt(Rounding),
+    ToHalf,
+    MoveToInt,
+    MoveToHalf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Convert {
+    pub(crate) rd: Reg,
+    pub(crate) rn: Reg,
+    pub(crate) width: Width,
+    pub(crate) transfer: Transfer,
+    pub(crate) sign: Signedness,
+    pub(crate) fraction: u32,
+}
+
+impl Convert {
+    fn decode(word: u32) -> Option<Result<Self, &'static str>> {
+        if word & 0x7fc0_0000 != 0x1ec0_0000 {
             return None;
         }
-        match (rmode, opcode) {
-            (0, 0 | 1 | 4 | 5) => i.a = TO_INT,
-            (1 | 2, 0 | 1) => i.a = TO_INT,
-            (3, 0 | 1) => i.a = TO_INT,
-            (0, 2 | 3) => i.a = FROM_INT,
-            (0, 6) => i.a = FMOV_TO,
-            (0, 7) => i.a = FMOV_FROM,
+        let integer = bit(word, 21);
+        let scale = byte(word, 10, 6);
+        if integer && scale != 0 {
+            return None;
+        }
+        let (mode, op) = (byte(word, 19, 2), byte(word, 16, 3));
+        let transfer = match (integer, mode, op) {
+            (_, 3, 0 | 1) => Transfer::ToInt(Rounding::ZERO),
+            (_, 0, 2 | 3) => Transfer::ToHalf,
+            (true, 0..=2, 0 | 1) => Transfer::ToInt(Rounding::new(mode)),
+            (true, 0, 4 | 5) => Transfer::ToInt(Rounding::AWAY),
+            (true, 0, 6) => Transfer::MoveToInt,
+            (true, 0, 7) => Transfer::MoveToHalf,
             _ => return None,
-        }
-        i.b = match (rmode, opcode) {
-            (0, 4 | 5) => half::NEAREST_AWAY,
-            (0, _) => half::NEAREST_EVEN,
-            (1, _) => half::PLUS_INF,
-            (2, _) => half::MINUS_INF,
-            _ => half::TOWARD_ZERO,
         };
-        return Some(Ok(i));
-    }
-    // fixed point: scale = 64 - fraction bits; a 32-bit register needs scale >= 32 (bit 15 set), else it is unallocated
-    let scale = (w >> 10) & 63;
-    if i.sf == 0 && scale < 32 && matches!((rmode, opcode), (3, 0 | 1) | (0, 2 | 3)) {
-        return Some(Err("half fixed-point conversion (32-bit register, scale below 32: UNDEFINED)\0"));
-    }
-    i.imm = (64 - scale) as i64;
-    match (rmode, opcode) {
-        (3, 0 | 1) => {
-            i.a = TO_INT;
-            i.b = half::TOWARD_ZERO;
+        let width = Width::new(byte(word, 31, 1));
+        let fraction = if integer { 0 } else { 64 - u32::from(scale) };
+        if fraction > width.bits() {
+            return Some(Err("half fixed-point conversion (32-bit register, scale below 32: UNDEFINED)\0"));
         }
-        (0, 2 | 3) => i.a = FROM_INT,
-        _ => return None,
+        Some(Ok(Self { rd: Reg::new(byte(word, 0, 5)), rn: Reg::new(byte(word, 5, 5)), width, transfer, sign: Signedness::new(op), fraction }))
     }
-    Some(Ok(i))
+
+    fn store(self) -> Insn {
+        let (a, b) = match self.transfer {
+            Transfer::ToInt(mode) => (TO_INT, mode.code()),
+            Transfer::ToHalf => (FROM_INT, 0),
+            Transfer::MoveToInt => (FMOV_TO, 0),
+            Transfer::MoveToHalf => (FMOV_FROM, 0),
+        };
+        Insn {
+            op: Op::HALF_CONVERT,
+            rd: self.rd.number(),
+            rn: self.rn.number(),
+            sf: self.width.code(),
+            a,
+            b,
+            c: self.sign.code(),
+            imm: i64::from(self.fraction),
+            ..EMPTY
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn of(i: &Insn) -> Self {
+        let transfer = match i.a {
+            TO_INT => Transfer::ToInt(Rounding::new(i.b)),
+            FROM_INT => Transfer::ToHalf,
+            FMOV_TO => Transfer::MoveToInt,
+            _ => Transfer::MoveToHalf,
+        };
+        Self {
+            rd: Reg::new(i.rd),
+            rn: Reg::new(i.rn),
+            width: Width::new(i.sf),
+            transfer,
+            sign: Signedness::new(i.c),
+            fraction: low32(i.imm.cast_unsigned()),
+        }
+    }
+
+    #[inline(always)]
+    fn execute(self, st: &mut CpuState) {
+        let Self { rd, rn, transfer, width, sign, fraction } = self;
+        match transfer {
+            Transfer::ToInt(rounding) => {
+                let mut fl = st.fpcr & FPCR_BITS;
+                let value = half::integer(low16(st.v_pair(rn).0), Fixed { fraction, mode: rounding, sign, width: width.bits() }, &mut fl);
+                st.set_x_or_zero(rd, value);
+                fp_done(st, st.fpsr | fl);
+            }
+            Transfer::ToHalf => {
+                let mut fl = st.fpcr & FPCR_BITS;
+                let value = sign.extend(width, st.x_or_zero(rn));
+                let result = half::from_integer(value, fraction, sign, &mut fl);
+                st.set_v_pair(rd, (u64::from(result), 0));
+                fp_done(st, st.fpsr | fl);
+            }
+            Transfer::MoveToInt => {
+                st.fpsr &= FPSR_BITS;
+                st.set_x_or_zero(rd, u64::from(low16(st.v_pair(rn).0)));
+            }
+            Transfer::MoveToHalf => {
+                st.fpsr &= FPSR_BITS;
+                st.set_v_pair(rd, (u64::from(low16(st.x_or_zero(rn))), 0));
+            }
+        }
+    }
+}
+
+pub fn decode(word: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
+    Some(Convert::decode(word)?.map(Convert::store))
 }
 
 #[inline(always)]
 pub fn exec(i: &Insn, st: &mut CpuState, _m: &mut Mem) -> Flow {
-    let mut fl = fp_env(st);
-    match i.a {
-        TO_INT => {
-            let h = vr2(st, i.rn).0 as u16;
-            let v = half::to_fixed(h, i.imm as u32, i.b, i.c != 0, if i.sf != 0 { 64 } else { 32 }, &mut fl);
-            wz(st, i.rd, v);
-        }
-        FROM_INT => {
-            let x = rz(st, i.rn);
-            let x = if i.sf != 0 {
-                x
-            } else if i.c != 0 {
-                x as u32 as u64
-            } else {
-                x as u32 as i32 as i64 as u64
-            };
-            let r = half::from_fixed(x, i.imm as u32, i.c != 0, &mut fl);
-            vw2(st, i.rd, r as u64, 0);
-        }
-        FMOV_TO => wz(st, i.rd, vr2(st, i.rn).0 & 0xffff),
-        _ => vw2(st, i.rd, rz(st, i.rn) & 0xffff, 0),
-    }
-    fp_done(st, fl);
+    Convert::of(i).execute(st);
     Flow::Next
+}
+
+#[test]
+fn half_transfers() -> Result<(), &'static str> {
+    for word in [0x1ee4_03ff, 0x9ed8_003f, 0x1ec3_83e0, 0x9ee6_03e0, 0x1ee7_03ff] {
+        let x = Convert::decode(word).ok_or("half transfer")??;
+        assert_eq!(Convert::of(&x.store()), x);
+    }
+    Ok(())
+}
+
+#[test]
+fn half_register_31() -> Result<(), &'static str> {
+    let engine = crate::Engine::new().map_err(|_| "engine")?;
+    let mut cpu = engine.new_cpu().map_err(|_| "cpu")?;
+    let st = cpu.state();
+    let last = Reg::new(31);
+    st.set_x_or_sp(last, 0x1234);
+    st.set_v_pair(last, (0x3e00, u64::MAX));
+    for word in [0x1ee0_03ff, 0x1ee6_03e0, 0x1ee7_03ff] {
+        let x = Convert::decode(word).ok_or("transfer")??;
+        st.fpsr |= !FPSR_BITS;
+        x.execute(st);
+    }
+    assert_eq!(st.x_or_sp(last), 0x1234);
+    assert_eq!(st.x_or_zero(Reg::new(0)), 0x3e00);
+    assert_eq!(st.v_pair(last), (0, 0));
+    assert_eq!(st.fpsr, crate::state::FPSR_IXC);
+    Ok(())
 }

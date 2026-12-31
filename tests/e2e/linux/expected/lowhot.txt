@@ -1,0 +1,5 @@
+warm = 100000
+fresh = 100000
+moved = 200000
+independent = 100000
+exit 0

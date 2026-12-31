@@ -6,7 +6,7 @@ import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
 import { pinnedIdentity } from './snapshot_run.ts';
 
 const [root, saved, file, originalInode] = process.argv.slice(2);
-const fileIdentity = file === 'unverified' ? undefined : pinnedIdentity(3, file === 'replacement' ? 2n : 1n);
+const fileIdentity = file === 'unverified' ? () => undefined : pinnedIdentity(3, file === 'replacement' ? 2n : 1n);
 using host = nodeHost({ root, fileIdentity });
 if (file === 'replacement') {
   // Model a host that reused the public inode number. The file identity still comes from the opened replacement.

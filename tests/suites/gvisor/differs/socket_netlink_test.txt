@@ -1,0 +1,6 @@
+socket_netlink_test:ProtocolTest/NetlinkTest.AutomaticPort/1  # protocol not supported at socket_netlink.cc:66
+socket_netlink_test:ProtocolTest/NetlinkTest.ConnectBinds/1  # protocol not supported at socket_netlink.cc:93
+socket_netlink_test:ProtocolTest/NetlinkTest.GetPeerName/1  # protocol not supported at socket_netlink.cc:135
+socket_netlink_test:ProtocolTest/NetlinkTest.GetReceiveTimeout/1  # protocol not supported at socket_netlink.cc:173
+socket_netlink_test:ProtocolTest/NetlinkTest.GetSendTimeout/1  # protocol not supported at socket_netlink.cc:154
+socket_netlink_test:ProtocolTest/NetlinkTest.Types/1  # protocol not supported at socket_netlink.cc:55

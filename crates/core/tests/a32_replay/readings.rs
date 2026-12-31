@@ -19,7 +19,7 @@ impl Readings {
             return;
         }
         let word = if thumb { input[0].rotate_left(16) } else { input[0] };
-        let rn = 1 + ((word >> 16) & 15) as usize;
+        let rn = 1 + super::index(word >> 16 & 15);
         let base = input[rn];
         let first = if !structure && word >> 24 & 1 != 0 { base - 4 * (word & 255) } else { base };
         let split = super::DATA + 128 - first;

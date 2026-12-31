@@ -1,0 +1,13 @@
+shared = at hint
+alias = at hint
+second view = 73
+regular file = at hint
+unmapped = ENOMEM
+first page = at hint
+mapped = 0
+first word = 19
+unmap = 0
+fixed first page = at hint
+fixed = at hint
+last word = 37
+exit 0

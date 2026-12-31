@@ -1,0 +1,6 @@
+proc_pid_smaps_test:ProcPidSmapsTest.DontDump  # assertion failed at proc_pid_smaps.cc:204
+proc_pid_smaps_test:ProcPidSmapsTest.ForkCopyOnWrite  # invalid argument at proc_pid_smaps.cc:241
+proc_pid_smaps_test:ProcPidSmapsTest.ForkCopyOnWriteLocked  # invalid argument at proc_pid_smaps.cc:305
+proc_pid_smaps_test:ProcPidSmapsTest.PrivateAnon  # invalid argument at proc_pid_smaps.cc:104
+proc_pid_smaps_test:ProcPidSmapsTest.SharedAnon  # invalid argument at proc_pid_smaps.cc:63
+proc_pid_smaps_test:ProcPidSmapsTest.SharedReadOnlyFile  # invalid argument at proc_pid_smaps.cc:142

@@ -1,24 +1,19 @@
-// Half precision, scalar: FADD, FSUB, FMUL, FDIV, FNMUL, FMAX, FMIN, FMAXNM, FMINNM, FSQRT, FMADD, FMSUB, FNMADD, FNMSUB, FABS, FNEG, FMOV (register and immediate),
-// FCMP, FCMPE, FCCMP, FCCMPE, FCSEL, the FRINT family, and FCVT between half and single or double (the two directions to a half are base instructions that the
-// single and double decoder leaves to this class).
-// The arithmetic is half.rs: exact integers rounded once, for FPCR = 0. FABS, FNEG, FMOV and FCSEL move bits and raise nothing. Every result is written to the low
-// bits of the register and clears the rest.
-use crate::vmem::Mem;
+//! Scalar FP16 operations, including FCVT to a half from a single or double.
+//! Arithmetic rounds once in the half kernel. Scalar writes clear all higher lanes.
+#![forbid(unsafe_code)]
+
+use crate::bits::{bit, byte, field, low16, low32, operand, Cond, Nzcv, Reg};
 use crate::decode::{Insn, Op, EMPTY};
 use crate::features::Feat;
+use crate::fp::scalar::{CompareWith, Inexact, MultiplyAdd, Rounding, Signal};
 use crate::half;
-use crate::state::*;
+use crate::state::{fp_done, CpuState, Flow};
+use crate::vmem::Mem;
 
-pub const REPORTS: &[Feat] = &[Feat::FP16]; // with half_convert, half_vec_misc and half_vec_arith: every half-precision form
+pub const REPORTS: &[Feat] = &[Feat::FP16];
 pub const ENDS_BLOCK: bool = false;
 pub const TOP: u32 = super::top(&[0x1e, 0x1f]);
 
-// Insn: b = the group below, a = the instruction inside the group, rd, rn, rm, ra.
-// ONE: a = the opcode field (0 FMOV, 1 FABS, 2 FNEG, 3 FSQRT, 4 FCVT to single, 5 FCVT to double, 8 to 15 the FRINT family), or FROM_SINGLE, FROM_DOUBLE.
-// TWO: a = the opcode field (0 FMUL, 1 FDIV, 2 FADD, 3 FSUB, 4 FMAX, 5 FMIN, 6 FMAXNM, 7 FMINNM, 8 FNMUL).
-// THREE: a = 0 FMADD, 1 FMSUB, 2 FNMADD, 3 FNMSUB.
-// COMPARE: a = bit 0 compare with zero, bit 1 FCMPE. CCOMPARE: a = the condition, c = the flags when it fails, imm = FCCMPE. SELECT: a = the condition.
-// IMMEDIATE: imm = the bits of the constant.
 pub(crate) const ONE: u8 = 0;
 pub(crate) const TWO: u8 = 1;
 const THREE: u8 = 2;
@@ -26,153 +21,216 @@ const COMPARE: u8 = 3;
 const CCOMPARE: u8 = 4;
 pub(crate) const SELECT: u8 = 5;
 pub(crate) const IMMEDIATE: u8 = 6;
-const FROM_SINGLE: u8 = 16;
-const FROM_DOUBLE: u8 = 17;
 
-pub fn decode(w: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
-    let mut i = Insn { op: Op::HALF_SCALAR, rd: (w & 31) as u8, rn: ((w >> 5) & 31) as u8, rm: ((w >> 16) & 31) as u8, ra: ((w >> 10) & 31) as u8, ..EMPTY };
-    let ftype = (w >> 22) & 3;
-    if (w & 0xff3f_fc00) == 0x1e23_c000 && ftype < 2 {
-        // FCVT Hd, Sn and FCVT Hd, Dn
-        i.a = if ftype == 0 { FROM_SINGLE } else { FROM_DOUBLE };
-        return Some(Ok(i));
-    }
-    if ftype != 3 {
-        return None;
-    }
-    if (w & 0xff00_0000) == 0x1f00_0000 {
-        i.b = THREE;
-        i.a = (((w >> 21) & 1) << 1 | ((w >> 15) & 1)) as u8;
-        return Some(Ok(i));
-    }
-    if (w & 0xff20_0000) != 0x1e20_0000 {
-        return None;
-    }
-    if (w & 0x7c00) == 0x4000 {
-        let opcode = (w >> 15) & 63;
-        return match opcode {
-            0..=5 | 8..=12 | 14 | 15 => {
-                i.a = opcode as u8;
-                Some(Ok(i))
-            }
+operand!(
+    Unary,
+    31,
+    Move = 0,
+    Abs = 1,
+    Neg = 2,
+    Sqrt = 3,
+    ToSingle = 4,
+    ToDouble = 5,
+    RoundEven = 8,
+    RoundUp = 9,
+    RoundDown = 10,
+    RoundZero = 11,
+    RoundAway = 12,
+    RoundExact = 14,
+    RoundCurrent = 15,
+    FromSingle = 16,
+    FromDouble = 17
+);
+operand!(Binary, 15, Mul = 0, Div = 1, Add = 2, Sub = 3, Max = 4, Min = 5, MaxNum = 6, MinNum = 7, NegMul = 8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operation {
+    Unary(Unary),
+    Binary(Binary),
+    Fused(MultiplyAdd),
+    Compare(CompareWith, Signal),
+    Conditional { condition: Cond, otherwise: Nzcv, signal: Signal },
+    Select(Cond),
+    Immediate(u16),
+}
+
+impl Operation {
+    fn decode(word: u32) -> Option<Self> {
+        let ty = byte(word, 22, 2);
+        if word & 0xff3f_fc00 == 0x1e23_c000 && ty < 2 {
+            return Some(Self::Unary(if ty == 0 { Unary::FromSingle } else { Unary::FromDouble }));
+        }
+        if ty != 3 {
+            return None;
+        }
+        if word & 0xff00_0000 == 0x1f00_0000 {
+            return Some(Self::Fused(MultiplyAdd::new(byte(word, 21, 1) << 1 | byte(word, 15, 1))));
+        }
+        if word & 0xff20_0000 != 0x1e20_0000 {
+            return None;
+        }
+        if word & 0x7c00 == 0x4000 {
+            let op = byte(word, 15, 6);
+            return matches!(op, 0..=5 | 8..=12 | 14 | 15).then(|| Self::Unary(Unary::new(op)));
+        }
+        let signal = Signal::new(byte(word, 4, 1));
+        if word & 0xfc07 == 0x2000 {
+            return Some(Self::Compare(CompareWith::new(byte(word, 3, 1)), signal));
+        }
+        if word & 0x1fe0 == 0x1000 {
+            let sign = u16::from(bit(word, 20)) << 15;
+            let exponent = if bit(word, 19) { 0x3000 } else { 0x4000 };
+            return Some(Self::Immediate(sign | exponent | u16::from(byte(word, 13, 6)) << 6));
+        }
+        let op = byte(word, 12, 4);
+        match field(word, 10, 2) {
+            1 => Some(Self::Conditional { condition: Cond::new(op), otherwise: Nzcv::new(byte(word, 0, 4)), signal }),
+            2 if op <= 8 => Some(Self::Binary(Binary::new(op))),
+            3 => Some(Self::Select(Cond::new(op))),
             _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HalfScalar {
+    pub(crate) rd: Reg,
+    pub(crate) rn: Reg,
+    pub(crate) rm: Reg,
+    pub(crate) ra: Reg,
+    pub(crate) op: Operation,
+}
+
+impl HalfScalar {
+    fn decode(word: u32) -> Option<Self> {
+        Some(Self {
+            op: Operation::decode(word)?,
+            rd: Reg::new(byte(word, 0, 5)),
+            rn: Reg::new(byte(word, 5, 5)),
+            rm: Reg::new(byte(word, 16, 5)),
+            ra: Reg::new(byte(word, 10, 5)),
+        })
+    }
+
+    fn store(self) -> Insn {
+        let (b, a, c, imm) = match self.op {
+            Operation::Unary(op) => (ONE, op.code(), 0, 0),
+            Operation::Binary(op) => (TWO, op.code(), 0, 0),
+            Operation::Fused(op) => (THREE, op.code(), 0, 0),
+            Operation::Compare(rhs, signal) => (COMPARE, rhs.code() | signal.code() << 1, 0, 0),
+            Operation::Conditional { condition, otherwise, signal } => (CCOMPARE, condition.code(), otherwise.code(), i64::from(signal.code())),
+            Operation::Select(cond) => (SELECT, cond.code(), 0, 0),
+            Operation::Immediate(value) => (IMMEDIATE, 0, 0, i64::from(value)),
         };
+        Insn { op: Op::HALF_SCALAR, rd: self.rd.number(), rn: self.rn.number(), rm: self.rm.number(), ra: self.ra.number(), a, b, c, imm, ..EMPTY }
     }
-    if (w & 0xfc07) == 0x2000 {
-        i.b = COMPARE;
-        i.a = ((w >> 3) & 3) as u8;
-        return Some(Ok(i));
-    }
-    if (w & 0x1fe0) == 0x1000 {
-        // The 8-bit constant: sign, three exponent bits (the first inverted and repeated), four fraction bits.
-        let imm8 = (w >> 13) & 0xff;
-        let b6 = (imm8 >> 6) & 1;
-        i.b = IMMEDIATE;
-        i.imm = (((imm8 >> 7) << 15) | ((b6 ^ 1) << 14) | ((b6 * 3) << 12) | ((imm8 & 0x3f) << 6)) as i64;
-        return Some(Ok(i));
-    }
-    match (w >> 10) & 3 {
-        1 => {
-            i.b = CCOMPARE;
-            i.a = ((w >> 12) & 15) as u8;
-            i.c = (w & 15) as u8;
-            i.imm = ((w >> 4) & 1) as i64;
-            Some(Ok(i))
-        }
-        2 => {
-            let opcode = (w >> 12) & 15;
-            if opcode > 8 {
-                return None;
-            }
-            i.b = TWO;
-            i.a = opcode as u8;
-            Some(Ok(i))
-        }
-        3 => {
-            i.b = SELECT;
-            i.a = ((w >> 12) & 15) as u8;
-            Some(Ok(i))
-        }
-        _ => None,
+
+    #[inline(always)]
+    pub(crate) fn of(i: &Insn) -> Self {
+        let op = match i.b {
+            ONE => Operation::Unary(Unary::new(i.a)),
+            TWO => Operation::Binary(Binary::new(i.a)),
+            THREE => Operation::Fused(MultiplyAdd::new(i.a)),
+            COMPARE => Operation::Compare(CompareWith::new(i.a), Signal::new(i.a >> 1)),
+            CCOMPARE => Operation::Conditional { condition: Cond::new(i.a), otherwise: Nzcv::new(i.c), signal: Signal::new(u8::from(i.imm != 0)) },
+            SELECT => Operation::Select(Cond::new(i.a)),
+            _ => Operation::Immediate(low16(i.imm.cast_unsigned())),
+        };
+        Self { op, rd: Reg::new(i.rd), rn: Reg::new(i.rn), rm: Reg::new(i.rm), ra: Reg::new(i.ra) }
     }
 }
 
-#[inline(always)]
-fn h(st: &CpuState, n: u8) -> u16 {
-    vr2(st, n).0 as u16
+pub fn decode(word: u32, _pc: u64) -> Option<Result<Insn, &'static str>> {
+    Some(Ok(HalfScalar::decode(word)?.store()))
 }
 
-fn one(kind: u8, st: &CpuState, n: u8, fl: &mut u32) -> u64 {
-    let x = h(st, n);
-    let r = match kind {
-        0 => x,
-        1 => x & !half::SIGN,
-        2 => x ^ half::SIGN,
-        3 => half::sqrt(x, fl),
-        4 => return half::to_single(x, fl) as u64,
-        5 => return half::to_double(x, fl),
-        FROM_SINGLE => half::from_single(vr2(st, n).0 as u32, fl),
-        FROM_DOUBLE => half::from_double(vr2(st, n).0, fl),
-        8 => half::round_int(x, half::NEAREST_EVEN, false, fl),
-        9 => half::round_int(x, half::PLUS_INF, false, fl),
-        10 => half::round_int(x, half::MINUS_INF, false, fl),
-        11 => half::round_int(x, half::TOWARD_ZERO, false, fl),
-        12 => half::round_int(x, half::NEAREST_AWAY, false, fl),
-        // FRINTX reports an inexact result, FRINTI does not; both round as FPCR says
-        14 => half::round_int(x, half::CURRENT, true, fl),
-        _ => half::round_int(x, half::CURRENT, false, fl),
-    };
-    r as u64
-}
-
-fn two(kind: u8, x: u16, y: u16, fl: &mut u32) -> u16 {
-    match kind {
-        0 => half::mul(x, y, fl),
-        1 => half::div(x, y, fl),
-        2 => half::add(x, y, fl),
-        3 => half::sub(x, y, fl),
-        4..=7 => half::max_min(kind - 4, x, y, fl),
-        _ => half::mul(x, y, fl) ^ half::SIGN,
+impl Unary {
+    // Inlining the operation took 0.82x as long on native FABS H and 0.76x on wasm32 FMOV H.
+    #[inline(always)]
+    fn apply(self, bits: u64, fl: &mut u32) -> u64 {
+        let x = low16(bits);
+        u64::from(match self {
+            Self::Move => x,
+            Self::Abs => x & !half::SIGN,
+            Self::Neg => x ^ half::SIGN,
+            Self::Sqrt => half::sqrt(x, fl),
+            Self::ToSingle => return u64::from(half::to_single(x, fl)),
+            Self::ToDouble => return half::to_double(x, fl),
+            Self::FromSingle => half::from_single(low32(bits), fl),
+            Self::FromDouble => half::from_double(bits, fl),
+            Self::RoundEven => half::integral(x, Rounding::new(half::NEAREST_EVEN), Inexact::Ignore, fl),
+            Self::RoundUp => half::integral(x, Rounding::new(half::PLUS_INF), Inexact::Ignore, fl),
+            Self::RoundDown => half::integral(x, Rounding::new(half::MINUS_INF), Inexact::Ignore, fl),
+            Self::RoundZero => half::integral(x, Rounding::new(half::TOWARD_ZERO), Inexact::Ignore, fl),
+            Self::RoundAway => half::integral(x, Rounding::new(half::NEAREST_AWAY), Inexact::Ignore, fl),
+            Self::RoundExact => half::integral(x, Rounding::new(half::CURRENT), Inexact::Report, fl),
+            Self::RoundCurrent => half::integral(x, Rounding::new(half::CURRENT), Inexact::Ignore, fl),
+        })
     }
 }
 
-#[inline(never)]
-fn run(i: &Insn, st: &mut CpuState) -> Flow {
-    let mut fl = fp_env(st);
-    let r = match i.b {
-        ONE => one(i.a, st, i.rn, &mut fl),
-        TWO => two(i.a, h(st, i.rn), h(st, i.rm), &mut fl) as u64,
-        THREE => {
-            let (mut n, m, mut a) = (h(st, i.rn), h(st, i.rm), h(st, i.ra));
-            if i.a == 1 || i.a == 2 {
-                n ^= half::SIGN;
-            }
-            if i.a >= 2 {
-                a ^= half::SIGN;
-            }
-            half::mul_add(a, n, m, &mut fl) as u64
+impl Binary {
+    #[inline(always)]
+    fn apply(self, x: u16, y: u16, fl: &mut u32) -> u16 {
+        match self {
+            Self::Mul => half::mul(x, y, fl),
+            Self::Div => half::div(x, y, fl),
+            Self::Add => half::add(x, y, fl),
+            Self::Sub => half::sub(x, y, fl),
+            Self::Max | Self::Min | Self::MaxNum | Self::MinNum => half::max_min(self.code() - 4, x, y, fl),
+            Self::NegMul => half::mul(x, y, fl) ^ half::SIGN,
         }
-        COMPARE | CCOMPARE => {
-            let flags = if i.b == CCOMPARE && !cond_holds(st.pstate, i.a) {
-                (i.c as u32) << 28
-            } else if i.b == CCOMPARE {
-                half::compare(h(st, i.rn), h(st, i.rm), i.imm != 0, &mut fl)
-            } else {
-                half::compare(h(st, i.rn), if i.a & 1 != 0 { 0 } else { h(st, i.rm) }, i.a & 2 != 0, &mut fl)
-            };
-            set_nzcv(st, flags);
-            fp_done(st, fl);
-            return Flow::Next;
-        }
-        SELECT => h(st, if cond_holds(st.pstate, i.a) { i.rn } else { i.rm }) as u64,
-        _ => i.imm as u64,
-    };
-    fp_done(st, fl);
-    vw2(st, i.rd, r, 0);
-    Flow::Next
+    }
 }
 
 #[inline(always)]
 pub fn exec(i: &Insn, st: &mut CpuState, _m: &mut Mem) -> Flow {
-    run(i, st)
+    let HalfScalar { rd, rn, rm, ra, op } = HalfScalar::of(i);
+    // Merge the previous status only at writeback. Native FMOV H took 0.68x as long.
+    let mut fl = st.fpcr & crate::state::FPCR_BITS;
+    let h = |r| low16(st.v_pair(r).0);
+    let result = match op {
+        Operation::Unary(unary) => unary.apply(st.v_pair(rn).0, &mut fl),
+        Operation::Binary(binary) => u64::from(binary.apply(h(rn), h(rm), &mut fl)),
+        Operation::Fused(kind) => {
+            let (neg_n, neg_a) = crate::fp::madd_negations(kind.code());
+            let n = if neg_n { h(rn) ^ half::SIGN } else { h(rn) };
+            let a = if neg_a { h(ra) ^ half::SIGN } else { h(ra) };
+            u64::from(half::mul_add(a, n, h(rm), &mut fl))
+        }
+        Operation::Compare(with, signal) => {
+            let rhs = match with {
+                CompareWith::Register => h(rm),
+                CompareWith::Zero => 0,
+            };
+            let flags = half::compare_flags(h(rn), rhs, signal, &mut fl);
+            crate::state::set_nzcv(st, flags);
+            fp_done(st, st.fpsr | fl);
+            return Flow::Next;
+        }
+        Operation::Conditional { condition, otherwise, signal } => {
+            if condition.holds(st.pstate) {
+                let flags = half::compare_flags(h(rn), h(rm), signal, &mut fl);
+                crate::state::set_nzcv(st, flags);
+            } else {
+                st.set_flags(otherwise);
+            }
+            fp_done(st, st.fpsr | fl);
+            return Flow::Next;
+        }
+        Operation::Select(cond) => u64::from(h(if cond.holds(st.pstate) { rn } else { rm })),
+        Operation::Immediate(value) => u64::from(value),
+    };
+    st.set_v_pair(rd, (result, 0));
+    fp_done(st, st.fpsr | fl);
+    Flow::Next
+}
+
+#[test]
+fn half_scalar_operands() -> Result<(), &'static str> {
+    for word in [0x1ee0_43ff, 0x1eff_2bff, 0x1fff_ffff, 0x1ee0_23f8, 0x1eff_17ff, 0x1eff_1fff, 0x1eee_101f, 0x1e63_c3ff] {
+        let x = HalfScalar::decode(word).ok_or("half scalar")?;
+        assert_eq!(HalfScalar::of(&x.store()), x);
+    }
+    Ok(())
 }

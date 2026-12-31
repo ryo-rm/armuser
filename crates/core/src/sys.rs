@@ -1,10 +1,83 @@
+#![forbid(unsafe_code)]
+
 // System registers, cache maintenance, hints, svc and brk.
-use crate::decode::Insn;
+use crate::bits::{byte, field, low16, low32, low8, Nzcv, Reg};
+use crate::decode::{Insn, Op};
 use crate::features::{id_fields, Feat, IdReg};
 use crate::memory::code_invalidate_running;
 use crate::state::*;
 use crate::vmem::Mem;
 use core::sync::atomic::{fence, Ordering::SeqCst};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct System {
+    pub(crate) op: Op,
+    pub(crate) target: Reg,
+    pub(crate) immediate: u16,
+}
+
+impl System {
+    #[inline]
+    fn classify(word: u32) -> Result<Op, &'static str> {
+        // Waits can complete immediately. BTI and pointer authentication hints have no effect without those features.
+        if word & 0xffff_f01f == 0xd503_201f {
+            return Ok(Op::NOP);
+        }
+        match word & 0xffff_f0ff {
+            0xd503_305f => return Ok(Op::CLREX),
+            // DMB, DSB and ISB are full fences for every option.
+            0xd503_30bf | 0xd503_309f | 0xd503_30df => return Ok(Op::FENCE),
+            _ => {}
+        }
+        match word & 0xffff_ffe0 {
+            0xd50b_7a20 | 0xd50b_7b20 | 0xd50b_7e20 => return Ok(Op::DCCVAU),
+            0xd50b_7520 => return Ok(Op::ICIVAU),
+            _ => {}
+        }
+        match word & 0xffe0_001f {
+            0xd440_0000 => Err("HLT (halting debug: UNDEFINED outside debug state)\0"),
+            0xd400_0002 => Err("HVC (UNDEFINED at EL0)\0"),
+            0xd400_0003 => Err("SMC (UNDEFINED at EL0)\0"),
+            _ => Err(rejection(word)),
+        }
+    }
+
+    fn decode(word: u32) -> Result<Self, &'static str> {
+        let immediate = low16(u64::from(field(word, 5, 16)));
+        let (op, immediate) = match word & 0xffe0_001f {
+            0xd400_0001 => (Op::SVC, immediate),
+            0xd420_0000 => (Op::BRK, immediate),
+            _ => (Self::classify(word)?, 0),
+        };
+        Ok(Self { op, target: Reg::new(byte(word, 0, 5)), immediate })
+    }
+
+    fn store(self, word: u32) -> Insn {
+        Insn { op: self.op, rd: self.target.number(), imm: i64::from(self.immediate), ..Insn::fields(word) }
+    }
+
+    #[inline]
+    pub(crate) fn of(i: &Insn) -> Self {
+        Self { op: i.op, target: Reg::new(i.rd), immediate: low16(i.imm.cast_unsigned()) }
+    }
+}
+
+fn rejection(word: u32) -> &'static str {
+    match word {
+        _ if word & 0xffe0_001c == 0xd4a0_0000 => "DCPS (debug state only)\0",
+        _ if word & 0xfff8_f01f == 0xd500_401f => "MSR (immediate) to PSTATE (UNDEFINED at EL0)\0",
+        _ if word & 0xfff8_0000 == 0xd508_0000 => "SYS (only dc cvac, dc cvau, dc civac, dc cvap, dc cvadp and ic ivau exist at EL0)\0",
+        _ if word & 0xfff8_0000 == 0xd528_0000 => "SYSL (no EL0 form)\0",
+        0xd69f_03e0 => "ERET (UNDEFINED at EL0)\0",
+        0xd6bf_03e0 => "DRPS (UNDEFINED at EL0)\0",
+        _ => "branch/system (unclassified)\0",
+    }
+}
+
+#[inline]
+pub(crate) fn decode(word: u32) -> Result<Insn, &'static str> {
+    Ok(System::decode(word)?.store(word))
+}
 
 // CPU identity. The feature fields of the ID registers come from the feature table (features.rs).
 pub const MIDR: u64 = 0x410f_d034; // Cortex-A53 r0p4
@@ -68,16 +141,18 @@ pub fn cpuid_idreg(w: u32, set: u64) -> Option<u64> {
 // set = the feature set of the engine.
 // FPSR reads and writes its implemented bits; the others (N, Z, C, V of AArch32 included) are RES0: they read as zero and a write to them is ignored.
 // A refusal is None or false here and ARMU_FAULT_SYSREG in a guest run.
+// Inlining the table lookup took 0.62x on wasm32 MRS NZCV.
+#[cfg_attr(target_arch = "wasm32", inline(always))]
 pub fn sysreg_read(st: &CpuState, enc: u32, set: u64) -> Option<u64> {
     match enc {
-        ENC_NZCV => return Some((st.pstate & 0xf000_0000) as u64),
+        ENC_NZCV => return Some(u64::from(st.pstate & 0xf000_0000)),
         ENC_TPIDR_EL0 => return Some(st.tpidr_el0),
         ENC_TPIDRRO_EL0 => return Some(st.tpidrro_el0),
         ENC_CTR_EL0 => return Some(CTR),
         ENC_DCZID_EL0 => return Some(DCZID),
-        ENC_FPCR => return Some(st.fpcr as u64),
-        ENC_FPSR => return Some(st.fpsr as u64),
-        ENC_DIT if set & Feat::DIT.id() != 0 => return Some((st.pstate & PSTATE_DIT) as u64),
+        ENC_FPCR => return Some(u64::from(st.fpcr)),
+        ENC_FPSR => return Some(u64::from(st.fpsr)),
+        ENC_DIT if set & Feat::DIT.id() != 0 => return Some(u64::from(st.pstate & PSTATE_DIT)),
         _ => {}
     }
     let w = 0xd520_0000 | (enc << 5);
@@ -88,11 +163,11 @@ pub fn sysreg_read(st: &CpuState, enc: u32, set: u64) -> Option<u64> {
 }
 pub fn sysreg_write(st: &mut CpuState, enc: u32, v: u64, set: u64) -> bool {
     match enc {
-        ENC_NZCV => set_nzcv(st, v as u32),
+        ENC_NZCV => st.set_flags(Nzcv::new(low8(v >> 28))),
         ENC_TPIDR_EL0 => st.tpidr_el0 = v,
-        ENC_FPCR => st.fpcr = (v as u32) & FPCR_BITS & if set & Feat::FP16.id() != 0 { !0 } else { !FPCR_FZ16 },
-        ENC_FPSR => st.fpsr = (v as u32) & FPSR_BITS,
-        ENC_DIT if set & Feat::DIT.id() != 0 => st.pstate = (st.pstate & !PSTATE_DIT) | (v as u32 & PSTATE_DIT),
+        ENC_FPCR => st.fpcr = low32(v) & FPCR_BITS & if set & Feat::FP16.id() != 0 { !0 } else { !FPCR_FZ16 },
+        ENC_FPSR => st.fpsr = low32(v) & FPSR_BITS,
+        ENC_DIT if set & Feat::DIT.id() != 0 => st.pstate = (st.pstate & !PSTATE_DIT) | (low32(v) & PSTATE_DIT),
         _ => return false,
     }
     true
@@ -128,10 +203,15 @@ pub fn clrex(m: &mut Mem) -> Flow {
 }
 #[inline(always)]
 pub fn dccvau(i: &Insn, st: &mut CpuState, m: &mut Mem) -> Flow {
+    clean(System::of(i).target, st, m)
+}
+
+#[inline]
+pub(crate) fn clean(target: Reg, st: &CpuState, m: &mut Mem) -> Flow {
     if trapped(m) {
         return Flow::SysregTrap;
     }
-    if !m.probe(rz(st, i.rd), 1, ARMU_PROT_R) {
+    if !m.probe(st.x_or_zero(target), 1, ARMU_PROT_R) {
         return Flow::MemFault;
     }
     Flow::Next
@@ -142,9 +222,20 @@ pub fn icivau(i: &Insn, st: &mut CpuState, m: &mut Mem) -> Flow {
     if trapped(m) {
         return Flow::SysregTrap;
     }
-    if !m.probe(rz(st, i.rd), 1, ARMU_PROT_R) {
+    let addr = st.x_or_zero(System::of(i).target);
+    if !m.probe(addr, 1, ARMU_PROT_R) {
         return Flow::MemFault;
     }
-    code_invalidate_running(m.engine(), rz(st, i.rd), 4); // without the tag of the address, as the probe
+    code_invalidate_running(m.engine(), addr, 4);
     Flow::DropCursor
+}
+
+#[test]
+fn system_operands() -> Result<(), &'static str> {
+    for word in [0xd503_201f, 0xd503_3f5f, 0xd503_3bbf, 0xd50b_7b3f, 0xd50b_7521, 0xd41f_ffe1, 0xd420_0020] {
+        let op = System::decode(word)?;
+        let i = op.store(word);
+        assert!(System::of(&i) == op);
+    }
+    Ok(())
 }

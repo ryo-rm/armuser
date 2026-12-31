@@ -1,5 +1,8 @@
+#![forbid(unsafe_code)]
+
 // The guest register state, the part of a cpu that only its run touches, the constants of include/armuser/cpu.h and mem.h, and the register accessors every instruction module uses.
 pub use crate::api::{Hook, RawMemHookFn};
+use crate::bits::{low8, Nzcv, Reg};
 pub use crate::engine::{RawCpu, RawEngine};
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
@@ -7,19 +10,18 @@ use core::sync::atomic::Ordering::*;
 
 // ARMU_VERSION: major << 16 | minor << 8 | patch, read from the version of the crate, which a packaged crate has (packages/core/test/load.test.ts checks it against packages/core/package.json; CMake checks include/armuser/version.h against the crate version).
 const fn version_of(text: &str) -> u32 {
-    let b = text.as_bytes();
-    let (mut v, mut part, mut i) = (0u32, 0u32, 0);
-    while i < b.len() {
-        let ch = b[i];
+    let mut bytes = text.as_bytes();
+    let (mut v, mut part) = (0u32, 0u32);
+    while let Some((&ch, rest)) = bytes.split_first() {
         if ch == b'.' {
             v = (v << 8) | part;
             part = 0;
         } else if ch.is_ascii_digit() {
-            part = part * 10 + (ch - b'0') as u32;
+            part = part * 10 + u32::from_le_bytes([ch - b'0', 0, 0, 0]);
         } else {
             break; // a pre-release or build suffix is no part of the number
         }
-        i += 1;
+        bytes = rest;
     }
     (v << 8) | part
 }
@@ -221,7 +223,13 @@ pub struct RawConfig {
 impl Default for RawConfig {
     /// Every reported feature and decoded code in whole pages.
     fn default() -> RawConfig {
-        RawConfig { size: core::mem::size_of::<RawConfig>() as u32, code_chunk_insns: 0, features: core::ptr::null(), feature_words: 0, reserved: 0 }
+        RawConfig {
+            size: u32::try_from(core::mem::size_of::<Self>()).unwrap_or_default(),
+            code_chunk_insns: 0,
+            features: core::ptr::null(),
+            feature_words: 0,
+            reserved: 0,
+        }
     }
 }
 // The assertions of cpu.h.
@@ -287,6 +295,11 @@ impl Lock {
         }
     }
 }
+pub(crate) enum LockMode {
+    Wait,
+    Try,
+}
+
 impl<W: LockWord> Lock<W> {
     // The lock over word, which is 0.
     #[cfg(loom)]
@@ -307,11 +320,10 @@ impl<W: LockWord> Lock<W> {
             }
         }
     }
-    pub fn lock_for_change(&self, can_wait: bool) -> Option<Guard<'_, W>> {
-        if can_wait {
-            Some(self.lock())
-        } else {
-            self.try_lock()
+    pub(crate) fn lock_for_change(&self, mode: LockMode) -> Option<Guard<'_, W>> {
+        match mode {
+            LockMode::Wait => Some(self.lock()),
+            LockMode::Try => self.try_lock(),
         }
     }
     fn try_lock(&self) -> Option<Guard<'_, W>> {
@@ -414,7 +426,7 @@ impl<'a> Text<'a> {
         let mut k = 0usize;
         loop {
             if let Some(x) = t.get_mut(k) {
-                *x = b'0' + (v % 10) as u8;
+                *x = b'0' + low8(u64::from(v % 10));
             }
             k += 1;
             v /= 10;
@@ -433,52 +445,38 @@ pub fn set_text(cx: &mut Ctx, text: &str) {
     Text::new(cx).s(text);
 }
 
-// ---- register access. A register number is a decoded field, below 32 by construction; the mask lets the compiler drop the bounds check.
-
 pub const M32: u64 = 0xffff_ffff;
 
-// Xn or SP for register 31.
-#[inline(always)]
-pub fn rs(st: &CpuState, n: u8) -> u64 {
-    st.x[(n & 31) as usize]
-}
-#[inline(always)]
-pub fn ws(st: &mut CpuState, n: u8, v: u64) {
-    st.x[(n & 31) as usize] = v;
-}
-// Xn or the zero register for register 31.
-#[inline(always)]
-pub fn rz(st: &CpuState, n: u8) -> u64 {
-    if n == 31 {
-        0
-    } else {
-        rs(st, n)
-    }
-}
-#[inline(always)]
-pub fn wz(st: &mut CpuState, n: u8, v: u64) {
-    if n != 31 {
-        ws(st, n, v)
+// The mask keeps the register index in bounds even across an inlining boundary.
+impl Reg {
+    #[inline(always)]
+    fn index(self) -> usize {
+        usize::from(self.number() & 31)
     }
 }
 
-// Vn as its 16 little-endian bytes, and as two 64-bit lanes.
-#[inline(always)]
-pub fn vr(st: &CpuState, n: u8) -> [u8; 16] {
-    st.v[(n & 31) as usize]
-}
-#[inline(always)]
-pub fn vw(st: &mut CpuState, n: u8, bytes: [u8; 16]) {
-    st.v[(n & 31) as usize] = bytes;
-}
-#[inline(always)]
-pub fn vr2(st: &CpuState, n: u8) -> (u64, u64) {
-    let q = u128::from_le_bytes(vr(st, n));
-    (q as u64, (q >> 64) as u64)
-}
-#[inline(always)]
-pub fn vw2(st: &mut CpuState, n: u8, lo: u64, hi: u64) {
-    vw(st, n, ((lo as u128) | ((hi as u128) << 64)).to_le_bytes());
+impl CpuState {
+    #[inline(always)]
+    #[expect(clippy::indexing_slicing, reason = "Reg::index masks to the 32 entries in the register bank")]
+    pub(crate) fn v(&self, r: Reg) -> [u8; 16] {
+        self.v[r.index()]
+    }
+
+    #[inline(always)]
+    #[expect(clippy::indexing_slicing, reason = "Reg::index masks to the 32 entries in the register bank")]
+    pub(crate) fn set_v(&mut self, r: Reg, bytes: [u8; 16]) {
+        self.v[r.index()] = bytes;
+    }
+
+    #[inline(always)]
+    pub(crate) fn v_pair(&self, r: Reg) -> (u64, u64) {
+        crate::simd_lanes::split(&self.v(r))
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_v_pair(&mut self, r: Reg, pair: (u64, u64)) {
+        self.set_v(r, crate::simd_lanes::join(pair));
+    }
 }
 
 // PSTATE.NZCV lives in bits 31:28; the other bits belong to the caller and are kept.
@@ -487,42 +485,37 @@ pub fn set_nzcv(st: &mut CpuState, f: u32) {
     st.pstate = (st.pstate & !0xf000_0000) | (f & 0xf000_0000);
 }
 
-// For each NZCV value, bit c is the outcome of condition c.
-const CONDITIONS: [u16; 16] = {
-    let mut masks = [0; 16];
-    let mut flags = 0;
-    while flags < 16 {
-        let mut c = 0;
-        while c < 16 {
-            masks[flags] |= (condition((flags as u32) << 28, c) as u16) << c;
-            c += 1;
-        }
-        flags += 1;
+pub use crate::bits::cond_holds;
+
+impl CpuState {
+    #[inline]
+    pub(crate) fn x_or_zero(&self, r: Reg) -> u64 {
+        // With mixed register and ZR reads, branching took 1.34x as long on wasm32 ADC.
+        core::hint::select_unpredictable(r.number() == 31, 0, self.x_or_sp(r))
     }
-    masks
-};
-
-#[inline(always)]
-pub fn cond_holds(nzcv: u32, c: u8) -> bool {
-    CONDITIONS[(nzcv >> 28) as usize] & (1 << (c & 15)) != 0
-}
-
-const fn condition(nzcv: u32, c: u8) -> bool {
-    let (n, z, cf, v) = ((nzcv >> 31) & 1 != 0, (nzcv >> 30) & 1 != 0, (nzcv >> 29) & 1 != 0, (nzcv >> 28) & 1 != 0);
-    let r = match c >> 1 {
-        0 => z,
-        1 => cf,
-        2 => n,
-        3 => v,
-        4 => cf && !z,
-        5 => n == v,
-        6 => n == v && !z,
-        _ => true,
-    };
-    if (c & 1) != 0 && c != 15 {
-        !r
-    } else {
-        r
+    #[inline]
+    #[expect(clippy::indexing_slicing, reason = "Reg::index masks to the 32 entries in the register bank")]
+    pub(crate) fn x_or_sp(&self, r: Reg) -> u64 {
+        self.x[r.index()]
+    }
+    #[inline]
+    pub(crate) fn set_x_or_zero(&mut self, r: Reg, value: u64) {
+        if r.number() != 31 {
+            self.set_x_or_sp(r, value);
+        }
+    }
+    #[inline]
+    #[expect(clippy::indexing_slicing, reason = "Reg::index masks to the 32 entries in the register bank")]
+    pub(crate) fn set_x_or_sp(&mut self, r: Reg, value: u64) {
+        self.x[r.index()] = value;
+    }
+    #[inline]
+    pub(crate) fn set_flags(&mut self, flags: Nzcv) {
+        set_nzcv(self, flags.get());
+    }
+    #[inline]
+    pub(crate) fn carry(&self) -> bool {
+        self.pstate & (1 << 29) != 0
     }
 }
 
@@ -538,4 +531,20 @@ pub enum Flow {
     Brk,        // brk
     SysregTrap, // ARMU_RUN_TRAP_SYSREG: the instruction stays unexecuted for the caller
     Undefined,  // the instruction refuses its operands (an msr value the core does not implement): the fault of an undecodable word
+}
+
+#[test]
+fn vector_registers_keep_both_halves_in_little_endian_order() -> Result<(), crate::Error> {
+    let engine = crate::Engine::new()?;
+    let mut cpu = engine.new_cpu()?;
+    let st = cpu.state();
+    let last = Reg::new(31);
+    let first = Reg::new(32);
+    let pair = (0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
+    st.set_v_pair(last, pair);
+    st.set_v(first, [0x55; 16]);
+    assert_eq!(st.v(last), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    assert_eq!(st.v_pair(Reg::new(63)), pair);
+    assert_eq!(st.v(Reg::new(0)), [0x55; 16]);
+    Ok(())
 }

@@ -4,14 +4,13 @@
 import { describe, expect } from 'vitest';
 import { linuxTest as test } from './fixtures.ts';
 import { drive, run, start, type RunOptions } from '@armuser/linux';
-import { B_SELF, SVC, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
+import { B_SELF, SVC, duplicateSharedMapping, movk, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { HOST_KINDS } from '../../../tests/support/hosts.ts';
 
 const exit = (status: number) => [movz(0, status), movz(8, 94), SVC];   // exit_group(status)
 const kill = (signo: number) => [movz(8, 172), SVC, movz(8, 129), movz(1, signo), SVC];   // getpid(); kill(x0, signo): x0 already holds the pid
 const LOAD_AT_0 = [movz(1, 0), 0xf9400020];   // ldr x0, [x1] at address 0
-// mremap(0x10000, 0, 4096, 0): an old size of 0, which the layer does not have.
-const UNSUPPORTED = [movz(0, 0), movk(0, 1, 1), movz(1, 0), movz(2, 4096), movz(3, 0), movz(8, 216), SVC];
+const UNSUPPORTED = duplicateSharedMapping();
 const CALL_REGION = [movz(16, 0x10), movk(16, 0x8000, 2), 0xd63f0200];   // x16 = 0x800000000010; blr x16
 // A well-formed file of another machine: x86-64.
 const x86 = () => { const elf = tinyElf(exit(0)); elf.writeUInt16LE(62, 18); return elf; };

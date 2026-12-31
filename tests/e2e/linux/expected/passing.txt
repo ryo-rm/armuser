@@ -185,7 +185,9 @@ a user names itself = 1
 a user names root = EPERM
 a user names another process = EPERM
 a user names another group = EPERM
-what the user sent: k flags 0x0 control 32
+what the user sent before EOF: w flags 0x0 control 32
+  cmsg len 28 level 1 type 2 pid other uid 7 gid 0
+what the user sent before reset: k flags 0x0 control 32
   cmsg len 28 level 1 type 2 pid other uid 7 gid 0
 the end of the stream:  flags 0x0 control 32
   cmsg len 28 level 1 type 2 pid 0 uid 0 gid 0

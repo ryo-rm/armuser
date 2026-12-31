@@ -1,7 +1,20 @@
+#![forbid(unsafe_code)]
+
 // The entry points of include/armuser/jit.h behind api.rs and the safe API: the settings of an engine, its installed modules, its counters,
 // and the step that forgets all compiled code of the engine (sweep), which each of them takes while no cpu of the engine runs.
 
 use super::stats::*;
+use crate::bits::{index as word_index, low32};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Slots {
+    Release,
+    Forget,
+}
+
+#[derive(Clone, Copy)]
+struct InstalledCode(bool);
+
 use super::{release, PerWorker, Worker, CODE_MAP_SIZE};
 #[cfg(armuser_jit_trace)]
 use crate::engine::trace;
@@ -55,12 +68,12 @@ impl Installed {
         if (e.key0, e.key1) != (k0, k1) {
             return None;
         }
-        Some((e.module, e.function, *self.modules.get(e.module as usize)?))
+        Some((e.module, e.function, *self.modules.get(word_index(e.module))?))
     }
     /// The module has its instance at slot. Its first slot when another entry of the load callback made it already (the host ran a cpu of the
     /// engine from there), in which case slot is not taken and the caller releases it.
     pub(crate) fn loaded(&mut self, module: u32, slot: u32, w: Worker) -> u32 {
-        match self.modules.get_mut(module as usize) {
+        match self.modules.get_mut(word_index(module)) {
             Some(m) if *w.of(&m.slot) == 0 => {
                 *w.of_mut(&mut m.slot) = slot;
                 slot
@@ -146,7 +159,7 @@ fn quiet(e: &RawEngine) -> Result<Held<'_>, i32> {
     let busy = !g.each_cpu(|c| !c.running());
     #[cfg(armuser_jit_trace)]
     {
-        t.put(trace::QUIET, &[trace::id(e), busy as u32]);
+        t.put(trace::QUIET, &[trace::id(e), u32::from(busy)]);
         drop(t);
     }
     if busy {
@@ -163,11 +176,11 @@ fn filter(e: &RawEngine, g: &mut MuGuard) -> Result<(), i32> {
     if g.table().filter.is_empty() {
         let mut f = Block::<u32>::zeroed(CODE_MAP_SIZE).ok_or(ARMU_ERR_NOMEM)?;
         g.each_page(|p, _| {
-            if let Some(n) = p.map_page().and_then(|k| f.get_mut(k as usize & (CODE_MAP_SIZE - 1))) {
+            if let Some(n) = p.map_page().and_then(|k| f.get_mut(word_index(low32(k)) & (CODE_MAP_SIZE - 1))) {
                 *n += 1;
             }
         });
-        e.jit.filter.store(f.as_ptr() as usize, Relaxed);
+        e.jit.filter.store(f.as_ptr().addr(), Relaxed);
         g.jit_parts().0.filter = f;
     }
     Ok(())
@@ -177,15 +190,15 @@ fn filter(e: &RawEngine, g: &mut MuGuard) -> Result<(), i32> {
 // a new serial: heat.rs), the slots of the pages' own code are free again, and every cpu starts its next run with an empty table of the pages compiled code
 // continues in (engine.rs, Pin::new). tell: the host is told of the slots (armu_jit_release) and they are free again; not after a restore, where the host of the
 // instance never had them and the map of the slots goes whole (after_restore).
-fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
+fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: Slots) {
     Worker::each(|w| w.of(&e.jit.retry).store(0, Relaxed));
     #[cfg(all(feature = "jit", not(armuser_shared_memory)))]
     e.jit.forget_heat();
     #[cfg(armuser_shared_memory)]
     g.each_page(|p, charges| {
         #[cfg(armuser_jit_trace)]
-        trace::put(trace::FORGET, &[p.addr() as u32]);
-        Worker::each(|w| forget(p, w, e, tell, charges));
+        trace::put(trace::FORGET, &[u32::try_from(p.addr()).unwrap_or_default()]);
+        Worker::each(|w| forget((p, w), e, tell, charges));
         p.jit_looked().store(0, Relaxed);
         #[cfg(feature = "jit")]
         p.jit_serial().store(e.jit.page_serial(), Relaxed);
@@ -202,7 +215,7 @@ fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
         }
         let bytes = p.forget_jit_charge(Worker::ONE);
         if bytes != 0 && idx != 0 && idx != u32::MAX {
-            if tell {
+            if tell == Slots::Release {
                 release(e, idx, 1);
             }
             e.jit.unhold(charges.retire(bytes));
@@ -220,7 +233,7 @@ fn sweep(g: &mut MuGuard<'_>, e: &RawEngine, tell: bool) {
 
 // With shared memory: the page p forgets the compiled code of the worker w, as sweep does without.
 #[cfg(armuser_shared_memory)]
-fn forget(p: PageHead<'_>, w: Worker, e: &RawEngine, tell: bool, charges: &mut super::Charges) {
+fn forget((p, w): (PageHead<'_>, Worker), e: &RawEngine, tell: Slots, charges: &mut super::Charges) {
     let (slot, heat, want) = p.jit(w);
     let idx = slot.swap(0, Relaxed);
     heat.store(0, Relaxed);
@@ -229,7 +242,7 @@ fn forget(p: PageHead<'_>, w: Worker, e: &RawEngine, tell: bool, charges: &mut s
     }
     let bytes = p.forget_jit_charge(w);
     if bytes != 0 && idx != 0 && idx != u32::MAX {
-        if tell {
+        if tell == Slots::Release {
             release(e, idx, 1);
         }
         e.jit.unhold(charges.retire(bytes));
@@ -244,27 +257,27 @@ pub(super) fn bind(g: &mut MuGuard<'_>, e: &RawEngine) {
     if !t.spans.is_empty() || !layout.dframes.fixed || size == 0 || (lo | size) & 65535 != 0 || end > u64::from(u32::MAX) {
         return;
     }
-    let Some(mut spans) = Block::<super::BoundSpan>::zeroed(((end >> 16) as usize).next_power_of_two()) else { return };
+    let Some(mut spans) = Block::<super::BoundSpan>::zeroed(word_index(low32(end >> 16)).next_power_of_two()) else { return };
     for k in (0..size >> 16).rev() {
         if let Some(frame) = layout.dframes.frame(k << 4) {
             extend(&mut spans, lo + (k << 16), frame.addr());
         }
     }
-    normalize(&mut spans, (lo >> 16) as usize, (size >> 16) as usize);
-    e.jit.spans.store(spans.as_ptr() as usize, Relaxed);
+    normalize(&mut spans, word_index(low32(lo >> 16)), word_index(low32(size >> 16)));
+    e.jit.spans.store(spans.as_ptr().addr(), Relaxed);
     e.jit.span_mask.store(spans.len() - 1, Relaxed);
     t.spans = spans;
 }
 
 #[cfg(not(armuser_shared_memory))]
 fn extend(spans: &mut [super::BoundSpan], lo: u64, host: usize) {
-    let k = (lo >> 16) as usize;
-    let bias = host.wrapping_sub(lo as usize);
-    let end = lo as u32 + 65536 - 63;
+    let k = word_index(low32(lo >> 16));
+    let bias = host.wrapping_sub(word_index(low32(lo)));
+    let end = low32(lo) + 65536 - 63;
     let limit = spans.get(k + 1).filter(|s| s.limit != 0 && s.bias == bias).map_or(end, |s| s.limit);
-    let first = k.checked_sub(1).and_then(|i| spans.get(i)).filter(|s| s.limit != 0 && s.bias == bias).map_or(lo as u32, |s| s.first);
+    let first = k.checked_sub(1).and_then(|i| spans.get(i)).filter(|s| s.limit != 0 && s.bias == bias).map_or(low32(lo), |s| s.first);
     let span = super::BoundSpan { first, limit, bias };
-    for at in [first as usize >> 16, k, (limit as usize - 1) >> 16] {
+    for at in [word_index(first) >> 16, k, (word_index(limit) - 1) >> 16] {
         if let Some(entry) = spans.get_mut(at) {
             *entry = span;
         }
@@ -275,8 +288,8 @@ fn extend(spans: &mut [super::BoundSpan], lo: u64, host: usize) {
 fn normalize(spans: &mut [super::BoundSpan], start: usize, count: usize) {
     for k in start..start.saturating_add(count) {
         let Some(s) = spans.get(k).filter(|s| s.limit != 0) else { continue };
-        let Some(left) = spans.get(s.first as usize >> 16) else { continue };
-        let Some(&full) = spans.get((left.limit.saturating_sub(1) as usize) >> 16) else { continue };
+        let Some(left) = spans.get(word_index(s.first) >> 16) else { continue };
+        let Some(&full) = spans.get((word_index(left.limit.saturating_sub(1))) >> 16) else { continue };
         if let Some(entry) = spans.get_mut(k) {
             *entry = full;
         }
@@ -297,7 +310,7 @@ pub(crate) fn published(e: &RawEngine, lo: u64, size: u64) {
                 extend(&mut t.spans, lo + offset, frame.addr());
             }
         }
-        normalize(&mut t.spans, (lo >> 16) as usize, (size >> 16) as usize);
+        normalize(&mut t.spans, word_index(low32(lo >> 16)), word_index(low32(size >> 16)));
     }
 }
 #[cfg(not(armuser_shared_memory))]
@@ -308,7 +321,7 @@ fn unbind(g: &mut MuGuard<'_>, e: &RawEngine) {
 }
 
 // The instances of the installed modules go (after sweep, so that no page holds one of their slots).
-fn drop_modules(e: &RawEngine, inst: &mut Installed, tell: bool) {
+fn drop_modules(e: &RawEngine, inst: &mut Installed, tell: Slots) {
     #[cfg(armuser_jit_trace)]
     trace::put(trace::DROP_MODULES, &[trace::id(e)]);
     for m in inst.modules.iter_mut() {
@@ -316,7 +329,7 @@ fn drop_modules(e: &RawEngine, inst: &mut Installed, tell: bool) {
         Worker::each(|w| {
             let slot = w.of_mut(&mut m.slot);
             if *slot != 0 {
-                if tell {
+                if tell == Slots::Release {
                     release(e, *slot, count);
                 }
                 *slot = 0;
@@ -327,10 +340,10 @@ fn drop_modules(e: &RawEngine, inst: &mut Installed, tell: bool) {
 
 // armu_engine_free: the engine's pages are freed, with their own slots (mod.rs, freed); the instances of its modules go here.
 pub(crate) fn engine_freed(e: &RawEngine, inst: &mut Installed) {
-    drop_modules(e, inst, true);
+    drop_modules(e, inst, Slots::Release);
 }
 
-fn on(e: &RawEngine, installed: bool) {
+fn on(e: &RawEngine, InstalledCode(installed): InstalledCode) {
     #[cfg(feature = "jit")]
     let installed = installed || e.jit.compile.load(Relaxed);
     e.jit.on.store(installed, Relaxed);
@@ -343,6 +356,7 @@ pub fn enable(e: &RawEngine, threshold: u32, max_code_bytes: u64) -> i32 {
 }
 
 #[cfg(feature = "jit")]
+#[expect(clippy::fn_params_excessive_bools, reason = "Shared with the C API")]
 pub(crate) fn enable_groups(e: &RawEngine, threshold: u32, max_code_bytes: u64, groups: bool) -> i32 {
     #[cfg(feature = "aarch32")]
     if e.aarch32 && groups {
@@ -360,14 +374,14 @@ pub(crate) fn enable_groups(e: &RawEngine, threshold: u32, max_code_bytes: u64, 
     if let Err(code) = filter(e, &mut g) {
         return code;
     }
-    sweep(&mut g, e, true);
+    sweep(&mut g, e, Slots::Release);
     #[cfg(not(armuser_shared_memory))]
     bind(&mut g, e);
     e.jit.groups.store(groups, Relaxed);
     e.jit.threshold.store(threshold, Relaxed);
     e.jit.max_code_bytes.store(max_code_bytes, Relaxed);
     e.jit.compile.store(true, Relaxed);
-    on(e, true);
+    on(e, InstalledCode(true));
     #[cfg(armuser_jit_trace)]
     trace::put(trace::QEND, &[trace::id(e), ENABLE]);
     ARMU_OK
@@ -382,10 +396,10 @@ pub fn disable(e: &RawEngine) -> i32 {
         Ok(g) => g,
         Err(code) => return code,
     };
-    sweep(&mut g, e, true);
+    sweep(&mut g, e, Slots::Release);
     e.jit.compile.store(false, Relaxed);
     let installed = !g.jit_parts().1.is_empty();
-    on(e, installed);
+    on(e, InstalledCode(installed));
     #[cfg(armuser_jit_trace)]
     trace::put(trace::QEND, &[trace::id(e), DISABLE]);
     ARMU_OK
@@ -393,6 +407,7 @@ pub fn disable(e: &RawEngine) -> i32 {
 
 /// `armu_jit_record`.
 #[cfg(feature = "jit")]
+#[expect(clippy::fn_params_excessive_bools, reason = "Shared with the C API")]
 pub fn record(e: &RawEngine, on: bool) {
     e.jit.record.store(on, Relaxed);
 }
@@ -409,42 +424,59 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
     if !slots_ready() {
         return ARMU_ERR_STATE;
     }
-    let Some(mut index) = Block::<AotEntry>::zeroed(n) else { return ARMU_ERR_NOMEM };
-    let mut nmod = 0usize;
-    for (to, from) in index.iter_mut().zip(entries) {
-        if from.module as usize >= n || from.function as usize >= n {
-            return ARMU_ERR_ARG;
-        }
-        nmod = nmod.max(from.module as usize + 1);
-        *to = from;
-    }
-    if index.windows(2).any(|w| matches!(w, [a, b] if (a.key0, a.key1, a.module) >= (b.key0, b.key1, b.module))) {
-        return ARMU_ERR_ARG;
-    }
+    let (index, nmod) = match checked_index(entries, n) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
     #[cfg(armuser_shared_memory)]
-    {
-        let mut g = e.lock();
-        let inst = g.jit_parts().1;
-        let same = inst.index[..] == index[..];
-        let w = if same { Worker::known() } else { None };
-        let join = same && w.is_none_or(|w| inst.modules.iter().all(|m| *w.of(&m.slot) == 0));
-        #[cfg(armuser_jit_trace)]
-        trace::put(trace::INSTALL_CMP, &[trace::id(e), same as u32, w.map_or(u32::MAX, |w| w.number()), join as u32]);
-        if join {
-            if let Some(w) = w {
-                g.each_page(|p, _| look_again(p, w));
-            }
-            #[cfg(armuser_jit_trace)]
-            trace::put(trace::INSTALL_SAME, &[trace::id(e), w.map_or(u32::MAX, |w| w.number())]);
-            return ARMU_OK;
-        }
+    if join_installed(e, &index) {
+        return ARMU_OK;
     }
     let Some(mut modules) = Block::<Module>::zeroed(nmod) else { return ARMU_ERR_NOMEM };
     for x in index.iter() {
-        if let Some(m) = modules.get_mut(x.module as usize) {
+        if let Some(m) = modules.get_mut(word_index(x.module)) {
             m.count = m.count.max(x.function + 1);
         }
     }
+    replace(e, Installed { index, modules })
+}
+
+fn checked_index(entries: impl ExactSizeIterator<Item = AotEntry>, n: usize) -> Result<(Block<AotEntry>, usize), i32> {
+    let Some(mut index) = Block::<AotEntry>::zeroed(n) else { return Err(ARMU_ERR_NOMEM) };
+    let mut nmod = 0usize;
+    for (to, from) in index.iter_mut().zip(entries) {
+        if word_index(from.module) >= n || word_index(from.function) >= n {
+            return Err(ARMU_ERR_ARG);
+        }
+        nmod = nmod.max(word_index(from.module) + 1);
+        *to = from;
+    }
+    if index.windows(2).any(|w| matches!(w, [a, b] if (a.key0, a.key1, a.module) >= (b.key0, b.key1, b.module))) {
+        return Err(ARMU_ERR_ARG);
+    }
+    Ok((index, nmod))
+}
+#[cfg(armuser_shared_memory)]
+fn join_installed(e: &RawEngine, index: &[AotEntry]) -> bool {
+    let mut g = e.lock();
+    let inst = g.jit_parts().1;
+    let same = inst.index[..] == index[..];
+    let w = if same { Worker::known() } else { None };
+    let join = same && w.is_none_or(|w| inst.modules.iter().all(|m| *w.of(&m.slot) == 0));
+    #[cfg(armuser_jit_trace)]
+    trace::put(trace::INSTALL_CMP, &[trace::id(e), u32::from(same), w.map_or(u32::MAX, |w| w.number()), u32::from(join)]);
+    if join {
+        if let Some(w) = w {
+            g.each_page(|p, _| look_again(p, w));
+        }
+        #[cfg(armuser_jit_trace)]
+        trace::put(trace::INSTALL_SAME, &[trace::id(e), w.map_or(u32::MAX, |w| w.number())]);
+        return true;
+    }
+    false
+}
+
+fn replace(e: &RawEngine, next: Installed) -> i32 {
     let mut g = match quiet(e) {
         Ok(g) => g,
         Err(code) => return code,
@@ -452,16 +484,16 @@ pub fn install(e: &RawEngine, entries: impl ExactSizeIterator<Item = AotEntry>) 
     if let Err(code) = filter(e, &mut g) {
         return code;
     }
-    sweep(&mut g, e, true);
+    sweep(&mut g, e, Slots::Release);
     #[cfg(not(armuser_shared_memory))]
     {
         unbind(&mut g, e);
         bind(&mut g, e);
     }
     let inst = g.jit_parts().1;
-    drop_modules(e, inst, true);
-    *inst = Installed { index, modules };
-    on(e, true);
+    drop_modules(e, inst, Slots::Release);
+    *inst = next;
+    on(e, InstalledCode(true));
     #[cfg(armuser_jit_trace)]
     trace::put(trace::QEND, &[trace::id(e), INSTALL]);
     ARMU_OK
@@ -483,13 +515,13 @@ pub fn clear(e: &RawEngine) -> i32 {
         Ok(g) => g,
         Err(code) => return code,
     };
-    sweep(&mut g, e, true);
+    sweep(&mut g, e, Slots::Release);
     #[cfg(not(armuser_shared_memory))]
     unbind(&mut g, e);
     let inst = g.jit_parts().1;
-    drop_modules(e, inst, true);
+    drop_modules(e, inst, Slots::Release);
     *inst = Installed::NONE;
-    on(e, false);
+    on(e, InstalledCode(false));
     #[cfg(armuser_jit_trace)]
     trace::put(trace::QEND, &[trace::id(e), CLEAR]);
     ARMU_OK
@@ -510,9 +542,9 @@ pub fn after_restore(e: &RawEngine) -> i32 {
         return ARMU_ERR_BUSY;
     }
     // The retired pages forget their code before they are freed, so that the host is not told of slots it never had.
-    sweep(&mut g, e, false);
+    sweep(&mut g, e, Slots::Forget);
     unbind(&mut g, e);
-    drop_modules(e, g.jit_parts().1, false);
+    drop_modules(e, g.jit_parts().1, Slots::Forget);
     g.collect();
     slots_forget();
     // The snapshot carries the writer's outcome and its index, whose bundles may hold relaxed SIMD: the check runs again here, and where it fails the index
@@ -522,7 +554,7 @@ pub fn after_restore(e: &RawEngine) -> i32 {
         super::relaxed::forget();
         if !super::relaxed::fused() {
             *g.jit_parts().1 = Installed::NONE;
-            on(e, false);
+            on(e, InstalledCode(false));
         }
     }
     ARMU_OK
@@ -534,15 +566,15 @@ pub fn after_restore(e: &RawEngine) -> i32 {
     #[cfg(armuser_jit_trace)]
     trace::put(trace::RESTORE, &[trace::id(e)]);
     let Ok(mut g) = e.lock().hold() else { return ARMU_ERR_BUSY };
-    sweep(&mut g, e, false);
-    drop_modules(e, g.jit_parts().1, false);
+    sweep(&mut g, e, Slots::Forget);
+    drop_modules(e, g.jit_parts().1, Slots::Forget);
     slots_forget();
     #[cfg(feature = "wasm-relaxed-simd")]
     {
         super::relaxed::forget();
         if !super::relaxed::fused() {
             *g.jit_parts().1 = Installed::NONE;
-            on(e, false);
+            on(e, InstalledCode(false));
         }
     }
     drop(g);
@@ -595,6 +627,6 @@ fn forget_worker(e: &RawEngine, w: Worker) {
 pub fn slots(first: u32, count: u32) -> i32 {
     let r = slots_set(first, count);
     #[cfg(armuser_jit_trace)]
-    trace::put(trace::SLOTS, &[first, count, r as u32]);
+    trace::put(trace::SLOTS, &[first, count, r.cast_unsigned()]);
     r
 }

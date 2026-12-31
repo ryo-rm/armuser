@@ -1,0 +1,6 @@
+before
+STOP stat T = yes
+status T = yes
+output = EAGAIN
+CONT after = yes
+exit 0

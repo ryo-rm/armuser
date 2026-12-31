@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/elf", "crates/linux", "crates/wasm", "crates/unicorn_compat", "examples/core-rust"]
+members = ["crates/core", "crates/elf", "crates/linux", "crates/linux_logic", "crates/wasm", "crates/unicorn_compat", "examples/core-rust"]
 # Tools that build a package of their own under the build directory (Miri's sysroot) must not take it for a member.
 exclude = ["build"]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
@@ -17,6 +17,7 @@ keywords = ["aarch64", "arm64", "emulator", "interpreter", "wasm"]
 armuser-core = { path = "crates/core" }
 armuser-elf = { path = "crates/elf" }
 armuser-linux = { path = "crates/linux" }
+armuser-linux-logic = { path = "crates/linux_logic" }
 
 # Kani sets cfg(kani); the Loom tests of the core (tests/loom) set cfg(loom). The optional armuser_kani_page_scratch uses the production page allocation for the full guest string proof.
 # The remaining cfgs come from the build (crates/core/Cargo.toml, crates/elf/Cargo.toml and cmake/tests.cmake).
@@ -53,4 +54,6 @@ panic = "abort"
 [profile.release.package.armuser-elf]
 overflow-checks = true
 [profile.release.package.armuser-linux]
+overflow-checks = true
+[profile.release.package.armuser-linux-logic]
 overflow-checks = true

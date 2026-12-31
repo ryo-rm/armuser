@@ -1,0 +1,88 @@
+#include "sys.h"
+
+enum { NR_sync_file_range = 84, NR_fchownat = 54, NR_bind = 200, O_PATH = 010000000, O_DIRECT = 0200000 };
+struct vector { void *base; u64 len; };
+static void owners(void) {
+  int fd = sys(NR_socket, 1, 1), missing = 2147483647, id = -1;
+  show("owner", sys(NR_ioctl, fd, 0x8903, &id));
+  show("initial", id);
+  show("pid", sys(NR_fcntl, fd, 8, missing));
+  show("group", sys(NR_fcntl, fd, 8, -missing));
+  show("overflow", sys(NR_fcntl, fd, 8, -2147483648L));
+  int owner[] = { 0, missing };
+  show("tid", sys(NR_fcntl, fd, 15, owner));
+  show("set", sys(NR_ioctl, fd, 0x8901, &(int){sys(NR_getpid)}));
+  show("get", sys(NR_ioctl, fd, 0x8904, &id));
+  yes("self", id == sys(NR_getpid));
+  show("ptracer", sys(NR_prctl, 0x59616d61, missing));
+  show("socket permissions", sys(52, fd, 0765));
+  sys(NR_umask, 027);
+  struct { u16 family; char path[16]; } name = { 1, "/socket" };
+  show("bind", sys(NR_bind, fd, &name, sizeof name));
+  u32 st[32];
+  if (!sys(NR_newfstatat, AT_FDCWD, name.path, st, 0)) show_oct("mode", st[4]);
+}
+
+int main(int argc, char **argv, char **envp) {
+  int f = sys(NR_openat, AT_FDCWD, "/from", O_CREAT | O_RDWR, 0600);
+  int g = sys(NR_openat, AT_FDCWD, "/to", O_CREAT | O_WRONLY, 0600);
+  if (f < 0 || g < 0) return 1;
+  int path = sys(NR_openat, AT_FDCWD, "/", O_PATH | O_DIRECTORY | O_NOFOLLOW);
+  show_oct("path flags", sys(NR_fcntl, path, F_GETFL));
+  show("syncfs", sys(NR_syncfs, path));
+  show("chown", sys(NR_fchownat, path, "", sys(NR_geteuid), sys(NR_getegid), AT_EMPTY_PATH));
+  show("utimens", sys(NR_utimensat, path, "", 0, AT_EMPTY_PATH));
+  char c = 1;
+  struct vector v = { &c, 1 };
+  show("write only", sys(NR_preadv2, g, &v, 1, 0, 0, 0));
+  int both = sys(NR_openat, AT_FDCWD, "/from", 3);
+  yes("mode three", both >= 0);
+  show("read", sys(NR_read, both, &c, 1));
+  show("write", sys(NR_write, both, &c, 1));
+  show("shared lock", sys(NR_flock, both, 1));
+  show("exclusive lock", sys(NR_flock, both, 2));
+  show("unlock", sys(NR_flock, both, 8));
+  show("fchmod", sys(52, both, 0600));
+  show("fchown", sys(55, both, 0, 0));
+  show("seek", sys(NR_lseek, both, 0, 0));
+  show("fsync", sys(NR_fsync, both));
+  show("fadvise", sys(NR_fadvise64, both, 0, 0, 0));
+  show("utimens", sys(NR_utimensat, both, 0, 0, 0));
+  show("syncfs", sys(NR_syncfs, both));
+  show("truncate", sys(46, both, 0));
+  long map = sys(NR_mmap, 0, 4096, 1, 2, both, 0);
+  show("map", map < 0 ? map : 0);
+  show("directory", sys(NR_openat, AT_FDCWD, "/", 3));
+  struct { int fd; u16 events, revents; } poll = { both, 0x3ff, 0 };
+  struct timespec zero_time = { 0 };
+  sys(NR_ppoll, &poll, 1, &zero_time);
+  show("regular poll", poll.revents);
+  int direct = sys(NR_openat, AT_FDCWD, "/from", O_DIRECT);
+  yes("direct", direct >= 0);
+  show("set direct", sys(NR_fcntl, f, F_SETFL, O_DIRECT));
+  show_oct("direct flags", sys(NR_fcntl, f, F_GETFL));
+  sys(NR_fcntl, f, F_SETFL, 0);
+  show("advice", sys(NR_fadvise64, f, 0, -1, 0));
+  show("sync range", sys(NR_sync_file_range, -1, 8192, -1, 0));
+  show("valid sync range", sys(NR_sync_file_range, f, 8192, -1, 0));
+  sys(NR_mkdirat, AT_FDCWD, "/dir", 0700);
+  show("no replace dot", sys(NR_renameat2, AT_FDCWD, "/dir", AT_FDCWD, "/.", 1));
+  show("whiteout target", sys(NR_renameat2, AT_FDCWD, "/from", AT_FDCWD, "/dir", 4));
+  show("whiteout source", sys(NR_renameat2, AT_FDCWD, "/dir", AT_FDCWD, "/from", 4));
+  show("whiteout same", sys(NR_renameat2, AT_FDCWD, "/from", AT_FDCWD, "/from", 4));
+  long max = 0x7fffffffffffffffL, bad = -1, zero = 0, one = 1;
+  show("pwrite overflow", sys(NR_pwrite64, f, &c, 1, max));
+  show("send overflow", sys(NR_sendfile, g, f, &max, 3));
+  show("send count", sys(NR_sendfile, g, f, 0, -1));
+  show("negative offset", sys(NR_copy_file_range, f, &bad, g, &zero, 0, 0));
+  show("range overflow", sys(NR_copy_file_range, f, &zero, g, &one, -1, 0));
+  show("bad flags", sys(NR_setxattr, "/from", 0, 0, 0, 8));
+  show("bad name", sys(NR_setxattr, "/from", 0, 0, 0, 0));
+  show("empty name", sys(NR_setxattr, "/from", "", 0, 0, 0));
+  show("bad value", sys(NR_setxattr, "/from", "user.a", 0, 1, 0));
+  show("size", sys(NR_setxattr, "/from", "user.a", 0, 65537, 0));
+  char buf[256];
+  show("large directory count", sys(NR_getdents64, sys(NR_openat, AT_FDCWD, "/", O_DIRECTORY), buf, 0x80000000));
+  owners();
+  return 0;
+}

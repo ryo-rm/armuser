@@ -6,16 +6,16 @@
    every iteration of the loop, which makes a step with a budget return. It is not a proof of the code: of its paths, only the worker path is
    checked against runs of the code (TIE TO THE CODE). It earns its place by what it finds when the two are changed together: a reset of the count or a charge that is
    missing, or a reset where nothing changed, in the model fails a property below, also on paths that no unit test of the layer reaches.
-   A change to ArmuLinux::run, steps, turn, syscall, unpark, pass, idle, pause, exit, exit_thread, enter_hostcall, held_turn, to
-   armu_linux_notify and armu_linux_hostcall_resume, or to alongside, dispatches, dispatch, collect, take_refund, quiesce, drain, worker_turn and ended of workers.rs changes the
+   A change to ArmuLinux::run, steps, turn, given, handle, settle, apply, syscall, unpark, pass, wait_turn, idle, pause, exit, exit_thread, enter_hostcall, held_turn, to
+   armu_linux_notify and armu_linux_hostcall_resume, or to prepare_call, alongside, dispatches, dispatch, collect, take_refund, quiesce, drain, worker_turn and ended of workers.rs changes the
    operator that names it here, in the same pull request.
 
-   WHAT IS MODELLED. One step of the model is one iteration of the loop of ArmuLinux::steps (crates/linux/src/lib.rs): the turn of a parked
+   WHAT IS MODELLED. One step of the model is one iteration of the loop of ArmuLinux::steps (crates/linux/src/run/schedule.rs): the turn of a parked
    thread (ArmuLinux::unpark), the turn of a thread the embedder holds in a host call (ArmuLinux::held_turn), a signal acted on at the top
    of the loop (ArmuLinux::deliver), or one event of the current thread: a system call handled by ArmuLinux::syscall, the end of its slice,
    a fault, or its entry into the hostcall region (ArmuLinux::enter_hostcall). With Workers, a thread about to run goes to a worker instead
    (ArmuLinux::dispatch), the turn of a thread a worker runs passes, and the turn of a thread a worker handed back handles the event that ended
-   its slice (ArmuLinux::worker_turn, ended); the slice ends in an action of its own (WorkerPost), between any two iterations, and its user
+   its slice (ArmuLinux::worker_turn, ended, handle, settle, apply); the slice ends in an action of its own (WorkerPost), between any two iterations, and its user
    code stores meanwhile (WorkerStore). Each operator below names the function it follows. The guest
    program is not modelled: in user mode a thread makes any call of the constant Ops with any argument of the small domains, and stores to
    any futex word. A task is a thread; its number is its tid. A group is a process; its number is its pid, the tid of its first thread.
@@ -79,14 +79,15 @@
          exit stores and wakes nothing), and the stack has room for a signal frame.
      A3  Every description is a blocking pipe end. Host files never wait, so they are not modelled; O_NONBLOCK calls never wait and are "nop" or a
          short write, which sendfile covers. A write is one range.
-     A4  Signals are SIGUSR1 (any signal whose default action ends the process), SIGSEGV (the signal of a fault), SIGPIPE and SIGCHLD. SIGKILL is
-         SIGUSR1 with the default action and no mask. SA_NOCLDWAIT is modelled through SIG_IGN, which takes the same branch of ArmuLinux::exit. A
+     A4  Signals are SIGUSR1 (any signal whose default action ends the process), SIGSEGV (the signal of a fault), SIGPIPE and SIGCHLD. SIGSTOP represents
+         default group stops. SIGCONT resumes at generation. SIGKILL is latched for the whole group. SA_NOCLDWAIT is modelled through SIG_IGN, which takes the same branch of ArmuLinux::exit. A
          handler blocks its own signal and nothing else (no sa_mask, no SA_NODEFER, no SA_RESETHAND), and returns through an unmodified frame.
      A5  wait takes any matching zombie, where the code takes the oldest. execve closes all or none of the descriptors of a description. ppoll
-         names at most one description; pselect6 and epoll_pwait wait as it does (Proc::park) and are not modelled apart. kill names a live process and tkill a live thread; clone always has room (MAX_PROCS, MAX_THREADS).
+         names at most one description; pselect6 and epoll_pwait wait as it does (Proc::park) and are not modelled apart. kill names a live process and tkill a live thread; clone always has room (MAX_TASKS) and the bounded run ends before pid reuse.
          A call a worker posted is handled after other threads ran: one that user code could not make then fails, and is "nop".
      A6  The host calls armu_linux_step again after a yield. With HostStops the host may stop the core at any turn.
-     A7  A slice is at least one instruction, so a thread standing at a system call makes it.
+     A7  A slice is at least one instruction. A thread retrying a call reaches that call without faulting.
+         A fault in its place (for example after a change of mapping) stops peers in the code and is outside this model.
      A8  Time is not modelled, and neither are the timers of a process (setitimer, timer_create, timerfd_create), whose signals
          ArmuLinux::fire_timers sends from outside a system call. A deadline may have passed at any turn of its thread (the clock is the host's). When every thread waits, the code
          ends the waits with the earliest deadline (a parked wait, or a wait for events that runs again: Wait::Poll); the model ends any non-empty
@@ -94,7 +95,7 @@
          sleep ends, only that a wait with a deadline is never part of a deadlock and that an ended wait returns.
      A9  The robust list is guest memory: at the exit of a thread any futex word may be a lock the walk marks and wakes one waiter of, or a
          pending lock it finds free and wakes one waiter of (Proc::robust_walk, with "robust" in Ops). A futex word holds 0 or 1 (any other value).
-         The exclusive monitor, which ArmuLinux::run clears when a slice ends, is not modelled.
+         The exclusive monitor, which ArmuLinux::apply clears when a slice ends, is not modelled.
      A15 The words of SharedWords lie in memory that every process of the run maps, one word of it at each of those addresses; "mremap" moves the
          mapping of the calling process, so that its two addresses show each other's word. The robust walk at the end of a process is not
          modelled (tests/unit/linux/futex_shared.cpp).
@@ -124,7 +125,10 @@
      A14 The embedder sends a signal between two steps ("hsignal" in Ops, armu_linux_send_signal) to a process or one of its threads, from
          KillSigs, and calls armu_linux_step again (HostSignal). The call leaves the mark that armu_linux_notify leaves. With "sigwait" in Ops
          (armu_linux_set_wait_for_signal) a run in which nothing can end any wait returns "waiting for the host" where it would stop as a
-         "deadlock", so that no "deadlock" stop is reached.
+         "deadlock", so that no "deadlock" stop is reached. The same choice at idle covers an outside PTY master
+         that can signal an active foreground process or continue a stopped one on close (only in the attached
+         session). A10 covers slave waits, which count in HostWaits only for active threads. The model fixes signal
+         reachability for the run and does not model changes of foreground group or terminal attachment.
 
    TIE TO THE CODE. Review, two assertions, and recorded runs. The functions named above carry a comment that names this file.
    ArmuLinux::idle asserts in debug builds a part of what DeadlockSound says at the "deadlock" stop (every thread waits and none has a result), and ArmuLinux::check asserts that the count is at most the number of threads; the "proofs" preset runs the
@@ -156,9 +160,11 @@ CONSTANTS MaxTasks, NPipes, Cap, PipeBuf, MaxLen, MaxBytes, MaxDup, Calls, MaxFr
           FixLentOut,    \* ArmuLinux::pass: the run is not idle while a thread is with a worker or has an end from one to handle
           FixRetryHome,  \* ArmuLinux::dispatches: a thread inside a call that runs again makes it on the stepping thread, not on a worker
           FixRefund,     \* ArmuLinux::collect: a slice that ended gives back to the step what it was given and did not run (armu_event.ran)
-          FixTouched     \* ArmuLinux::touched_since: a fault of a worker on a page that has memory by now is no fault; the instruction runs again
+          FixTouched     \* Quiet::touched_since: a fault of a worker on a page that has memory by now is no fault; the instruction runs again
 
-VARIABLES procs,    \* ArmuLinux.procs: the pids of the live processes in the order of their turns
+VARIABLES reports,  \* parent reports, separate from execution
+          job,      \* running, stopped or killed per process
+          procs,    \* ArmuLinux.procs: the pids of the live processes in the order of their turns
           cur,      \* ArmuLinux.cur, counted from 1
           th,       \* Proc.th: the thread of a process whose turn it is, 0 for no process
           rest,     \* Proc.rest: its other threads, first the ones still to run in this round
@@ -212,7 +218,7 @@ VARIABLES procs,    \* ArmuLinux.procs: the pids of the live processes in the or
           ran,      \* ghost: what the last iteration of the loop did, the call it made, and the thread and process whose turn it was
           page      \* GuestMem: the page of "touch": "none" (no memory), "mapped", or "segv" (ghost: a thread died by a fault on it once mapped)
 
-vars == <<procs, cur, th, rest, turn, waiting, calls, result, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
+vars == <<reports, job, procs, cur, th, rest, turn, waiting, calls, result, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
           fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, ran, hostw, hready, used, work, out, ev, given, refund,
           remapped, fword, astray, page>>
 
@@ -220,7 +226,7 @@ ASSUME Ops \subseteq {"nop", "pipe2", "close", "dup", "read", "write", "sendfile
                      "exit_group", "sched_yield", "set_tid", "sigaction", "sigmask", "sigreturn", "execve", "futex_wait", "futex_wake",
                      "futex_requeue", "mremap", "nanosleep", "hread", "hpoll", "store", "fault", "robust", "timeout", "bitset", "cmp", "fork_ctid",
                      "hsupply", "hsleep", "hostcall", "profile", "hsignal", "sigwait", "touch", "mmap"}
-ASSUME KillSigs \subseteq {10, 11, 13, 17} /\ CatchSigs \subseteq {10, 11, 13, 17} /\ Dispositions \subseteq {"dfl", "ign", "h", "hr"}
+ASSUME KillSigs \subseteq {9, 10, 11, 13, 17, 18, 19} /\ CatchSigs \subseteq {10, 11, 13, 17, 18} /\ Dispositions \subseteq {"dfl", "ign", "h", "hr"}
 ASSUME Workers \in Nat
 
 Ids == 1..MaxTasks
@@ -230,7 +236,10 @@ SIGUSR == 10
 SIGSEGV == 11
 SIGPIPE == 13
 SIGCHLD == 17
-Sig == {SIGUSR, SIGSEGV, SIGPIPE, SIGCHLD}
+KILL == 9
+CONT == 18
+STOP == 19
+Sig == {KILL, CONT, STOP, SIGUSR, SIGSEGV, SIGPIPE, SIGCHLD}
 NoAddr == 0
 NoKey == <<0, 0, FALSE>>
 \* What a configuration or a trace overrides: the addresses whose words are in shared memory, and the mutations of the key and of the wake.
@@ -256,7 +265,7 @@ Range(q) == {q[i] : i \in DOMAIN q}
 Without(q, T) == SelectSeq(q, LAMBDA x : x \notin T)
 
 \* The state as one record, so that the steps of the code compose as functions.
-S == [procs |-> procs, cur |-> cur, th |-> th, rest |-> rest, turn |-> turn, waiting |-> waiting, calls |-> calls, result |-> result, tg |-> tg,
+S == [reports |-> reports, job |-> job, procs |-> procs, cur |-> cur, th |-> th, rest |-> rest, turn |-> turn, waiting |-> waiting, calls |-> calls, result |-> result, tg |-> tg,
       ppid |-> ppid, zombies |-> zombies, nextId |-> nextId, fds |-> fds, act |-> act, mask |-> mask, tpend |-> tpend, ppend |-> ppend,
       wait |-> wait, timed |-> timed, done |-> done, faddr |-> faddr, fbits |-> fbits, fq |-> fq, wrote |-> wrote, call |-> call,
       frames |-> frames, ctid |-> ctid, word |-> word, buf |-> buf, readers |-> readers, writers |-> writers, made |-> made, sent |-> sent,
@@ -264,7 +273,7 @@ S == [procs |-> procs, cur |-> cur, th |-> th, rest |-> rest, turn |-> turn, wai
       remapped |-> remapped, fword |-> fword, astray |-> astray, page |-> page, halt |-> 0]
 \* halt is no variable: what the slices stopped in an iteration ran, which Took adds to work.
 Commit(n) ==
-  /\ procs' = n.procs /\ cur' = n.cur /\ th' = n.th /\ rest' = n.rest /\ turn' = n.turn /\ waiting' = n.waiting /\ calls' = n.calls
+  /\ reports' = n.reports /\ job' = n.job /\ procs' = n.procs /\ cur' = n.cur /\ th' = n.th /\ rest' = n.rest /\ turn' = n.turn /\ waiting' = n.waiting /\ calls' = n.calls
   /\ result' = n.result /\ tg' = n.tg /\ ppid' = n.ppid /\ zombies' = n.zombies /\ nextId' = n.nextId /\ fds' = n.fds /\ act' = n.act
   /\ mask' = n.mask /\ tpend' = n.tpend /\ ppend' = n.ppend /\ wait' = n.wait /\ timed' = n.timed /\ done' = n.done /\ faddr' = n.faddr
   /\ fbits' = n.fbits /\ fq' = n.fq /\ wrote' = n.wrote /\ call' = n.call /\ frames' = n.frames /\ ctid' = n.ctid /\ word' = n.word
@@ -277,20 +286,27 @@ Group(s, g) == {t \in Ids : s.tg[t] = g}
 Groups(s) == Range(s.procs)
 CurG(s) == s.procs[s.cur]
 CurT(s) == s.th[CurG(s)]
-\* ArmuLinux::threads
-NThreads(s) == Cardinality(Live(s))
+\* ArmuLinux::rotation_size
+Active(s) == {u \in Live(s) : s.job[s.tg[u]] # "stopped"}
+NThreads(s) == Cardinality(Active(s))
+SelectTurn(s) ==
+  IF s.job[CurG(s)] # "stopped" \/ Active(s) = {} THEN s
+  ELSE LET n == Len(s.procs)
+           idx(d) == 1 + ((s.cur - 1 + d) % n)
+           d == Lowest({i \in 1..n : s.job[s.procs[idx(i)]] # "stopped"})
+       IN [s EXCEPT !.cur = idx(d), !.calls = 0]
 Held(s, g) == {d \in Desc : s.fds[g][d] > 0}
 Parked(s, t) == s.wait[t] \in {"futex", "sleep"}
 \* A wait for events runs its call again like a retry, and may have a deadline like a parked wait (Wait::Poll).
 Polling(s, t) == s.wait[t] = "poll"
 \* ArmuLinux::idle: a wait with a deadline that nothing has ended.
-Timed(s, t) == (Parked(s, t) \/ Polling(s, t)) /\ s.done[t] = "none" /\ s.timed[t]
+Timed(s, t) == t \in Active(s) /\ (Parked(s, t) \/ Polling(s, t)) /\ s.done[t] = "none" /\ s.timed[t]
 \* The count of waiting turns starts again: nothing that waits has been seen to wait since.
 Fresh(s) == [s EXCEPT !.waiting = 0]
 \* The threads whose cpu a worker runs.
 Running(s) == {t \in Ids : s.out[t] = "run"}
 \* ArmuLinux::lent_out: a thread is with a worker, or has an end from one to handle.
-LentOut(s) == \E t \in Ids : s.out[t] # "none"
+LentOut(s) == Running(s) # {} \/ (\E t \in Active(s) : s.out[t] = "back")
 \* What the slice of t, ending at an end of kind k, may have run (A11): what it was given when it ran out, any part of it otherwise. A slice of a thread
 \* that is gone stays charged whole (ArmuLinux::collect). Without a budget nothing is counted.
 RanOf(s, t, k) == IF Budget = 0 \/ k = "yield" \/ s.tg[t] = 0 THEN {s.given[t]} ELSE 0..s.given[t]
@@ -333,9 +349,14 @@ Closed(s, f) ==
 \* The signals ArmuLinux::deliver would act on in the thread t: the ones sent to it and the ones sent to its process, without the ones it blocks.
 Ready(s, t) == (s.tpend[t] \cup s.ppend[s.tg[t]]) \ s.mask[t]
 \* Proc::fatal_pending: those of them whose arrival ends the process.
-KillReady(s, t) == {sig \in Ready(s, t) : s.act[s.tg[t]][sig] = "dfl" /\ sig # SIGCHLD}
-\* The signals the scheduler acts on at the turn of t: a held thread takes no handler, only its end.
-Acts(s, t) == IF s.wait[t] = "held" THEN KillReady(s, t) ELSE Ready(s, t)
+KillReady(s, t) == {sig \in Ready(s, t) : s.act[s.tg[t]][sig] = "dfl" /\ sig \notin {SIGCHLD, STOP, CONT}}
+\* Proc::interrupt_retry: deliver before a retry can cancel CONT or consume data.
+InterruptRetry(s, t) ==
+  \/ KillReady(s, t) # {}
+  \/ STOP \in Ready(s, t)
+  \/ CONT \in Ready(s, t) /\ s.act[s.tg[t]][CONT] \in {"h", "hr"}
+\* A held thread takes fatal signals and default stops.
+Acts(s, t) == IF s.wait[t] = "held" THEN KillReady(s, t) \cup (Ready(s, t) \cap {STOP}) ELSE Ready(s, t)
 InHostcall(s, t) == s.wait[t] \in {"hostcall", "held"}
 
 ObjAt(s, g, a) == IF g \in s.remapped THEN 3 - a ELSE a
@@ -384,7 +405,7 @@ WipeTasks(s, T) ==
                !.given = [x \in Ids |-> IF x \in T /\ s.out[x] # "run" THEN 0 ELSE @[x]]]
 WipeGroups(s, G) ==
   LET Keep(f, v) == [x \in Ids |-> IF x \in G THEN v ELSE f[x]]
-  IN [s EXCEPT !.ppid = Keep(@, 0), !.act = Keep(@, [x \in Sig |-> "dfl"]),
+  IN [s EXCEPT !.reports = Keep(@, {}), !.job = Keep(@, "running"), !.ppid = Keep(@, 0), !.act = Keep(@, [x \in Sig |-> "dfl"]),
                !.word = [x \in DOMAIN @ |-> IF x \in G THEN [a \in Addrs |-> 0] ELSE @[x]], !.remapped = @ \ G,
                !.th = Keep(@, 0), !.rest = Keep(@, <<>>), !.turn = Keep(@, 0), !.ppend = Keep(@, {})]
 
@@ -395,7 +416,8 @@ GroupExit(s0, g) ==
     \* The initial process: every other process is dropped and the run ends. Its own Proc stays, with its threads, until armu_linux_free.
     LET s1 == Closed(s, [h \in Ids |-> IF h = 1 THEN s.fds[1] ELSE NoFds])
         s2 == WipeGroups(WipeTasks(s1, Ids \ Group(s, 1)), Ids \ {1})
-    IN [s2 EXCEPT !.waiting = 0, !.procs = <<1>>, !.cur = 1, !.zombies = {}, !.result = "exit"]
+    IN [s2 EXCEPT !.waiting = 0, !.procs = <<1>>, !.cur = 1, !.zombies = {}, !.result = "exit",
+                  !.job[1] = "running", !.ppend[1] = @ \ {KILL}, !.tpend = [u \in Ids |-> @[u] \ {KILL}]]
   ELSE
     LET par == s.ppid[g]
         left == Without(s.procs, {g})
@@ -442,6 +464,12 @@ EnterHandler(s, t, sig) ==
 
 \* ArmuLinux::deliver, when Ready is not empty: a signal sent to the thread is acted on before one sent to the process, and the lowest of them
 \* first (sigevents_state::take, Proc::arrives). The signals of a fault, which the layer takes before the others, are not told apart here.
+Report(s, g, event) ==
+  LET parent == s.ppid[g]
+      n == [Fresh(s) EXCEPT !.reports[g] = {event}]
+  IN IF parent = 0 THEN n ELSE IF s.act[parent][SIGCHLD] = "ign" THEN n
+     ELSE [n EXCEPT !.ppend[parent] = @ \cup {SIGCHLD}]
+QuiesceOnStop == TRUE
 Deliver(s) ==
   LET t == CurT(s)
       g == s.tg[t]
@@ -449,11 +477,12 @@ Deliver(s) ==
       sig == IF own # {} THEN Lowest(own) ELSE Lowest(Ready(s, t))
       d == s.act[g][sig]
       s1 == IF sig \in s.tpend[t] THEN [s EXCEPT !.tpend[t] = @ \ {sig}] ELSE [s EXCEPT !.ppend[g] = @ \ {sig}]
-  IN IF d = "ign" \/ (d = "dfl" /\ sig = SIGCHLD) THEN s1
+  IN IF sig = STOP THEN [Report(IF QuiesceOnStop THEN Quiesce(s1) ELSE s1, g, STOP) EXCEPT !.job[g] = "stopped", !.turn[g] = 0]
+     ELSE IF d = "ign" \/ (d = "dfl" /\ sig \in {SIGCHLD, CONT}) THEN s1
      ELSE IF d = "dfl" THEN GroupExit(s1, g)
      ELSE EnterHandler(s1, t, sig)
 
-\* ArmuLinux::fault: the signal is forced. A thread that blocks it, and a process without a handler for it, dies by it.
+\* Quiet::fault: the signal is forced. A thread that blocks it, and a process without a handler for it, dies by it.
 Fault(s) ==
   LET t == CurT(s)
       g == s.tg[t]
@@ -485,6 +514,13 @@ Ret(s, t) == Out(s, t, "ret")
 Block(s, t) == Out(s, t, "block")
 
 \* Proc::dispatch and ArmuLinux::kernel: the outcomes of the call c of thread t.
+Generate(s, g, t, sig) ==
+  LET drop == CASE sig = STOP -> {CONT} [] sig = CONT -> {STOP} [] OTHER -> {}
+      j == IF sig = KILL THEN "killed" ELSE IF sig = CONT /\ s.job[g] = "stopped" THEN "running" ELSE s.job[g]
+      n == [s EXCEPT !.ppend[g] = @ \ drop, !.tpend = [u \in Ids |-> IF s.tg[u] = g THEN @[u] \ drop ELSE @[u]], !.job[g] = j]
+      v == IF j = "running" /\ s.job[g] = "stopped" THEN Report(n, g, CONT) ELSE n
+  IN IF t = 0 THEN [v EXCEPT !.ppend[g] = @ \cup {sig}] ELSE [v EXCEPT !.tpend[t] = @ \cup {sig}]
+
 Do(s, t, c) ==
   LET g == s.tg[t] IN
   CASE c.op = "nop" -> {Ret(s, t)}
@@ -528,11 +564,13 @@ Do(s, t, c) ==
     [] c.op = "wait" ->  \* ArmuLinux::wait. c.a is a pid or 0 for any child, c.n = 1 is WNOHANG.
          LET zs == {z \in s.zombies : z.ppid = g /\ (c.a = 0 \/ z.pid = c.a)}
              kids == {h \in Groups(s) : s.ppid[h] = g /\ (c.a = 0 \/ h = c.a)}
-         IN IF zs # {} THEN {Ret([s EXCEPT !.zombies = @ \ {z}], t) : z \in zs}
+             live == {h \in kids : s.reports[h] \cap c.ss # {}}
+         IN IF zs # {} THEN {Ret(IF c.sh THEN s ELSE [s EXCEPT !.zombies = @ \ {z}], t) : z \in zs}
+            ELSE IF live # {} THEN {Ret(IF c.sh THEN s ELSE [s EXCEPT !.reports[h] = {}], t) : h \in live}
             ELSE IF kids = {} \/ c.n = 1 THEN {Ret(s, t)} ELSE {Block(s, t)}
     [] c.op = "kill" ->  \* ArmuLinux::kernel "kill": the signal goes to the process c.a, and the turn of a sender in another process ends
-         {Ret([s EXCEPT !.ppend[c.a] = @ \cup {c.n}, !.calls = IF c.a # g THEN Calls ELSE @], t)}
-    [] c.op = "tkill" -> {Ret([s EXCEPT !.tpend[c.a] = @ \cup {c.n}], t)}  \* ArmuLinux::thread_kill, Thread::post
+         {Ret([Generate(s, c.a, 0, c.n) EXCEPT !.calls = IF c.a # g THEN Calls ELSE @], t)}
+    [] c.op = "tkill" -> {Ret(Generate(s, s.tg[c.a], c.a, c.n), t)}  \* ArmuLinux::thread_kill, Thread::post
     [] c.op = "exit" -> {Out(s, t, "exit_thread")}
     [] c.op = "exit_group" -> {Out(s, t, "exit")}
     [] c.op = "sched_yield" -> {Out(s, t, "yield")}
@@ -572,11 +610,11 @@ Returned(n, yield) ==
   IN IF yield \/ (NThreads(n) > 1 /\ k >= Calls) THEN NextTurn(m) ELSE m
 
 \* The threads whose wait the host can end: a call that asked the host, and a thread in a host call, which waits for the embedder (ArmuLinux::idle).
-HostWaits(s) == {u \in Live(s) : (s.wait[u] # "none" /\ s.done[u] = "none" /\ s.hostw[u]) \/ InHostcall(s, u)}
+HostWaits(s) == {u \in Active(s) : (s.wait[u] # "none" /\ s.done[u] = "none" /\ s.hostw[u]) \/ InHostcall(s, u)}
 \* ArmuLinux::pause: the step returns ARMU_LINUX_WAIT, and the count of waiting turns starts again, so that the next step asks every thread again.
 Paused(b) == NextTurn([Fresh(b) EXCEPT !.result = "wait"])
 \* ArmuLinux::pass and ArmuLinux::idle: the turn of t ended waiting. When every thread has waited in a row, the waits with a deadline end (A8) or,
-\* with a host that does not wait itself (and for a deadline no time reaches, which no host waits for), the step returns; without a deadline the
+\* with a host that does not wait itself, the step returns. A deadline beyond the clock counts as none. Without a deadline the
 \* step returns when the host can end a wait, and the run stops as a deadlock when it cannot. While a thread is with a worker or has an end from
 \* one to handle, the run is not idle: the count stays at the number of threads.
 DelayIdle == FALSE
@@ -619,7 +657,7 @@ Unpark(s, t) ==
 
 \* ArmuLinux::held_turn: the turn of a thread t the embedder holds. A signal that ends the process ends it; otherwise the turn passes as that of a
 \* waiting thread.
-HeldTurn(s, t) == IF KillReady(s, t) # {} THEN {GroupExit(s, s.tg[t])} ELSE Pass(s, t, FALSE)
+HeldTurn(s, t) == IF KillReady(s, t) # {} THEN {GroupExit(s, s.tg[t])} ELSE IF STOP \in Ready(s, t) THEN {Deliver(s)} ELSE Pass(s, t, FALSE)
 \* ArmuLinux::enter_hostcall: the current thread t entered the hostcall region. It is parked, the step returns the event, and the call counts for
 \* the turn as a system call does.
 EnterHostcall(s, t) ==
@@ -647,6 +685,8 @@ UserCalls(s, t) ==
      \cup On("ppoll", {[Call("ppoll") EXCEPT !.n = x[1], !.ds = x[2], !.tm = x[3]] : x \in (0..1) \X ({{}} \cup {{d} : d \in held}) \X ({FALSE} \cup On("timeout", {TRUE}))})
      \cup On("clone", IF room THEN {[Call("clone") EXCEPT !.a = a] : a \in {NoAddr} \cup On("fork_ctid", Addrs)} ELSE {})
      \cup On("clone_thread", IF room THEN {[Call("clone_thread") EXCEPT !.a = a] : a \in Addrs \cup {NoAddr}} ELSE {})
+     \cup (IF "wait" \in Ops /\ STOP \in KillSigs THEN
+             {[Call("wait") EXCEPT !.ss = x[1], !.sh = x[2]] : x \in {{STOP}, {CONT}, {STOP, CONT}} \X BOOLEAN} ELSE {})
      \cup On("wait", {[Call("wait") EXCEPT !.a = x[1], !.n = x[2]] : x \in (kin \cup {0}) \X (0..1)})
      \cup On("kill", {[Call("kill") EXCEPT !.a = x[1], !.n = x[2]] : x \in Groups(s) \X KillSigs})
      \cup On("tkill", {[Call("tkill") EXCEPT !.a = x[1], !.n = x[2]] : x \in Live(s) \X KillSigs})
@@ -695,9 +735,9 @@ Events(s, t) ==
         ELSE {[k |-> "svc", c |-> c] : c \in UserCalls(s, t)} \cup {[k |-> "yield", c |-> NoCall]} \cup On("fault", {[k |-> "fault", c |-> NoCall]}))
        \cup (IF HostStops THEN {Stop} ELSE {})
        \cup (IF s.tg[t] # 0 /\ s.call[t].op = "none" /\ s.page = "none" THEN On("touch", {TouchFault}) ELSE {})
-\* ArmuLinux::ended: the turn of a thread t that a worker handed back, before any signal is acted on. A system call is handled as the stepping
-\* thread handles one, after the workers stop unless it is one of Alongside; a fault stops them first; the end of the slice passes the turn, or
-\* with a profile may leave it to the thread, whose next slice is the rest of the one the profile cut (A13).
+\* ArmuLinux::ended passes the post to handle before signal delivery. Faults and calls outside Alongside stop peers.
+\* The fold identifies a trampoline fault as sigreturn from its handling turn. The turn passes at the end of a slice, but a
+\* profile cut can leave the thread the rest of its slice (A13).
 \* Other threads ran since the call was posted: a call user code could not make now (a clone with no room left, a descriptor or a target that is
 \* gone) fails, which is "nop" (A1).
 Ended(s, t) ==
@@ -709,29 +749,32 @@ Ended(s, t) ==
        [] e.k = "fault" -> IF e.c.op = "touch" THEN {Touched(q, t) : q \in Quiesces(s1)} ELSE {Fault(q) : q \in Quiesces(s1)}
        [] OTHER -> {NextTurn(Fresh(s1))} \cup On("profile", {Fresh(s1)})
 
-\* ARMU_EV_YIELD in ArmuLinux::run: the slice ended, or the host stopped the core
+\* ArmuLinux::settle selects a turn change after a whole slice or a stop request. Only a stop of the stepping thread ends the step.
 Yielded(s) == NextTurn(Fresh(s))
 \* User code stores to a futex word: no event of the core, so nothing of the scheduler changes.
 Stores(s, t) == On("store", {[SetWord(s, s.tg[t], a, 1 - Word(s, s.tg[t], a)) EXCEPT !.ran = [NoRan EXCEPT !.k = "store"]] : a \in Addrs})
 
-\* One iteration of the loop of ArmuLinux::run. A parked thread is looked at by ArmuLinux::unpark. A signal is acted on when its thread is about to
+\* One iteration of the loop of ArmuLinux::steps. A parked thread is looked at by ArmuLinux::unpark. A signal is acted on when its thread is about to
 \* run and is not inside a call that runs again; a thread whose pc stands at a system call makes that call; user code makes any call, ends its
 \* slice, faults, or stores.
 \* With workers (ArmuLinux::worker_turn): the turn of a thread a worker runs passes, uncharged, and that of a thread a worker handed back handles its
 \* end; a thread about to run goes to a worker. left is what is left of the budget.
+FrozenIdle(s) == [Fresh(s) EXCEPT !.result = IF "sigwait" \in Ops THEN "wait" ELSE "deadlock", !.ran = NoRan]
 LoopTop(s0, left) ==
-  LET s1 == s0
+  LET s1 == SelectTurn(s0)
       t == CurT(s1)
       \* The thread of an event that the embedder did not hold goes on in this iteration, after the signals that came meanwhile.
       s == IF s1.wait[t] = "hostcall" THEN [s1 EXCEPT !.wait[t] = "none"] ELSE s1
       Ran(k, op) == [k |-> k, op |-> op, t |-> t, g |-> s.tg[t], n |-> 0]
       Did(set, k, op) == {[n EXCEPT !.ran = Ran(k, op)] : n \in set}
       DidN(set, k, op, u) == {[n EXCEPT !.ran = [Ran(k, op) EXCEPT !.n = u]] : n \in set}
-  IN IF s.out[t] = "run" THEN Did({NextTurn(s)}, "running", "none")
+  IN IF Active(s0) = {} THEN {FrozenIdle(s0)}
+     ELSE IF s.job[s.tg[t]] = "killed" THEN Did({GroupExit(s, s.tg[t])}, "deliver", "none")
+     ELSE IF s.out[t] = "run" THEN Did({NextTurn(s)}, "running", "none")
      ELSE IF s.out[t] = "back" THEN DidN(Ended(s, t), "ended", s.ev[t].k, s.given[t])
      ELSE IF Parked(s, t) THEN Did(Unpark(s, t), "unpark", "none")
      ELSE IF s.wait[t] = "held" THEN Did(HeldTurn(s, t), "held", "none")
-     ELSE IF s.wait[t] = "none" /\ Ready(s, t) # {} THEN Did({Deliver(s)}, "deliver", "none")
+     ELSE IF (s.wait[t] = "none" /\ Ready(s, t) # {}) \/ InterruptRetry(s, t) THEN Did({Deliver(s)}, "deliver", "none")
      ELSE IF Dispatches(s) /\ (s.wait[t] = "none" \/ ~FixRetryHome) THEN (IF Cardinality(Running(s)) < Workers THEN {[n EXCEPT !.ran = [Ran("dispatch", "none") EXCEPT !.n = n.given[t]]]
                                                                          : n \in Dispatch(s, t, left)} ELSE {})
      ELSE IF s.call[t].op # "none" THEN Did(Syscall(s, t, s.call[t]), "svc", s.call[t].op)
@@ -741,6 +784,8 @@ LoopTop(s0, left) ==
           \cup Did(On("hostcall", {EnterHostcall(s, t)}), "user", "hostcall")
 
 Init ==
+  /\ reports = [g \in Ids |-> {}]
+  /\ job = [g \in Ids |-> "running"]
   /\ procs = <<1>> /\ cur = 1 /\ waiting = 0 /\ calls = 0 /\ result = "run" /\ zombies = {} /\ nextId = 2 /\ made = 0
   /\ ran = NoRan
   /\ th = [g \in Ids |-> IF g = 1 THEN 1 ELSE 0] /\ rest = [g \in Ids |-> <<>>] /\ turn = [g \in Ids |-> 0]
@@ -765,13 +810,13 @@ Init ==
 \* The iteration of a host call is not charged: it ends the step. A slice given to a worker is charged its units when it is handed out, and what
 \* it did not run is taken back later (Took, Budgeted); the turn of a thread a worker runs, and the end of a slice, are not charged.
 Charge(n) ==
-  IF n.ran.k = "store" \/ Budget = 0 \/ n.ran.op = "hostcall" THEN 0
+  IF n.ran.k \in {"none","store"} \/ Budget = 0 \/ n.ran.op = "hostcall" THEN 0
   ELSE CASE n.ran.k = "dispatch" -> IF FixHandOut THEN n.ran.n ELSE 0
          [] n.ran.k = "running" -> 0
          [] n.ran.k = "ended" -> (IF FixHandOut THEN 0 ELSE n.ran.n) + (IF n.ran.op \in {"svc", "fault"} /\ FixCharge THEN 1 ELSE 0)
          [] OTHER -> IF FixCharge \/ (n.ran.k \in {"user", "stop"} /\ n.ran.op = "none") THEN 1 ELSE 0
 \* What an iteration runs on the stepping thread: nothing for the turn of a thread with a worker, the hand-out and the end of a slice.
-Runs(n) == IF Budget = 0 \/ n.ran.k \in {"store", "dispatch", "running"} \/ (n.ran.k = "ended" /\ n.ran.op \in {"yield", "stop"}) THEN 0 ELSE 1
+Runs(n) == IF Budget = 0 \/ n.ran.k \in {"none", "store", "dispatch", "running"} \/ (n.ran.k = "ended" /\ n.ran.op \in {"yield", "stop"}) THEN 0 ELSE 1
 \* Any end of the step but the budget stops the workers (ArmuLinux::run), and the step takes back what the slices that ended did not run.
 Ends(n) == IF n.result # "run" /\ FixQuiesce THEN Quiesce(n) ELSE n
 \* The top of the loop of ArmuLinux::steps takes back what the slices that ended did not run (take_refund) before it decides. The iteration starts
@@ -823,9 +868,9 @@ HostSupply ==
 HostResume ==
   /\ \/ result = "yield" /\ hready' = hready
      \/ result = "wait" /\ "hsupply" \in Ops /\ ~hready /\ hready' = TRUE
-     \/ result = "wait" /\ (\E u \in Live(S) : Timed(S, u)) /\ hready' = hready
+     \/ result = "wait" /\ ("sigwait" \in Ops \/ (\E u \in Live(S) : Timed(S, u))) /\ hready' = hready
   /\ result' = "run" /\ used' = 0 /\ work' = 0 /\ ran' = [NoRan EXCEPT !.k = "host"]
-  /\ UNCHANGED <<procs, cur, th, rest, turn, waiting, calls, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
+  /\ UNCHANGED <<reports, job, procs, cur, th, rest, turn, waiting, calls, tg, ppid, zombies, nextId, fds, act, mask, tpend, ppend, wait, timed, done, faddr,
                  fbits, fq, wrote, call, frames, ctid, word, buf, readers, writers, made, sent, recv, hostw, out, ev, given, refund, remapped, fword,
                  astray, page>>
 \* The embedder between two steps, and its next call of armu_linux_step (A12). After a host call it calls again, and may first hold the thread of
@@ -842,7 +887,7 @@ HostAnswer ==
 \* armu_linux_send_signal, between two steps: the signal joins the pending set of the process g (t = 0) or of its thread t, and the mark that
 \* armu_linux_notify leaves is set, which ArmuLinux::pass takes as it does for HostSupply.
 SignalAdded(g, t, sig) ==
-  LET n == IF t = 0 THEN [S EXCEPT !.ppend[g] = @ \cup {sig}] ELSE [S EXCEPT !.tpend[t] = @ \cup {sig}]
+  LET n == Generate(S, g, t, sig)
   IN [(IF FixNotify THEN Fresh(n) ELSE n) EXCEPT !.ran = [NoRan EXCEPT !.k = "host"]]
 SignalSent(g, t, sig) ==
   /\ result \in {"yield", "wait", "hostcall"} /\ g \in Groups(S) /\ (t = 0 \/ t \in Group(S, g))
@@ -869,28 +914,28 @@ Stuck(s, t) ==
   /\ s.wait[t] \notin {"none", "hostcall"} /\ Acts(s, t) = {}
   /\ s.wait[t] \in {"retry", "poll"} => MustBlock(s, t)
   /\ Parked(s, t) => s.done[t] = "none" /\ ~s.timed[t]
-AllStuck(s) == \A t \in Live(s) : Stuck(s, t)
+AllStuck(s) == \A t \in Active(s) : Stuck(s, t)
 
 \* No thread is with a worker or has an end from one to handle.
-Home(s) == \A t \in Ids : s.out[t] = "none"
+Home(s) == ~LentOut(s)
 DeadlockSound == result = "deadlock" => ~("sigwait" \in Ops) /\ AllStuck(S) /\ HostWaits(S) = {} /\ Home(S)
 
 \* Explore every successor of the waiting turns for one round, without
 \* host actions, worker posts, or step budget boundaries.
-Turn(s) == LET t == CurT(s) IN IF Parked(s, t) THEN Unpark(s, t) ELSE IF s.wait[t] = "held" THEN HeldTurn(s, t) ELSE Syscall(s, t, s.call[t])
+Turn(s0) == LET s == SelectTurn(s0) t == CurT(s) IN IF Active(s) = {} THEN {FrozenIdle(s)} ELSE IF Parked(s, t) THEN Unpark(s, t) ELSE IF s.wait[t] = "held" THEN HeldTurn(s, t) ELSE Syscall(s, t, s.call[t])
 RECURSIVE Reports(_, _, _)
 Reports(s, k, goal) ==
   IF k = 0 \/ s.result # "run" THEN s.result = goal
   ELSE Turn(s) # {} /\ \A n \in Turn(s) : Reports(n, k - 1, goal)
 DeadlockComplete == (result = "run" /\ AllStuck(S)) =>
-  Reports(S, NThreads(S), IF HostWaits(S) = {} /\ ~("sigwait" \in Ops) THEN "deadlock" ELSE "wait")
+  Reports(S, Cardinality(Live(S)), IF HostWaits(S) = {} /\ ~("sigwait" \in Ops) THEN "deadlock" ELSE "wait")
 
 \* A turn of the thread t would leave it waiting: Stuck, but for a deadline, which the host may wait for.
 Idle(s, t) ==
   /\ s.wait[t] \notin {"none", "hostcall"} /\ Acts(s, t) = {}
   /\ s.wait[t] \in {"retry", "poll"} => IF s.timed[t] THEN MayBlock(s, t) ELSE MustBlock(s, t)
   /\ Parked(s, t) => s.done[t] = "none"
-WaitSound == result = "wait" => Home(S) /\ (\A t \in Live(S) : Idle(S, t)) /\ (HostWaits(S) # {} \/ "sigwait" \in Ops \/ \E t \in Live(S) : Timed(S, t))
+WaitSound == result = "wait" => Home(S) /\ (\A t \in Active(S) : Idle(S, t)) /\ (HostWaits(S) # {} \/ "sigwait" \in Ops \/ \E t \in Live(S) : Timed(S, t))
 StepBound == work <= Budget
 \* The charges of a step are what it ran, with what the slices out were given and what the ones that ended give back and the step has not yet
 \* taken: once nothing is out and all is taken back, exactly what it ran. Not after the end of the run, which keeps no count.
@@ -900,7 +945,7 @@ YieldFull == result = "yield" /\ Budget > 0 => used >= Budget
 TouchSound == page # "segv"
 WakeSound == ~astray
 \* No guest code runs between two steps, nor after the run has ended.
-Quiet == result \notin {"run", "drain", "ending"} => Running(S) = {}
+Quiet == Running(S) \subseteq Active(S) /\ (result \notin {"run", "drain", "ending"} => Running(S) = {})
 
 \* DeadlockComplete with workers, in every order of the posts: from a state where no thread can make progress, the run stops, or waits for the
 \* host, when steps, posts and the host's calls go on (workers_retry.cfg).

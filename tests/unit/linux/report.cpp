@@ -134,6 +134,22 @@ TEST_CASE("test_neighbours_that_a_kernel_holds_as_one_mapping_are_one") {
   CHECK_EQ(std::string(one_file.name.c_str()), "/f");
 }
 
+#if defined(__EMSCRIPTEN__) && defined(__wasm32__)
+TEST_CASE("test_fork_does_not_reserve_each_process_memory_limit") {
+  Proc g;
+  Guest c;
+  for (int i = 1; i < 30; ++i) c.fork().sys(NR_ppoll, {0, 0, 0, 0, 8}).spin().parent();
+  c.spin();
+  g.start(c, 16 * kMiB);
+  armu_memory_run before = {}, after = {};
+  REQUIRE_EQ(armu_linux_memory_run(g.p, &before), ARMU_OK);
+  REQUIRE_EQ(g.step(2000000), ARMU_LINUX_YIELD);
+  REQUIRE_EQ(armu_linux_memory_run(g.p, &after), ARMU_OK);
+  CHECK_EQ(after.processes, 30);
+  CHECK_LE(after.wasm_memory_bytes, before.wasm_memory_bytes + 128 * kMiB);
+}
+#endif
+
 // A fork gives the child the mappings of the parent, and what either maps or cuts after it is its own.
 TEST_CASE("test_a_forked_child_has_the_mappings_of_the_parent_and_shares_nothing_after") {
   Proc g;
@@ -235,13 +251,10 @@ TEST_CASE("test_a_reservation_that_the_guest_never_opens_holds_nothing_and_takes
 // changes nothing, when the run has not that much free. Cutting a reservation or taking all of it away gives back what was opened and no more.
 TEST_CASE("test_opening_a_reservation_takes_the_pages_it_opens_from_the_run") {
   Proc g;
-  constexpr uint64_t kFlags = 0x22 | 0x100000, kBase = 0x1000000, kReserved = 36 * kMiB;
+  constexpr uint64_t kBase = 0x1000000, kReserved = 36 * kMiB;
   Guest c;
-  c.sys(NR_brk, {kBase - kPage}, 18);
-  c.sys(NR_mmap, {0, 16 * kMiB, kProtRw, kMapPrivate | kMapAnonymous, ~0ull, 0}, 19);
-  touch_pages(c, kLazyHi - 16 * kMiB, 4096);
-  c.sys(NR_mmap, {kBase, kReserved, kProtNone, kFlags, ~0ull, 0}, 21)
-      .sys(NR_mprotect, {kBase, kReserved, kProtRw}, 22)                    // more than is free
+  reserve_over_a_lazy_area(c, kBase, 16 * kMiB, kReserved);
+  c.sys(NR_mprotect, {kBase, kReserved, kProtRw}, 22)                    // more than is free
       .sys(NR_mprotect, {kBase + 8 * kPage, 3 * kPage, kProtRw}, 23)        // three pages
       .sys(NR_mprotect, {kBase + 10 * kPage, 2 * kPage, kProtRw}, 24)       // overlaps the three at the last page, and takes one more
       .finish();
@@ -356,13 +369,10 @@ TEST_CASE("test_the_report_functions_bound_their_writes_and_refuse_bad_arguments
 // zeroes the pages that a mapping holds and leaves those of the lazy area alone.
 TEST_CASE("test_giving_back_a_reservation_leaves_the_lazy_area_in_its_pages_alone") {
   Proc g;
-  constexpr uint64_t kFlags = 0x22 | 0x100000, kBase = 0x1000000, kReserved = 36 * kMiB;
+  constexpr uint64_t kBase = 0x1000000, kReserved = 36 * kMiB;
   Guest c;
-  c.sys(NR_brk, {kBase - kPage}, 18);
-  c.sys(NR_mmap, {0, 16 * kMiB, kProtRw, kMapPrivate | kMapAnonymous, ~0ull, 0}, 19);
-  touch_pages(c, kLazyHi - 16 * kMiB, 4096);
-  c.sys(NR_mmap, {kBase, kReserved, kProtNone, kFlags, ~0ull, 0}, 21)
-      .sys(NR_madvise, {kBase, kReserved, 4}, 22)
+  reserve_over_a_lazy_area(c, kBase, 16 * kMiB, kReserved);
+  c.sys(NR_madvise, {kBase, kReserved, 4}, 22)
       .finish();
   g.start(c);
   g.run();
@@ -376,13 +386,10 @@ TEST_CASE("test_giving_back_a_reservation_leaves_the_lazy_area_in_its_pages_alon
 // takes nothing from the run, and what the guest opens in it reads as zeros.
 TEST_CASE("test_moving_a_reservation_copies_nothing_and_takes_nothing") {
   Proc g;
-  constexpr uint64_t kFlags = 0x22 | 0x100000, kBase = 0x1000000, kReserved = 64 * kPage;
+  constexpr uint64_t kBase = 0x1000000, kReserved = 64 * kPage;
   Guest c;
-  c.sys(NR_brk, {kBase - kPage}, 18);
-  c.sys(NR_mmap, {0, 16 * kMiB, kProtRw, kMapPrivate | kMapAnonymous, ~0ull, 0}, 19);
-  touch_pages(c, kLazyHi - 16 * kMiB, 4096);
-  c.sys(NR_mmap, {kBase, kReserved, kProtNone, kFlags, ~0ull, 0}, 21)
-      .sys(NR_mmap, {kBase + kReserved, kPage, kProtRw, kMapPrivate | kMapAnonymous | kMapFixed, ~0ull, 0}, 22)   // nothing above it is free
+  reserve_over_a_lazy_area(c, kBase, 16 * kMiB, kReserved);
+  c.sys(NR_mmap, {kBase + kReserved, kPage, kProtRw, kMapPrivate | kMapAnonymous | kMapFixed, ~0ull, 0}, 22)   // nothing above it is free
       .sys(NR_mremap, {kBase, kReserved, 2 * kReserved, 1}, 23)
       .finish();
   g.start(c);

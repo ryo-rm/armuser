@@ -1,0 +1,6 @@
+llseek01
+setrlimit01
+setrlimit06
+tgkill02
+truncate03
+truncate03_64

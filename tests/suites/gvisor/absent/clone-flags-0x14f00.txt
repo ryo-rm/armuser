@@ -1,0 +1,3 @@
+seccomp_test:SeccompTest.TsyncAppliesToAllThreads
+wait_test:Waiters/WaitSpecificChildTest.AfterChildExecve/0
+wait_test:Waiters/WaitSpecificChildTest.AfterChildExecve/1

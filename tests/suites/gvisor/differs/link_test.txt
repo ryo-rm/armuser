@@ -1,0 +1,6 @@
+link_test:LinkTest.CrossMountOrdering  # assertion failed at link.cc:752
+link_test:LinkTest.ExistingNewnameIsEexistBeforeProtectedHardlinkEperm  # skipped at link.cc:595
+link_test:LinkTest.LinkAtWithEmptyPathNeedsNoCapForAtFcwd  # skipped at link.cc:510
+link_test:LinkTest.LinkAtWithEmptyPathNeedsNoCapForSameCreds  # skipped at link.cc:423
+link_test:LinkTest.PermissionDenied  # operation not permitted at link.cc:141
+link_test:LinkTest.ProtectedHardlinkEpermBeforeEacces  # skipped at link.cc:635

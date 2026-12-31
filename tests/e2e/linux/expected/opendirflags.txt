@@ -1,0 +1,9 @@
+create missing = EINVAL
+missing parent = EINVAL
+create existing = EINVAL
+trailing slash = EINVAL
+invalid dirfd = EINVAL
+nofollow directory link = ENOTDIR
+nofollow file link = ENOTDIR
+nofollow alone = ELOOP
+exit 0

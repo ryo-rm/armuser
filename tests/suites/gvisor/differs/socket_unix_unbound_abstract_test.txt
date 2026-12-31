@@ -1,0 +1,6 @@
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/0  # no such file or directory at socket_unix_unbound_abstract.cc:157
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/1  # no such file or directory at socket_unix_unbound_abstract.cc:157
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/2  # no such file or directory at socket_unix_unbound_abstract.cc:157
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/3  # no such file or directory at socket_unix_unbound_abstract.cc:157
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/4  # no such file or directory at socket_unix_unbound_abstract.cc:157
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/5  # no such file or directory at socket_unix_unbound_abstract.cc:157

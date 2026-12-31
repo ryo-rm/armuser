@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // The atomics, the cell and the lock of what the workers of a shared memory share outside an engine (slots.rs), the hold of an engine's cpus
 // (engine.rs, Held), and the counters and serials of compiled code (jit/stats.rs): those of core and the spin lock of state.rs in a build; under cfg(loom), Loom's atomics and cell and the same spin lock over a
 // Loom atomic, so that the tests (slots/loom_tests.rs) run the interleavings of the code that uses them and see each access of the cell. Nothing
@@ -77,8 +79,8 @@ pub fn hold(each: impl Fn(&mut dyn FnMut(&AtomicU32) -> bool) -> bool) -> bool {
         let t = super::trace::Hold::new();
         let won = r.compare_exchange(0, HELD, SeqCst, Relaxed).is_ok();
         #[cfg(armuser_jit_trace)]
-        t.put(super::trace::HOLD, &[0, super::trace::id(r), won as u32]);
-        n += won as usize;
+        t.put(super::trace::HOLD, &[0, super::trace::id(r), u32::from(won)]);
+        n += usize::from(won);
         won
     }) {
         return true;
@@ -150,7 +152,7 @@ pub fn count_add(c: &AtomicU64, n: u64) {
 // With shared memory: c grows by n unless c - less + n would pass max (0: none), and says whether it grew: the reservation of the emitted bytes
 // of a page against max_code_bytes (jit/stats.rs, reserve). The test and the add are one compare-exchange, so that pages that workers compile at
 // once do not pass the limit together.
-#[cfg(armuser_shared_memory)]
+#[cfg(all(armuser_shared_memory, any(feature = "jit", loom)))]
 pub fn count_add_within(c: &AtomicU64, n: u64, less: u64, max: u64) -> bool {
     let mut v = c.load(Relaxed);
     loop {

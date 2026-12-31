@@ -4,8 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { TestProject } from 'vitest/node';
 import { childRunner } from '../../../tests/support/child.ts';
-import { built } from '../../../tests/support/built.ts';
-import { CXX_PACKAGES, NODE_SOURCE, NODE_SOURCE_DIR, pinned } from '../../../tests/support/pinned.ts';
+import { built, CXX_PACKAGES, NODE_SOURCE, NODE_SOURCE_DIR, pinned } from '../../../tests/support/pinned.ts';
 import { muslRoot, unpackPackages } from './sysroot.ts';
 
 const SUITES = ['js-native-api', 'node-api'];
@@ -46,9 +45,8 @@ export default async function setup(project: TestProject) {
         }
       }
       const files = fs.readdirSync(dir).filter((f) => /^test.*\.js$/.test(f)).sort();
-      const required = new Set(files.flatMap((f) => [...fs.readFileSync(path.join(dir, f), 'utf8').matchAll(/require\('\.\/([\w.-]+?)(?:\.js)?'\)/g)].map((m) => `${m[1]}.js`)));
       const reason = Object.entries(unbuilt).find(([key]) => key.startsWith(`${suite}/${name}/`))?.[1];
-      for (const file of files.filter((f) => !required.has(f))) rows.push({ key: `${suite}/${name}/${file}`, dir, file, unbuilt: reason });
+      for (const file of files) rows.push({ key: `${suite}/${name}/${file}`, dir, file, unbuilt: reason });
     }
   }
   project.provide('nodeSuite', { root, rows, unbuilt, addonFiles: SUITES.flatMap((suite) =>

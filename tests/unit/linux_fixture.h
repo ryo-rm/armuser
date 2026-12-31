@@ -392,6 +392,7 @@ const armu_host kTable = {
   nullptr, nullptr, nullptr,   // no datagrams: the tests of linux/datagrams.cpp fill datagram, send and receive
   [](void *u, int32_t fd, const armu_host_ioctl_call *call) -> int32_t { Fake &f = fk(u); return f.ioctl ? f.ioctl(fd, *call) : -ARMU_ERRNO_ENOTTY; },
   [](void *u, int32_t fd, uint64_t offset, uint64_t len, uint32_t prot) -> int32_t { Fake &f = fk(u); return f.mappable ? f.mappable(fd, offset, len, prot) : -ARMU_ERRNO_ENODEV; },
+  nullptr, nullptr, nullptr, nullptr,
 };
 
 // The assembler: just enough instructions to move values into registers and call the kernel.

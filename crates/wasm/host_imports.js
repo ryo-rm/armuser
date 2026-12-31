@@ -48,7 +48,7 @@ addToLibrary({
   armu_host_readlink: (path, len, buf, n) => Module['host'].readlink(armuBytes(path, len), armuBytes(buf, n)),
   armu_host_sleep__sig: 'ij',
   // What host.h gives for a table without sleep, poll and link: -11 is ARMU_ERRNO_EAGAIN, every event asked is ready, and -38 is ARMU_ERRNO_ENOSYS.
-  armu_host_sleep: (ns) => (Module['host'].sleep ? Module['host'].sleep(ns) : -11),
+  armu_host_sleep: (ns) => (Module['host'].sleep && !Module['holdsConnection']?.() ? Module['host'].sleep(ns) : -11),
   armu_host_chmod__deps: ['$armuBytes'],
   armu_host_chmod__sig: 'ippii',
   armu_host_chmod: (path, len, flags, mode) => Module['host'].chmod(armuBytes(path, len), flags, mode),
@@ -94,6 +94,39 @@ addToLibrary({
   armu_host_ioctl: (_fd, _call) => -25,
   armu_host_mappable__sig: 'iijji',
   armu_host_mappable: (_fd, _offset, _len, _prot) => -19,
+  armu_host_kill__sig: 'ip',
+  armu_host_kill: (call) => {
+    const host = Module['host'];
+    if (!host.kill) return -3;
+    const v = new DataView(HEAPU8.buffer, call);
+    if (v.getUint32(0, true) < 28) return -5;
+    const result = host.kill({
+      pid: v.getInt32(4, true),
+      sig: v.getUint32(8, true),
+      senderPid: v.getInt32(12, true),
+      senderUid: v.getUint32(16, true),
+      senderEuid: v.getUint32(20, true),
+      senderCapKill: v.getUint32(24, true) !== 0,
+    });
+    return Number.isInteger(result) && result >= -4095 && result <= 0 ? result : -5;
+  },
+  armu_host_job_change__sig: 'viii',
+  armu_host_job_change: (pid, pgid, wstatus) => { Module['host'].jobChange?.(pid, pgid, wstatus >>> 0); },
+  armu_host_process_exit__deps: ['$UTF8ToString'],
+  armu_host_process_exit__sig: 'vp',
+  armu_host_process_exit: (event) => {
+    const host = Module['host'];
+    if (!host.processExit) return;
+    const v = new DataView(HEAPU8.buffer, event);
+    const size = v.getUint32(0, true);
+    if (size < 72) return;
+    host.processExit({
+      size, pid: v.getInt32(4, true), tid: v.getInt32(8, true), wstatus: v.getUint32(12, true),
+      signalCode: v.getInt32(16, true), faultAddress: v.getBigUint64(24, true),
+      senderPid: v.getInt32(32, true), senderUid: v.getUint32(36, true),
+      comm: UTF8ToString(event + 40, 16), threadComm: UTF8ToString(event + 56, 16),
+    });
+  },
   // Not of the host table: the sink of the core file a session writes (packages/linux, Session.writeCore), which it puts on the module as coreSink.
   armu_core_sink__deps: ['$armuBytes'],
   armu_core_sink__sig: 'ijpp',

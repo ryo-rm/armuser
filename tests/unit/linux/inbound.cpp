@@ -32,8 +32,10 @@ TEST_CASE("the_embedder_connects_to_a_listener_and_the_bytes_go_both_ways") {
   CHECK_EQ(memcmp(g.get(kIn, 4).data(), "ping", 4), 0);
   CHECK_EQ(g.x(21), 4);
   CHECK_EQ(armu_linux_conn_poll(g.p, end, ARMU_HOST_POLL_IN | ARMU_HOST_POLL_OUT), ARMU_HOST_POLL_IN | ARMU_HOST_POLL_OUT);
-  g.read(end);
-  CHECK_EQ(std::string(g.got.c_str()), "pong");
+  char reply[5];
+  reply[4] = '!';
+  REQUIRE_EQ(armu_linux_conn_read(g.p, end, reply, sizeof reply), 4);
+  CHECK_EQ(std::string(reply, sizeof reply), "pong!");
   // The peer is a client of the same machine, at the first port the layer chooses; the socket's own name is the loopback address at its port.
   const uint8_t peer[8] = {2, 0, 0x80, 0x00, 127, 0, 0, 1}, own[8] = {2, 0, 0x1f, 0x90, 127, 0, 0, 1};
   CHECK_EQ(memcmp(g.get(kName, 8).data(), peer, 8), 0);

@@ -33,7 +33,10 @@ function osMessage(e: any, file: string): string {
 
 const { positionals: argv, values } = parseArgs({
   allowPositionals: true,
-  options: { 'host-features': { type: 'string' }, corpus: { type: 'string' }, 'require-all': { type: 'boolean' } },
+  options: {
+    'host-features': { type: 'string' }, corpus: { type: 'string' },
+    'require-all': { type: 'boolean' }, recorded: { type: 'string' },
+  },
 });
 const rows = [argv[0], ...argv.slice(3)].flatMap((file) => {
   const table = readTable(file);
@@ -82,11 +85,16 @@ const baseBad: string[] = [];
 const skip = argv.length > 2 && argv[2] === 'none';
 const bp = argv.length > 2 ? argv[2] : path.join(import.meta.dirname, 'gate_baseline.tsv');
 let base = new Set<string>();
+const trials = new Map<string, number>();
 if (!skip) {
   try {
     const b = readTable(bp);
     const green = new Set<string>();
-    for (const r of b) if (col(r, 'status') === 'GREEN') green.add(pair(col(r, 'kind'), col(r, 'form')));
+    for (const r of b) if (col(r, 'status') === 'GREEN') {
+      const key = pair(col(r, 'kind'), col(r, 'form'));
+      green.add(key);
+      if (values.recorded) trials.set(key, int(col(r, 'trials')));
+    }
     base = green;
     if (!base.size) baseBad.push(`baseline ${bp} has no GREEN form`);
   } catch (e) {
@@ -139,6 +147,9 @@ for (const k of [...base].sort(cmp)) {
   }
   const names = blocked.get(k);
   if (names && now.has(k)) {
+    if (now.get(k) !== 'NOTCOMPARABLE' || !names.has(lacks.get(k) ?? '')) {
+      baseBad.push(`inconsistent host feature result for ${k}`);
+    }
     uncovered++;
     for (const name of names) add(absent, name, 1);
     listing += `${k}\t${[...names].sort(cmp).join(' ')}\n`;
@@ -150,13 +161,38 @@ for (const k of [...base].sort(cmp)) {
     baseBad.push(`${kind} ${form}: baseline GREEN, now ${now.get(k) ?? 'MISSING'}${now.get(k) === 'NOTCOMPARABLE' ? ` (host_lacks=${lacks.get(k)})` : ''}`);
   }
 }
+// A recorded comparison must account for exactly the forms the live comparison lacks.
+// Each replay writes form, vector count, passes and failures, without a header.
+let recorded = 0;
+if (values.recorded) {
+  if (!values['require-all'] || skip) throw new Error('Recorded comparisons require a strict baseline');
+  const expected = fs.readFileSync(values.recorded, 'utf8');
+  if (listing !== expected) {
+    print(listing);
+    baseBad.push(`live coverage differs from ${values.recorded}`);
+  } else {
+    const required = [...blocked.keys()].map(key => {
+      const [kind, form] = key.split('\t');
+      const n = trials.get(key);
+      if (kind !== 'single' || !n || n < 50) throw new Error(`Invalid recorded baseline: ${key}`);
+      return `${form}\t${n}\t${n}\t0`;
+    }).sort(cmp);
+    for (const engine of ['native', 'wasm']) {
+      const file = `recorded_${engine}.tsv`;
+      const actual = fs.readFileSync(file, 'utf8').trimEnd().split('\n').sort(cmp);
+      if (actual.join('\n') !== required.join('\n')) baseBad.push(`incomplete recorded comparison: ${file}`);
+    }
+    if (!baseBad.length) recorded = required.length;
+  }
+}
 if (!skip) {
   fs.writeFileSync(argv[1] + '_uncovered.tsv', listing);
   const counts = [...absent.keys()].sort(cmp).map((f) => `${f}=${absent.get(f)}`);
   const forms = (n: number): string => `${n} ${n === 1 ? 'form' : 'forms'}`;
   print(`baseline coverage: ${forms(compared)} compared, ${forms(uncovered + missing.size)} not covered, absent features: ${counts.join(', ') || 'none'}` +
-    (uncovered ? ' (does not certify a release)' : '') +
+    (uncovered && !recorded ? ' (does not certify a release)' : '') +
     (missing.size ? `, missing from corpus: ${[...missing].map((k) => k.replace('\t', ' ')).join(', ')}` : ''));
+  if (recorded) print(`Recorded hardware comparison: ${forms(recorded)} passed native and wasm32 replay`);
 }
 print(`baseline ${bp}: ${base.size} GREEN forms, ${baseBad.length} regressed or missing, ${[...now.keys()].filter((k) => now.get(k) === 'GREEN' && !base.has(k)).length} GREEN and new in this run`);
 for (const f of [...nohost.keys()].sort(cmp)) print(`NOTCOMPARABLE (host_lacks=${f}): ${nohost.get(f)} forms`);
@@ -168,7 +204,8 @@ if (nnod) print(`GATE RED: ${nnod} forms NODATA`);
 if (nreject) print(`GATE RED: ${nreject} REJECT`);
 if (npart) print(`GATE RED: ${npart} forms PARTIAL (the decoder refuses some of their cases)`);
 if (baseBad.length) print(`GATE RED: ${baseBad.length} baseline GREEN forms not GREEN`);
-const incomplete = values['require-all'] && uncovered > 0;
+// Only baseline forms can have a verified recording. Count every result, including new forms.
+const incomplete = values['require-all'] && count('NOTCOMPARABLE') !== recorded;
 if (incomplete) print('GATE RED: full coverage required');
 let code = 0;
 if (nred || nreject || nnod || npart || baseBad.length || incomplete) code = 1;

@@ -1,0 +1,20 @@
+ptrace_test:PtraceTest.AccessVmUsesAttachCreds_CapDroppedAfterAttach  # operation not permitted at ptrace.cc:308
+ptrace_test:PtraceTest.AccessVmUsesAttachCreds_CapGainedAfterAttach  # operation not permitted at ptrace.cc:308
+ptrace_test:PtraceTest.AttachParent_PeekData_PokeData_SignalSuppression  # assertion failed at ptrace.cc:1297
+ptrace_test:PtraceTest.ExitWhenParentIsNotTracer_Syscall_TraceVfork_TraceVforkDone  # operation not permitted at ptrace.cc:2092
+ptrace_test:PtraceTest.GetRegSet  # operation not permitted at ptrace.cc:1527
+ptrace_test:PtraceTest.GetRegSetPartialRead  # operation not permitted at ptrace.cc:1575
+ptrace_test:PtraceTest.GetSigMask  # operation not permitted at ptrace.cc:1346
+ptrace_test:PtraceTest.GetSiginfo_SetSiginfo_SignalInjection  # operation not permitted at ptrace.cc:1429
+ptrace_test:PtraceTest.Interrupt_Listen_RequireSeize  # operation not permitted at ptrace.cc:2536
+ptrace_test:PtraceTest.PtraceKill  # operation not permitted at ptrace.cc:1494
+ptrace_test:PtraceTest.SIGKILLDoesNotCauseSignalDeliveryStop  # assertion failed at ptrace.cc:1468
+ptrace_test:PtraceTest.SeizeSetOptions  # operation not permitted at ptrace.cc:2609
+ptrace_test:PtraceTest.Seize_Interrupt_Listen  # operation not permitted at ptrace.cc:2456
+ptrace_test:PtraceTest.SetRegSetKeepsTLS  # operation not permitted at ptrace.cc:1624
+ptrace_test:PtraceTest.TraceDescendantsAllowed  # operation not permitted at ptrace.cc:524
+ptrace_test:PtraceTest.TraceNonDescendantWithCapabilityAllowed  # assertion failed at ptrace.cc:469
+ptrace_test:Seize/PtraceAttachTest.AttachingConvertsGroupStopToPtraceStop/0  # operation not permitted at ptrace.cc:1757
+ptrace_test:Seize/PtraceAttachTest.AttachingConvertsGroupStopToPtraceStop/1  # operation not permitted at ptrace.cc:1757
+ptrace_test:TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/0  # operation not permitted at ptrace.cc:1913
+ptrace_test:TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/1  # operation not permitted at ptrace.cc:1913

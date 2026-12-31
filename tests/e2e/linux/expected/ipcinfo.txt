@@ -1,0 +1,45 @@
+negative = 1
+zero = 0
+removed = 0
+negative = 0
+zero = 1
+removed = 0
+send = 0
+blocking copy = EINVAL
+copy past end = -42
+short copy = EINVAL
+copy = 8
+msg info = yes
+msg field = 512000
+msg field = 16384
+msg field = 8192
+msg field = 16384
+msg field = 32000
+msg field = 16
+msg field = 16384
+msg field = 65535
+shm info = yes
+0xfffffffffeffffff
+0x1
+0x1000
+0x1000
+0xfffffffffeffffff
+0x0
+msg info = yes
+msg field = 1
+msg field = 1
+msg field = 8192
+msg field = 16384
+msg field = 32000
+msg field = 16
+msg field = 8
+msg field = 65535
+shm info = yes
+0x1
+0x2
+0x0
+0x0
+0x0
+0x0
+receive = 8
+exit 0

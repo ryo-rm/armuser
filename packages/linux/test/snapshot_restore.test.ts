@@ -291,7 +291,7 @@ describe('an open regular file restored by another Node process', () => {
     try {
       {
         const first = sinks();
-        using host = nodeHost({ root, ...first.io, fileIdentity: identifyAtOpen ? pinnedIdentity(original, 1n) : undefined });
+        using host = nodeHost({ root, ...first.io, fileIdentity: identifyAtOpen ? pinnedIdentity(original, 1n) : () => undefined });
         using session = await start(guestOptions(loaded, elf, host, 'write'));
         expect(stepUntil(session, first.out, 'opened\n').kind).toBe('yield');
         fs.writeFileSync(saved, serialize(sparse(session.snapshot())));

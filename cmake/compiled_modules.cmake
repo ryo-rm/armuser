@@ -127,6 +127,12 @@ add_custom_target(armuser_jit_guests ALL DEPENDS ${ARMU_GUEST_DIR}/jit_frames ${
   ${ARMU_JIT_GUEST_COPY}
   VERBATIM)
 
+armu_fetch(jit_musl alpine-musl-dev-1.2.6-r5.apk)
+add_test(NAME jit_guests COMMAND ${CMAKE_CTEST_COMMAND} --build-and-test ${PROJECT_SOURCE_DIR}/tests/e2e/jit
+  ${PROJECT_BINARY_DIR}/jit-guests --build-generator "Unix Makefiles" --build-options -DLLVM_BIN=${ARMU_LLVM_BIN}
+  -DOUT=${ARMU_JIT_DIR} -DMUSL=${ARMU_EXT}/alpine-musl-dev-1.2.6-r5.apk)
+set_tests_properties(jit_guests PROPERTIES FIXTURES_REQUIRED jit_musl FIXTURES_SETUP jit_guests LABELS jit)
+
 foreach(pkg IN ITEMS core linux)
   foreach(float IN ITEMS "" _float)
     set(env "ARMUSER_JIT_DIR=${ARMU_JIT_DIR}")
@@ -136,9 +142,13 @@ foreach(pkg IN ITEMS core linux)
       list(APPEND env "ARMUSER_JIT_OTHER=${ARMU_JIT_OTHER}")
     endif()
     add_test(NAME jit_${pkg}${float} COMMAND ${ARMU_PNPM} exec vitest run --project jit WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/${pkg})
-    set_tests_properties(jit_${pkg}${float} PROPERTIES LABELS "jit;javascript" TIMEOUT 1200 PROCESSORS 2 FIXTURES_REQUIRED built ENVIRONMENT "${env}")
+    set_tests_properties(jit_${pkg}${float} PROPERTIES LABELS "jit;javascript" TIMEOUT 1200 PROCESSORS 2 FIXTURES_REQUIRED "built;jit_guests" ENVIRONMENT "${env}")
   endforeach()
 endforeach()
+set_property(TEST jit_linux jit_linux_float APPEND PROPERTY FIXTURES_REQUIRED arm_eabi_recordings arm_eabi_dynamic)
+set_property(TEST jit_linux jit_linux_float APPEND PROPERTY ENVIRONMENT
+  "ARMUSER_A32_GUESTS=${ARMUSER_A32_GUESTS}" "ARMUSER_A32_DYN_GUESTS=${ARMUSER_A32_DYN_GUESTS}")
+
 add_test(NAME jit_core_relaxed COMMAND ${ARMU_PNPM} exec vitest run --project jit WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/core)
 set_tests_properties(jit_core_relaxed PROPERTIES LABELS "jit;javascript" TIMEOUT 1200 PROCESSORS 2 FIXTURES_REQUIRED built
   ENVIRONMENT "ARMUSER_JIT_DIR=${ARMU_JIT_DIR};ARMUSER_JIT_FLOAT=1;ARMUSER_JIT_RELAXED=1")
@@ -197,13 +207,17 @@ armu_wasm_test_archive(armuser_core_shared_jit ARMU_SHARED_JIT_CORE
 add_dependencies(armuser_core_shared_jit_cargo armuser_rust)
 add_executable(armuser_threads_jit tests/unit/test_threads.cpp)
 add_dependencies(armuser_threads_jit armuser_core_shared_jit)
-target_compile_definitions(armuser_threads_jit PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
-target_include_directories(armuser_threads_jit PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
-target_link_libraries(armuser_threads_jit PRIVATE doctest::doctest ${ARMU_SHARED_JIT_CORE})
-target_compile_options(armuser_threads_jit PRIVATE -fexceptions ${ARMU_UNIT_THREADS})
-target_link_options(armuser_threads_jit PRIVATE -fexceptions ${ARMU_UNIT_THREADS} -sINITIAL_MEMORY=67108864 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=12 -sALLOW_TABLE_GROWTH
+add_library(armuser_thread_options INTERFACE)
+target_compile_definitions(armuser_thread_options INTERFACE ARMU_HAS_JIT ARMU_HAS_AOT)
+target_include_directories(armuser_thread_options INTERFACE tests/include ${ARMU_INCLUDE_DIRS})
+target_link_libraries(armuser_thread_options INTERFACE doctest::doctest)
+target_compile_options(armuser_thread_options INTERFACE -fexceptions ${ARMU_UNIT_THREADS})
+target_link_options(armuser_thread_options INTERFACE -fexceptions ${ARMU_UNIT_THREADS} -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=12 -sALLOW_TABLE_GROWTH
   "SHELL:--js-library ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js" "SHELL:--js-library ${PROJECT_SOURCE_DIR}/tests/unit/jit_release.js" "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToUTF8,$lengthBytesUTF8,$UTF8ToString")
-set_property(TARGET armuser_threads_jit APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js ${PROJECT_SOURCE_DIR}/tests/unit/jit_release.js)
+set_property(TARGET armuser_thread_options APPEND PROPERTY INTERFACE_LINK_DEPENDS ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js ${PROJECT_SOURCE_DIR}/tests/unit/jit_release.js)
+target_compile_definitions(armuser_threads_jit PRIVATE ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
+target_link_libraries(armuser_threads_jit PRIVATE armuser_thread_options ${ARMU_SHARED_JIT_CORE})
+target_link_options(armuser_threads_jit PRIVATE -sINITIAL_MEMORY=67108864)
 set(ARMU_THREADS_BUNDLES ${PROJECT_BINARY_DIR}/threads_bundles)
 add_test(NAME threads_jit_bundles COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/threads_bundles.test.ts
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/core)
@@ -244,7 +258,7 @@ endforeach()
 add_test(NAME threads_jit_numbers_given_back COMMAND node $<TARGET_FILE:armuser_threads_jit> --no-colors
   --test-case=test_workers_that_end_give_their_numbers_to_the_workers_after_them)
 set_tests_properties(threads_jit_numbers_given_back PROPERTIES LABELS "threads;jit" TIMEOUT 120 FIXTURES_REQUIRED built FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_RUN}")
-add_test(NAME threads_jit_numbers_given_back_without_polling COMMAND node --import ${PROJECT_SOURCE_DIR}/tests/unit/worker_clock.mjs
+add_test(NAME threads_jit_numbers_given_back_without_polling COMMAND node --import ${PROJECT_SOURCE_DIR}/cmake/worker_clock.ts
   $<TARGET_FILE:armuser_threads_jit> --no-colors --test-case=test_workers_that_end_give_their_numbers_to_the_workers_after_them)
 set_tests_properties(threads_jit_numbers_given_back_without_polling PROPERTIES LABELS "threads;jit" TIMEOUT 120 FIXTURES_REQUIRED built FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_RUN}")
 add_test(NAME threads_jit_key_exhaustion COMMAND node $<TARGET_FILE:armuser_threads_jit> --no-colors --no-skip --test-case=test_worker_cache_recovers_from_key_exhaustion)
@@ -260,13 +274,9 @@ function(armu_worker_variant workers)
   add_dependencies(armuser_core_shared_jit_w${workers}_cargo armuser_core_shared_jit)
   add_executable(armuser_threads_jit_w${workers} tests/unit/test_threads.cpp)
   add_dependencies(armuser_threads_jit_w${workers} armuser_core_shared_jit_w${workers})
-  target_compile_definitions(armuser_threads_jit_w${workers} PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_TEST_JIT_WORKERS=${workers})
-  target_include_directories(armuser_threads_jit_w${workers} PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
-  target_link_libraries(armuser_threads_jit_w${workers} PRIVATE doctest::doctest ${ARMU_VARIANT_JIT_CORE})
-  target_compile_options(armuser_threads_jit_w${workers} PRIVATE -fexceptions ${ARMU_UNIT_THREADS})
-  target_link_options(armuser_threads_jit_w${workers} PRIVATE -fexceptions ${ARMU_UNIT_THREADS} -sINITIAL_MEMORY=67108864 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=12 -sALLOW_TABLE_GROWTH
-    "SHELL:--js-library ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js" "SHELL:--js-library ${PROJECT_SOURCE_DIR}/tests/unit/jit_release.js" "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToUTF8,$lengthBytesUTF8,$UTF8ToString")
-  set_property(TARGET armuser_threads_jit_w${workers} APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js ${PROJECT_SOURCE_DIR}/tests/unit/jit_release.js)
+  target_compile_definitions(armuser_threads_jit_w${workers} PRIVATE ARMU_TEST_JIT_WORKERS=${workers})
+  target_link_libraries(armuser_threads_jit_w${workers} PRIVATE armuser_thread_options ${ARMU_VARIANT_JIT_CORE})
+  target_link_options(armuser_threads_jit_w${workers} PRIVATE -sINITIAL_MEMORY=67108864)
 endfunction()
 if(NOT ARMU_MEMORY64)
   if(ARMUSER_JIT_WORKERS EQUAL 1)
@@ -304,13 +314,9 @@ if(NOT ARMU_MEMORY64)
   add_dependencies(armuser_core_shared_jit_trace_cargo armuser_core_shared_jit)
   add_executable(armuser_threads_jit_trace tests/unit/test_threads.cpp)
   add_dependencies(armuser_threads_jit_trace armuser_core_shared_jit_trace)
-  target_compile_definitions(armuser_threads_jit_trace PRIVATE ARMU_HAS_JIT ARMU_HAS_AOT ARMU_JIT_TRACE ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS})
-  target_include_directories(armuser_threads_jit_trace PRIVATE tests/include ${ARMU_INCLUDE_DIRS})
-  target_link_libraries(armuser_threads_jit_trace PRIVATE doctest::doctest ${ARMU_TRACE_JIT_CORE})
-  target_compile_options(armuser_threads_jit_trace PRIVATE -fexceptions ${ARMU_UNIT_THREADS})
-  target_link_options(armuser_threads_jit_trace PRIVATE -fexceptions ${ARMU_UNIT_THREADS} -sINITIAL_MEMORY=134217728 -sEXIT_RUNTIME=1 -sPTHREAD_POOL_SIZE=12 -sALLOW_TABLE_GROWTH
-    "SHELL:--js-library ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js" "SHELL:--js-library ${PROJECT_SOURCE_DIR}/tests/unit/jit_release.js" "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToUTF8,$lengthBytesUTF8,$UTF8ToString")
-  set_property(TARGET armuser_threads_jit_trace APPEND PROPERTY LINK_DEPENDS ${PROJECT_SOURCE_DIR}/crates/core/armuser_jit.js ${PROJECT_SOURCE_DIR}/tests/unit/jit_release.js)
+  target_compile_definitions(armuser_threads_jit_trace PRIVATE ARMU_TEST_JIT_WORKERS=${ARMUSER_JIT_WORKERS} ARMU_JIT_TRACE)
+  target_link_libraries(armuser_threads_jit_trace PRIVATE armuser_thread_options ${ARMU_TRACE_JIT_CORE})
+  target_link_options(armuser_threads_jit_trace PRIVATE -sINITIAL_MEMORY=134217728)
   armu_fetch(tla2tools tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
     936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88)
   find_package(Java 11 REQUIRED COMPONENTS Runtime)

@@ -5,7 +5,7 @@
 enum {
   NR_bind = 200, NR_listen = 201, NR_accept = 202, NR_setuid = 146, NR_recvmmsg = 243, NR_sendmmsg = 269,
   AF_UNIX = 1, AF_INET = 2, SOCK_STREAM = 1, SOL_SOCKET = 1, SCM_RIGHTS = 1, SCM_CREDENTIALS = 2, SO_PASSCRED = 16, SO_PEERCRED = 17,
-  MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000, MSG_CMSG_CLOEXEC = 0x40000000,
+  MSG_PEEK = 2, MSG_CTRUNC = 8, MSG_DONTWAIT = 0x40, MSG_WAITALL = 0x100, MSG_NOSIGNAL = 0x4000, MSG_CMSG_CLOEXEC = 0x40000000,
   RLIMIT_NOFILE = 7, IPPROTO_TCP = 6,
 };
 struct iovec { void *base; u64 len; };
@@ -508,6 +508,9 @@ static void credentials(void) {
   show("credentials of 8 bytes", send_raw(s[0], "b", 1, at, 0));
   at = put_header(0, 16, SOL_SOCKET, SCM_CREDENTIALS, control + 100);
   show("credentials of 16 bytes", send_raw(s[0], "b", 1, at, 0));
+  int t[2];
+  pair(t);
+  passcred(t[1], 1);
   pid = fork();
   if (pid == 0) {
     sys(NR_setuid, 7);
@@ -525,11 +528,19 @@ static void credentials(void) {
     mine.gid = 5;
     at = put_header(0, 12, SOL_SOCKET, SCM_CREDENTIALS, &mine);
     show("a user names another group", send_raw(s[0], "k", 1, at, 0));
+    sys(NR_write, t[0], "w", 1);
+    // Close only after the receiver has copied the byte and is waiting for more.
+    int queued;
+    while (!sys(NR_ioctl, t[1], 0x541b, &queued) && queued) sleep_ms(1);
     quit(0);
   }
+  sys(NR_close, t[0]);
+  receive("what the user sent before EOF", t[1], 8, 64, MSG_WAITALL);
+  sys(NR_close, t[1]);
   sys(NR_wait4, pid, 0, 0, 0);
-  receive("what the user sent", s[1], 8, 64, 0);
+  sys(NR_write, s[1], "unread", 6);
   sys(NR_close, s[0]);
+  receive("what the user sent before reset", s[1], 8, 64, MSG_WAITALL);
   receive("the end of the stream", s[1], 8, 64, 0);
   sys(NR_close, s[1]);
   sys(NR_close, p[0]);

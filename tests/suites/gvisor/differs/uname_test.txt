@@ -1,0 +1,2 @@
+uname_test:UnameTest.SetNames  # operation not permitted at uname.cc:52
+uname_test:UnameTest.UnshareUTS  # operation not permitted at uname.cc:111

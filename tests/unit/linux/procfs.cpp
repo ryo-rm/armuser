@@ -118,7 +118,7 @@ std::string uptime_after_a_start(int64_t written_at, int64_t started_at) {
 
 }  // namespace
 
-TEST_CASE("test_proc_lists_the_processes_of_the_run_and_no_other") {
+TEST_CASE("test_proc_lists_the_processes_of_the_run_without_a_host_directory") {
   const std::vector<std::string> all = list("/proc");
   CHECK(has(all, "."));
   CHECK(has(all, ".."));
@@ -128,6 +128,291 @@ TEST_CASE("test_proc_lists_the_processes_of_the_run_and_no_other") {
   CHECK(has(all, "meminfo"));
   CHECK(has(all, "mounts"));
   CHECK_FALSE(has(all, "1"));
+}
+
+TEST_CASE("test_proc_net_links_to_the_callers_network_directory") {
+  const auto setup = [](Proc &g) {
+    g.host.add("/", true);
+    g.host.add("/proc", true);
+    g.host.files["/proc/net"] = Node{false, "outside", g.host.inos++, true};
+    g.host.add("/proc/1000", true);
+    g.host.add("/proc/1000/net", true);
+    g.host.add("/proc/1000/net/unix", false, "outside");
+  };
+  CHECK_EQ(target("/proc/net", setup), "self/net");
+  CHECK(has(list("/proc", setup), "net"));
+  CHECK(has(list("/proc/self"), "net"));
+  const std::vector<std::string> entries{".", "..", "unix"};
+  for (const char *dir : {"/proc/net", "/proc/self/net", "/proc/100/net", "/proc/thread-self/net", "/proc/100/task/100/net"}) {
+    CHECK_EQ(list(dir, setup), entries);
+    CHECK_EQ(content((std::string(dir) + "/unix").c_str(), setup), content("/proc/100/net/unix"));
+  }
+  CHECK_EQ(content("/proc/1000/net/unix", setup), "outside");
+}
+
+TEST_CASE("test_proc_net_looks_up_unlisted_names_on_the_host") {
+  const auto setup = [](Proc &g) {
+    g.host.add("/", true);
+    g.host.add("/proc", true);
+    g.host.add("/proc/100", true);
+    g.host.add("/proc/100/net", true);
+    g.host.add("/proc/100/net/dev", false, "interfaces");
+    g.host.add("/proc/100/net/unix", false, "outside");
+  };
+  CHECK_EQ(content("/proc/net/dev", setup), "interfaces");
+  CHECK_EQ(content("/proc/100/net/dev", setup), "interfaces");
+  CHECK_EQ(content("/proc/net/unix", setup), content("/proc/100/net/unix"));
+  const std::vector<std::string> entries{".", "..", "unix"};
+  CHECK_EQ(list("/proc/net", setup), entries);
+
+  Proc g;
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19).finish();
+  g.start(c);
+  g.put_str(kPath, "/proc/net/dev");
+  g.run();
+  CHECK_EQ(g.x(19), -kEnoent);
+}
+
+TEST_CASE("test_proc_net_link_size_and_shared_unix_inode_and_write_access") {
+  Proc g;
+  Guest c;
+  c.sys(NR_newfstatat, {kAtFdcwd, kPath, kBuf, kAtNofollow}, 19)
+      .sys(NR_newfstatat, {kAtFdcwd, kPath2, kBuf + 128, 0}, 20)
+      .sys(NR_newfstatat, {kAtFdcwd, kIov, kBuf + 256, 0}, 21)
+      .sys(NR_openat, {kAtFdcwd, kPath2, kOWronly, 0}, 22)
+      .sys(NR_openat, {kAtFdcwd, kIov, kODir, 0}, 23)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/proc/net");
+  g.put_str(kPath2, "/proc/net/unix");
+  g.put_str(kIov, "/proc/thread-self/net/unix");
+  g.run();
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(g.get64(kBuf + 48), 8);
+  CHECK_EQ(g.get64(kBuf + 136), g.get64(kBuf + 264));
+  CHECK_EQ(g.x(22), -ARMU_ERRNO_EACCES);
+  CHECK_EQ(g.x(23), -kEnotdir);
+}
+
+TEST_CASE("test_proc_net_unix_lists_socket_files_once_across_dup_and_close") {
+  Proc g;
+  Guest c;
+  c.sys(NR_socketpair, {1, 1, 0, kBuf})
+      .sys(NR_dup, {3})
+      .sys(NR_socket, {2, 1, 0})
+      .sys(NR_fstat, {3, kBuf + 128})
+      .sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19)
+      .sys(NR_read, {7, kOut, 1024}, 20)
+      .sys(NR_close, {3})
+      .sys(NR_close, {4})
+      .sys(NR_lseek, {7, 0, 0})
+      .sys(NR_read, {7, kOut + 1024, 1024}, 21)
+      .finish();
+  g.start(c, kMemSize, 0x600000);
+  g.put_str(kPath, "/proc/net/unix");
+  g.run();
+  REQUIRE_EQ(g.x(19), 7);
+  const std::string before = bytes(g, kOut, g.x(20)), after = bytes(g, kOut + 1024, g.x(21));
+  CHECK_EQ(std::count(before.begin(), before.end(), '\n'), 3);
+  CHECK_EQ(std::count(after.begin(), after.end(), '\n'), 2);
+  std::ostringstream suffix;
+  suffix << " 0001 03 ";
+  suffix.width(5);
+  suffix << g.get64(kBuf + 136) << "\n";
+  CHECK(contains(after, suffix.str()));
+}
+
+TEST_CASE("test_proc_net_unix_asks_the_host_once_per_snapshot") {
+  static int calls;
+  for (bool old : {true, false}) {
+    calls = 0;
+    Proc g;
+    if (old) g.table.size = offsetof(armu_host, sock_diag);
+    g.table.sock_diag = [](void *, uint8_t family, armu_host_sock_rows *rows, armu_host_sock_emit emit) -> int32_t {
+      if (family != 1) return 0;
+      armu_host_sock_diag s{};
+      s.size = sizeof s;
+      s.family = family;
+      s.type = 1;
+      s.state = 10;
+      s.inode = 123456;
+      s.name_len = 6;
+      memcpy(s.name, ++calls == 1 ? "\0one\0x" : "\0two\0x", 6);
+      int32_t r = emit(rows, &s);
+      if (r) return r;
+      s.type = 2;
+      s.state = 1;
+      s.inode = 123457;
+      s.name_len = 4;
+      memcpy(s.name, "/ab", 4);
+      r = emit(rows, &s);
+      if (r) return r;
+      s.type = 5;
+      s.inode = 0;
+      s.name_len = 3;
+      r = emit(rows, &s);
+      if (r) return r;
+      s.state = 7;
+      s.inode = 123458;
+      s.name_len = 0;
+      return emit(rows, &s);
+    };
+    Guest c;
+    c.sys(NR_socket, {1, 2, 0})
+        .sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 19)
+        .sys(NR_read, {4, kOut, 0})
+        .sys(NR_read, {4, kOut, 1}, 20)
+        .sys(NR_read, {4, kOut + 1, 1023}, 21)
+        .sys(NR_read, {4, kOut + 1024, 1}, 22)
+        .sys(NR_lseek, {4, 0, 0})
+        .sys(NR_read, {4, kOut + 1024, 1024}, 23)
+        .finish();
+    g.start(c, kMemSize, 0x600000);
+    g.put_str(kPath, "/proc/net/unix");
+    g.run();
+    REQUIRE_EQ(g.x(19), 4);
+    CHECK_EQ(g.x(20), 1);
+    CHECK_EQ(g.x(22), 0);
+    CHECK_EQ(calls, old ? 0 : 2);
+    const std::string first = bytes(g, kOut, 1 + g.x(21));
+    CHECK_EQ(std::count(first.begin(), first.end(), '\n'), old ? 2 : 6);
+    CHECK_EQ(contains(first, " 00010000 0001 01 123456 @one@x\n"), !old);
+    CHECK_EQ(contains(first, " 00000000 0002 03 123457 /ab\n"), !old);
+    CHECK_EQ(contains(first, " 00000003 00000000 00000000 0005 02     0 /ab\n"), !old);
+    CHECK_EQ(contains(first, " 00000002 00000000 00000000 0005 01 123458\n"), !old);
+    CHECK_EQ(contains(bytes(g, kOut + 1024, g.x(23)), " 123456 @two@x\n"), !old);
+  }
+}
+
+TEST_CASE("test_proc_net_unix_rejects_bad_host_rows_before_copying") {
+  static int bad;
+  for (bad = 0; bad < 15; ++bad) {
+    Proc g;
+    g.table.sock_diag = [](void *, uint8_t family, armu_host_sock_rows *rows, armu_host_sock_emit emit) -> int32_t {
+      if (family != 1) return 0;
+      armu_host_sock_diag s{};
+      s.size = sizeof s;
+      s.family = family;
+      s.type = 1;
+      s.state = 1;
+      s.name_len = sizeof s.name;
+      memset(s.name, 'x', sizeof s.name);
+      if (emit(rows, &s)) return -ARMU_ERRNO_EINVAL;
+      switch (bad) {
+        case 0: s.size = 0; break;
+        case 1: s.name_len++; break;
+        case 2: s.family = 2; break;
+        case 3: emit(rows, nullptr); return 0;
+        case 4: s.name[1] = '\n'; break;
+        case 5: s.name[2] = 0; break;
+        case 6: return -ARMU_ERRNO_EACCES;
+        case 7: return 1;
+        case 8: return 0;
+        case 9: s.type = 0; break;
+        case 10: s.type = 3; break;
+        case 11: s.type = 7; break;
+        case 12: s.state = 0; break;
+        case 13: s.state = 200; break;
+        case 14: s.state = 3; break;
+      }
+      emit(rows, &s);
+      return 0;
+    };
+    Guest c;
+    slurp(c).finish();
+    g.start(c, kMemSize, 0x600000);
+    g.put_str(kPath, "/proc/net/unix");
+    g.run();
+    CHECK_EQ(g.x(19), 3);
+    if (bad == 8) {
+      CHECK(contains(bytes(g, kOut, g.x(20)), std::string(108, 'x')));
+    } else {
+      CHECK_EQ(g.x(20), bad == 6 ? -ARMU_ERRNO_EACCES : -ARMU_ERRNO_EIO);
+      CHECK_EQ(g.get64(kOut), 0);
+    }
+  }
+}
+
+TEST_CASE("test_proc_appends_host_names_once_and_reads_their_files") {
+  const auto setup = [](Proc &g) {
+    g.host.add("/", true);
+    g.host.add("/proc", true);
+    for (const char *name : {"100", "1000", "1001", "self", "thread-self", "stat", "hostfile"})
+      g.host.add(std::string("/proc/") + name, name[0] == '1');
+    g.host.add("/proc/1000/cmdline", false, std::string("tool\0arg\0", 9));
+    g.host.files["/proc/1000/exe"] = Node{false, "/bin/tool", g.host.inos++, true};
+    g.host.add("/proc/100/hidden", false);
+  };
+  auto expected = list("/proc");
+  const size_t first = expected.size();
+  expected.insert(expected.end(), {"1000", "1001", "hostfile"});
+  CHECK_EQ(list("/proc", setup), expected);
+  CHECK_EQ(target("/proc/self", setup), "100");
+  CHECK_EQ(target("/proc/thread-self", setup), "100/task/100");
+  CHECK_EQ(content("/proc/1000/cmdline", setup), std::string("tool\0arg\0", 9));
+  CHECK_EQ(target("/proc/1000/exe", setup), "/bin/tool");
+  CHECK(has(list("/proc/1000", setup), "cmdline"));
+
+  Proc g;
+  setup(g);
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, kODir, 0})
+      .sys(NR_lseek, {3, first, 0})
+      .sys(NR_getdents64, {3, kOut, 24}, 19)
+      .sys(NR_getdents64, {3, kOut + 64, 24}, 20)
+      .sys(NR_newfstatat, {kAtFdcwd, kPath2, kBuf, 0}, 21)
+      .sys(NR_newfstatat, {kAtFdcwd, kIov, kBuf + 256, 0}, 22)
+      .finish();
+  g.start(c, kMemSize, 0x600000);
+  g.put_str(kPath, "/proc");
+  g.put_str(kPath2, "/proc/1000");
+  g.put_str(kIov, "/proc/100/hidden");
+  g.run();
+  CHECK_EQ(names(g, kOut, g.x(19)), std::vector<std::string>{"1000"});
+  CHECK_EQ(names(g, kOut + 64, g.x(20)), std::vector<std::string>{"1001"});
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(g.get64(kOut), g.get64(kBuf + 8));
+  CHECK_EQ(g.x(22), -kEnoent);
+  CHECK_EQ(g.host.next_fd, 4);
+  CHECK(g.host.opens.empty());
+}
+
+TEST_CASE("test_a_fork_takes_precedence_over_a_host_pid") {
+  Proc g;
+  g.host.add("/", true);
+  g.host.add("/proc", true);
+  g.host.add("/proc/101", true);
+  g.host.add("/proc/101/comm", false, "outside");
+  g.table.kill = [](void *, const armu_host_kill_call *call) -> int32_t {
+    CHECK_EQ(call->pid, 101);
+    return -ARMU_ERRNO_EPERM;
+  };
+  Guest c;
+  slurp(c).sys(NR_kill, {101, 0}, 21).fork(22).finish().parent();
+  await_zombie(c)
+      .sys(NR_kill, {101, 0}, 23)
+      .sys(NR_tkill, {101, 0}, 26)
+      .sys(NR_tgkill, {101, 101, 0}, 27)
+      .sys(NR_openat, {kAtFdcwd, kPath, 0, 0})
+      .sys(NR_read, {4, kOut + 64, 64}, 24)
+      .sys(NR_openat, {kAtFdcwd, kPath2, kODir, 0})
+      .sys(NR_getdents64, {5, kOut + 128, 4096}, 25)
+      .finish();
+  g.start(c, kSmallMem, 0x600000);
+  g.put_str(kPath, "/proc/101/comm");
+  g.put_str(kPath2, "/proc");
+  g.run();
+  CHECK_EQ(bytes(g, kOut, g.x(20)), "outside");
+  CHECK_EQ(g.x(21), -kEperm);
+  CHECK_EQ(g.x(22), 101);
+  CHECK_EQ(g.x(23), 0);
+  CHECK_EQ(g.x(26), -ARMU_ERRNO_ESRCH);
+  CHECK_EQ(g.x(27), -ARMU_ERRNO_ESRCH);
+  CHECK_EQ(bytes(g, kOut + 64, g.x(24)), "guest\n");
+  CHECK(has(names(g, kOut + 128, g.x(25)), "101"));
 }
 
 TEST_CASE("test_a_directory_of_proc_gives_one_record_to_a_small_buffer_and_goes_on_where_it_was") {
@@ -261,7 +546,7 @@ TEST_CASE("test_stat_of_the_tree_gives_the_type_the_mode_and_the_links_of_a_file
   g.put_str(kBuf + 0x100, "/proc/self/fd");
   g.run();
   CHECK_EQ(g.get32(kOut + 16), 040555u);
-  CHECK_EQ(g.get32(kOut + 20), 4u);                // ".", "..", sys and the one process
+  CHECK_EQ(g.get32(kOut + 20), 5u);                // ".", "..", fs, sys and the one process
   CHECK_EQ(g.get32(kOut + 0x80 + 16), 0120777u);
   CHECK_EQ(g.get32(kOut + 0x100 + 16), 040555u);
   CHECK_EQ(g.x(22), -kEisdir);
@@ -348,6 +633,39 @@ TEST_CASE("test_the_system_files_have_their_forms") {
   CHECK(contains(content("/proc/filesystems"), "nodev\tproc\n"));
 }
 
+TEST_CASE("test_proc_counts_successful_clones_across_pid_wrap_and_core_restart") {
+  using namespace core_start;
+  constexpr uint64_t last = (1 << 22) - 1;
+  for (bool add_thread : {false, true}) {
+    Guest c;
+    c.spin().fork(22).finish().parent().sys(NR_wait4, {~0ull, 0, 0, 0}, 23).spin();
+    if (add_thread) thread(c, 24, kStacks).sys(NR_exit, {0}).parent();
+    slurp(c).sys(NR_openat, {kAtFdcwd, kPath2, 0, 0}).sys(NR_read, {4, kOut + 0x8000, 4096}, 21).finish();
+    Proc g;
+    g.start(c, kMemSize, 0x600000);
+    g.put_str(kPath, "/proc/stat");
+    g.put_str(kPath2, "/proc/loadavg");
+    to_pause(g, c);
+    const Bytes core = with_note(core_of(g), [&](Bytes &d) {
+      put_le(d, 48, last, 8);
+      put_le(d, 40, 300, 8); // the session holds the first id after wrap
+    });
+    Started first;
+    REQUIRE_EQ(first.start(core), ARMU_OK);
+    resume(first.g);
+    to_pause(first.g, c);
+    REQUIRE_EQ(first.g.x(23), int64_t(last));
+    Started second;
+    REQUIRE_EQ(second.start(core_of(first.g)), ARMU_OK);
+    resume(second.g);
+    second.g.run();
+    REQUIRE_EQ(second.g.result, ARMU_LINUX_EXIT);
+    if (add_thread) CHECK_EQ(second.g.x(24), 301);
+    CHECK(contains(bytes(second.g, kOut, second.g.x(20)), add_thread ? "\nprocesses 3\n" : "\nprocesses 2\n"));
+    CHECK_EQ(field(bytes(second.g, kOut + 0x8000, second.g.x(21)), 5), add_thread ? "301" : std::to_string(last));
+  }
+}
+
 TEST_CASE("test_stat_and_cpuinfo_have_one_entry_for_each_configured_processor") {
   Proc g;
   Guest c;
@@ -413,6 +731,57 @@ TEST_CASE("test_dev_lists_the_links_the_host_has_nothing_of_the_name_of") {
   CHECK(has(all, "stderr"));
   CHECK(has(all, "fd"));
   CHECK(has(all, "shm"));
+}
+
+TEST_CASE("test_a_controlling_pty_and_host_processes_share_the_directory_listings") {
+  Proc g;
+  for (const char *path : {"/", "/dev", "/dev/pts", "/proc", "/proc/100", "/proc/1000"}) g.host.add(path, true);
+  g.host.add("/dev/tty", false);
+  g.host.add("/dev/pts/9", false);
+  g.table.kill = [](void *, const armu_host_kill_call *call) -> int32_t {
+    CHECK_EQ(call->pid, 1000);
+    CHECK_EQ(call->sig, 0);
+    return -ARMU_ERRNO_EPERM;
+  };
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 2, 0})
+      .sys(NR_ioctl, {3, 0x40045431, kBuf})
+      .sys(NR_ioctl, {3, 0x5441, 2})
+      .sys(NR_ioctl, {4, 0x540f, kBuf}, 19)
+      .sys(NR_ioctl, {3, 0x5414, kBuf}, 20)
+      .sys(NR_kill, {uint64_t(-100), 0}, 21)
+      .sys(NR_kill, {uint64_t(-1000), 0}, 22)
+      .sys(NR_kill, {1000, 0}, 23)
+      .sys(NR_openat, {kAtFdcwd, kPath2, kODir, 0})
+      .sys(NR_getdents64, {5, kOut, 4096}, 24)
+      .sys(NR_getdents64, {5, kOut + 12288, 4096}, 27)
+      .sys(NR_openat, {kAtFdcwd, kIov, kODir, 0})
+      .sys(NR_getdents64, {6, kOut + 4096, 4096}, 25)
+      .sys(NR_openat, {kAtFdcwd, kIov + 64, kODir, 0})
+      .sys(NR_getdents64, {7, kOut + 8192, 4096}, 26)
+      .finish();
+  g.start(c, kMemSize, 0x600000);
+  g.put_str(kPath, "/dev/ptmx");
+  g.put_str(kPath2, "/dev");
+  g.put_str(kIov, "/dev/pts");
+  g.put_str(kIov + 64, "/proc");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.get32(kBuf), 100);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), 0);
+  CHECK_EQ(g.x(22), -ARMU_ERRNO_ESRCH);
+  CHECK_EQ(g.x(23), -kEperm);
+  auto dev = names(g, kOut, g.x(24));
+  for (const auto &name : names(g, kOut + 12288, g.x(27))) dev.push_back(name);
+  for (const char *name : {"tty", "ptmx", "pts", "fd"}) CHECK(has(dev, name));
+  const auto pts = names(g, kOut + 4096, g.x(25));
+  CHECK(has(pts, "ptmx"));
+  CHECK(has(pts, "0"));
+  CHECK_EQ(std::count(pts.begin(), pts.end(), "9"), 0);
+  const auto proc = names(g, kOut + 8192, g.x(26));
+  for (const char *name : {"100", "1000", "self", "devices"}) CHECK(has(proc, name));
 }
 
 TEST_CASE("test_dev_shm_is_where_the_host_keeps_temporary_files") {
@@ -486,7 +855,7 @@ TEST_CASE("test_the_files_of_a_zombie_say_what_the_child_was") {
   g.put_str(kBuf + 0x100, "/proc/101");
   g.run();
   CHECK_EQ(bytes(g, kOut, g.x(21)),
-           "101 (guest) Z 100 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 768\n");
+           "101 (guest) Z 100 100 100 0 -1 4 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 768\n");
   CHECK(contains(bytes(g, kOut + 0x1000, g.x(23)), "\nUid:\t1000\t1000\t1000\t1000\nGid:\t1001\t1001\t1001\t1001\n"));
   CHECK_EQ(g.get32(kOut + 0x2000 + 24), 1000u);
   CHECK_EQ(g.get32(kOut + 0x2000 + 28), 1001u);
@@ -635,10 +1004,14 @@ TEST_CASE("test_a_memfd_opened_again_has_its_own_offset_and_access") {
   CHECK_EQ(g.x(28), -22);
 }
 
-TEST_CASE("test_the_listing_of_an_open_directory_is_charged_to_the_memory_budget") {
+TEST_CASE("test_a_directory_listing_charges_the_memory_budget_until_rewind") {
   Proc g;
+  g.host.add("/", true);
+  g.host.add("/proc", true);
+  g.host.add("/proc/1000", true);
   Guest c;
   const uint64_t chunk = 16ull << 20;
+  const uint64_t last = kMemSize - 4096;
   c.sys(NR_memfd_create, {kPath2, 0})                      // 3
       .sys(NR_pwrite64, {3, kBuf, chunk, 0})
       .sys(NR_pwrite64, {3, kBuf, chunk, chunk})
@@ -646,16 +1019,22 @@ TEST_CASE("test_the_listing_of_an_open_directory_is_charged_to_the_memory_budget
       .sys(NR_pwrite64, {3, kBuf, chunk, 3 * chunk}, 19)   // the budget is used up
       .sys(NR_openat, {kAtFdcwd, kPath, kODir, 0})         // 4
       .sys(NR_getdents64, {4, kOut, 4096}, 20)
-      .sys(NR_close, {3})
+      .sys(NR_ftruncate, {3, last})
       .sys(NR_getdents64, {4, kOut, 4096}, 21)
+      .sys(NR_pwrite64, {3, kBuf, 4096, last}, 22)
+      .sys(NR_lseek, {4, 0, 0}, 23)
+      .sys(NR_pwrite64, {3, kBuf, 4096, last}, 24)
       .finish();
   g.start(c, kMemSize, kChunk);
-  g.put_str(kPath, "/proc/self/fd");
+  g.put_str(kPath, "/proc");
   g.put_str(kPath2, "m");
   g.run();
   CHECK_EQ(g.x(19), int64_t(chunk));
-  CHECK_EQ(g.x(20), -12);
-  CHECK_GT(g.x(21), 0);
+  CHECK_EQ(g.x(20), -ARMU_ERRNO_ENOMEM);
+  CHECK(has(names(g, kOut, g.x(21)), "1000"));
+  CHECK_EQ(g.x(22), -ARMU_ERRNO_ENOSPC);
+  CHECK_EQ(g.x(23), 0);
+  CHECK_EQ(g.x(24), 4096);
 }
 
 TEST_CASE("test_a_newline_in_the_name_of_a_mapped_file_is_escaped_in_maps") {

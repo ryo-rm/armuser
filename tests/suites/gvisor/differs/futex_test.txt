@@ -1,0 +1,10 @@
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PIBasic/0  # function not implemented at futex.cc:794
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PIBasic/1  # function not implemented at futex.cc:794
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PIConcurrency/0  # function not implemented at futex.cc:811
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PIConcurrency/1  # function not implemented at futex.cc:811
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PITryLock/0  # function not implemented at futex.cc:861
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PITryLock/1  # function not implemented at futex.cc:861
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PIWaiters/0  # function not implemented at futex.cc:833
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PIWaiters/1  # function not implemented at futex.cc:833
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PIWithOrdinaryWaiter/0  # function not implemented at futex.cc:883
+futex_test:SharedPrivate/PrivateAndSharedFutexTest.PIWithOrdinaryWaiter/1  # function not implemented at futex.cc:883

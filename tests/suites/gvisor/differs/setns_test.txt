@@ -1,0 +1,12 @@
+setns_test:NamespaceIoctl.UnknownRequest  # no such file or directory at setns.cc:85
+setns_test:NamespaceTypes/NamespaceIoctlTest.GetNamespaceType/0  # skipped at setns.cc:62
+setns_test:NamespaceTypes/NamespaceIoctlTest.GetNamespaceType/1  # no such file or directory at setns.cc:65
+setns_test:NamespaceTypes/NamespaceIoctlTest.GetNamespaceType/2  # no such file or directory at setns.cc:65
+setns_test:NamespaceTypes/NamespaceIoctlTest.GetNamespaceType/3  # no such file or directory at setns.cc:65
+setns_test:NamespaceTypes/NamespaceIoctlTest.GetNamespaceType/4  # no such file or directory at setns.cc:65
+setns_test:NamespaceTypes/NamespaceIoctlTest.GetNamespaceType/5  # no such file or directory at setns.cc:65
+setns_test:NamespaceTypes/NamespaceIoctlTest.GetNamespaceType/6  # no such file or directory at setns.cc:65
+setns_test:SetnsTest.ChangeIPCNamespace  # no such file or directory at setns.cc:134
+setns_test:SetnsTest.ChangeMountNamespaceZeroFlags  # no such file or directory at setns.cc:245
+setns_test:SetnsTest.ChangeUTSNamespace  # no such file or directory at setns.cc:156
+setns_test:SetnsTest.ChangeUserNamespaceRejectsCurrentUserNamespace  # no such file or directory at setns.cc:275

@@ -1,0 +1,3 @@
+sysret_test:SysretTest.BadRip  # operation not permitted at sysret.cc:69
+sysret_test:SysretTest.BadRsp  # operation not permitted at sysret.cc:69
+sysret_test:SysretTest.JustDetach  # operation not permitted at sysret.cc:69

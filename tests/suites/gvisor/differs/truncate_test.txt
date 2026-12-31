@@ -1,0 +1,2 @@
+truncate_test:TruncateTest.ReadOnlyMount  # assertion failed at truncate.cc:315
+truncate_test:TruncateTest.ReadOnlyMountAfterWritePermission  # assertion failed at truncate.cc:348

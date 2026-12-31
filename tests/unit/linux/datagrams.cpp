@@ -47,18 +47,63 @@ TEST_CASE("a_datagram_goes_to_the_host_with_its_destination_and_the_answer_comes
   CHECK_EQ(g.w.only().closed, true);   // the endpoint closes with the socket
 }
 
-// A kernel keeps the wait of a receive on a socket that another thread closes; the layer does not, so the run stops where the receive would go on.
-TEST_CASE("a_receive_that_waits_on_a_socket_another_thread_closes_stops_by_name") {
+TEST_CASE("outside_datagrams_omit_unavailable_packet_headers") {
+  const uint64_t options[][2] = {
+      {0, 6}, {0, 7}, {0, 8}, {0, 11}, {0, 12}, {0, 13}, {0, 18}, {0, 20}, {0, 23}, {0, 25}, {0, 26}, {0, 49},
+      {41, 25}, {41, 49}, {41, 51}, {41, 66}, {41, 74},
+  };
+  for (auto [level, opt] : options) {
+    const bool v4 = level == 0;
+    const uint64_t family = v4 ? kInet : kInet6, addr = v4 ? kOutside : kOutside6, len = v4 ? 16 : 28;
+    CAPTURE(level);
+    CAPTURE(opt);
+    Udp g;
+    Guest c;
+    c.sys(kSocket, {family, kDatagram, 0}).sys(kSetsockopt, {3, level, opt, kOne, 4}, 19)
+        .sys(kSendto, {3, kOut, 4, 0, addr, len}, 20).sys(kConnect, {3, addr, len}, 21)
+        .sys(kSetsockopt, {3, level, opt, kOne, 4}, 22).sys(kSendto, {3, kOut, 4, 0, 0, 0}, 23)
+        .sys(kRecvmsg, {3, kHeader, 0}, 24).finish();
+    g.start(c);
+    put_addresses(g);
+    const int value = !(v4 && opt == 49);
+    g.put(kOne, &value, 4);
+    const uint64_t vector[] = {kIn, 4}, header[] = {0, 0, kVector, 1, kMessage, 64, 0};
+    g.put(kVector, vector, sizeof vector);
+    g.put(kHeader, header, sizeof header);
+    CHECK_EQ(g.step(0), ARMU_LINUX_WAIT);
+    CHECK_EQ(g.x(19), 0);
+    CHECK_EQ(g.x(20), 4);
+    CHECK_EQ(g.x(21), 0);
+    CHECK_EQ(g.x(22), 0);
+    CHECK_EQ(g.x(23), 4);
+    CHECK_EQ(g.w.sent.size(), 2);
+    if (g.w.sent.empty()) continue;
+    g.w.only().in.push_back({g.w.sent.back().first, "pong"});
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(24), 4);
+    CHECK_EQ(g.get32(kHeader + 40), 0);
+    CHECK_EQ(g.get32(kHeader + 48), 0);
+  }
+}
+
+TEST_CASE("a_waiting_receive_keeps_the_bound_socket_after_close_and_reuse") {
   Udp g;
   Guest c;
+  constexpr uint64_t tid = kBuf + 0x380;
   c.sys(kSocket, {kInet, kDatagram, 0}).sys(kBind, {3, kLoopback, 16});
-  thread(c, 0, kStacks);
+  thread(c, 0, kStacks, tid);
   c.sys(kRecvfrom, {3, kIn, 16, 0, 0, 0}).sys(NR_exit, {0});
-  c.parent();
-  c.sys(NR_sched_yield, {}).sys(NR_close, {3}).sys(NR_sched_yield, {}).sys(NR_sched_yield, {}).sys(NR_sched_yield, {}).finish();
+  c.parent().sys(NR_sched_yield, {}).sys(NR_close, {3}, 19)
+      .sys(kSocket, {kInet, kDatagram, 0}, 20)
+      .sys(kSendto, {3, kOut, 4, 0, kLoopback, 16}, 21)
+      .sys(NR_futex, {tid, kFutexWait, 101, 0}).finish();
   g.go(c);
-  CHECK_EQ(g.result, ARMU_LINUX_STOP);
-  CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented recvfrom of a socket that another thread closes while the receive waits on it");
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(g.x(21), 4);
+  CHECK_EQ(g.get32(kIn), g.get32(kOut));
 }
 
 TEST_CASE("datagrams_keep_their_boundaries_and_one_longer_than_the_buffer_is_cut") {
@@ -291,7 +336,7 @@ TEST_CASE("IP_RECVERR_is_kept_on_a_datagram_socket") {
   g.put(kLength, &length, 4);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
-  CHECK_EQ(g.x(21), -92);
+  CHECK_EQ(g.x(21), 0);
   CHECK_EQ(g.x(19), 0);
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.get32(kIn), 1);

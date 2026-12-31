@@ -7,9 +7,9 @@ foreach(field "seed\t1" "selectors\t" "corpus_sha256\t${hash}")
     message(FATAL_ERROR "corpus.inputs does not match the full corpus. Expected ${field}")
   endif()
 endforeach()
-execute_process(COMMAND awk -F "\t" [=[
-  BEGIN { for (i = 0; i < 4; i++) printf "" > ("corpus" i ".tsv") }
-  !($2 in part) { part[$2] = forms++ % 4 }
+execute_process(COMMAND awk -F "\t" -v "shards=${SHARDS}" [=[
+  BEGIN { for (i = 0; i < shards; i++) printf "" > ("corpus" i ".tsv") }
+  !($2 in part) { part[$2] = forms++ % shards }
   { print > ("corpus" part[$2] ".tsv") }
-  END { if (forms < 4) exit 1 }
+  END { if (forms < shards) exit 1 }
 ]=] "${CORPUS}" COMMAND_ERROR_IS_FATAL ANY)

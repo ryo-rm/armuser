@@ -1,0 +1,5 @@
+proc_pid_coredump_test:ProcPidCoredumpFilterTest.BasicRead  # no such file or directory at proc_pid_coredump.cc:51
+proc_pid_coredump_test:ProcPidCoredumpFilterTest.BasicWrite  # no such file or directory at proc_pid_coredump.cc:58
+proc_pid_coredump_test:ProcPidCoredumpFilterTest.ParentUnaffected  # no such file or directory at proc_pid_coredump.cc:112
+proc_pid_coredump_test:ProcPidCoredumpFilterTest.PreservedByFork  # no such file or directory at proc_pid_coredump.cc:84
+proc_pid_coredump_test:ProcPidCoredumpFilterTest.WriteNullTerminatedString  # no such file or directory at proc_pid_coredump.cc:71

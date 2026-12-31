@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
 //! The names the layer keeps for the working directories and the open files of the host, rewritten at each rename and removal the run makes, so
 //! that a descriptor or a working directory names its file, and not whatever has the old name. A change from outside the run is not seen.
-use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use alloc::rc::{Rc, Weak};
+use core::cell::{Cell, RefCell};
 
 use crate::host::Host;
 use crate::syscall::PATH_MAX;
+use armuser_linux_logic::io::byte_count;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum State {
@@ -35,7 +37,9 @@ fn after_rename(path: &[u8], state: State, from: &[u8], to: &[u8]) -> Option<(St
         State::Removed if path != to && within(path, to) => Some((State::Unnamed, path.to_vec())),
         // A name removed earlier is not the file that moves now; one removed from below it goes along.
         State::Removed if path == from => None,
-        _ => moved_path(path, from, to).map(|moved| if moved.len() as u64 >= PATH_MAX { (State::Unnamed, Vec::new()) } else { (state, moved) }),
+        State::Named | State::Removed => {
+            moved_path(path, from, to).map(|moved| if byte_count(moved.len()) >= PATH_MAX { (State::Unnamed, Vec::new()) } else { (state, moved) })
+        }
     }
 }
 
@@ -44,7 +48,7 @@ fn after_removal(path: &[u8], state: State, at: &[u8]) -> State {
     match state {
         State::Named if path == at => State::Removed,
         State::Removed if path != at && within(path, at) => State::Unnamed,
-        _ => state,
+        State::Named | State::Removed | State::Unnamed => state,
     }
 }
 
@@ -62,8 +66,9 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    #[expect(clippy::fn_params_excessive_bools, reason = "descriptor, cwd and restore callers supply the two path properties")]
     pub fn new(host: Host, path: Vec<u8>, settled: bool, entry: bool) -> Rc<Place> {
-        let place = Rc::new(Place {
+        Self::register(Place {
             host,
             given: path.len(),
             path: RefCell::new(path),
@@ -72,8 +77,12 @@ impl Place {
             settled: Cell::new(settled),
             entry,
             grown: Cell::new(0),
-        });
-        host.state().places.borrow_mut().add(&place);
+        })
+    }
+
+    fn register(self) -> Rc<Self> {
+        let place = Rc::new(self);
+        place.host.state().places.borrow_mut().add(&place);
         place
     }
     pub fn path(&self) -> Vec<u8> {
@@ -90,7 +99,7 @@ impl Place {
     pub fn link_text(&self) -> Vec<u8> {
         match self.state() {
             State::Named => self.path(),
-            _ => [self.path().as_slice(), b" (deleted)"].concat(),
+            State::Removed | State::Unnamed => [self.path().as_slice(), b" (deleted)"].concat(),
         }
     }
     pub fn moves(&self) -> u32 {
@@ -111,14 +120,14 @@ impl Place {
     // The bytes that a rename of from to to makes the path need beyond those charged.
     pub fn growth(&self, from: &[u8], to: &[u8]) -> u64 {
         match after_rename(&self.path.borrow(), self.state(), from, to) {
-            Some((_, path)) => (path.len().saturating_sub(self.given) as u64).saturating_sub(self.grown.get()),
+            Some((_, path)) => byte_count(path.len().saturating_sub(self.given)).saturating_sub(self.grown.get()),
             None => 0,
         }
     }
     // The host renamed from to to (two files). The caller charged growth(from, to).
     pub fn renamed(&self, from: &[u8], to: &[u8]) {
         let Some((state, path)) = after_rename(&self.path.borrow(), self.state(), from, to) else { return };
-        let need = path.len().saturating_sub(self.given) as u64;
+        let need = byte_count(path.len().saturating_sub(self.given));
         self.host.state().release(self.grown.get().saturating_sub(need));
         self.grown.set(need);
         if *self.path.borrow() != path {
@@ -140,18 +149,38 @@ impl Drop for Place {
 
 // Every place of the run that is still held.
 #[derive(Default)]
-pub(crate) struct Places(Vec<Weak<Place>>);
+pub(crate) struct Places {
+    all: Vec<Weak<Place>>,
+    tasks: alloc::collections::BTreeMap<i64, Vec<Weak<Place>>>,
+}
 
 impl Places {
     fn add(&mut self, place: &Rc<Place>) {
         // The entries of places that are gone are dropped before the list would grow.
-        if self.0.len() == self.0.capacity() {
-            self.0.retain(|p| p.strong_count() != 0);
+        if self.all.len() == self.all.capacity() {
+            self.all.retain(|p| p.strong_count() != 0);
+            self.tasks.retain(|_, names| {
+                names.retain(|p| p.strong_count() != 0);
+                !names.is_empty()
+            });
         }
-        self.0.push(Rc::downgrade(place));
+        self.all.push(Rc::downgrade(place));
+    }
+    // An open /proc directory or file belongs to the original task even after its number is reused.
+    pub fn track_task(&mut self, place: &Rc<Place>, id: i64) {
+        if id != 0 {
+            self.tasks.entry(id).or_default().push(Rc::downgrade(place));
+        }
+    }
+    pub fn reuse_task(&mut self, id: i64) {
+        if let Some(names) = self.tasks.remove(&id) {
+            for place in names.iter().filter_map(Weak::upgrade) {
+                place.lose();
+            }
+        }
     }
     pub fn live(&self) -> Vec<Rc<Place>> {
-        self.0.iter().filter_map(Weak::upgrade).collect()
+        self.all.iter().filter_map(Weak::upgrade).collect()
     }
 }
 
@@ -198,7 +227,7 @@ mod tests {
         i == top || i != 0 && below_node(t, t[i].node.parent, top)
     }
     fn height(t: &Tree, i: usize) -> usize {
-        (1..t.len()).filter(|&c| t[c].node.linked && t[c].node.parent == i).map(|c| 1 + height(t, c)).max().unwrap_or(0)
+        (1..t.len()).filter(|&c| t[c].node.linked && t[c].node.parent == i).map(|c| height(t, c).saturating_add(1)).max().unwrap_or(0)
     }
     fn child(t: &Tree, parent: usize, name: &[u8]) -> Option<usize> {
         (1..t.len()).find(|&c| t[c].node.linked && t[c].node.parent == parent && t[c].node.name == name)
@@ -227,7 +256,7 @@ mod tests {
     }
     fn rename(t: &Tree, i: usize, parent: usize, name: &'static [u8]) -> Option<Tree> {
         let target = child(t, parent, name);
-        let deep = path_of(t, parent).iter().filter(|&&c| c == b'/').count() + 1 + height(t, i) > DEPTH;
+        let deep = path_of(t, parent).iter().filter(|&&c| c == b'/').count().saturating_add(1).saturating_add(height(t, i)) > DEPTH;
         if !ancestors_linked(t, i) || !ancestors_linked(t, parent) || below_node(t, parent, i) || deep {
             return None;
         }
@@ -264,7 +293,7 @@ mod tests {
         }
         if left > 0 {
             for next in steps(t) {
-                check(&next, left - 1);
+                check(&next, left.saturating_sub(1));
             }
         }
     }
@@ -281,7 +310,7 @@ mod tests {
 
     #[test]
     fn a_path_that_would_reach_path_max_loses_its_name() {
-        let long = vec![b'x'; PATH_MAX as usize - 3];
+        let long = vec![b'x'; usize::try_from(PATH_MAX).unwrap().saturating_sub(3)];
         let to = [&b"/"[..], &long].concat();
         assert_eq!(after_rename(b"/a/b", State::Named, b"/a", &to), Some((State::Unnamed, Vec::new())));
     }
@@ -299,13 +328,13 @@ mod proofs {
         let (p, f, t): ([u8; 8], [u8; 8], [u8; 8]) = (kani::any(), kani::any(), kani::any());
         let (pn, fn_, tn): (usize, usize, usize) = (kani::any(), kani::any(), kani::any());
         kani::assume(pn <= 8 && fn_ <= 8 && tn <= 8);
-        let (path, from, to) = (&p[..pn], &f[..fn_], &t[..tn]);
+        let (path, from, to) = (p.get(..pn).unwrap_or_default(), f.get(..fn_).unwrap_or_default(), t.get(..tn).unwrap_or_default());
         match moved_path(path, from, to) {
             Some(moved) => {
-                assert!(pn >= fn_ && &path[..fn_] == from && (pn == fn_ || path[fn_] == b'/'));
-                assert!(moved.len() == tn + (pn - fn_) && moved[..tn] == *to && moved[tn..] == path[fn_..]);
+                assert!(pn >= fn_ && path.get(..fn_) == Some(from) && (pn == fn_ || path.get(fn_) == Some(&b'/')));
+                assert!(moved.len() == tn.saturating_add(pn.abs_diff(fn_)) && moved.get(..tn) == Some(to) && moved.get(tn..) == path.get(fn_..));
             }
-            None => assert!(pn < fn_ || &path[..fn_] != from || (pn > fn_ && path[fn_] != b'/')),
+            None => assert!(pn < fn_ || path.get(..fn_) != Some(from) || (pn > fn_ && path.get(fn_) != Some(&b'/'))),
         }
         kani::cover!(moved_path(path, from, to).is_some() && pn > fn_);
     }

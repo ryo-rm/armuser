@@ -1,6 +1,7 @@
 // The Node implementation of the host interface under the Linux layer. include/armuser/host.h holds the contract of each function.
 // The guest sees one directory of this machine as its root. Host fds 0, 1 and 2 are the standard streams.
-import { randomBytes, randomFillSync } from 'node:crypto';
+import { streamChoices } from '../stdio.js';
+import { createHash, randomBytes, randomFillSync } from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -24,7 +25,9 @@ export interface NodeHostOptions {
    * the identity is unknown. Keep it stable through writes, truncation, metadata changes and hard links. A different file with the same inode
    * must have a different value across every host and process restoring this root. The descriptor belongs to the host and must remain open.
    * After restore, an operation requiring a saved regular file or directory handle stops the guest without this proof. Standard streams use the restoring host.
-   * A writable MAP_SHARED mapping of a file needs it too: without it such a mapping stops the run.
+   * A writable MAP_SHARED mapping of a file also stops if the callback returns undefined.
+   * The default hashes device, inode and birth time on first open and keeps that value until the last handle closes.
+   * Across hosts or later opens, a missing or mutable birth time cannot reliably distinguish inode reuse.
    */
   fileIdentity?: (fd: number) => bigint | undefined;
   /**
@@ -213,6 +216,7 @@ type Wire = Duplex & Partial<Pick<net.Socket, 'destroySoon' | 'resetAndDestroy'>
 interface Endpoint { sockets: Map<'udp4' | 'udp6', dgram.Socket>; queue: { from: Uint8Array; bytes: Uint8Array }[]; names: Map<string, Uint8Array> }
 // An entry of `open`, with the members of the kind it is (see the comment at `open`); it is also a DeviceHandle when it has `device`.
 interface OpenFile {
+  identity?: FileIdentity;
   osfd?: number; pos?: number | bigint | null; append?: boolean; inherited?: boolean;
   bytes?: Uint8Array; sink?: (chunk: Uint8Array) => void;
   dir?: string; names?: string[]; dev?: bigint; ino?: bigint; entries?: string[] | null; index?: number;
@@ -223,6 +227,7 @@ interface OpenFile {
   listeners?: [string, (e: NodeError) => void][];
   endpoint?: Endpoint;
 }
+interface FileIdentity { key: string; value: bigint; handles: number }
 // The fields of a stat that the host reads: those of a BigIntStats, and of what stands for one for a standard stream.
 interface StatFields {
   ino: bigint; size: bigint; atimeNs: bigint; mtimeNs: bigint; ctimeNs: bigint; mode: bigint | number; nlink: bigint | number;
@@ -308,6 +313,20 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
   //   { endpoint: { sockets, queue, names } }   an endpoint for datagrams: the socket of node:dgram of each family it has sent with, the
   //                      datagrams that arrived, and the name the guest gave each source it has sent to.
   const open = new Map<number, OpenFile>();
+  // An open descriptor pins the inode, even when utimens moves its birth time or a mapping outlives the guest descriptor.
+  const identities = new Map<string, FileIdentity>();
+  function defaultFileIdentity(st: fs.BigIntStats): FileIdentity | undefined {
+    if (fileIdentity !== undefined) return undefined;
+    const key = `${st.dev}:${st.ino}`;
+    let held = identities.get(key);
+    if (!held) {
+      const digest = createHash('sha256').update(`${key}:${st.birthtimeNs}`).digest();
+      held = { key, value: 1n + (digest.readBigUInt64LE(0) % 0xffff_ffff_ffff_fffen), handles: 0 };
+      identities.set(key, held);
+    }
+    held.handles++;
+    return held;
+  }
   const inside = (p: string): boolean => p === realRoot || p.startsWith(realRoot!.endsWith(path.sep) ? realRoot! : realRoot + path.sep);
   // The owners file, read again when it has changed, so that a second host over the directory sees what the first one wrote. Undefined: kept in memory.
   const ownersPath = realRoot === undefined ? undefined : ownersFile !== undefined ? path.resolve(ownersFile)
@@ -562,6 +581,7 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
 
   // Lets go of what an open host fd holds on this machine. A descriptor the embedder gave (a standard stream) stays open: it is the embedder's.
   function release(f: OpenFile): void {
+    if (f.identity && --f.identity.handles === 0) identities.delete(f.identity.key);
     if (f.osfd !== undefined && !f.inherited) fs.closeSync(f.osfd);
     for (const held of [f.reader, f.writer]) {
       if (!held) continue;
@@ -642,6 +662,7 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
   }
 
   const host = {
+    ...streamChoices(options),
     read: (fd, bytes) => errnoOf(() => {
       const f = open.get(fd);
       if (!f || f.sink || f.writer || f.endpoint) return -ERRNO.EBADF;
@@ -777,7 +798,8 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
         if ((flags & O_ACCMODE) !== O_RDONLY || flags & (O_CREAT | O_TRUNC)) return -ERRNO.EISDIR;
         const osfd = OS_DIRECTORY === undefined ? undefined : fs.openSync(full, OS_DIRECTORY);
         const held = osfd === undefined ? st : fs.fstatSync(osfd, { bigint: true });
-        open.set(nextFd, { dir: full, names: at.names, osfd, dev: held.dev, ino: held.ino, entries: null, index: 0 });
+        open.set(nextFd, { dir: full, names: at.names, osfd, dev: held.dev, ino: held.ino, entries: null, index: 0,
+          identity: osfd === undefined ? undefined : defaultFileIdentity(held) });
         return nextFd++;
       }
       if (flags & O_DIRECTORY) return st ? -ERRNO.ENOTDIR : -ERRNO.ENOENT;
@@ -787,15 +809,16 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
       const osfd = fs.openSync(full, osFlags | OS_NONBLOCK, mode);
       try {
         // What the walk saw may have been replaced since by a file of another kind: the descriptor tells.
-        if (!fs.fstatSync(osfd).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'ENXIO' });
+        const held = fs.fstatSync(osfd, { bigint: true });
+        if (!held.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'ENXIO' });
         if (!st && flags & O_CREAT) fs.fchmodSync(osfd, mode);   // the bits the layer asked for, whatever the umask of this process is
+        open.set(nextFd, { osfd, pos: 0n, append: Boolean(flags & O_APPEND), identity: defaultFileIdentity(held) });
       } catch (e) {
         // The open failed as a whole: the descriptor is closed and the file that this call made is not left, as the guest was told that nothing was made.
         fs.closeSync(osfd);
         if (!st && flags & O_CREAT) fs.rmSync(full, { force: true });
         throw e;
       }
-      open.set(nextFd, { osfd, pos: 0n, append: Boolean(flags & O_APPEND) });
       return nextFd++;
     }),
     stat: (guestPath, flags, out) => errnoOf(() => {
@@ -816,7 +839,7 @@ export function nodeHost(options: NodeHostOptions = {}): NodeHost {
       if (f.osfd === undefined) return putStat(out, STREAM_STAT);
       const st = fs.fstatSync(f.osfd, { bigint: true });
       if (!f.inherited && (st.isFile() || st.isDirectory()) && out.byteLength >= 72) {
-        const identity = fileIdentity?.(f.osfd);
+        const identity = fileIdentity === undefined ? f.identity?.value : fileIdentity(f.osfd);
         if (identity !== undefined && (typeof identity !== 'bigint' || identity <= 0n || identity >= 0xffff_ffff_ffff_ffffn)) {
           throw new HostError('fileIdentity must return a bigint from 1 through 2^64 - 2, or undefined');
         }

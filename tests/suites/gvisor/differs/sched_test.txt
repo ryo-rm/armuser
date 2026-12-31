@@ -1,0 +1,3 @@
+sched_test:SchedAttrTest.BasicSetGet  # operation not permitted at sched.cc:163
+sched_test:SchedAttrTest.ChildPID  # operation not permitted at sched.cc:189
+sched_test:SchedSetschedulerTest.BasicSetGet  # operation not permitted at sched.cc:130

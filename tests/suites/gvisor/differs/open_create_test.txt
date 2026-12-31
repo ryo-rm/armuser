@@ -1,0 +1,2 @@
+open_create_test:CreateTest.CreateInDeletedTmpfsDirFails  # operation not permitted at open_create.cc:286
+open_create_test:CreateTest.DirectoryWithCreate  # skipped at open_create.cc:85

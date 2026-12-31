@@ -21,6 +21,35 @@ void run(Proc &g, Store &s, const Guest &c, bool framed, uint64_t memory = kSmal
 }
 }  // namespace
 
+TEST_CASE("test_a_low_shared_mapping_survives_fork_and_a_private_move") {
+  for (const bool framed : {false, true}) {
+    Guest c;
+    const uint64_t low = 10 * kMiB;
+    c.sys(NR_mmap, {low, kPage, 3, kShared | kFixed, ~0ull, 0}, 19);
+    poke(c, low, 'a');
+    c.sys(NR_mmap, {low + kPage, kPage, 3, 0x32, ~0ull, 0});
+    poke(c, low + kPage, 'b');
+    c.sys(NR_mremap, {low + kPage, kPage, kPage, 7, kAt}, 20);
+    c.fork();
+    c.sys(NR_write, {1, low, 1}).sys(NR_write, {1, kAt, 1});
+    poke(c, low, 'c');
+    poke(c, kAt, 'd');
+    c.finish().parent();
+    wait_child(c);
+    c.sys(NR_write, {1, low, 1}).sys(NR_write, {1, kAt, 1});
+    peek(c, low + kPage, 21);
+    c.finish();
+    Proc g;
+    Store s;
+    run(g, s, c, framed);
+    REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), low);
+    CHECK_EQ(g.x(20), kAt);
+    CHECK_EQ(g.x(21), 0);
+    CHECK_EQ(g.host.out, "abcb");
+  }
+}
+
 TEST_CASE("test_a_forked_child_and_its_parent_see_each_others_stores_in_a_shared_mapping") {
   for (const bool framed : {false, true}) {
     Guest c;

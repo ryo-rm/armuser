@@ -1,0 +1,13 @@
+stop = 0x137f
+CHLD 5/19
+PID UID match = yes
+continue = 0xffff
+CHLD 6/18
+PID UID match = yes
+stop = 0x137f
+NOCLDSTOP = EAGAIN
+continue = 0xffff
+NOCLDSTOP = EAGAIN
+CHLD 1/7
+PID UID match = yes
+exit 0

@@ -12,14 +12,12 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect } from 'vitest';
-import { linuxTest as base } from './fixtures.ts';
+import { buildProgram, kernelOutput, linuxTest as base } from './fixtures.ts';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { nodeHost } from '@armuser/linux/host-node';
-import { built } from '../../../tests/support/built.ts';
 import { NAMES, PEER, RESOLVER, answerOf, startDns } from '../../../tests/support/dns.ts';
-import { buildProgram, kernelOutput } from '../../../tests/support/linux_programs.ts';
 import { bind, capitalsServer, close, listen } from '../../../tests/support/net.ts';
-import { MUSL, MUSL_DEV, pinned } from '../../../tests/support/pinned.ts';
+import { built, MUSL, MUSL_DEV, pinned } from '../../../tests/support/pinned.ts';
 import { transcript } from './transcript.ts';
 
 const repo = fileURLToPath(new URL('../../..', import.meta.url));

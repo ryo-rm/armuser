@@ -61,6 +61,9 @@ const ECHO_SERVER: Item[] = [
 ];
 const nanoseconds = (reg: number, ns: number): number[] => [movz(reg, ns & 0xffff), movk(reg, ns >>> 16, 1)];
 
+// clock_gettime(CLOCK_BOOTTIME, sp - 16), exit_group(tv_sec).
+export const BOOTTIME = tinyElf([movz(0, 7), 0xd10043e1, movz(8, 113), SVC, 0xf9400020, movz(8, 94), SVC]);
+
 /** Writes one byte to standard output in a loop that never ends. */
 export const WRITE_LOOP = tinyElf(assemble(['loop:', movz(8, 64), movz(0, 1), movSp(1), movz(2, 1), SVC, ['b', 'loop']]));
 /** Adds 1 to 100 and exits with the sum modulo 256, which is 186. */
@@ -73,6 +76,18 @@ export const CAT = tinyElf(assemble([SUB_SP_16, movz(21, 0), movz(22, 1), ...pum
 const FUTEX_WAIT_SP = [movSp(0), movz(1, 0), movz(2, 0), movz(3, 0), ...sys(98)];
 /** Waits on a futex word that nobody writes, without a timeout: nothing in the run and no host event can end the wait. */
 export const FUTEX_FOR_EVER = tinyElf(assemble([SUB_SP_16, ...FUTEX_WAIT_SP, ...EXIT]));
+/** The parent and its 64 children wait on private futex words. */
+export const WAITING_FAMILY = tinyElf(assemble([
+  movz(19, 64), 'fork:', ...FORK, ['cbz', 0, 'wait'], 0xf1000673, ['b.ne', 'fork'], // subs x19, x19, #1
+  'wait:', SUB_SP_16, ...FUTEX_WAIT_SP, ...EXIT,
+]));
+/** Writes struct sysinfo followed by /proc/meminfo. */
+export const MEMORY_INFO = tinyElf(assemble([
+  0xd11003ff, movSp(0), ...sys(179), // sub sp, sp, #1024
+  movz(0, 1), movSp(1), movz(2, 112), ...sys(64),
+  movn(0, 99), ['adr', 1, 0], movz(2, 0), ...sys(56),
+  movSp(1), movz(2, 1024), ...sys(63), mov(2, 0), movz(0, 1), movSp(1), ...sys(64), ...EXIT,
+]), '/proc/meminfo\0');
 /** Writes "ready" and a newline, then copies standard input to standard output. */
 export const READY_THEN_CAT = tinyElf(assemble([SUB_SP_16, movz(0, 1), ['adr', 1, 0], movz(2, 6), ...sys(64), movz(21, 0), movz(22, 1), ...pump('cat', 21, 22), ...EXIT]), 'ready\n');
 /** Opens "/later" and writes the 6 bytes it reads from it. */
@@ -116,6 +131,15 @@ export const GROUP_OF_TWO = tinyElf(assemble([
   mov(0, 20), movSp(1), movz(2, 0), movz(3, 0), ...sys(260), 0xb94003e0,     // wait4(102, sp, 0, 0); ldr w0, [sp]
   0x0b150000, ...sys(94),                                                     // add w0, w0, w21; exit(w0)
 ]));
+/** Stops the child, peeks at or consumes its stop, and stops the parent. After CONT the parent exits with the result of a nonblocking wait. */
+export function stoppedChild(peek: boolean): Buffer<ArrayBuffer> {
+  return tinyElf(assemble([
+    ...FORK, ['cbnz', 0, 'parent'], movz(0, 101), movz(1, 19), ...sys(129), ...EXIT,
+    'parent:', movz(0, 1), movz(1, 101), movz(2, 0), movz(3, 2), movk(3, peek ? 256 : 0, 1), movz(4, 0), ...sys(95),
+    movz(0, 100), movz(1, 19), ...sys(129),
+    movz(0, 101), movz(1, 0), movz(2, 3), movz(3, 0), ...sys(260), ...sys(94),
+  ]));
+}
 /** Writes one byte, twice, and exits with 0. */
 export const WRITE_TWICE = tinyElf(assemble([SUB_SP_16, ...WRITE_ONE, ...WRITE_ONE, ...EXIT]));
 /** Exits with 0. */
@@ -125,6 +149,21 @@ export const LINK = tinyElf(assemble([
   movn(0, 99), ['adr', 1, 0], movz(2, 0x41), movz(3, 0o644), ...sys(56),   // openat(AT_FDCWD, "/a", O_WRONLY | O_CREAT, 0644)
   movn(0, 99), ['adr', 1, 0], movn(2, 99), ['adr', 3, 3], movz(4, 0), ...sys(37), ...EXIT,   // linkat(AT_FDCWD, "/a", AT_FDCWD, "/b", 0)
 ]), '/a\0/b\0');
+
+const MAP_FILE: Item[] = [
+  movn(0, 99), ['adr', 1, 0], movz(2, 2), movz(3, 0), ...sys(56),   // openat(AT_FDCWD, "/f", O_RDWR)
+  mov(4, 0), movz(0, 0), movz(1, 4096), movz(2, 3), movz(3, 1), movz(5, 0), ...sys(222),   // mmap shared, read and write
+];
+/** Maps /f on both sides of utimensat and prints the byte each mapping reads from the other. */
+export const RETIMED_FILE = tinyElf(assemble([
+  ...MAP_FILE, mov(19, 0),
+  movn(0, 99), ['adr', 1, 0], ['adr', 2, 8], movz(3, 0), ...sys(88), ['cbnz', 0, 'exit'],
+  ...MAP_FILE, SUB_SP_16,
+  movz(1, 65), 0x39000261, 0x39400002, 0x390003e2,   // strb w1, [x19], ldrb w2, [x0], strb w2, [sp]
+  movz(1, 66), 0x39000001, 0x39400262, 0x390007e2,   // strb w1, [x0], ldrb w2, [x19], strb w2, [sp, #1]
+  movz(0, 1), movSp(1), movz(2, 2), ...sys(64), movz(0, 0), 'exit:', ...sys(94),
+]), '/f'.padEnd(8, '\0') + '\x01'.padEnd(16, '\0').repeat(2));
+
 /**
  * Listens at port 8080 and accepts one connection without blocking, then writes 256 KiB to it: before each write it polls the socket for room with a limit
  * of 10 seconds (as a server does that waits for the client to read), and exits with 1 if the poll ran out of time, with 0 when everything was written.

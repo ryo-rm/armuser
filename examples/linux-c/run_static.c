@@ -133,6 +133,7 @@ static const armu_host host = {
   NULL, NULL, NULL,   /* connect, connect_status, shutdown: this host has no streams, and a connect to an address outside the run stops the run by name */
   NULL, NULL, NULL,   /* open_datagram, sendto, recvfrom: nor datagrams, and the first one a guest sends outside the run stops the run by name */
   NULL, NULL,         /* ioctl, mappable: no devices of the host */
+  NULL, NULL, NULL, NULL,
 };
 
 int main(int argc, char **argv) {

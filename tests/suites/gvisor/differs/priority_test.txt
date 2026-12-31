@@ -1,0 +1,6 @@
+priority_test:GetpriorityTest.CloneMaintainsPriority  # assertion failed at priority.cc:297
+priority_test:IoprioTest.BasicSetGet  # operation not permitted at priority.cc:322
+priority_test:IoprioTest.ChildPID  # operation not permitted at priority.cc:393
+priority_test:IoprioTest.RtRequiresCapability  # operation not permitted at priority.cc:358
+priority_test:IoprioTest.ValidWho  # operation not permitted at priority.cc:333
+priority_test:SetpriorityTest.OtherUidRequiresCapSysNice  # no such process at priority.cc:258

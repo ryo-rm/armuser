@@ -1,0 +1,6 @@
+heap = 0
+other = 0
+touched
+reserved = yes
+open = 0
+exit 0

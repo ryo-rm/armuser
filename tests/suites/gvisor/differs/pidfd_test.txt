@@ -1,0 +1,10 @@
+pidfd_test:PidfdTest.PidfdThreadExecRevival  # skipped at pidfd_test.cc:1238
+pidfd_test:PidfdTest.PidfdThreadLeaderDelayedNotification  # skipped at pidfd_test.cc:1163
+pidfd_test:PidfdTest.PidfdThreadSubthreadNotification  # skipped at pidfd_test.cc:1201
+pidfd_test:PidfdTest.PidfdThreadTracedLeaderNotification  # skipped at pidfd_test.cc:1346
+pidfd_test:PidfdTest.PidfdThreadTracedSubthreadNotification  # skipped at pidfd_test.cc:1290
+pidfd_test:PidfdTest.PidfdThreadTracksSingleThread  # skipped at pidfd_test.cc:1117
+pidfd_test:PidfdTest.SetnsExitedChild  # operation not permitted at pidfd_test.cc:1043
+pidfd_test:PidfdTest.SetnsInvalidFlags  # operation not permitted at pidfd_test.cc:1005
+pidfd_test:PidfdTest.SetnsPtraceEPERM  # assertion failed at pidfd_test.cc:1029
+pidfd_test:PidfdTest.SetnsZombieChild  # operation not permitted at pidfd_test.cc:1058

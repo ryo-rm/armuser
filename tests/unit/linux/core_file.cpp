@@ -224,6 +224,158 @@ TEST_CASE("test_a_core_of_a_killed_process_holds_its_signal") {
   CHECK_EQ(core_reader::le(si.desc, 16, 8), 8u);   // si_addr
 }
 
+TEST_CASE("process_exit_after_a_core_restart_keeps_the_departed_leader_name") {
+  Guest c;
+  c.sys(NR_prctl, {15, kPath});
+  thread(c, 19, kStacks).sys(NR_prctl, {15, kPath2}).sys(NR_futex, {kBuf, kFutexWait, 0, 0}).parent();
+  c.sys(NR_exit, {0});
+  Proc first;
+  first.start(c);
+  first.put_str(kPath, "leader");
+  first.put_str(kPath2, "sibling");
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(first.p, 1), ARMU_OK);
+  REQUIRE_EQ(first.step(), ARMU_LINUX_WAIT);
+  const auto core = core_start::core_of(first);
+  const auto changed = [&](const std::function<void(core_start::Bytes &)> &edit) {
+    return core_start::with_note_of(core, "CORE", core_start::kNtPrpsinfo, edit);
+  };
+  for (const auto &bad : {core_start::without_notes(core, "CORE", core_start::kNtPrpsinfo),
+                          changed([](auto &b) { b.resize(55); }),
+                          changed([](auto &b) { b.resize(137); }),
+                          changed([](auto &b) { std::fill_n(b.begin() + 40, 16, 'x'); }),
+                          changed([](auto &b) { core_start::put_le(b, 24, 101, 4); })}) {
+    core_start::Started rejected;
+    CHECK_EQ(rejected.start(bad), ARMU_ERR_FORMAT);
+  }
+  core_start::Started s;
+  static std::string leader;
+  leader.clear();
+  s.g.table.process_exit = [](void *, const armu_host_process_exit *event) {
+    CHECK_EQ(event->tid, 101);
+    CHECK_EQ(event->wstatus, 15);
+    CHECK_EQ(std::string(event->thread_comm), "sibling");
+    leader = event->comm;
+  };
+  REQUIRE_EQ(s.start(core), ARMU_OK);
+  REQUIRE_EQ(armu_linux_send_signal(s.g.p, 0, 0, 15), ARMU_OK);
+  REQUIRE_EQ(s.g.step(), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(leader, "leader");
+}
+
+TEST_CASE("a_foreign_core_detaches_the_external_parent_in_either_standard_note") {
+  using namespace core_start;
+  Guest c;
+  c.spin().sys(NR_getppid, {}, 20).finish();
+  Proc first;
+  first.start(c);
+  to_pause(first, c);
+  File file;
+  REQUIRE_EQ(armu_linux_core_write(first.p, 100, File::sink, &file, nullptr), ARMU_OK);
+  const Bytes core = with_note_of(foreign(file.bytes), "CORE", kNtPrstatus, [](Bytes &d) { put_le(d, 36, 4100, 4); });
+  for (const auto &input : {with_note_of(core, "CORE", kNtPrpsinfo, [](Bytes &d) { put_le(d, 28, 4100, 4); }),
+                            without_notes(core, "CORE", kNtPrpsinfo)}) {
+    Started s;
+    REQUIRE_EQ(s.start(input), ARMU_OK);
+    resume(s.g);
+    s.g.run();
+    REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(s.g.x(20), 1);
+  }
+}
+
+TEST_CASE("version_one_child_cores_restart_with_and_without_task_counters") {
+  using namespace core_start;
+  Guest c;
+  c.fork(19).spin().sys(NR_getppid, {}, 20).finish().parent().spin();
+  Proc first;
+  first.start(c);
+  to_pause(first, c);
+  File file;
+  REQUIRE_EQ(armu_linux_core_write(first.p, 101, File::sink, &file, nullptr), ARMU_OK);
+  const Bytes counted = with_note(file.bytes, [](Bytes &d) {
+    CHECK_EQ(core_reader::le(d, 4, 4), 2u);
+    put_le(d, 4, 1, 4);
+  });
+  // Earlier writers without tag 18 stored the original parent in all process and thread notes.
+  const Bytes original = with_note(counted, [](Bytes &d) {
+    const auto records = records_of(d);
+    const Rec *tasks = record(records, kTagTasks, 0);
+    REQUIRE(tasks != nullptr);
+    d.erase(d.begin() + tasks->at, d.begin() + tasks->payload + tasks->len);
+    put_le(d, 24, 100, 8);
+    put_le(d, 68, core_reader::le(d, 68, 4) | 8, 4);  // monotonic_passthrough
+  });
+  for (const auto &core : {counted, original}) {
+    Started s;
+    REQUIRE_EQ(s.start(core), ARMU_OK);
+    to_pause(s.g, c);
+    resume(s.g);
+    s.g.run();
+    REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(s.g.x(20), 1);
+  }
+  for (const auto &bad : {with_note(original, [](Bytes &d) { put_le(d, 24, 102, 8); }),
+                          with_note(original, [](Bytes &d) { put_le(d, 4, 2, 4); }),
+                          with_note(counted, [](Bytes &d) { put_le(d, 24, 100, 8); })}) {
+    Started s;
+    CHECK_EQ(s.start(bad), ARMU_ERR_FORMAT);
+  }
+}
+
+TEST_CASE("a_saturated_itimer_real_cannot_wake_a_thread_after_a_clock_change") {
+  Proc first;
+  first.host.now_ns = 1000000000000ll;
+  Guest c;
+  c.sys(NR_setitimer, {0, kBuf, 0}, 19).spin().sys(NR_rt_sigsuspend, {kBuf + 32, 8}).finish();
+  first.start(c);
+  const uint64_t set[] = {0, 0, 0x7fffffffffffffffull, 0};
+  first.put(kBuf, set, sizeof set);
+  to_pause(first, c);
+  REQUIRE_EQ(first.x(19), 0);
+  core_start::Started s;
+  s.cfg.monotonic_passthrough = 1;
+  s.g.host.now_ns = 42000000000ll;
+  REQUIRE_EQ(s.start(core_start::core_of(first)), ARMU_OK);
+  resume(s.g);
+  REQUIRE_EQ(s.g.step(), ARMU_LINUX_STOP);
+  CHECK_EQ(s.g.out.reason, ARMU_STOP_DEADLOCK);
+}
+
+TEST_CASE("changing_monotonic_passthrough_at_core_restart_preserves_itimer_real_remaining_time") {
+  for (bool passthrough : {false, true}) {
+    Proc first;
+    first.host.now_ns = 1000000000000ll;
+    auto cfg = config_for(&first.table);
+    cfg.monotonic_passthrough = passthrough;
+    REQUIRE_EQ(armu_linux_new(&cfg, &first.p), ARMU_OK);
+    Guest c;
+    c.sys(NR_setitimer, {0, kBuf, 0}, 19).spin().sys(NR_getitimer, {0, kBuf + 32}, 20).finish();
+    const auto file = elf_of(c.code);
+    const char *argv[] = {"guest", nullptr};
+    REQUIRE_EQ(armu_linux_exec(first.p, file.data(), file.size(), argv, argv + 1), ARMU_OK);
+    const uint64_t set[] = {2, 0, 1, 0};
+    first.put(kBuf, set, sizeof set);
+    to_pause(first, c);
+    REQUIRE_EQ(first.x(19), 0);
+    first.host.now_ns += 250000000;
+    const auto core = core_start::core_of(first);
+    for (bool restore : {false, true}) {
+      CAPTURE(passthrough);
+      CAPTURE(restore);
+      core_start::Started s;
+      s.cfg.monotonic_passthrough = restore;
+      s.g.host.now_ns = passthrough == restore ? 1000500000000ll : 42000000000ll;
+      REQUIRE_EQ(s.start(core), ARMU_OK);
+      resume(s.g);
+      REQUIRE_EQ(s.g.step(), ARMU_LINUX_EXIT);
+      REQUIRE_EQ(s.g.x(20), 0);
+      CHECK_EQ(s.g.get64(kBuf + 32), 2u);
+      CHECK_EQ(s.g.get64(kBuf + 48), 0u);
+      CHECK_EQ(s.g.get64(kBuf + 56), passthrough && restore ? 500000u : 750000u);
+    }
+  }
+}
+
 // A signal sent from outside and blocked by the guest is pending in the core, in the standard note and with its siginfo in the note ARMUSER: a run started
 // from the core takes it when the guest unblocks it, and the process it kills shows the same siginfo, no sender.
 TEST_CASE("test_a_core_written_with_a_signal_from_outside_pending_delivers_it_when_resumed") {
@@ -268,6 +420,89 @@ TEST_CASE("test_a_core_written_with_a_signal_from_outside_pending_delivers_it_wh
   CHECK_EQ(core_reader::le(si.desc, 8, 4), 0u);    // si_code SI_USER
   CHECK_EQ(core_reader::le(si.desc, 16, 4), 0u);   // si_pid
   CHECK_EQ(core_reader::le(si.desc, 20, 4), 0u);   // si_uid
+}
+
+namespace {
+
+void restart_pipe_call(uint64_t nr) {
+  constexpr uint64_t capacity = 65536;
+  const bool writing = nr == NR_write || nr == NR_writev;
+  const bool vector = nr == NR_readv || nr == NR_writev;
+  const uint64_t data = writing ? kPath : kBuf;
+  Guest c;
+  c.sys(NR_pipe2, {kBuf + 8, 0});
+  if (writing) c.sys(NR_write, {4, kStacks, capacity});
+  const uint64_t fd = writing ? 4 : 3;
+  thread(c, 19, kStacks).sys(nr, {fd | (1ull << 32), vector ? kIov : data, 1});
+  store(c, 0, kRec);
+  c.sys(NR_exit, {0}).parent();
+
+  // Only the new host has input, so the peer cannot unblock the pipe until after restart.
+  c.sys(NR_ppoll, {kPath2, 1, 0, 0, 8});
+  if (writing) c.sys(NR_read, {3, kStacks, capacity}).sys(NR_read, {3, kBuf, 1});
+  else c.sys(NR_write, {4, kPath, 1});
+  c.sys(NR_exit, {0});
+
+  Proc whole;
+  whole.start(c, kMemSize, kWide);
+  whole.put_str(kPath, "x");
+  put_u64(whole, kPath2, 1ull << 32);   // POLLIN on stdin
+  const uint64_t iov[] = {data, 1};
+  whole.put(kIov, iov, sizeof iov);
+  whole.host.in_open = true;
+  REQUIRE_EQ(whole.step(), ARMU_LINUX_WAIT);
+  REQUIRE_EQ(whole.get64(kRec), 0u);
+
+  core_start::Started s;
+  s.g.host.in = "go";
+  const int32_t result = s.start(core_start::core_of(whole));
+  REQUIRE_MESSAGE(result == ARMU_OK, s.message());
+  REQUIRE_EQ(s.g.step(), ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.get64(kRec), 1u);
+  CHECK_EQ(s.g.get64(kBuf), uint64_t('x'));
+}
+
+std::string refused_wait(const Guest &c) {
+  Proc whole;
+  whole.start(c, kMemSize, kWide);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(whole.p, 1), ARMU_OK);
+  REQUIRE_EQ(whole.step(), ARMU_LINUX_WAIT);
+  core_start::Started s;
+  REQUIRE_EQ(s.start(core_start::core_of(whole)), ARMU_ERR_UNIMPL);
+  return s.message();
+}
+
+}  // namespace
+
+TEST_CASE("core_restarts_a_blocked_pipe_read") { restart_pipe_call(NR_read); }
+TEST_CASE("core_restarts_a_blocked_pipe_readv") { restart_pipe_call(NR_readv); }
+TEST_CASE("core_restarts_a_blocked_pipe_write") { restart_pipe_call(NR_write); }
+TEST_CASE("core_restarts_a_blocked_pipe_writev") { restart_pipe_call(NR_writev); }
+
+TEST_CASE("core_refuses_a_pipe_read_after_descriptor_reuse") {
+  Guest c;
+  c.sys(NR_pipe2, {kBuf, 0}).sys(NR_dup, {3});   // The same open file remains at 5.
+  thread(c, 19, kStacks).sys(NR_read, {3, kPath, 1}).sys(NR_exit, {0}).parent();
+  c.sys(NR_sched_yield, {}).sys(NR_dup3, {4, 3, 0}).sys(NR_exit, {0});
+  const auto reason = refused_wait(c);
+  CHECK(reason.find("thread 101") != std::string::npos);
+  CHECK(reason.find("closed or replaced descriptor") != std::string::npos);
+}
+
+TEST_CASE("core_refuses_a_partial_pipe_write") {
+  Guest c;
+  c.sys(NR_pipe2, {kBuf, 0}).sys(NR_write, {4, kStacks, 65537}).finish();
+  CHECK(refused_wait(c).find("partial write") != std::string::npos);
+}
+
+TEST_CASE("core_marks_only_a_partial_receive_as_unreplayable_before_checking_the_socket") {
+  for (bool partial : {false, true}) {
+    Guest c;
+    c.sys(NR_socketpair, {1, 1, 0, kBuf});
+    if (partial) c.sys(NR_write, {4, kPath, 1});
+    c.sys(NR_recvfrom, {3, kPath2, 2, 0x100, 0, 0}).finish();   // MSG_WAITALL
+    CHECK(refused_wait(c).find(partial ? "thread 100" : "descriptor 3") != std::string::npos);
+  }
 }
 
 // A core written while a thread waits in ppoll under a mask of its own records the mask the thread had before the call: a run from the core makes the call

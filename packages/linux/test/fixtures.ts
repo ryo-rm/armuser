@@ -5,13 +5,27 @@ import { fingerprint, type Host } from '@armuser/linux';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { nodeHost } from '@armuser/linux/host-node';
 import { linuxModuleTest as base } from '../../../tests/support/fixtures.ts';
-import { buildProgram } from '../../../tests/support/linux_programs.ts';
+import type { RunChild } from '../../../tests/support/child.ts';
 import { hostFactory } from '../../../tests/support/hosts.ts';
-import { built } from '../../../tests/support/built.ts';
-import { MUSL, pinned } from '../../../tests/support/pinned.ts';
+import { built, MUSL, pinned } from '../../../tests/support/pinned.ts';
 import { buildGuest, FILE } from './snapshot_run.ts';
 import type { MakeHost } from './conformance.ts';
 import { ffiRoot, LIB, type HostKind } from './ffi_guest.ts';
+
+const repo: string = path.resolve(import.meta.dirname, '../../..');
+const linux = path.join(repo, 'tests', 'e2e', 'linux');
+
+/** The bytes of the program NAME of tests/e2e/linux, built (a static AArch64 Linux file) in `outDir`, which the caller removes. */
+export async function buildProgram(name: string, outDir: string, runChild: RunChild): Promise<Buffer> {
+  await runChild('ctest', ['--build-and-test', linux, outDir, '--build-generator', 'Unix Makefiles', '--build-options',
+    `-DLLVM_BIN=${built('llvm-bin')}`, `-DEXT=${path.join(repo, 'build', 'ext')}`, `-DNAMES=${name}`]);
+  return fs.readFileSync(path.join(outDir, name));
+}
+
+/** What the program NAME printed on a Linux kernel, then its "exit STATUS" line (tests/e2e/linux/expected). */
+export function kernelOutput(name: string): string {
+  return fs.readFileSync(path.join(linux, 'expected', `${name}.txt`), 'latin1');
+}
 
 interface Manifest {
   bin: { armuser: string };

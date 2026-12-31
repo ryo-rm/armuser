@@ -2,7 +2,7 @@
  * The host table: what the Linux layer reaches files, time and randomness through. The contract of each function is that of the C table,
  * https://github.com/ryo-rm/armuser/blob/main/include/armuser/host.h; the comments here say how the C signature maps to JavaScript. packages/linux/test/conformance.ts of that repository is the list of checks every host passes.
  *
- * Every function is synchronous. It returns a value >= 0 on success and a negated Linux errno number on failure (-2 is ENOENT), as the C table does.
+ * Every function is synchronous. `jobChange` and `processExit` return no value. Other functions return a value >= 0 on success and a negated Linux errno number on failure (-2 is ENOENT), as the C table does.
  * A failure that has no errno is a thrown HostError (see `@armuser/linux`): the run stops by name with its message. Any other exception is a bug and propagates.
  *
  * A path is a Uint8Array of the bytes of an absolute, normalized path (no NUL, no empty, "." or ".." component). A buffer (`buf`, `out`) is a view of the
@@ -34,9 +34,9 @@ export interface Host {
   close(fd: number): number;
   /** armu_host.open: returns a host fd. `flags` are the ARMU_HOST_O_* values of host.h, those of Linux for arm64: the access mode under O_ACCMODE 3 (RDONLY 0, WRONLY 1, RDWR 2), CREAT 0o100, EXCL 0o200, TRUNC 0o1000, APPEND 0o2000, DIRECTORY 0o40000, NOFOLLOW 0o100000. */
   open(path: Uint8Array, flags: number, mode: number): number;
-  /** armu_host.stat: `out` is the 96 bytes of armu_host_stat: a host writes the first 64 and leaves the rest alone. `flags`: 0x100 is ARMU_HOST_AT_SYMLINK_NOFOLLOW. */
+  /** armu_host.stat: `out` is the 96 bytes of armu_host_stat: a host writes the first 64 and may set the little-endian uint64 at offset 72 to 1 (ST_RDONLY) on a read-only mount and the one at offset 80 to a mount id (zero for the default mount). `flags`: 0x100 is ARMU_HOST_AT_SYMLINK_NOFOLLOW. */
   stat(path: Uint8Array, flags: number, out: Uint8Array): number;
-  /** armu_host.fstat: the first 64 bytes match stat. An open regular file or directory may also supply its persistent identity as a little-endian uint64 at offset 64 (host.h). */
+  /** armu_host.fstat: the first 64 bytes and optional mount flags and id at offsets 72 and 80 match stat. An open regular file or directory may also supply its persistent identity as a little-endian uint64 at offset 64 (host.h). */
   fstat(fd: number, out: Uint8Array): number;
   /** armu_host.readdir: copies whole directory records into `buf` and returns the bytes used; 0 is the end. */
   readdir(fd: number, buf: Uint8Array): number;
@@ -119,6 +119,55 @@ export interface Host {
   ioctl?(fd: number, call: IoctlCall): number;
   /** armu_host.mappable: may the device `fd` be mapped shared at [`offset`, `offset + length`) with the protection `prot`? 0 grants; -22 (EINVAL) and -19 (ENODEV) refuse, any other negated errno is the answer of mmap, and any other value stops the run. Asked only for a host that also has `ioctl`. Without it the answer is -19. */
   mappable?(fd: number, offset: bigint, length: bigint, prot: number): number;
+  /** Checks permission and sends a signal outside the run. Signal 0 only probes existence and permission. Return 0 or an integer from -4095 to -1 (negated Linux errno). Other answers give -5 (EIO). Without this function the answer is -3 (ESRCH). */
+  kill?(call: KillCall): number;
+  /** Observes process stops and continuations in transition order during a step, including changes without SIGCHLD.
+   * The process and group IDs are those at the transition. The wait4 status is (signal << 8) | 0x7f
+   * for a stop and 0xffff for a continuation. Send any response between steps. This hook omits exits and
+   * restoration of an already reported state. */
+  jobChange?(pid: number, pgid: number, wstatus: number): void;
+  /** Observes each process exit once during a step, in order with jobChange. Do not reenter the run.
+   * The tid is the thread taking the fatal signal, even for a process-directed signal. For a normal exit or a kill
+   * without a receiving thread, tid is 0 and threadComm is empty. No event for exec,
+   * a thread exit while the process lives, or a live process dropped at the end of the run. Restoring a snapshot does not replay events. */
+  processExit?(event: ProcessExit): void;
+}
+
+/** A process exit (`armu_host_process_exit` of host.h). Signal fields are zero on normal exit. */
+export interface ProcessExit {
+  /** Size of the underlying C structure in bytes. */
+  readonly size: number;
+  readonly pid: number;
+  readonly tid: number;
+  /** Complete wait4 status. */
+  readonly wstatus: number;
+  /** The fatal signal's si_code. */
+  readonly signalCode: number;
+  /** The fault's si_addr, or 0n otherwise. */
+  readonly faultAddress: bigint;
+  /** The sender's si_pid and si_uid are zero without a sending process. */
+  readonly senderPid: number;
+  readonly senderUid: number;
+  /** Leader name, even after its exit, decoded as UTF-8. */
+  readonly comm: string;
+  /** Receiving thread name decoded as UTF-8, empty for tid 0. */
+  readonly threadComm: string;
+}
+
+/** A signal or probe for a process outside the run (`armu_host_kill_call` of host.h). */
+export interface KillCall {
+  /** Positive target process ID. */
+  readonly pid: number;
+  /** Signal 1 to 64, or 0 for a probe, including a probe for an invalid signal. */
+  readonly sig: number;
+  /** Guest process ID of the sender. */
+  readonly senderPid: number;
+  /** Real user ID of the sender. */
+  readonly senderUid: number;
+  /** Effective user ID of the sender. */
+  readonly senderEuid: number;
+  /** Whether CAP_KILL is effective for the sender. */
+  readonly senderCapKill: boolean;
 }
 
 /**

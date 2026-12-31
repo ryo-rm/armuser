@@ -1,65 +1,72 @@
 //! The host table of `include/armuser/host.h`: the functions through which the Linux layer reaches files, clocks, random numbers and the network,
 //! with the constants they take and return. The header holds the contract of every function.
-use core::cell::{Cell, RefCell};
+use armuser_linux_logic::errno::Errno;
 use core::ffi::c_void;
 
-use crate::guest::{GuestSpan, GuestSpanMut};
+mod call;
+mod hooks;
+mod state;
+pub(crate) use call::Ask;
+pub(crate) use hooks::{Clock, FileKind};
+pub(crate) use state::{Host, HostState, Shared};
 
 // The ARMU_ERRNO_E* numbers are the Linux errno numbers, so the layer passes them to the guest unchanged.
 /// The Linux errno `EPERM`, as a host function returns it negated.
-pub const ARMU_ERRNO_EPERM: i32 = 1;
+pub const ARMU_ERRNO_EPERM: i32 = Errno::EPERM.get();
 /// The Linux errno `ENOENT`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENOENT: i32 = 2;
+pub const ARMU_ERRNO_ENOENT: i32 = Errno::ENOENT.get();
+/// The Linux errno `ESRCH`, as a host function returns it negated.
+pub const ARMU_ERRNO_ESRCH: i32 = Errno::ESRCH.get();
 /// The Linux errno `EIO`, as a host function returns it negated.
-pub const ARMU_ERRNO_EIO: i32 = 5;
+pub const ARMU_ERRNO_EIO: i32 = Errno::EIO.get();
 /// The Linux errno `ENXIO`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENXIO: i32 = 6;
+pub const ARMU_ERRNO_ENXIO: i32 = Errno::ENXIO.get();
 /// The Linux errno `EBADF`, as a host function returns it negated.
-pub const ARMU_ERRNO_EBADF: i32 = 9;
+pub const ARMU_ERRNO_EBADF: i32 = Errno::EBADF.get();
 /// The Linux errno `EAGAIN`, as a host function returns it negated.
-pub const ARMU_ERRNO_EAGAIN: i32 = 11;
+pub const ARMU_ERRNO_EAGAIN: i32 = Errno::EAGAIN.get();
 /// The Linux errno `ENOMEM`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENOMEM: i32 = 12;
+pub const ARMU_ERRNO_ENOMEM: i32 = Errno::ENOMEM.get();
 /// The Linux errno `EACCES`, as a host function returns it negated.
-pub const ARMU_ERRNO_EACCES: i32 = 13;
+pub const ARMU_ERRNO_EACCES: i32 = Errno::EACCES.get();
 /// The Linux errno `EFAULT`, as a host function returns it negated.
-pub const ARMU_ERRNO_EFAULT: i32 = 14;
+pub const ARMU_ERRNO_EFAULT: i32 = Errno::EFAULT.get();
 /// The Linux errno `EEXIST`, as a host function returns it negated.
-pub const ARMU_ERRNO_EEXIST: i32 = 17;
+pub const ARMU_ERRNO_EEXIST: i32 = Errno::EEXIST.get();
 /// The Linux errno `ENODEV`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENODEV: i32 = 19;
+pub const ARMU_ERRNO_ENODEV: i32 = Errno::ENODEV.get();
 /// The Linux errno `ENOTDIR`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENOTDIR: i32 = 20;
+pub const ARMU_ERRNO_ENOTDIR: i32 = Errno::ENOTDIR.get();
 /// The Linux errno `EISDIR`, as a host function returns it negated.
-pub const ARMU_ERRNO_EISDIR: i32 = 21;
+pub const ARMU_ERRNO_EISDIR: i32 = Errno::EISDIR.get();
 /// The Linux errno `EINVAL`, as a host function returns it negated.
-pub const ARMU_ERRNO_EINVAL: i32 = 22;
+pub const ARMU_ERRNO_EINVAL: i32 = Errno::EINVAL.get();
 /// The Linux errno `EMFILE`, as a host function returns it negated.
-pub const ARMU_ERRNO_EMFILE: i32 = 24;
+pub const ARMU_ERRNO_EMFILE: i32 = Errno::EMFILE.get();
 /// The Linux errno `ENOTTY`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENOTTY: i32 = 25;
+pub const ARMU_ERRNO_ENOTTY: i32 = Errno::ENOTTY.get();
 /// The Linux errno `EFBIG`, as a host function returns it negated.
-pub const ARMU_ERRNO_EFBIG: i32 = 27;
+pub const ARMU_ERRNO_EFBIG: i32 = Errno::EFBIG.get();
 /// The Linux errno `ENOSPC`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENOSPC: i32 = 28;
+pub const ARMU_ERRNO_ENOSPC: i32 = Errno::ENOSPC.get();
 /// The Linux errno `ESPIPE`, as a host function returns it negated.
-pub const ARMU_ERRNO_ESPIPE: i32 = 29;
+pub const ARMU_ERRNO_ESPIPE: i32 = Errno::ESPIPE.get();
 /// The Linux errno `EROFS`, as a host function returns it negated.
-pub const ARMU_ERRNO_EROFS: i32 = 30;
+pub const ARMU_ERRNO_EROFS: i32 = Errno::EROFS.get();
 /// The Linux errno `EPIPE`, as a host function returns it negated.
-pub const ARMU_ERRNO_EPIPE: i32 = 32;
+pub const ARMU_ERRNO_EPIPE: i32 = Errno::EPIPE.get();
 /// The Linux errno `ERANGE`, as a host function returns it negated.
-pub const ARMU_ERRNO_ERANGE: i32 = 34;
+pub const ARMU_ERRNO_ERANGE: i32 = Errno::ERANGE.get();
 /// The Linux errno `ENAMETOOLONG`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENAMETOOLONG: i32 = 36;
+pub const ARMU_ERRNO_ENAMETOOLONG: i32 = Errno::ENAMETOOLONG.get();
 /// The Linux errno `ENOSYS`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENOSYS: i32 = 38;
+pub const ARMU_ERRNO_ENOSYS: i32 = Errno::ENOSYS.get();
 /// The Linux errno `ENOTEMPTY`, as a host function returns it negated.
-pub const ARMU_ERRNO_ENOTEMPTY: i32 = 39;
+pub const ARMU_ERRNO_ENOTEMPTY: i32 = Errno::ENOTEMPTY.get();
 /// The Linux errno `ELOOP`, as a host function returns it negated.
-pub const ARMU_ERRNO_ELOOP: i32 = 40;
+pub const ARMU_ERRNO_ELOOP: i32 = Errno::ELOOP.get();
 /// The Linux errno `EOVERFLOW`, as a host function returns it negated.
-pub const ARMU_ERRNO_EOVERFLOW: i32 = 75;
+pub const ARMU_ERRNO_EOVERFLOW: i32 = Errno::EOVERFLOW.get();
 
 /// `open` access mode: for reading (the values of Linux for arm64).
 pub const ARMU_HOST_O_RDONLY: u32 = 0;
@@ -114,7 +121,7 @@ pub const ARMU_HOST_SHUT_RESET: u32 = 3;
 /// `open_datagram` kind: a UDP endpoint.
 pub const ARMU_HOST_DATAGRAM_UDP: u32 = 1;
 /// The Linux errno `EMSGSIZE`, as a host function returns it negated.
-pub const ARMU_ERRNO_EMSGSIZE: i32 = 90;
+pub const ARMU_ERRNO_EMSGSIZE: i32 = Errno::EMSGSIZE.get();
 
 /// `ioctl` only: the answer is not ready (`ARMU_HOST_NOT_NOW`).
 pub const ARMU_HOST_NOT_NOW: i32 = -65537;
@@ -139,6 +146,88 @@ pub struct ArmuHostIoctlCall {
     pub reserved: u64,
 }
 const _: () = assert!(core::mem::size_of::<ArmuHostIoctlCall>() == 48);
+
+/// A signal or probe for a process outside the run (`armu_host_kill_call`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct ArmuHostKillCall {
+    /// Size in bytes, including any fields appended in later versions.
+    pub size: u32,
+    /// The target process.
+    pub pid: i32,
+    /// The signal number, or zero for a probe.
+    pub sig: u32,
+    /// The sending process.
+    pub sender_pid: i32,
+    /// The sender's real user ID.
+    pub sender_uid: u32,
+    /// The sender's effective user ID.
+    pub sender_euid: u32,
+    /// One if the sender has effective CAP_KILL, zero otherwise.
+    pub sender_cap_kill: u32,
+}
+
+/// A process exit (`armu_host_process_exit`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct ArmuHostProcessExit {
+    /// Size in bytes, including any fields appended in later versions.
+    pub size: u32,
+    /// The process that ended.
+    pub pid: i32,
+    /// Thread that took the fatal signal, even when sent to the process, or zero if none.
+    pub tid: i32,
+    /// Complete wait4 status.
+    pub wstatus: u32,
+    /// The fatal signal's si_code, zero on normal exit.
+    pub signal_code: i32,
+    /// The fault's si_addr, zero otherwise.
+    pub fault_address: u64,
+    /// The sender's si_pid, zero without a sender.
+    pub sender_pid: i32,
+    /// The sender's si_uid, zero without a sender.
+    pub sender_uid: u32,
+    /// NUL-terminated name of the leader.
+    pub comm: [u8; 16],
+    /// NUL-terminated name of the receiving thread, empty for tid zero.
+    pub thread_comm: [u8; 16],
+}
+
+/// One host-only socket (`armu_host_sock_diag`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ArmuHostSockDiag {
+    /// Size in bytes, including any fields appended in later versions.
+    pub size: u32,
+    /// Requested Linux address family.
+    pub family: u8,
+    /// Linux socket type.
+    pub kind: u8,
+    /// Linux sock_diag state.
+    pub state: u8,
+    /// Socket inode.
+    pub inode: u32,
+    /// Bytes in name, including an abstract address's leading NUL.
+    pub name_len: u32,
+    /// UNIX_DIAG_NAME payload for AF_UNIX.
+    pub name: [u8; 108],
+}
+
+/// Opaque destination of a host's rows, borrowed only during `sock_diag`.
+pub struct ArmuHostSockRows {
+    pub(crate) family: u8,
+    pub(crate) text: Vec<u8>,
+    pub(crate) limit: u64,
+    pub(crate) error: Option<Errno>,
+}
+
+/// Appends one socket to the current snapshot, returning zero or a negated errno.
+pub type ArmuHostSockEmit = extern "C" fn(&mut ArmuHostSockRows, Option<&ArmuHostSockDiag>) -> i32;
+
+/// Linux ST_RDONLY in `ArmuHostStat::reserved[0]`, for a file on a read-only mount.
+pub const ARMU_HOST_ST_RDONLY: u64 = 1;
 
 /// What a host says about a file (`armu_host_stat`, 96 bytes).
 #[repr(C)]
@@ -166,7 +255,7 @@ pub struct ArmuHostStat {
     pub rdev: u64,
     /// Persistent identity of an open regular file or directory: zero if unknown, u64::MAX when its inode is never reused, or a generation supplied by the host.
     pub file_identity: u64,
-    /// Zero; the place of later members.
+    /// Mount flags (zero or [`ARMU_HOST_ST_RDONLY`]) and optional mount id. Leave the last word zero.
     pub reserved: [u64; 3],
 }
 const _: () = assert!(core::mem::size_of::<ArmuHostStat>() == 96);
@@ -280,12 +369,23 @@ pub struct ArmuHost {
     pub ioctl: Option<unsafe extern "C" fn(user: *mut c_void, fd: i32, call: *const ArmuHostIoctlCall) -> i32>,
     /// Whether a device may be mapped shared.
     pub mappable: Option<unsafe extern "C" fn(user: *mut c_void, fd: i32, offset: u64, len: u64, prot: u32) -> i32>,
+    /// Signals a process outside the run, or probes it with signal zero.
+    pub kill: Option<unsafe extern "C" fn(user: *mut c_void, call: *const ArmuHostKillCall) -> i32>,
+    /// Observes a process stop or continuation on the stepping thread, with the wait4 status.
+    pub job_change: Option<unsafe extern "C" fn(user: *mut c_void, pid: i32, pgid: i32, wstatus: u32)>,
+    /// Observes a process exit on the stepping thread. The event is valid only during the call.
+    pub process_exit: Option<unsafe extern "C" fn(user: *mut c_void, event: *const ArmuHostProcessExit)>,
+    /// Supplies host-only sockets of the requested family once per read snapshot.
+    pub sock_diag: Option<extern "C" fn(user: *mut c_void, family: u8, rows: &mut ArmuHostSockRows, emit: ArmuHostSockEmit) -> i32>,
 }
 
 impl ArmuHost {
     /// A table of this version with no function: a host fills in what it has.
     pub const EMPTY: ArmuHost = ArmuHost {
-        size: core::mem::size_of::<ArmuHost>() as u32,
+        size: {
+            let [a, b, c, d, ..] = core::mem::size_of::<ArmuHost>().to_le_bytes();
+            u32::from_le_bytes([a, b, c, d])
+        },
         reserved: 0,
         user: core::ptr::null_mut(),
         read: None,
@@ -321,515 +421,9 @@ impl ArmuHost {
         recvfrom: None,
         ioctl: None,
         mappable: None,
+        kill: None,
+        job_change: None,
+        process_exit: None,
+        sock_diag: None,
     };
-    // Whether the table has every function a host must have (host.h says which may be null, and what the layer answers for each).
-    pub(crate) fn complete(&self) -> bool {
-        self.read.is_some()
-            && self.write.is_some()
-            && self.seek.is_some()
-            && self.close.is_some()
-            && self.open.is_some()
-            && self.stat.is_some()
-            && self.fstat.is_some()
-            && self.readdir.is_some()
-            && self.clock.is_some()
-            && self.random.is_some()
-            && self.mkdir.is_some()
-            && self.unlink.is_some()
-            && self.rename.is_some()
-            && self.utimens.is_some()
-            && self.readlink.is_some()
-            && self.chmod.is_some()
-            && self.fchmod.is_some()
-            && self.chown.is_some()
-            && self.fchown.is_some()
-            && self.symlink.is_some()
-            && self.ftruncate.is_some()
-            && self.statfs.is_some()
-    }
-}
-impl Default for ArmuHost {
-    fn default() -> ArmuHost {
-        ArmuHost::EMPTY
-    }
-}
-
-// What the layer keeps about the host outside the table, so that a restored run can go on with a host of its own (linux.h, "Snapshot and restore").
-#[derive(Default)]
-pub(crate) struct HostState {
-    // The copy of the caller's table that armu_linux_new took, with what a shorter table lacks left null. Written before the first Host is made.
-    pub table: ArmuHost,
-    // armu_linux_notify came and the run has not counted it yet (ArmuLinux::pass). The mark is here and not in ArmuLinux because the call comes
-    // from a host function, inside armu_linux_step, which holds the one exclusive reference to the run: this state is only ever shared.
-    pub notified: Cell<bool>,
-    // armu_linux_step is in progress. A host function that calls the layer on the run it was called from is refused by this mark, which the entry
-    // points read before they take the run (Handle in lib.rs).
-    pub running: Cell<bool>,
-    pub epoch: Cell<u32>,       // counts restores: a file whose epoch is not this one holds a handle of a host that is gone
-    pub mono_offset: Cell<i64>, // added to the host's monotonic clock to give the guest a clock that a restore does not set back
-    pub mono_last: Cell<i64>,   // the last value the guest's monotonic clock gave (Host::clock)
-    pub objects: Cell<u64>,     // the shared objects made since the run began (shared.rs)
-    pub ran_ns: Cell<u64>,      // the host time every thread of every process has run since the run began (the user time of /proc/stat)
-    pub(crate) locks: std::cell::RefCell<crate::lock::Locks>, // the record locks of every process
-    pub(crate) ofd_holders: Cell<i64>,
-    pub(crate) shared_maps: std::cell::RefCell<crate::lock::SharedMaps>, // the files that processes map MAP_SHARED as copies (mm.rs)
-    // The shared objects of files (shared_file.rs), one for each file that a mapping shares, and whether one could not be written back.
-    pub(crate) files: std::cell::RefCell<std::collections::BTreeMap<crate::shared_file::FileKey, std::rc::Weak<crate::shared::Object>>>,
-    pub(crate) lost_write: Cell<bool>,
-    pub(crate) places: std::cell::RefCell<crate::place::Places>, // the names of the working directories and open files, which renames rewrite
-    pub(crate) busy: std::cell::RefCell<crate::lock::Busy>,      // the files that are written or executed
-    pub(crate) ipc: std::cell::RefCell<crate::syscall::calls::ipc::Ipc>, // the System V objects of every process
-    // What the processes share of the handles and of the queues (calls/handles_state.rs, calls/queues_state.rs).
-    pub(crate) handles: std::cell::RefCell<crate::syscall::calls::handles_state::Global>,
-    pub(crate) queues: std::cell::RefCell<crate::syscall::calls::queues_state::Global>,
-    // The descriptors in flight (calls/passing_state.rs).
-    pub(crate) flight: crate::syscall::calls::passing_state::Flight,
-    // The names of the sockets (calls/sockets_state.rs).
-    pub(crate) sockets: std::cell::RefCell<crate::syscall::calls::sockets_state::Global>,
-    pub(crate) charged: Cell<u64>,         // the bytes charged to the budget of host memory (calls/hooks.rs)
-    pub(crate) timerfds: Cell<u64>,        // the timerfds that are open, in all processes (calls/timers_state.rs, armed)
-    pub stale: Cell<Option<&'static str>>, // a file opened again after a restore is not the file it was: the run stops at the end of the system call (syscall.rs, dispatch)
-    pub host_wait: Cell<bool>, // the system call in progress asked the host for bytes, room or events and got none: a wait it starts is one the host can end
-    // The ends of the connections from outside the run that the embedder holds (calls/inbound_state.rs).
-    pub(crate) inbound: std::cell::RefCell<crate::syscall::calls::sockets_state::inbound_state::Inbound>,
-    // The ports of the datagram sockets (calls/datagrams_state.rs).
-    pub(crate) datagrams: std::cell::RefCell<crate::syscall::calls::datagrams_state::Global>,
-    // The netlink sockets, for the ports they hold (calls/netlink_state.rs).
-    pub(crate) netlink: std::cell::RefCell<crate::syscall::calls::netlink_state::Global>,
-    // The first touches recorded, when the run asks for them (touch.rs).
-    pub(crate) touch: std::cell::RefCell<crate::touch::TouchLog>,
-    pub(crate) profile_period: Cell<u64>,
-    pub(crate) profile: std::cell::RefCell<Option<armuser_elf::Profile>>,
-    pub(crate) spaces: Cell<u64>,
-    #[cfg(armuser_sched_trace)]
-    pub(crate) traced_key: Cell<Option<[u32; 4]>>,
-    // The page source of the run and its counts, when the run has one (source.rs).
-    pub(crate) source: crate::source::State,
-    pub(crate) hostcall_region_size: Cell<u64>, // armu_linux_config.hostcall_region_size: every engine is made with the region (hostcall.rs)
-    pub(crate) direct_mmap: Cell<bool>,
-    pub(crate) processors: Cell<u32>,
-    pub(crate) start_ns: Cell<i64>,     // the monotonic clock of the guest when the run began
-    pub(crate) boot_id: Cell<[u8; 16]>, // /proc/sys/kernel/random/boot_id, zeros until it is first read
-    pub(crate) inos: Cell<u64>,         // the inode numbers given to files without a handle of the host
-    pub(crate) node_inos: RefCell<(std::collections::BTreeMap<crate::procfs::Node, u32>, u32)>, // those of the files of /proc, and the last one given
-    pub(crate) jit: crate::jit::Session,
-    pub(crate) host_devices: Cell<bool>, // armu_linux_config.host_devices: the layer forwards the calls of the devices of the host (device.rs)
-    // The process whose ioctl is inside armu_host.ioctl, for armu_linux_ioctl_read and _write, which the host calls on the run while the step holds it (device.rs).
-    pub(crate) device_call: Cell<Option<core::ptr::NonNull<crate::Proc>>>,
-}
-
-impl HostState {
-    pub(crate) fn new_ino(&self) -> u64 {
-        self.inos.set(self.inos.get() + 1);
-        self.inos.get()
-    }
-}
-
-// The one owner of the HostState of a run. It is a raw pointer and not a Box, because the state is shared for as long as it lives: every Host of the
-// run and armu_linux_notify reach it while a run is in progress, and each reaches it through a shared reference made from this one pointer. A Box
-// would claim to be the only way to it.
-pub(crate) struct Shared(core::ptr::NonNull<HostState>);
-
-#[allow(unsafe_code)]
-impl Shared {
-    pub fn new(state: HostState) -> Shared {
-        Shared(core::ptr::NonNull::from(Box::leak(Box::new(state))))
-    }
-    pub fn as_ptr(&self) -> *const HostState {
-        self.0.as_ptr()
-    }
-    // The table and the state behind the methods of Host. Every Host must be gone before this owner is dropped: ArmuLinux declares it last.
-    pub fn host(&self) -> Host {
-        Host(unsafe { core::ptr::addr_of!((*self.0.as_ptr()).table) }, self.0.as_ptr())
-    }
-}
-#[allow(unsafe_code)]
-impl core::ops::Deref for Shared {
-    type Target = HostState;
-    fn deref(&self) -> &HostState {
-        unsafe { self.0.as_ref() }
-    }
-}
-#[allow(unsafe_code)]
-impl Drop for Shared {
-    fn drop(&mut self) {
-        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
-    }
-}
-
-// The host table behind safe methods. Buffers are slices, so the host is never handed a length that its slice does not hold, and a count the host
-// returns is clamped to the buffer it was given. A function the table does not have answers what host.h gives for it: ARMU_ERRNO_ENOSYS, or
-// ARMU_ERRNO_EAGAIN from sleep and every event asked from poll; armu_linux_new has refused a table that lacks a required one.
-#[derive(Clone, Copy)]
-pub(crate) struct Host(*const ArmuHost, *const HostState);
-
-#[allow(unsafe_code)]
-impl Host {
-    fn t(&self) -> &ArmuHost {
-        unsafe { &*self.0 }
-    }
-    pub fn state(&self) -> &HostState {
-        unsafe { &*self.1 }
-    }
-    // A negative answer below -4095 is no errno (host.h): the guest gets EIO, as for every other answer of the host that is no errno, and not a value
-    // that libc would take for a count. ARMU_HOST_FETCH_FIRST is the table's own and stays.
-    fn bounded(r: i32) -> i32 {
-        if r < -4095 && r != crate::fetch::ARMU_HOST_FETCH_FIRST {
-            -ARMU_ERRNO_EIO
-        } else {
-            r
-        }
-    }
-    fn clamp(r: i32, len: usize) -> i32 {
-        let r = Self::bounded(r);
-        if r > 0 && (r as usize) > len {
-            i32::try_from(len).unwrap_or(i32::MAX)
-        } else {
-            r
-        }
-    }
-    // "Fetch first" (host.h) from read, write or ftruncate, for n bytes of the file of fd (at the offset `at`, or at its position). The
-    // handler gets an error that is no errno (fetch.rs, AGAIN) and answers it as it answers any error of the host; what was wanted is
-    // kept for the end of the system call, where the call is made again (ArmuLinux::syscall). A host that never answers it pays the test.
-    fn fetched(&self, fd: i32, n: u64, at: Option<u64>, r: i32) -> i32 {
-        if r != crate::fetch::ARMU_HOST_FETCH_FIRST {
-            return r;
-        }
-        // The position is read only for a descriptor that turns out to be a file (fetch.rs, file_fetch): a standard stream has none.
-        self.state().source.fetch.file(fd, at.unwrap_or(crate::fetch::AT_POSITION), n);
-        crate::fetch::AGAIN
-    }
-    pub fn read(&self, fd: i32, buf: &mut [u8]) -> i32 {
-        let t = self.t();
-        Self::clamp(
-            match t.read {
-                Some(f) => self.fetched(fd, buf.len() as u64, None, unsafe { f(t.user, fd, buf.as_mut_ptr() as *mut c_void, buf.len()) }),
-                None => -ARMU_ERRNO_ENOSYS,
-            },
-            buf.len(),
-        )
-    }
-    // read into and write from a span of guest memory, without a copy.
-    pub fn read_span(&self, fd: i32, span: &GuestSpanMut) -> i32 {
-        let (p, n) = span.raw();
-        let t = self.t();
-        Self::clamp(
-            match t.read {
-                Some(f) => self.fetched(fd, n as u64, None, unsafe { f(t.user, fd, p as *mut c_void, n) }),
-                None => -ARMU_ERRNO_ENOSYS,
-            },
-            n,
-        )
-    }
-    pub fn write_span(&self, fd: i32, span: &GuestSpan) -> i32 {
-        let (p, n) = span.raw();
-        let t = self.t();
-        Self::clamp(
-            match t.write {
-                Some(f) => self.fetched(fd, n as u64, None, unsafe { f(t.user, fd, p as *const c_void, n) }),
-                None => -ARMU_ERRNO_ENOSYS,
-            },
-            n,
-        )
-    }
-    pub fn write(&self, fd: i32, buf: &[u8]) -> i32 {
-        let t = self.t();
-        Self::clamp(
-            match t.write {
-                Some(f) => self.fetched(fd, buf.len() as u64, None, unsafe { f(t.user, fd, buf.as_ptr() as *const c_void, buf.len()) }),
-                None => -ARMU_ERRNO_ENOSYS,
-            },
-            buf.len(),
-        )
-    }
-    pub fn seek(&self, fd: i32, offset: i64, whence: i32) -> i64 {
-        let t = self.t();
-        match t.seek {
-            Some(f) => {
-                let r = unsafe { f(t.user, fd, offset, whence) };
-                if r < -4095 {
-                    -(ARMU_ERRNO_EIO as i64)
-                } else {
-                    r
-                }
-            }
-            None => -(ARMU_ERRNO_ENOSYS as i64),
-        }
-    }
-    pub fn close(&self, fd: i32) -> i32 {
-        let t = self.t();
-        match t.close {
-            Some(f) => Self::bounded(unsafe { f(t.user, fd) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn open(&self, path: &[u8], flags: u32, mode: u32) -> i32 {
-        let t = self.t();
-        match t.open {
-            Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), flags, mode) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn stat(&self, path: &[u8], flags: u32, out: &mut ArmuHostStat) -> i32 {
-        out.file_identity = 0;
-        out.reserved = [0; 3];
-        let t = self.t();
-        match t.stat {
-            Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), flags, out) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn fstat(&self, fd: i32, out: &mut ArmuHostStat) -> i32 {
-        out.file_identity = 0;
-        out.reserved = [0; 3];
-        let t = self.t();
-        match t.fstat {
-            Some(f) => Self::bounded(unsafe { f(t.user, fd, out) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn readdir(&self, fd: i32, buf: &mut [u8]) -> i32 {
-        let t = self.t();
-        Self::clamp(
-            match t.readdir {
-                Some(f) => unsafe { f(t.user, fd, buf.as_mut_ptr() as *mut c_void, buf.len()) },
-                None => -ARMU_ERRNO_ENOSYS,
-            },
-            buf.len(),
-        )
-    }
-    // The monotonic clock is the host's plus the offset a restore set, so a guest never sees it go back. An error of the host stays an error.
-    pub fn clock(&self, id: i32) -> i64 {
-        let ns = self.clock_raw(id);
-        if id == ARMU_HOST_CLOCK_MONOTONIC && ns >= 0 {
-            // The last value the guest's clock gave is where a restore goes on from, so the layer need not read the host's clock once more to know it.
-            let now = ns.saturating_add(self.state().mono_offset.get());
-            self.state().mono_last.set(now);
-            return now;
-        }
-        ns
-    }
-    pub fn clock_raw(&self, id: i32) -> i64 {
-        let t = self.t();
-        match t.clock {
-            Some(f) => unsafe { f(t.user, id) },
-            None => -(ARMU_ERRNO_ENOSYS as i64),
-        }
-    }
-    pub fn random(&self, buf: &mut [u8]) -> i32 {
-        let t = self.t();
-        match t.random {
-            Some(f) => unsafe { f(t.user, buf.as_mut_ptr() as *mut c_void, buf.len()) },
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn mkdir(&self, path: &[u8], mode: u32) -> i32 {
-        let t = self.t();
-        match t.mkdir {
-            Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), mode) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn unlink(&self, path: &[u8], flags: u32) -> i32 {
-        let t = self.t();
-        match t.unlink {
-            Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), flags) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn rename(&self, from: &[u8], to: &[u8]) -> i32 {
-        let t = self.t();
-        match t.rename {
-            Some(f) => Self::bounded(unsafe { f(t.user, from.as_ptr(), from.len(), to.as_ptr(), to.len()) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn utimens(&self, path: &[u8], flags: u32, atime_ns: i64, mtime_ns: i64) -> i32 {
-        let t = self.t();
-        match t.utimens {
-            Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), flags, atime_ns, mtime_ns) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn readlink(&self, path: &[u8], buf: &mut [u8]) -> i32 {
-        let t = self.t();
-        Self::clamp(
-            match t.readlink {
-                Some(f) => unsafe { f(t.user, path.as_ptr(), path.len(), buf.as_mut_ptr() as *mut c_void, buf.len()) },
-                None => -ARMU_ERRNO_ENOSYS,
-            },
-            buf.len(),
-        )
-    }
-    pub fn sleep(&self, ns: i64) -> i32 {
-        let t = self.t();
-        match t.sleep {
-            Some(f) => unsafe { f(t.user, ns) },
-            None => -ARMU_ERRNO_EAGAIN,
-        }
-    }
-    pub fn chmod(&self, path: &[u8], flags: u32, mode: u32) -> i32 {
-        let t = self.t();
-        match t.chmod {
-            Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), flags, mode) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn fchmod(&self, fd: i32, mode: u32) -> i32 {
-        let t = self.t();
-        match t.fchmod {
-            Some(f) => Self::bounded(unsafe { f(t.user, fd, mode) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn chown(&self, path: &[u8], flags: u32, uid: u32, gid: u32) -> i32 {
-        let t = self.t();
-        match t.chown {
-            Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), flags, uid, gid) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn fchown(&self, fd: i32, uid: u32, gid: u32) -> i32 {
-        let t = self.t();
-        match t.fchown {
-            Some(f) => Self::bounded(unsafe { f(t.user, fd, uid, gid) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn symlink(&self, target: &[u8], path: &[u8]) -> i32 {
-        let t = self.t();
-        match t.symlink {
-            Some(f) => Self::bounded(unsafe { f(t.user, target.as_ptr(), target.len(), path.as_ptr(), path.len()) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn link(&self, from: &[u8], to: &[u8]) -> i32 {
-        let t = self.t();
-        match t.link {
-            Some(f) => Self::bounded(unsafe { f(t.user, from.as_ptr(), from.len(), to.as_ptr(), to.len()) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn ftruncate(&self, fd: i32, size: i64) -> i32 {
-        let t = self.t();
-        match t.ftruncate {
-            Some(f) => self.fetched(fd, u64::try_from(size).unwrap_or(0), Some(0), Self::bounded(unsafe { f(t.user, fd, size) })),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn statfs(&self, path: &[u8], out: &mut ArmuHostStatfs) -> i32 {
-        out.reserved = [0; 4];
-        let t = self.t();
-        match t.statfs {
-            Some(f) => Self::bounded(unsafe { f(t.user, path.as_ptr(), path.len(), out) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    // The poll events, of those asked, that the stream fd of the host is ready for, with POLLERR and POLLHUP when the host reports them. A host
-    // that fails the call is taken as ready, so that the read or the write that follows gets the error.
-    pub fn poll(&self, fd: i32, events: u16) -> u16 {
-        const ALWAYS: u16 = 8 | 16 | 0x2000; // POLLERR, POLLHUP, POLLRDHUP
-        let asked = events & (1 | 4); // POLLIN, POLLOUT: all a host answers for
-        let t = self.t();
-        // A table without poll is a host whose streams never say "not now": every event asked is ready (host.h).
-        let r = match t.poll {
-            Some(f) => unsafe { f(t.user, fd, asked as u32) },
-            None => asked as i32,
-        };
-        if r < 0 {
-            return asked;
-        }
-        let ready = r as u16 & (asked | ALWAYS);
-        if ready & asked != asked {
-            self.state().host_wait.set(true);
-        }
-        ready
-    }
-    // The ioctl of the host (host.h): a result, or a negated errno, ARMU_HOST_NOT_NOW or ARMU_HOST_FETCH_FIRST as the host answered. A value that is none of
-    // those is Err with the number, and the caller stops the run. A table without the function answers ENOTTY, as a file that has no such request does.
-    pub fn ioctl(&self, fd: i32, call: &ArmuHostIoctlCall) -> Result<i32, i32> {
-        let t = self.t();
-        let Some(f) = t.ioctl else { return Ok(-ARMU_ERRNO_ENOTTY) };
-        let r = unsafe { f(t.user, fd, call) };
-        if r >= -4095 || r == crate::fetch::ARMU_HOST_FETCH_FIRST || r == ARMU_HOST_NOT_NOW {
-            Ok(r)
-        } else {
-            Err(r)
-        }
-    }
-    // Whether the host lets the device fd be mapped (host.h): Ok(0) grants, Ok(negated errno) refuses, and Err is an answer that is none of them. A table without the
-    // function refuses with ENODEV.
-    pub fn mappable(&self, fd: i32, offset: u64, len: u64, prot: u32) -> Result<i32, i32> {
-        let t = self.t();
-        let Some(f) = t.mappable else { return Ok(-ARMU_ERRNO_ENODEV) };
-        let r = unsafe { f(t.user, fd, offset, len, prot) };
-        if (-4095..=0).contains(&r) {
-            Ok(r)
-        } else {
-            Err(r)
-        }
-    }
-    // Whether the table has all three stream functions, which come together (host.h, "Streams").
-    pub fn has_streams(&self) -> bool {
-        let t = self.t();
-        t.connect.is_some() && t.connect_status.is_some() && t.shutdown.is_some()
-    }
-    // The stream calls. A table without them answers ARMU_ERRNO_ENOSYS, which is also what a host that has the entry and no streams answers.
-    pub fn connect(&self, kind: u32, name: &[u8]) -> i32 {
-        let t = self.t();
-        match t.connect {
-            Some(connect) => Self::bounded(unsafe { connect(t.user, kind, name.as_ptr(), name.len()) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    // A host that answers "not now" can end the wait of the call that asked.
-    pub fn connect_status(&self, fd: i32) -> i32 {
-        let t = self.t();
-        let r = match t.connect_status {
-            Some(connect_status) => Self::bounded(unsafe { connect_status(t.user, fd) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        };
-        if r == -ARMU_ERRNO_EAGAIN {
-            self.state().host_wait.set(true);
-        }
-        r
-    }
-    pub fn shutdown(&self, fd: i32, how: u32) -> i32 {
-        let t = self.t();
-        match t.shutdown {
-            Some(shutdown) => Self::bounded(unsafe { shutdown(t.user, fd, how) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    // Whether the table has all three datagram functions, which come together (host.h, "Datagrams").
-    pub fn has_datagrams(&self) -> bool {
-        let t = self.t();
-        t.open_datagram.is_some() && t.sendto.is_some() && t.recvfrom.is_some()
-    }
-    // The datagram calls. A table without them answers ARMU_ERRNO_ENOSYS, which is also what a host that has the entry and no datagrams answers.
-    pub fn open_datagram(&self, kind: u32) -> i32 {
-        let t = self.t();
-        match t.open_datagram {
-            Some(open_datagram) => Self::bounded(unsafe { open_datagram(t.user, kind) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    pub fn sendto(&self, fd: i32, name: &[u8], buf: &[u8]) -> i32 {
-        let t = self.t();
-        match t.sendto {
-            Some(sendto) => Self::bounded(unsafe { sendto(t.user, fd, name.as_ptr(), name.len(), buf.as_ptr() as *const c_void, buf.len()) }),
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
-    // The result is the whole length of the datagram, of which the host wrote at most buf.len() bytes: a length no datagram has is cut to the
-    // longest one.
-    pub fn recvfrom(&self, fd: i32, name: &mut [u8; 18], buf: &mut [u8]) -> i32 {
-        let t = self.t();
-        match t.recvfrom {
-            Some(recvfrom) => unsafe {
-                Self::bounded(recvfrom(t.user, fd, name.as_mut_ptr(), name.len(), buf.as_mut_ptr() as *mut c_void, buf.len())).min(65535)
-            },
-            None => -ARMU_ERRNO_ENOSYS,
-        }
-    }
 }

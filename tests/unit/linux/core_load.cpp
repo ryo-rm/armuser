@@ -538,6 +538,29 @@ Bytes with_note(const Bytes &core, const std::function<void(Bytes &)> &edit) {
   return core;
 }
 
+TEST_CASE("test_a_core_of_a_stopped_job_needs_continue_and_checks_the_job_record") {
+  Proc g;
+  Guest c;
+  c.sys(NR_kill, {100, 19}).finish();
+  g.start(c);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+  REQUIRE_EQ(g.step(0), ARMU_LINUX_WAIT);
+  const Bytes core = core_of(g);
+  Started s;
+  REQUIRE_EQ(s.start(core), ARMU_OK);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(s.g.p, 1), ARMU_OK);
+  CHECK_EQ(s.g.step(0), ARMU_LINUX_WAIT);
+  CHECK_EQ(armu_linux_send_signal(s.g.p, 0, 0, 18), ARMU_OK);
+  CHECK_EQ(s.g.step(0), ARMU_LINUX_EXIT);
+  for (const Bytes &bad : {Bytes{19}, Bytes{18, 0, 0, 0}, Bytes{23, 0, 0, 0}, Bytes{19, 0, 0, 0}}) {
+    const auto changed = with_note(core, [&](Bytes &d) {
+      d = bad == Bytes{19, 0, 0, 0} ? with_appended(d, 17, bad) : with_record(d, 17, 0, bad);
+    });
+    Started refused;
+    CHECK_EQ(refused.start(changed), ARMU_ERR_FORMAT);
+  }
+}
+
 // Where a core holds an open file: /f opened for reading, and a pipe with a byte in it.
 Bytes core_with_file_and_pipe(Proc &g, bool pipe) {
   Guest c;
@@ -598,6 +621,8 @@ TEST_CASE("test_a_note_of_armuser_with_hostile_contents_is_refused") {
       {"mappings outside the memory", replace(kTagMaps, pairs_of({{0x100000, kTop + 0x1000}})), ARMU_ERR_FORMAT},
       {"a thread of tid 0", record(kTagThread, 0, [](Bytes &p) { put_le(p, 0, 0, 8); }), ARMU_ERR_FORMAT},
       {"a pid of 0", put(16, 0, 8), ARMU_ERR_FORMAT},
+      {"its own parent", put(24, 100, 8), ARMU_ERR_FORMAT},
+      {"a missing parent", put(24, 101, 8), ARMU_ERR_FORMAT},
       {"a pid above pid_t", put(16, 1ull << 40, 8), ARMU_ERR_FORMAT},
       {"a next pid above pid_t", put(48, 0x7fffffffffffffffull, 8), ARMU_ERR_FORMAT},
       {"a break below its start", put(72, ~0ull, 8), ARMU_ERR_FORMAT},
@@ -916,8 +941,8 @@ TEST_CASE("test_a_note_of_armuser_with_state_a_process_cannot_have_is_refused") 
       d = with_record(d, kTagFile, 0, p);
     };
   };
-  Bytes infos;   // more signal information than 64 signals of the process and of 256 threads
-  for (int i = 0; i < 64 * 257 + 1; i++) { Bytes e(40, 0); put_le(e, 4, 1, 4); infos.insert(infos.end(), e.begin(), e.end()); }
+  Bytes infos;   // more signal information than 64 signals of the process and of 1536 threads
+  for (int i = 0; i < 64 * 1537 + 1; i++) { Bytes e(40, 0); put_le(e, 4, 1, 4); infos.insert(infos.end(), e.begin(), e.end()); }
   const std::vector<Case> cases = {
       {"a stream whose access mode is not the run's", status_flipped, ARMU_ERR_FORMAT},
       {"a stream with O_PATH, which F_SETFL cannot set", stream_status(010000000), ARMU_ERR_FORMAT},
@@ -1036,6 +1061,57 @@ TEST_CASE("test_a_refused_start_from_a_core_leaves_the_page_source_of_the_run") 
     CHECK_EQ(armu_linux_exec_core(g.p, core.size(), Blob::read, &b), ARMU_ERR_STATE);
     CHECK_EQ(armu_linux_set_page_source(g.p, Store::give, &store), ARMU_ERR_STATE);   // the page source of the embedder is still there
   }
+}
+
+TEST_CASE("monotonic_time_and_absolute_sleep_continue_from_the_core") {
+  Guest c;
+  c.sys(NR_clock_gettime, {1, kBuf});
+  c.spin();
+  c.sys(NR_clock_gettime, {1, kBuf + 16})
+      .sys(NR_futex, {kBuf + 128, 9, 0, kBuf, 0, 1}, 20)   // FUTEX_WAIT_BITSET at the pre-core reading
+      .sys(NR_timerfd_create, {1, 0})
+      .sys(NR_timerfd_settime, {3, 1, kBuf + 48, 0})
+      .sys(NR_timerfd_gettime, {3, kBuf + 80}, 21)
+      .sys(NR_close, {3})
+      .sys(NR_clock_nanosleep, {1, 1, kBuf + 64, 0}, 19).finish();
+  Proc first;
+  first.start(c);
+  first.host.now_ns += 3000000000ll;
+  const uint64_t deadline[] = {0, 0, 3, 200000000};
+  first.put(kBuf + 48, deadline, sizeof deadline);
+  to_pause(first, c);
+  REQUIRE_EQ(first.get64(kBuf), 3u);
+  first.host.now_ns += 7000000;
+  const Bytes core = core_of(first);
+  Started s;
+  s.g.host.now_ns = 1000000000;
+  REQUIRE_EQ(s.start(core), ARMU_OK);
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.get64(kBuf + 16), first.get64(kBuf));
+  CHECK_EQ(s.g.get64(kBuf + 24), 7000000u);
+  CHECK_EQ(s.g.x(19), 0);
+  CHECK_EQ(s.g.x(20), -110);
+  CHECK_EQ(s.g.x(21), 0);
+  CHECK_EQ(s.g.get64(kBuf + 96), 0u);
+  CHECK_EQ(s.g.get64(kBuf + 104), 193000000u);
+  CHECK_EQ(s.g.host.slept_ns, 193000000ll);
+
+  const Bytes old = with_note(core, [](Bytes &d) {
+    d = with_record(d, 14, 0, pairs_of({{8007000000ull, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}}));
+  });
+  Started legacy;
+  REQUIRE_EQ(legacy.start(old), ARMU_OK);
+  resume(legacy.g);
+  legacy.g.run();
+  CHECK_EQ(legacy.g.get64(kBuf + 16), 8u);
+  CHECK_EQ(legacy.g.get64(kBuf + 24), 7000000u);
+
+  Started malformed;
+  CHECK_EQ(malformed.start(with_note(core, [](Bytes &d) {
+    d = with_record(d, 14, 0, pairs_of({{1000, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {1001, 0}}));
+  })), ARMU_ERR_FORMAT);
 }
 
 // A start that fails leaves the run as it was: the monotonic clock a note carries is the guest's only once the start has succeeded.
@@ -1204,6 +1280,123 @@ TEST_CASE("test_a_start_from_a_core_that_fails_leaves_the_status_of_the_standard
   for (unsigned r : {19u, 20u, 21u}) CHECK_EQ(s.g.x(r), fresh.x(r));
 }
 
+TEST_CASE("test_restart_with_more_than_256_threads") {
+  Guest c;
+  c.mov(22, 300);
+  const size_t loop = c.code.size();
+  thread(c, 19, kStacks).sys(NR_futex, {kBuf, kFutexWait, 0, 0}).spin().parent();
+  c.raw({0xf10006d6});  // subs x22, x22, #1
+  c.code.push_back(0x54000001u | ((uint32_t) (loop - c.code.size()) & 0x7ffffu) << 5);
+  c.spin().fork(20).finish().parent().finish();
+  Proc whole;
+  const Bytes core = waiting_core(whole, c);
+  REQUIRE_EQ(whole.x(19), 400);
+  Started s;
+  REQUIRE_EQ(s.start(core), ARMU_OK);
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.x(20), 401);
+}
+
+TEST_CASE("test_a_child_core_restarts_without_its_parent") {
+  Guest c;
+  c.fork(19).spin().sys(NR_getppid, {}, 20).finish().parent().spin();
+  Proc g;
+  g.start(c);
+  to_pause(g, c);
+  core_reader::File f;
+  REQUIRE_EQ(armu_linux_core_write(g.p, 101, core_reader::File::sink, &f, nullptr), ARMU_OK);
+  Started s;
+  REQUIRE_EQ(s.start(f.bytes), ARMU_OK);
+  to_pause(s.g, c);
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.x(20), 1);
+}
+
+TEST_CASE("test_a_low_restored_cursor_skips_reserved_pids") {
+  Guest c;
+  c.spin().fork(19).finish().parent().finish();
+  Proc whole;
+  const Bytes core = with_note(waiting_core(whole, c), [](Bytes &d) {
+    put_le(d, 24, 0, 8);
+    put_le(d, 48, 1, 8);
+  });
+  Started s;
+  REQUIRE_EQ(s.start(core), ARMU_OK);
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.x(19), 101);
+}
+
+TEST_CASE("test_a_live_thread_at_pid_max_does_not_advance_the_restored_cursor_past_the_limit") {
+  Guest c;
+  c.spin();
+  thread(c, 19, kStacks).sys(NR_futex, {kBuf, kFutexWait, 0, 0}).spin().parent();
+  c.spin().fork(20).finish().parent().finish();
+  Proc whole;
+  const Bytes core = with_note(waiting_core(whole, c), [&](Bytes &d) { put_le(d, 48, (1 << 22) - 1, 8); });
+  Started first;
+  REQUIRE_EQ(first.start(core), ARMU_OK);
+  resume(first.g);
+  to_pause(first.g, c);
+  REQUIRE_EQ(first.g.x(19), (1 << 22) - 1);
+  Started second;
+  REQUIRE_EQ(second.start(core_of(first.g)), ARMU_OK);
+  resume(second.g);
+  second.g.run();
+  REQUIRE_EQ(second.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(second.g.x(20), 300);
+}
+
+// Earlier writers could leave the allocation cursor exactly at pid_max after handing out the last id.
+TEST_CASE("test_restart_at_pid_max_skips_a_live_thread") {
+  Guest c;
+  c.spin().fork(19).finish().parent().finish();
+  Proc whole;
+  const Bytes core = with_note(waiting_core(whole, c), [&](Bytes &d) {
+    put_le(d, 48, 1 << 22, 8);
+    Bytes t = payload_of(d, kTagThread, 0);
+    put_le(t, 0, 300, 8);
+    d = with_record(d, kTagThread, 0, t);
+  });
+  Started s;
+  REQUIRE_EQ(s.start(core), ARMU_OK);
+  resume(s.g);
+  s.g.run();
+  REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(s.g.x(19), 301);
+}
+
+TEST_CASE("test_pid_wrap_survives_core_restart_and_skips_live_ids") {
+  constexpr int64_t last = (1 << 22) - 1;
+  Guest c;
+  c.spin().fork(19).finish().parent().sys(NR_wait4, {~0ull, 0, 0, 0}, 20).spin();
+  thread(c, 21, kStacks).sys(NR_exit, {0}).parent();
+  c.fork(22).finish().parent().finish();
+  Proc whole;
+  const Bytes core = with_note(waiting_core(whole, c), [&](Bytes &d) {
+    put_le(d, 48, last, 8);
+    put_le(d, 32, 300, 8);  // the group still holds the first id after wrap
+  });
+  Started first;
+  REQUIRE_EQ(first.start(core), ARMU_OK);
+  resume(first.g);
+  to_pause(first.g, c);
+  CHECK_EQ(first.g.x(19), last);
+  CHECK_EQ(first.g.x(20), last);
+  Started second;
+  REQUIRE_EQ(second.start(core_of(first.g)), ARMU_OK);
+  resume(second.g);
+  second.g.run();
+  REQUIRE_EQ(second.g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(second.g.x(21), 301);
+  CHECK_EQ(second.g.x(22), 302);
+}
+
 // A core of a process that is not the first of its run, as a fork leaves: the started run is that process. It forks and waits for its child, and
 // then dies of a fault: the outcome names its pid, and its core holds the signal that killed it.
 TEST_CASE("test_a_run_started_from_a_core_of_another_pid_ends_as_that_pid") {
@@ -1298,6 +1491,10 @@ TEST_CASE("test_a_foreign_core_with_ids_past_pid_max_is_refused") {
   };
   const std::vector<Case> cases = {
       {"a pid of the largest pid_t", in_note(core_reader::NT_PRPSINFO, 24, 0x7fffffff)},
+      {"a zero pid with other ids present", in_note(core_reader::NT_PRPSINFO, 24, 0)},
+      {"a negative pid", in_note(core_reader::NT_PRPSINFO, 24, 0xffffffff)},
+      {"its own parent", in_note(core_reader::NT_PRPSINFO, 28, 100)},
+      {"a parent past pid_max", in_note(core_reader::NT_PRPSINFO, 28, 1 << 22)},
       {"a negative parent", in_note(core_reader::NT_PRPSINFO, 28, 0xffffffff)},
       {"a thread id past what a robust futex holds", in_note(core_reader::NT_PRSTATUS, 32, 0x40000000)},
   };
@@ -1330,4 +1527,20 @@ TEST_CASE("test_the_thread_name_of_a_note_of_armuser_is_a_string") {
     REQUIRE_EQ(s.g.result, ARMU_LINUX_EXIT);
     CHECK_EQ(s.g.status, 0);
   }
+}
+
+TEST_CASE("test_a_job_killed_while_stopped_does_not_replay_kill_from_its_core") {
+  Proc g;
+  Guest c;
+  c.sys(NR_kill, {100, 19}).finish();
+  g.start(c);
+  REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+  for (int tid : {0, 100}) REQUIRE_EQ(armu_linux_send_signal(g.p, 0, tid, 9), ARMU_OK);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_SIGNAL);
+  CHECK_EQ(g.out.signal, 9);
+  const auto core = core_of(g);
+  Started s;
+  REQUIRE_EQ(s.start(core), ARMU_OK);
+  CHECK_EQ(s.g.step(), ARMU_LINUX_EXIT);
 }

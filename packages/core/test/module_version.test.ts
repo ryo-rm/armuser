@@ -17,7 +17,7 @@ describe('moduleRefusal', () => {
     ['an earlier patch', 0x010202, '1.2.2'],
     ['an earlier minor version', 0x010100, '1.1.0'],
     ['an earlier major version', 0x000203, '0.2.3'],
-    ['a later major version', 0x020300, '2.3.0'],
+    ['a later major version', 0x020400, '2.4.0'],
   ])('refuses a module of %s and names its version', (_, module, version) => {
     expect(moduleRefusal(module, LOADER)).toBe(`the module is version ${version}, which this loader cannot use`);
   });

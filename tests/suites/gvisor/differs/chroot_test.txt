@@ -1,0 +1,9 @@
+chroot_test:ChrootTest.DotDotFromOpenFD  # assertion failed at chroot.cc:232
+chroot_test:ChrootTest.NotDir  # operation not permitted at chroot.cc:124
+chroot_test:ChrootTest.NotExist  # operation not permitted at chroot.cc:130
+chroot_test:ChrootTest.PermissionDenied  # operation not permitted at chroot.cc:117
+chroot_test:ChrootTest.ProcFdLinkResolutionInChroot  # assertion failed at chroot.cc:273
+chroot_test:ChrootTest.ProcMemSelfFdsNoEscapeProcOpen  # assertion failed at chroot.cc:315
+chroot_test:ChrootTest.ProcMemSelfMapsNoEscapeProcOpen  # assertion failed at chroot.cc:410
+chroot_test:ChrootTest.ProcMountsMountinfoNoEscape  # operation not permitted at chroot.cc:423
+chroot_test:ChrootTest.Success  # assertion failed at chroot.cc:104

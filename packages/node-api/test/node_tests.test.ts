@@ -6,7 +6,7 @@
 import path from 'node:path';
 import { inject, describe, expect, type TestContext } from 'vitest';
 import { nodeSuiteTest as test } from './fixtures.ts';
-import { built } from '../../../tests/support/built.ts';
+import { built } from '../../../tests/support/pinned.ts';
 import type { RunChild } from '../../../tests/support/child.ts';
 import type { Row } from './node_suite_setup.ts';
 

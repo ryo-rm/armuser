@@ -1,0 +1,27 @@
+fuse_test:FuseCheckpointTest.SentRequest  # no such file or directory at fuse.cc:2023
+fuse_test:FuseCheckpointTest.SentRequestMultipleCheckpoints  # no such file or directory at fuse.cc:2023
+fuse_test:FuseCheckpointTest.UnsentRequest  # no such file or directory at fuse.cc:2023
+fuse_test:FuseCreateTest.FlagsUnderLandlockDomain  # skipped at fuse.cc:1507
+fuse_test:FuseCreateTest.FlagsWithoutLandlockDomain  # no such file or directory at fuse.cc:1209
+fuse_test:FuseInterruptTest.FatalSignalDequeuesUnsentRequest  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.FatalSignalSentRequest  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.InterruptEAGAINRequeues  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.InterruptENOSYSDisablesInterrupts  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.InterruptIgnored  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.InterruptSentRequest  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.InterruptTakesPrecedence  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.InterruptUnsentRequest  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.InvalidInterruptReplies  # no such file or directory at fuse.cc:2023
+fuse_test:FuseInterruptTest.UnhandledFatalSignalDequeuesUnsentRequest  # no such file or directory at fuse.cc:2023
+fuse_test:FuseTest.AccessUnsupported  # no such file or directory at fuse.cc:481
+fuse_test:FuseTest.AioRead  # no such file or directory at fuse.cc:1737
+fuse_test:FuseTest.CloneDevice  # no such file or directory at fuse.cc:213
+fuse_test:FuseTest.CloneFromUnconnectedDeviceFails  # no such file or directory at fuse.cc:366
+fuse_test:FuseTest.CloneToConnectedDeviceFails  # no such file or directory at fuse.cc:348
+fuse_test:FuseTest.EpollAcrossMount  # no such file or directory at fuse.cc:111
+fuse_test:FuseTest.Fallocate  # no such file or directory at fuse.cc:392
+fuse_test:FuseTest.FlushUnsupported  # no such file or directory at fuse.cc:600
+fuse_test:FuseTest.NegativeLookup  # no such file or directory at fuse.cc:673
+fuse_test:FuseTest.PollBeforeMount  # no such file or directory at fuse.cc:99
+fuse_test:FuseTest.RejectBadInit  # no such file or directory at fuse.cc:185
+fuse_test:FuseTest.RequestUsesFilesystemIDs  # no such file or directory at fuse.cc:288

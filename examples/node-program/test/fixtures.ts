@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect } from 'vitest';
 import { drive, run, start, type DriveHooks, type FirstTouch, type Host } from '@armuser/linux';
 import { nodeHost } from '@armuser/linux/host-node';
@@ -11,37 +12,35 @@ import { PEER, RESOLVER, startDns } from '../../../tests/support/dns.ts';
 import { linuxModuleTest as base } from '../../../tests/support/fixtures.ts';
 import { ending } from '../../../tests/support/hosts.ts';
 import { capitalsServer, close } from '../../../tests/support/net.ts';
-import { BUSYBOX_STATIC, LIBGCC, LIBSTDCXX, MUSL, RUBY_PACKAGES, pinned } from '../../../tests/support/pinned.ts';
-import { armuser as runCommand, commandPath } from './command.ts';
+import { built, BUSYBOX_STATIC, MUSL, RUBY_PACKAGES, pinned } from '../../../tests/support/pinned.ts';
 import { installDebian, linkApplets, unpackApks, writeFixtures } from './roots.ts';
 import { ENV as RUBY_ENV, MiB, SERVER_RB, fetchGuest, measureRuby } from './ruby.ts';
 
-const DEBIAN = [
-  'debian-libc6-2.41-12_deb13u5.deb', 'debian-libgcc-s1-14.2.0-19.deb', 'debian-coreutils-9.7-3.deb', 'debian-grep-3.11-4_b1.deb',
-  'debian-sed-4.9-2_deb13u1.deb', 'debian-busybox-1_1.37.0-6_b9.deb', 'debian-dash-0.5.12-12.deb', 'debian-libacl1-2.3.2-2_b1.deb',
-  'debian-libattr1-1_2.5.2-3.deb', 'debian-libselinux1-3.8.1-1.deb', 'debian-libgmp10-2_6.3.0_dfsg-3.deb', 'debian-libpcre2-8-0-10.46-1_deb13u3.deb',
-  'debian-libcap2-1_2.75-10_deb13u1_b3.deb', 'debian-xz-utils-5.8.1-1_deb13u2.deb', 'debian-liblzma5-5.8.1-1_deb13u2.deb', 'debian-gawk-1_5.2.1-2_b2.deb',
-  'debian-libsigsegv2-2.14-1_b2.deb', 'debian-libmpfr6-4.2.2-1.deb', 'debian-libreadline8t64-8.2-6.deb', 'debian-libtinfo6-6.5_20250216-2.deb',
-  'debian-libssl3t64-3.5.9-1_deb13u1.deb', 'debian-zlib1g-1_1.3.dfsg_really1.3.1-1_deb13u1.deb', 'debian-libzstd1-1.5.7_dfsg-1.deb',
-  'debian-diffutils-1_3.10-4.deb', 'debian-findutils-4.10.0-3.deb', 'debian-tar-1.35_dfsg-3.1.deb', 'debian-gzip-1.13-1_deb13u1.deb',
-  'debian-libcrypt1-4.4.38-1.deb', 'debian-perl-base-5.40.1-6_deb13u1.deb',
-];
+function commandPath(): string {
+  const manifestUrl = new URL(import.meta.resolve('@armuser/linux/package.json'));
+  const manifest = JSON.parse(fs.readFileSync(manifestUrl, 'utf8')) as { bin: { armuser: string } };
+  return fileURLToPath(new URL(manifest.bin.armuser, manifestUrl));
+}
 
-const PACKAGES = [
-  'alpine-busybox-1.37.0-r35.apk', MUSL, 'alpine-xz-5.8.5-r0.apk', 'alpine-xz-libs-5.8.5-r0.apk', LIBGCC,
-  LIBSTDCXX, 'alpine-perl-5.42.3-r0.apk', 'alpine-libbz2-1.0.8-r6.apk', 'alpine-zlib-1.4-r0.apk', 'alpine-python3-3.14.11-r0.apk',
-  'alpine-libssl3-3.5.10-r0.apk', 'alpine-libcrypto3-3.5.10-r0.apk', 'alpine-libexpat-2.11.0-r0.apk', 'alpine-libffi-3.8.3-r0.apk',
-  'alpine-mpdecimal-4.0.1-r0.apk', 'alpine-libncursesw-6.6_p20260516-r0.apk', 'alpine-ncurses-terminfo-base-6.6_p20260516-r0.apk',
-  'alpine-libpanelw-6.6_p20260516-r0.apk', 'alpine-readline-8.3.3-r1.apk', 'alpine-sqlite-libs-3.54.1-r1.apk', 'alpine-ruby-3.4.13-r0.apk',
-  'alpine-busybox-binsh-1.37.0-r35.apk', 'alpine-gmp-6.3.0-r4.apk', 'alpine-ruby-libs-3.4.13-r0.apk', 'alpine-yaml-0.2.5-r2.apk',
-  'alpine-libucontext-1.5.1-r0.apk', 'alpine-lua5.4-5.4.8-r0.apk', 'alpine-lua5.4-libs-5.4.8-r0.apk', 'alpine-nodejs-24.24.0-r0.apk',
-  'alpine-ada-libs-4.0.0-r0.apk', 'alpine-brotli-libs-1.2.1-r0.apk', 'alpine-c-ares-1.34.9-r0.apk', 'alpine-icu-libs-78.1-r0.apk',
-  'alpine-icu-data-en-78.1-r0.apk', 'alpine-nghttp2-libs-1.70.0-r0.apk', 'alpine-simdjson-4.2.4-r0.apk', 'alpine-simdutf-9.0.0-r0.apk',
-  'alpine-zstd-libs-1.6.0-r1.apk', 'alpine-php85-8.5.13-r0.apk', 'alpine-php85-common-8.5.13-r0.apk', 'alpine-argon2-libs-20190702-r5.apk',
-  'alpine-libedit-20260508.3.1-r1.apk', 'alpine-pcre2-10.49-r0.apk', 'alpine-libxml2-2.13.9-r5.apk', 'alpine-sqlite-3.54.1-r1.apk', 'alpine-git-2.54.1-r0.apk',
-  'alpine-libcurl-8.23.0-r0.apk', 'alpine-ca-certificates-bundle-20261020-r0.apk', 'alpine-libidn2-2.3.8-r0.apk', 'alpine-libunistring-1.4.2-r0.apk',
-  'alpine-libpsl-0.21.5-r3.apk',
-];
+interface Result { status: number; stdout: string; stderr: string }
+
+/**
+ * What `armuser --root ROOT ...words` printed and its exit status. `words` begin with the options or the program, a file of this machine.
+ * `input` is the program's standard input. A signal rejects the promise. If the command exceeds its timeout the error includes the deadline.
+ */
+async function runCommand(runChild: RunChild, command: string, root: string, words: string[], { input = '', timeout }: { input?: string; timeout?: number } = {}): Promise<Result> {
+  const { status, signal, timedOut, stdout, stderr } = await runChild(process.execPath, [command, '--root', root, ...words], {
+    env: { ARMUSER_MODULE: undefined }, input, timeout, allowFailure: true,
+  });
+  if (timedOut) throw new Error(`armuser ${words.join(' ')} timed out after ${timeout} ms (${signal})`);
+  if (status === null) throw new Error(`armuser ${words.join(' ')} terminated by ${signal}`);
+  return { status, stdout, stderr };
+}
+
+const archives: string[] = fs.readFileSync(built('packages.txt'), 'utf8').trim().split(/\r?\n/);
+const DEBIAN = archives.filter(name => name.endsWith('.deb'));
+const PACKAGES = archives.filter(name => name.endsWith('.apk'));
+
 export type Runtime = 'lua' | 'perl' | 'python' | 'ruby' | 'php' | 'node' | 'sqlite' | 'git';
 const MEMORY: Record<Runtime, number> = { lua: 64, perl: 128, python: 256, ruby: 256, php: 128, node: 1536, sqlite: 64, git: 128 };
 const BINARY: Record<Runtime, string> = { lua: 'lua5.4', perl: 'perl', python: 'python3', ruby: 'ruby', php: 'php', node: 'node', sqlite: 'sqlite3', git: 'git' };
@@ -92,9 +91,9 @@ export const programTest = base
     return { outcome, stdout: Buffer.concat(out).toString(), touched: touched as FirstTouch | null };
   })
   .extend('debianArchives', { scope: 'worker' }, () => {
-    const archives = fs.readdirSync(new URL('../../../build/ext/', import.meta.url)).filter(name => /^debian-.*\.deb$/.test(name));
-    const unexpected = archives.filter(name => !DEBIAN.includes(name));
-    if (!archives.length || unexpected.length) throw new Error(`Unexpected Debian archives: ${unexpected.join(', ') || 'none found'}`);
+    const files = fs.readdirSync(new URL('../../../build/ext/', import.meta.url)).filter(name => /^debian-.*\.deb$/.test(name));
+    const unexpected = files.filter(name => !DEBIAN.includes(name));
+    if (!files.length || unexpected.length) throw new Error(`Unexpected Debian archives: ${unexpected.join(', ') || 'none found'}`);
     return DEBIAN.map(pinned);
   })
   .extend('glibcRoot', async ({ debianArchives, tempDir, runChild }) => {

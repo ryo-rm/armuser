@@ -1,0 +1,15 @@
+udp_socket_test:AllInetTests/UdpSocketControlMessagesTest.SetAndReceivePktInfo/2  # protocol not available at udp_socket.cc:2354
+udp_socket_test:AllInetTests/UdpSocketTest.RecvBufLimitsEmptyRcvBuf/0  # resource temporarily unavailable at udp_socket.cc:1864
+udp_socket_test:AllInetTests/UdpSocketTest.RecvBufLimitsEmptyRcvBuf/1  # resource temporarily unavailable at udp_socket.cc:1864
+udp_socket_test:AllInetTests/UdpSocketTest.RecvErrorConnRefused/0  # resource temporarily unavailable at udp_socket.cc:950
+udp_socket_test:AllInetTests/UdpSocketTest.RecvErrorConnRefused/1  # resource temporarily unavailable at udp_socket.cc:950
+udp_socket_test:AllInetTests/UdpSocketTest.SetSocketDetachFilter/0  # protocol not available at udp_socket.cc:1978
+udp_socket_test:AllInetTests/UdpSocketTest.SetSocketDetachFilter/1  # protocol not available at udp_socket.cc:1978
+udp_socket_test:AllInetTests/UdpSocketTest.SoTimestamp/0  # protocol not available at udp_socket.cc:1693
+udp_socket_test:AllInetTests/UdpSocketTest.SoTimestamp/1  # protocol not available at udp_socket.cc:1693
+udp_socket_test:AllInetTests/UdpSocketTest.TimestampIoctl/0  # inappropriate ioctl for device at udp_socket.cc:1763
+udp_socket_test:AllInetTests/UdpSocketTest.TimestampIoctl/1  # inappropriate ioctl for device at udp_socket.cc:1763
+udp_socket_test:AllInetTests/UdpSocketTest.TimestampIoctlNothingRead/0  # inappropriate ioctl for device at udp_socket.cc:1776
+udp_socket_test:AllInetTests/UdpSocketTest.TimestampIoctlNothingRead/1  # inappropriate ioctl for device at udp_socket.cc:1776
+udp_socket_test:AllInetTests/UdpSocketTest.TimestampIoctlPersistence/0  # inappropriate ioctl for device at udp_socket.cc:1806
+udp_socket_test:AllInetTests/UdpSocketTest.TimestampIoctlPersistence/1  # inappropriate ioctl for device at udp_socket.cc:1806

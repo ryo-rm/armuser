@@ -1,7 +1,6 @@
 // The rule of mandatory.ts on a few constraints written out, so that the expectation of levels.test.ts is itself tested.
 import { describe, expect, test } from 'vitest';
-import type { Node } from '../../../tools/features_ast.ts';
-import { mandatory } from './mandatory.ts';
+import { type Node, mandatory } from './mandatory.ts';
 
 const name = (value: string): Node => ({ _type: 'AST.Identifier', value });
 const and = (...names: string[]): Node => names.map(name).reduce((left, right) => ({ _type: 'AST.BinaryOp', op: '&&', left, right }));

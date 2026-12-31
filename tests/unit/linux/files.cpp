@@ -13,6 +13,161 @@ constexpr uint64_t kOAppend = 02000, kORdwr = 2;
 
 }  // namespace
 
+TEST_CASE("rename_distinguishes_distinct_mounts_with_equal_flags") {
+  Proc g;
+  g.host.add("/a", true);
+  g.host.add("/b", true);
+  g.host.add("/a/file", false);
+  g.table.stat = [](void *u, const char *path, size_t len, uint32_t flags, armu_host_stat *out) -> int32_t {
+    const int32_t r = kTable.stat(u, path, len, flags, out);
+    if (r == 0 && len >= 2) {
+      out->reserved[0] = ARMU_HOST_ST_RDONLY;
+      out->reserved[1] = path[1] == 'a' ? 1 : 2;
+    }
+    return r;
+  };
+  Guest c;
+  c.sys(NR_renameat2, {kAtFdcwd, kPath, kAtFdcwd, kPath2, 0}, 19).finish();
+  g.start(c);
+  g.put_str(kPath, "/a/file");
+  g.put_str(kPath2, "/b/file");
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -18);  // EXDEV
+}
+
+TEST_CASE("a_hard_link_does_not_cross_into_or_out_of_a_tree_of_the_layer") {
+  struct Case { const char *from, *to; int64_t result; };
+  const Case cases[] = {
+      {"/tmp/f", "/sys/new", -18},           // EXDEV
+      {"/tmp/f", "/sys/kernel/new", -18},
+      {"/sys/kernel/f", "/tmp/new", -18},
+      {"/sys/devices/system/cpu/online", "/tmp/new", -18},
+      {"/proc/f", "/tmp/new", -18},
+      {"/proc/version", "/tmp/new", -18},
+      {"/sys/devices/system/cpu/online", "/sys/new", -30},   // EROFS: the layer's files there are read-only
+      {"/sys/kernel/f", "/sys/new", 0},
+      {"/tmp/f", "/proc/new", -2},           // procfs answers ENOENT for the name itself
+      {"/tmp/f", "/system/new", 0},
+      {"/tmp/f", "/dev/new", 0},             // the host's /dev is on the root mount
+  };
+  for (const Case &q : cases) {
+    CAPTURE(std::string(q.from));
+    CAPTURE(std::string(q.to));
+    Proc g;
+    for (const char *dir : {"/", "/tmp", "/sys", "/sys/kernel", "/proc", "/system", "/dev"}) g.host.add(dir, true);
+    for (const char *file : {"/tmp/f", "/sys/kernel/f", "/proc/f"}) g.host.add(file, false);
+    Guest c;
+    c.sys(NR_linkat, {kAtFdcwd, kPath, kAtFdcwd, kPath2, 0}, 19).finish();
+    g.start(c);
+    g.put_str(kPath, q.from);
+    g.put_str(kPath2, q.to);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), q.result);
+    CHECK_EQ(g.host.files.count(q.to), q.result == 0);
+  }
+}
+
+// Recorded on Linux 7.0 arm64. The directory that holds a final "." or ".." is the one that the path before it names.
+TEST_CASE("rename_compares_mounts_before_it_refuses_a_final_dot") {
+  constexpr int64_t kNoEnt = -2, kBusy = -16, kExist = -17, kRofs = -30, kXdev = -18, kNotDir = -20;
+  const char *online = "/sys/devices/system/cpu/online";
+  struct Case { const char *from, *to; uint64_t flags; int64_t result; };
+  const Case cases[] = {
+      {online, "/sys/.", 0, kBusy},
+      {online, "/sys/..", 0, kBusy},
+      {online, "/sys/.", 1, kExist},   // RENAME_NOREPLACE
+      {online, "/sys/x", 0, kRofs},
+      {"/sys/f", "/sys/devices/system/cpu/x", 0, kRofs},
+      {online, "/tmp/.", 0, kXdev},
+      {online, "/tmp/d/..", 0, kXdev},
+      {"/tmp/f", "/sys/.", 0, kXdev},
+      {"/tmp/f", "/sys/devices/..", 0, kXdev},
+      {"/tmp/f", "/proc/.", 0, kXdev},
+      {"/sys/.", "/tmp/x", 0, kXdev},
+      {"/sys/..", "/tmp/x", 0, kXdev},
+      {"/sys/.", "/sys/x", 0, kBusy},
+      {"/tmp/.", "/tmp/x", 1, kBusy},
+      {"/", "/tmp/x", 0, kBusy},
+      {"/", "/sys/x", 0, kXdev},
+      {"/tmp/f", "/", 0, kBusy},
+      {"/tmp/none", "/tmp/.", 0, kBusy},
+      {"/tmp/f/.", "/sys/x", 0, kNotDir},
+      {"/tmp/none/.", "/tmp/x", 0, kNoEnt},
+      {online, "/tmp/f/.", 0, kNotDir},
+      {"/tmp/f", "/tmp/d/none/..", 0, kNoEnt},
+  };
+  for (const Case &q : cases) {
+    CAPTURE(std::string(q.from));
+    CAPTURE(std::string(q.to));
+    Proc g;
+    for (const char *dir : {"/", "/tmp", "/tmp/d", "/sys", "/proc"}) g.host.add(dir, true);
+    for (const char *file : {"/tmp/f", "/sys/f"}) g.host.add(file, false);
+    Guest c;
+    c.sys(NR_renameat2, {kAtFdcwd, kPath, kAtFdcwd, kPath2, q.flags}, 19).finish();
+    g.start(c);
+    g.put_str(kPath, q.from);
+    g.put_str(kPath2, q.to);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), q.result);
+  }
+}
+
+TEST_CASE("unlink_and_rmdir_refuse_a_final_dot_by_its_kind") {
+  struct Case { const char *path; int64_t unlink, rmdir; };
+  const Case cases[] = {
+      {"/sys/.", -21, -22},    // EISDIR, EINVAL
+      {"/sys/..", -21, -39},   // EISDIR, ENOTEMPTY
+      {"/tmp/.", -21, -22},
+      {"/tmp/..", -21, -39},
+      {"/tmp/f/.", -20, -20},  // ENOTDIR
+      {"/", -21, -16},         // EISDIR, EBUSY
+  };
+  for (const Case &q : cases) {
+    CAPTURE(std::string(q.path));
+    Proc g;
+    for (const char *dir : {"/", "/tmp", "/sys"}) g.host.add(dir, true);
+    g.host.add("/tmp/f", false);
+    Guest c;
+    c.sys(NR_unlinkat, {kAtFdcwd, kPath, 0}, 19).sys(NR_unlinkat, {kAtFdcwd, kPath, 0x200}, 20).finish();
+    g.start(c);
+    g.put_str(kPath, q.path);
+    g.run();
+    CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), q.unlink);
+    CHECK_EQ(g.x(20), q.rmdir);
+  }
+}
+
+TEST_CASE("a_read_only_mount_follows_the_descriptor_for_changes_to_metadata") {
+  Proc g;
+  g.host.add("/f", false, "data");
+  g.table.fstat = [](void *u, int32_t fd, armu_host_stat *out) -> int32_t {
+    const int32_t r = kTable.fstat(u, fd, out);
+    if (r == 0 && fd >= 3) out->reserved[0] = ARMU_HOST_ST_RDONLY;
+    return r;
+  };
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0}, 19)
+      .sys(NR_fstatfs, {3, kBuf}, 20)
+      .sys(NR_fchmod, {3, 0600}, 21)
+      .sys(NR_fchown, {3, 1, 1}, 22)
+      .sys(NR_fsetxattr, {3, kPath2, 0, 0, 0}, 23)
+      .sys(NR_fremovexattr, {3, kPath2}, 24)
+      .finish();
+  g.start(c);
+  g.put_str(kPath, "/f");
+  g.put_str(kPath2, "user.test");
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.get64(kBuf + 80), ARMU_HOST_ST_RDONLY);
+  for (unsigned reg = 21; reg <= 24; reg++) CHECK_EQ(g.x(reg), -ARMU_ERRNO_EROFS);
+}
+
 TEST_CASE("test_fallocate_grows_a_file_and_stops_by_name_on_a_mode_that_belongs_to_a_file_system") {
   Proc g;
   g.host.add("/f", false, "abcd");

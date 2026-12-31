@@ -115,7 +115,8 @@ ARMUSER_FIELD(14, 0, 72, 8, 0xffffffffffffffff, ARMU_OK)            // padding
 NOTE_FIELD(1, 12, 2, 1, 0, 0xffff, ARMU_OK)                         // NT_PRSTATUS: pr_cursig
 NOTE_FIELD(1, 16, 8, 1, 0, 0xffffffffffffffff, ARMU_OK)             // pr_sigpend
 NOTE_FIELD(1, 24, 8, 1, 0, 0xffffffffffffffff, ARMU_OK)             // pr_sighold, without SIGKILL and SIGSTOP
-NOTE_FIELD(1, 32, 4, 4, 4, 0xffffffff, ARMU_OK)                     // pr_pid, pr_ppid, pr_pgrp, pr_sid, which NT_PRPSINFO gives
+NOTE_FIELD(1, 32, 4, 1, 0, 0xffffffff, ARMU_ERR_FORMAT)             // a negative tid
+NOTE_FIELD(1, 36, 4, 3, 4, 0xffffffff, ARMU_OK)                     // pr_ppid, pr_pgrp, pr_sid, which NT_PRPSINFO gives
 NOTE_FIELD(1, 112, 8, 34, 8, 0xffffffffffffffff, ARMU_OK)           // x0 to x30, sp, pc and pstate (N, Z, C, V and DIT)
 NOTE_FIELD(2, 0, 16, 32, 16, 0xffffffffffffffff, ARMU_OK)           // NT_FPREGSET: v0 to v31
 NOTE_FIELD(2, 512, 4, 1, 0, 0xffffffff, ARMU_ERR_UNIMPL)            // fpsr, bits no cpu holds

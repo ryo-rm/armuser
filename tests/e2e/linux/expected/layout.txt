@@ -1,0 +1,49 @@
+below PIE = at hint
+grow break = yes
+start code = yes
+end code = yes
+data bounds = yes
+initial break = yes
+initial sp = yes
+argv bounds = yes
+env bounds = yes
+stack holds sp and strings = yes
+heap covers growth = yes
+thread shares layout = yes
+thread sees initial stack = yes
+MAYMOVE = 0
+gap same, blocked, shrink, regrow EFAULT EFAULT EFAULT EFAULT
+absent same, blocked, shrink, regrow EFAULT EFAULT EFAULT EFAULT
+stack same, blocked, shrink, regrow same ENOMEM same same
+heap same, blocked, shrink, regrow same ENOMEM same same
+data same, blocked, shrink, regrow same ENOMEM same same
+regrown file byte = 41
+last heap page with neighbour ENOMEM
+last stack page same
+last heap page same
+growth limits brk = yes
+probe status = 0
+MAYMOVE = 1
+gap same, blocked, shrink, regrow EFAULT EFAULT EFAULT EFAULT
+absent same, blocked, shrink, regrow EFAULT EFAULT EFAULT EFAULT
+stack same, blocked, shrink, regrow same moved value 37 same same
+heap same, blocked, shrink, regrow same moved value 19 same same
+data same, blocked, shrink, regrow same moved value 1 same same
+regrown file byte = 41
+last heap page with neighbour moved value 77
+last stack page same
+last heap page same
+growth limits brk = yes
+probe status = 0
+move heap page = yes
+move it back = yes
+back in heap = yes
+keep at hint = yes
+unmap stack page = 0
+lower piece labelled stack = no
+upper piece labelled stack = yes
+stack fault reads = 0
+regrown stack byte = 42
+stack fault beside private page gets SIGSEGV = yes
+keep at stack hole hint = no
+exit 0

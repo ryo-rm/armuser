@@ -5,7 +5,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { drive, type Outcome, type Session, type StartOptions } from '@armuser/linux';
-import { built } from '../../../tests/support/built.ts';
+import { built } from '../../../tests/support/pinned.ts';
 import { SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { hostFactory } from '../../../tests/support/hosts.ts';
 

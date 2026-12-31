@@ -240,24 +240,38 @@ TEST_CASE("a_held_thread_goes_away_with_its_process_when_another_thread_exits_th
   CHECK_EQ(armu_linux_hostcall_hold(g.p, 101), ARMU_ERR_ARG);
 }
 
-TEST_CASE("a_signal_that_ends_the_process_ends_a_process_whose_thread_is_held") {
-  HostcallProc g;
-  Guest c;
-  c.fork(19);
-  hostcall(c, kCall);                       // the child parks and is never answered
-  c.spin();
-  c.parent();
-  c.sys(NR_sched_yield, {});               // the child runs first, as far as its call
-  c.sys(NR_kill, {101, 9});
-  c.sys(NR_wait4, {101, kBuf + 0x100, 0, 0}, 20).finish();
-  g.start(c);
-  CHECK_EQ(g.step(), ARMU_LINUX_HOSTCALL);
-  CHECK_EQ(g.ev.pid, 101);
-  CHECK_EQ(armu_linux_hostcall_hold(g.p, 101), ARMU_OK);
-  CHECK_EQ(g.step(), ARMU_LINUX_EXIT);
-  CHECK_EQ(g.x(20), 101);
-  CHECK_EQ(g.get32(kBuf + 0x100), 9);      // killed by SIGKILL
-  CHECK_EQ(g.state(101) == nullptr, 1);
+TEST_CASE("process_exit_reports_the_sender_when_a_child_is_held_in_a_host_call") {
+  for (uint64_t sig : {9, 15}) {
+    HostcallProc g;
+    g.uid = 1234;
+    static armu_host_process_exit child;
+    child = {};
+    g.table.process_exit = [](void *, const armu_host_process_exit *event) {
+      if (event->pid == 101) child = *event;
+    };
+    Guest c;
+    c.fork(19);
+    hostcall(c, kCall);                       // the child parks and is never answered
+    c.spin();
+    c.parent();
+    c.sys(NR_sched_yield, {});               // the child runs first, as far as its call
+    c.sys(NR_kill, {101, sig});
+    c.sys(NR_wait4, {101, kBuf + 0x100, 0, 0}, 20).finish();
+    g.start(c);
+    CHECK_EQ(g.step(), ARMU_LINUX_HOSTCALL);
+    CHECK_EQ(g.ev.pid, 101);
+    CHECK_EQ(armu_linux_hostcall_hold(g.p, 101), ARMU_OK);
+    CHECK_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(20), 101);
+    CHECK_EQ(g.get32(kBuf + 0x100), sig);
+    CHECK_EQ(g.state(101) == nullptr, 1);
+    CHECK_EQ(child.wstatus, sig);
+    CHECK_EQ(child.tid, sig == 9 ? 0 : 101);
+    CHECK_EQ(child.signal_code, 0);
+    CHECK_EQ(child.sender_pid, 100);
+    CHECK_EQ(child.sender_uid, 1234);
+    CHECK_EQ(child.fault_address, 0);
+  }
 }
 
 TEST_CASE("the_child_of_a_fork_has_the_region_and_its_calls_name_its_pid_and_its_memory") {
@@ -898,3 +912,40 @@ TEST_CASE("the_turn_of_a_held_thread_is_charged_to_the_budget") {
 }
 
 }  // namespace
+
+TEST_CASE("a_stopped_host_call_keeps_its_answer_until_continue_or_kill") {
+  for (bool kill : {false, true}) {
+    HostcallProc g;
+    Guest c;
+    hostcall(c, kCall);
+    c.raw({kMovX19X0}).finish();
+    g.start(c);
+    REQUIRE_EQ(armu_linux_set_wait_for_signal(g.p, 1), ARMU_OK);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_HOSTCALL);
+    REQUIRE_EQ(armu_linux_hostcall_hold(g.p, 100), ARMU_OK);
+    REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 19), ARMU_OK);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    REQUIRE(g.state(100) != nullptr);
+    g.state(100)->x[0] = 42;
+    REQUIRE_EQ(armu_linux_hostcall_resume(g.p, 100), ARMU_OK);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    if (kill) REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 9), ARMU_OK);
+    REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 18), ARMU_OK);
+    REQUIRE_EQ(g.step(), kill ? ARMU_LINUX_SIGNAL : ARMU_LINUX_EXIT);
+    if (kill) CHECK_EQ(g.out.signal, 9);
+    if (!kill) CHECK_EQ(g.x(19), 42);
+  }
+}
+
+TEST_CASE("a_held_call_cannot_wake_a_stopped_job") {
+  HostcallProc g;
+  Guest c;
+  hostcall(c, kCall);
+  c.finish();
+  g.start(c);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_HOSTCALL);
+  REQUIRE_EQ(armu_linux_hostcall_hold(g.p, 100), ARMU_OK);
+  REQUIRE_EQ(armu_linux_send_signal(g.p, 0, 0, 19), ARMU_OK);
+  CHECK_EQ(g.step(), ARMU_LINUX_STOP);
+  CHECK_EQ(g.out.reason, ARMU_STOP_DEADLOCK);
+}

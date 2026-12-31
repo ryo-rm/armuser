@@ -1,0 +1,16 @@
+pivot_root_test:PivotRootTest.ChangesCwdForAllProcesses  # operation not permitted at pivot_root.cc:180
+pivot_root_test:PivotRootTest.CreatesNewRoot  # operation not permitted at pivot_root.cc:81
+pivot_root_test:PivotRootTest.CurrentRootNotAMountPoint  # operation not permitted at pivot_root.cc:378
+pivot_root_test:PivotRootTest.DotDot  # operation not permitted at pivot_root.cc:217
+pivot_root_test:PivotRootTest.MovesOldRoot  # operation not permitted at pivot_root.cc:137
+pivot_root_test:PivotRootTest.NewRootNotAMountpoint  # operation not permitted at pivot_root.cc:318
+pivot_root_test:PivotRootTest.NewRootOnRootMount  # operation not permitted at pivot_root.cc:292
+pivot_root_test:PivotRootTest.NotDir  # operation not permitted at pivot_root.cc:250
+pivot_root_test:PivotRootTest.NotExist  # operation not permitted at pivot_root.cc:262
+pivot_root_test:PivotRootTest.OnSharedNewRoot  # operation not permitted at pivot_root.cc:461
+pivot_root_test:PivotRootTest.OnSharedNewRootParent  # operation not permitted at pivot_root.cc:433
+pivot_root_test:PivotRootTest.OnSharedPutOldMountpoint  # operation not permitted at pivot_root.cc:490
+pivot_root_test:PivotRootTest.PutOldNotUnderNewRoot  # operation not permitted at pivot_root.cc:351
+pivot_root_test:PivotRootTest.Success  # operation not permitted at pivot_root.cc:56
+pivot_root_test:PivotRootTest.UnreachableNewRootFails  # operation not permitted at pivot_root.cc:521
+pivot_root_test:PivotRootTest.WithoutCapability  # operation not permitted at pivot_root.cc:275

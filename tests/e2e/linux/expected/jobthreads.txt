@@ -1,0 +1,8 @@
+directed STOP = 0x137f
+tasks T T = yes
+second report = 0
+no reply = EAGAIN
+two replies
+second stop = 0x137f
+directed KILL = 9
+exit 0

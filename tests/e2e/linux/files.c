@@ -264,6 +264,16 @@ static void gift(void) {
   sys(NR_close, p[0]);
   show("vmsplice into a pipe nobody reads", sys(NR_vmsplice, p[1], v, 2, 0));
   sys(NR_close, p[1]);
+
+  static char pages[18 * 4096] __attribute__((aligned(4096)));
+  struct iovec large = { pages + 4095, 17 * 4096 };
+  sys(NR_pipe2, p, 0);
+  show("vmsplice returns when the last slot fills", sys(NR_vmsplice, p[1], &large, 1, 0));
+  show("vmsplice into the full pipe", sys(NR_vmsplice, p[1], v, 2, SPLICE_F_NONBLOCK));
+  show("read the first page fragment", sys(NR_read, p[0], buf, 1));
+  show("vmsplice two pieces with one slot free", sys(NR_vmsplice, p[1], v, 2, SPLICE_F_NONBLOCK));
+  sys(NR_close, p[0]);
+  sys(NR_close, p[1]);
 }
 
 // The kernel's answer for a file system that does not tell holes: data up to the end of the file, and one hole at the end. The layer's files come from the host

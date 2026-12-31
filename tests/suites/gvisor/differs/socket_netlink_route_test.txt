@@ -1,0 +1,78 @@
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddAndRemoveRoute/0  # operation not permitted at socket_netlink_route.cc:2287
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddAndRemoveRoute/1  # operation not permitted at socket_netlink_route.cc:2287
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddAndRemoveRule/0  # operation not permitted at socket_netlink_route.cc:3459
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddAndRemoveRule/1  # operation not permitted at socket_netlink_route.cc:3459
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddressMulticastGroup/0  # protocol not available at socket_netlink_route.cc:5274
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddressMulticastGroup/1  # protocol not available at socket_netlink_route.cc:5274
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddressPrefixRouteMulticastGroup/0  # operation not permitted at socket_netlink_route.cc:5741
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.AddressPrefixRouteMulticastGroup/1  # operation not permitted at socket_netlink_route.cc:5741
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.DeleteDefaultRouteWithoutGateway/0  # no such file or directory at socket_netlink_route.cc:2413
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.DeleteDefaultRouteWithoutGateway/1  # no such file or directory at socket_netlink_route.cc:2413
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrFromDumpMessage/0  # operation not permitted at socket_netlink_route.cc:5473
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrFromDumpMessage/1  # operation not permitted at socket_netlink_route.cc:5473
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrLocalAndPeer/0  # operation not permitted at socket_netlink_route.cc:5669
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrLocalAndPeer/1  # operation not permitted at socket_netlink_route.cc:5669
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrTwoLocals/0  # operation not permitted at socket_netlink_route.cc:5701
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrTwoLocals/1  # operation not permitted at socket_netlink_route.cc:5701
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrUnspecAndLabel/0  # operation not permitted at socket_netlink_route.cc:5448
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrUnspecAndLabel/1  # operation not permitted at socket_netlink_route.cc:5448
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrWithoutLocal/0  # operation not permitted at socket_netlink_route.cc:5520
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrWithoutLocal/1  # operation not permitted at socket_netlink_route.cc:5520
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewDefaultRouteWithoutGateway/0  # no such file or directory at socket_netlink_route.cc:2309
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewDefaultRouteWithoutGateway/1  # no such file or directory at socket_netlink_route.cc:2309
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.RouteMulticastGroup/0  # protocol not available at socket_netlink_route.cc:5793
+socket_netlink_route_test:NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.RouteMulticastGroup/1  # protocol not available at socket_netlink_route.cc:5793
+socket_netlink_route_test:NetlinkRouteTest.AddAndRemoveAddr  # operation not permitted at socket_netlink_route.cc:1257
+socket_netlink_route_test:NetlinkRouteTest.DeleteIpv6RouteIgnoresType  # no such file or directory at socket_netlink_route.cc:3311
+socket_netlink_route_test:NetlinkRouteTest.GetAddrRoot  # assertion failed at socket_netlink_route.cc:1192
+socket_netlink_route_test:NetlinkRouteTest.GetLinkByIndex  # assertion failed at socket_netlink_route.cc:331
+socket_netlink_route_test:NetlinkRouteTest.GetLinkByIndexNotFound  # operation not supported at socket_netlink_route.cc:817
+socket_netlink_route_test:NetlinkRouteTest.GetLinkByName  # assertion failed at socket_netlink_route.cc:331
+socket_netlink_route_test:NetlinkRouteTest.GetLinkByNameNotFound  # operation not supported at socket_netlink_route.cc:846
+socket_netlink_route_test:NetlinkRouteTest.GetRouteDump  # assertion failed at socket_netlink_route.cc:1342
+socket_netlink_route_test:NetlinkRouteTest.GetRouteFamilyMismatch  # assertion failed at socket_netlink_route.cc:1614
+socket_netlink_route_test:NetlinkRouteTest.GetRouteOversizedDestination  # assertion failed at socket_netlink_route.cc:1528
+socket_netlink_route_test:NetlinkRouteTest.GetRoutePrefSrc  # assertion failed at socket_netlink_route.cc:1816
+socket_netlink_route_test:NetlinkRouteTest.GetRouteRequest  # assertion failed at socket_netlink_route.cc:1441
+socket_netlink_route_test:NetlinkRouteTest.GetRouteRoot  # assertion failed at socket_netlink_route.cc:1760
+socket_netlink_route_test:NetlinkRouteTest.GetRouteShortRequest  # operation not supported at socket_netlink_route.cc:1735
+socket_netlink_route_test:NetlinkRouteTest.GetRouteUnreachable  # no such file or directory at socket_netlink_route.cc:1848
+socket_netlink_route_test:NetlinkRouteTest.GetRuleDump  # assertion failed at socket_netlink_route.cc:3390
+socket_netlink_route_test:NetlinkRouteTest.IPv4MappedPeerHasNoScopeID  # operation not permitted at socket_netlink_route.cc:625
+socket_netlink_route_test:NetlinkRouteTest.LinkChangeMulticast  # no such file or directory at socket_netlink_route.cc:682
+socket_netlink_route_test:NetlinkRouteTest.LinkDownIPv6MulticastGroups  # no such file or directory at socket_netlink_route.cc:5851
+socket_netlink_route_test:NetlinkRouteTest.LinkMulticastGroupBasic  # operation not permitted at socket_netlink_route.cc:5001
+socket_netlink_route_test:NetlinkRouteTest.LinkMulticastGroupEnobufs  # operation not permitted at socket_netlink_route.cc:6165
+socket_netlink_route_test:NetlinkRouteTest.LinkMulticastGroupNoSelfBroadcast  # operation not permitted at socket_netlink_route.cc:6438
+socket_netlink_route_test:NetlinkRouteTest.LinkMulticastGroupNoop  # operation not permitted at socket_netlink_route.cc:6112
+socket_netlink_route_test:NetlinkRouteTest.LinkMulticastGroupUserToUserSend  # operation not supported at socket_netlink_route.cc:6237
+socket_netlink_route_test:NetlinkRouteTest.LinkUp  # operation not permitted at socket_netlink_route.cc:608
+socket_netlink_route_test:NetlinkRouteTest.LinkedToNetns  # no such file or directory at socket_netlink_route.cc:1291
+socket_netlink_route_test:NetlinkRouteTest.ListMembershipsLargeBuffer  # protocol not available at socket_netlink_route.cc:182
+socket_netlink_route_test:NetlinkRouteTest.ListMembershipsSizeProbe  # protocol not available at socket_netlink_route.cc:169
+socket_netlink_route_test:NetlinkRouteTest.ListMembershipsTruncated  # protocol not available at socket_netlink_route.cc:213
+socket_netlink_route_test:NetlinkRouteTest.NewAddrLabelLength  # operation not permitted at socket_netlink_route.cc:5563
+socket_netlink_route_test:NetlinkRouteTest.NewAddrOtherLabel  # operation not permitted at socket_netlink_route.cc:5611
+socket_netlink_route_test:NetlinkRouteTest.NewRouteDestinationFamily  # no such file or directory at socket_netlink_route.cc:2846
+socket_netlink_route_test:NetlinkRouteTest.NewRouteDestinationShorterThanPrefix  # no such file or directory at socket_netlink_route.cc:2942
+socket_netlink_route_test:NetlinkRouteTest.NewRouteFamilyMismatch  # no such file or directory at socket_netlink_route.cc:2481
+socket_netlink_route_test:NetlinkRouteTest.NewRouteGatewayNotOnLink  # no such file or directory at socket_netlink_route.cc:4443
+socket_netlink_route_test:NetlinkRouteTest.NewRouteGatewayOnLink  # no such file or directory at socket_netlink_route.cc:4485
+socket_netlink_route_test:NetlinkRouteTest.NewRouteRejectTypeWithNexthop  # no such file or directory at socket_netlink_route.cc:2999
+socket_netlink_route_test:NetlinkRouteTest.NewRouteTypeOutOfRange  # no such file or directory at socket_netlink_route.cc:3268
+socket_netlink_route_test:NetlinkRouteTest.NewRouteUnspecType  # no such file or directory at socket_netlink_route.cc:3183
+socket_netlink_route_test:NetlinkRouteTest.NewRouteUnsupportedFamily  # no such file or directory at socket_netlink_route.cc:2616
+socket_netlink_route_test:NetlinkRouteTest.NewRouteUnsupportedType  # no such file or directory at socket_netlink_route.cc:3084
+socket_netlink_route_test:NetlinkRouteTest.NewRouteWithDestinationGatewayFamily  # no such file or directory at socket_netlink_route.cc:2714
+socket_netlink_route_test:NetlinkRouteTest.NewRouteWithDestinationUnsupportedFamily  # no such file or directory at socket_netlink_route.cc:2658
+socket_netlink_route_test:NetlinkRouteTest.NoPasscredNoCreds  # operation not supported at socket_netlink_route.cc:3634
+socket_netlink_route_test:NetlinkRouteTest.PasscredCreds  # operation not supported at socket_netlink_route.cc:3680
+socket_netlink_route_test:NetlinkRouteTest.ProcNetDevStableAcrossCalls  # no such file or directory at socket_netlink_route.cc:3896
+socket_netlink_route_test:NetlinkRouteTest.RecvmsgTruncPeek  # assertion failed at socket_netlink_route.cc:3618
+socket_netlink_route_test:NetlinkRouteTest.RemoveLinkByIndexNotFound  # operation not supported at socket_netlink_route.cc:921
+socket_netlink_route_test:NetlinkRouteTest.RemoveLinkByNameNotFound  # operation not permitted at socket_netlink_route.cc:951
+socket_netlink_route_test:NetlinkRouteTest.RemoveLoopbackByIndex  # operation not permitted at socket_netlink_route.cc:899
+socket_netlink_route_test:NetlinkRouteTest.RemoveLoopbackByName  # operation not permitted at socket_netlink_route.cc:876
+socket_netlink_route_test:NetlinkRouteTest/SockOptTest.GetSockOpt/5  # operation not supported at socket_netlink_route.cc:111
+socket_netlink_route_test:_/NetlinkSetLinkTest.ChangeMTU/0  # no such file or directory at socket_netlink_route.cc:482
+socket_netlink_route_test:_/NetlinkSetLinkTest.ChangeMTU/1  # no such file or directory at socket_netlink_route.cc:482

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // With shared memory: what a cpu counts of its entries into decoded pages without compiled code (mod.rs, enter), against the threshold
 // (jit.h): a table of PLACES places in the cpu (vmem.rs, Remembered), which only a run of that cpu writes, so that counting an entry is a
 // plain load and store of the cpu's own memory. A count in the page itself, as without shared memory, costs a sequentially consistent store
@@ -28,7 +30,7 @@ impl Heat {
 
     #[inline(always)]
     pub(super) fn warming(&mut self, s: u32, heat: &AtomicU32, threshold: u32) -> bool {
-        let Some(p) = self.0.get_mut(s as usize % PLACES) else { return true };
+        let Some(p) = self.0.get_mut(crate::bits::index(s) % PLACES) else { return true };
         if p.serial == s {
             if p.n >= threshold {
                 return false;
@@ -50,7 +52,7 @@ impl Heat {
     // The page with the serial s is counted no more: it got compiled code or was refused. Its place is free.
     #[inline(always)]
     pub(super) fn done(&mut self, s: u32) {
-        if let Some(p) = self.0.get_mut(s as usize % PLACES) {
+        if let Some(p) = self.0.get_mut(crate::bits::index(s) % PLACES) {
             if p.serial == s {
                 *p = Place { serial: 0, n: 0 };
             }

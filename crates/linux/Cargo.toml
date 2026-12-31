@@ -19,6 +19,7 @@ name = "armuser_linux"
 [dependencies]
 armuser-core.workspace = true
 armuser-elf.workspace = true
+armuser-linux-logic.workspace = true
 
 [features]
 default = ["aarch32"]

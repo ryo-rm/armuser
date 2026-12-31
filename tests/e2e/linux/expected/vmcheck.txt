@@ -1,0 +1,15 @@
+flags = EINVAL
+empty local = 0
+bad local = EFAULT
+empty remote = 0
+bad remote = EFAULT
+remote count = EINVAL
+no process = ESRCH
+flags = EINVAL
+empty local = 0
+bad local = EFAULT
+empty remote = 0
+bad remote = EFAULT
+remote count = EINVAL
+no process = ESRCH
+exit 0

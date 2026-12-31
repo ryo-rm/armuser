@@ -1,40 +1,27 @@
+#![forbid(unsafe_code)]
 // Memory that more than one mapping shows, in one process or in several (linux.h, "Shared memory"): the object that holds the bytes, and the
 // records of the ranges of a process that show one. The pages are kept and shown by guest/shared.rs.
 use crate::guest::Frame;
 use crate::host::Host;
 use crate::shared_file::Backing;
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::mem::ManuallyDrop;
-use std::rc::Rc;
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use core::cell::{Cell, RefCell};
+use core::mem::ManuallyDrop;
 
-const PAGE: u64 = 4096;
+use armuser_linux_logic::addr::PAGE;
+use armuser_linux_logic::io::byte_count;
+pub(crate) use armuser_linux_logic::mm::shared::{inside, object_offset, position, span};
 
-// The pages [first, end) that the len bytes at addr touch, as addresses. None when the range wraps past 2^64 or ends in the last page.
-pub(crate) fn span(addr: u64, len: u64) -> Option<(u64, u64)> {
-    let end = addr.checked_add(len)?.checked_add(PAGE - 1)? & !(PAGE - 1);
-    Some((addr & !(PAGE - 1), end))
+#[cfg(armuser_sched_trace)]
+pub(crate) fn trace_word(value: u64) -> u32 {
+    armuser_linux_logic::args::int(value).cast_unsigned()
 }
 
-// How much of a write of n bytes at pos goes into a file of size bytes that may not grow: all of it when it ends inside. A kernel writes such a file
-// page by page and stops before the first page that does not end inside it.
-pub(crate) fn inside(size: u64, pos: u64, n: u64) -> u64 {
-    if pos.saturating_add(n) <= size {
-        n
-    } else {
-        n.min((size / PAGE * PAGE).saturating_sub(pos))
-    }
-}
-// The page of an object and the byte in it that the address addr shows, where a mapping that starts at start shows the object from offset on.
-// None for an address below the mapping and for a position past 2^64.
-pub(crate) fn position(addr: u64, start: u64, offset: u64) -> Option<(u64, usize)> {
-    let at = addr.checked_sub(start)?.checked_add(offset)?;
-    Some((at / PAGE, (at % PAGE) as usize))
-}
-
-// The byte of an object that addr shows, in a mapping at start of the object from offset on. None as for position.
-pub(crate) fn object_offset(addr: u64, start: u64, offset: u64) -> Option<u64> {
-    addr.checked_sub(start)?.checked_add(offset)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Views {
+    Hidden,
+    Visible,
 }
 
 // Why an object gives no page.
@@ -67,6 +54,7 @@ impl Object {
     pub(crate) fn new(host: Host, budget: u64, len: u64) -> Rc<Object> {
         Rc::new(Object::made(host, budget, len, None))
     }
+    #[expect(clippy::too_many_arguments, reason = "memory files and System V segments pass separate names and inode numbers")]
     pub(crate) fn named(host: Host, budget: u64, len: u64, ino: u64, name: Vec<u8>) -> Rc<Object> {
         let mut object = Object::made(host, budget, len, None);
         object.shown = Some((ino, name.into()));
@@ -76,7 +64,7 @@ impl Object {
     pub(crate) fn of_file(host: Host, budget: u64, file: Backing) -> Rc<Object> {
         let object = Rc::new(Object::made(host, budget, 0, Some(ManuallyDrop::new(file))));
         #[cfg(armuser_sched_trace)]
-        crate::share_log::record(crate::share_log::FILE_SIZE, [0, 0, 0, object.id, object.pages() as u32, 0]);
+        crate::share_log::record(crate::share_log::FILE_SIZE, [0, 0, 0, object.id, trace_word(object.pages()), 0]);
         object
     }
     fn made(host: Host, budget: u64, len: u64, file: Option<ManuallyDrop<Backing>>) -> Object {
@@ -89,7 +77,7 @@ impl Object {
             pages: RefCell::default(),
             ino: {
                 let made = &host.state().objects;
-                made.set(made.get() + 1);
+                made.set(made.get().saturating_add(1));
                 made.get()
             },
             #[cfg(armuser_sched_trace)]
@@ -115,13 +103,13 @@ impl Object {
     pub(crate) fn extend_to(&self, size: u64) {
         if size > self.len.get() {
             #[cfg(armuser_sched_trace)]
-            crate::share_log::record(crate::share_log::SIZE, [0, 0, 0, self.id, size.div_ceil(PAGE) as u32, 0]);
+            crate::share_log::record(crate::share_log::SIZE, [0, 0, 0, self.id, trace_word(size.div_ceil(PAGE)), 0]);
             self.len.set(size);
         }
     }
-    // A memory file that grows keeps what was stored past its end, as in Linux; a file of the host does not. gone: no page map shows a page wholly
+    // A memory file that grows keeps what was stored past its end, as in Linux; a file of the host does not. Hidden means no page map shows a page wholly
     // beyond size; otherwise those pages stay until the object goes.
-    pub(crate) fn resize(&self, size: u64, gone: bool) {
+    pub(crate) fn resize(&self, size: u64, views: Views) {
         let old = match &self.file {
             Some(file) => file.replace_size(size),
             None => self.len.replace(size),
@@ -132,12 +120,12 @@ impl Object {
         #[cfg(armuser_sched_trace)]
         {
             let kind = if self.file.is_some() { crate::share_log::FILE_SIZE } else { crate::share_log::SIZE };
-            crate::share_log::record(kind, [u32::from(gone), 0, 0, self.id, size.div_ceil(PAGE) as u32, 0]);
+            crate::share_log::record(kind, [u32::from(views == Views::Hidden), 0, 0, self.id, trace_word(size.div_ceil(PAGE)), 0]);
         }
         if size < old || self.file.is_some() {
             self.zero_from(old.min(size));
         }
-        if gone {
+        if views == Views::Hidden {
             self.forget_from(size.div_ceil(PAGE));
         }
     }
@@ -177,7 +165,7 @@ impl Object {
             return Err(Miss::Short);
         };
         #[cfg(armuser_sched_trace)]
-        crate::share_log::record(crate::share_log::ALLOC, [0, 0, 0, self.id, index as u32, frame.id]);
+        crate::share_log::record(crate::share_log::ALLOC, [0, 0, 0, self.id, trace_word(index), frame.id]);
         let p = frame.ptr();
         self.pages.borrow_mut().insert(index, frame);
         Ok(p)
@@ -187,9 +175,9 @@ impl Object {
         let gone = self.pages.borrow_mut().split_off(&first);
         #[cfg(armuser_sched_trace)]
         for (&index, frame) in gone.iter() {
-            crate::share_log::record(crate::share_log::FREE, [0, 0, 0, self.id, index as u32, frame.id]);
+            crate::share_log::record(crate::share_log::FREE, [0, 0, 0, self.id, trace_word(index), frame.id]);
         }
-        self.host.state().release(gone.len() as u64 * PAGE);
+        self.host.state().release(byte_count(gone.len()).saturating_mul(PAGE));
     }
     // The pages in [first, end) that were made.
     pub(crate) fn residents(&self, first: u64, end: u64) -> Vec<u64> {
@@ -209,9 +197,9 @@ impl Drop for Object {
         let pages = self.pages.get_mut();
         #[cfg(armuser_sched_trace)]
         for (&index, frame) in pages.iter() {
-            crate::share_log::record(crate::share_log::FREE, [0, 0, 0, self.id, index as u32, frame.id]);
+            crate::share_log::record(crate::share_log::FREE, [0, 0, 0, self.id, trace_word(index), frame.id]);
         }
-        self.host.state().release(pages.len() as u64 * PAGE);
+        self.host.state().release(byte_count(pages.len()).saturating_mul(PAGE));
     }
 }
 
@@ -268,7 +256,7 @@ impl Shares {
             .take_while(|(k, _)| *k < hi)
             .map(|(k, s)| {
                 let a = (*k).max(lo);
-                (a, Share { end: s.end.min(hi), at: s.at.advanced(a - k), exec: s.exec })
+                (a, Share { end: s.end.min(hi), at: s.at.advanced(a.abs_diff(*k)), exec: s.exec })
             })
             .collect()
     }
@@ -280,14 +268,14 @@ impl Shares {
         }
         let mut i = self.past(start);
         if let Some((k, below)) = i.checked_sub(1).and_then(|b| self.0.get(b)) {
-            if below.end == start && below.exec == share.exec && below.at.continues(start - k, &share.at) {
+            if below.end == start && below.exec == share.exec && below.at.continues(start.abs_diff(*k), &share.at) {
                 (start, share.at) = (*k, below.at.clone());
-                i -= 1;
+                i = i.saturating_sub(1);
                 self.0.remove(i);
             }
         }
         if let Some((k, above)) = self.0.get(i) {
-            if *k == share.end && above.exec == share.exec && share.at.continues(share.end - start, &above.at) {
+            if *k == share.end && above.exec == share.exec && share.at.continues(share.end.abs_diff(start), &above.at) {
                 share.end = above.end;
                 self.0.remove(i);
             }
@@ -301,16 +289,17 @@ impl Shares {
         }
         let first = self.past(lo);
         let n = self.0.iter().skip(first).take_while(|(k, _)| *k < hi).count();
-        let met: Vec<(u64, Share)> = self.0.drain(first..first + n).collect();
+        let met: Vec<(u64, Share)> = self.0.drain(first..first.saturating_add(n)).collect();
         for (k, s) in met {
             if k < lo {
                 self.insert(k, Share { end: lo, at: s.at.clone(), ..s });
             }
             if s.end > hi {
-                self.insert(hi, Share { end: s.end, at: s.at.advanced(hi - k), ..s });
+                self.insert(hi, Share { end: s.end, at: s.at.advanced(hi.abs_diff(k)), ..s });
             }
         }
     }
+    #[expect(clippy::fn_params_excessive_bools, reason = "guest memory supplies the execute bit")]
     pub(crate) fn set_exec(&mut self, lo: u64, hi: u64, exec: bool) {
         let parts = self.within(lo, hi);
         if parts.iter().all(|(_, s)| s.exec == exec) {
@@ -356,66 +345,4 @@ mod tests {
 }
 
 #[cfg(kani)]
-mod proofs {
-    use super::{inside, object_offset, position, span, PAGE};
-
-    #[kani::proof]
-    fn a_word_of_an_object_is_named_alike_in_every_mapping() {
-        let (addr, start, offset): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
-        let (other, moved, further): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
-        let here = object_offset(addr, start, offset);
-        let there = object_offset(other, moved, further);
-        match here {
-            Some(at) => assert!(addr >= start && at as u128 == (addr - start) as u128 + offset as u128),
-            None => assert!(addr < start || (addr - start) as u128 + offset as u128 >= 1u128 << 64),
-        }
-        if let (Some(a), Some(b)) = (here, there) {
-            assert!((a == b) == ((addr - start) as u128 + offset as u128 == (other - moved) as u128 + further as u128));
-            kani::cover!(a == b && start != moved && offset != further);
-        }
-    }
-
-    // The span of any address and length is whole pages that hold the range, or nothing where the range wraps.
-    #[kani::proof]
-    fn a_span_holds_its_range_and_does_not_wrap() {
-        let (addr, len): (u64, u64) = (kani::any(), kani::any());
-        match span(addr, len) {
-            Some((first, end)) => {
-                assert!(first % PAGE == 0 && end % PAGE == 0);
-                assert!(first <= addr && addr - first < PAGE);
-                assert!(end >= addr + len && end - (addr + len) < PAGE);
-                kani::cover!(len > PAGE);
-            }
-            None => assert!(addr as u128 + len as u128 + PAGE as u128 > 1u128 << 64),
-        }
-    }
-
-    #[kani::proof]
-    fn a_write_to_a_file_that_may_not_grow_stays_inside_it() {
-        let (size, pos, n): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
-        kani::assume(pos.checked_add(n).is_some());
-        let take = inside(size, pos, n);
-        assert!(take <= n);
-        if take > 0 {
-            assert!(pos + take <= size);
-        }
-        if pos + n <= size {
-            assert!(take == n);
-        }
-        kani::cover!(take > 0 && take < n);
-    }
-
-    // The position of any address in an object is the distance from the start of the mapping added to the offset, without overflow.
-    #[kani::proof]
-    fn a_position_is_the_offset_and_the_distance() {
-        let (addr, start, offset): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
-        match position(addr, start, offset) {
-            Some((index, within)) => {
-                assert!(addr >= start && (within as u64) < PAGE);
-                assert!(index as u128 * PAGE as u128 + within as u128 == (addr - start) as u128 + offset as u128);
-                kani::cover!(index > 0 && within > 0);
-            }
-            None => assert!(addr < start || (addr - start) as u128 + offset as u128 >= 1u128 << 64),
-        }
-    }
-}
+mod proofs;

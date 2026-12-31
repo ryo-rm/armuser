@@ -1,0 +1,7 @@
+moved = 7
+other view = 8
+private = 91
+shared = 12
+private = 91
+shared = 13
+exit 0
