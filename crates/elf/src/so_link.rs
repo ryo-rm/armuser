@@ -224,7 +224,7 @@ impl<'s> Link<'s, '_> {
             match self.search(from, &Name::new(name)) {
                 Some((_, sym)) if sym.shndx == SHN_ABS => Bound::Address(sym.value),
                 Some((object, sym)) => Bound::Def { object, sym },
-                None => match self.resolver.resolve(name_z, sym.info) {
+                None => match self.resolver.resolve(from, name_z, sym.info) {
                     Some(address) => Bound::Address(address),
                     None if sym.bind() == STB_WEAK => Bound::Null,
                     None => Bound::Address(self.unresolved_address(from, &sym, name)?),
