@@ -7,7 +7,6 @@
     "snapshot": "node scripts/snapshot.ts",
     "dev": "cf dev",
     "build": "cf build",
-    "deploy": "cf deploy",
     "typecheck": "cf workers types && tsc --noEmit",
     "test": "npm run typecheck && tsc -p test && vitest run"
   },

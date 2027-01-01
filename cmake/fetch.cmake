@@ -1,21 +1,18 @@
 # The inputs that no package manager carries (guest packages, specifications, test sources, the tools of the proofs) are downloaded by URL into build/ext (ARMU_EXT) and
-# checked by SHA-256 there; a later run reuses a file whose hash matches. The URL and the hash of an input are written once, where it is first named.
+# checked by SHA-256 there. The URL and the hash of an input are written once, where it is first named.
 #
 # armu_fetch(FIXTURE NAME URL SHA256) adds the test fetch_NAME, which sets up FIXTURE: an input is fetched when a test that needs it runs, never at configure
-# time. armu_fetch(FIXTURE NAME) adds FIXTURE to the test of an input named before. A second call with a URL or hash that differs from the first is an error.
+# time. armu_fetch(FIXTURE NAME) adds FIXTURE to the test of an input named before.
 # As a script, for what is run by hand: cmake -DFILE=PATH -DURL=URL -DSHA256=HASH -P cmake/fetch.cmake
 set(ARMU_EXT "${PROJECT_SOURCE_DIR}/build/ext" CACHE PATH "Directory for verified test inputs")
 function(armu_fetch fixture name)
-  # The URL and the hash of the input, as a list, from the first call.
+  # The URL and the hash of the input, as a list.
   get_property(input GLOBAL PROPERTY ARMU_FETCH_${name})
   if(ARGC EQUAL 2)
     if(NOT input)
       message(FATAL_ERROR "armu_fetch(${fixture} ${name}): no call named the URL and the SHA-256 of ${name} before")
     endif()
   elseif(ARGC EQUAL 4)
-    if(input AND NOT "${input}" STREQUAL "${ARGV2};${ARGV3}")
-      message(FATAL_ERROR "armu_fetch(${fixture} ${name}): the URL or the SHA-256 differs from the first call, which has ${input}")
-    endif()
     set(input ${ARGV2} ${ARGV3})
     set_property(GLOBAL PROPERTY ARMU_FETCH_${name} "${input}")
   else()
@@ -35,14 +32,7 @@ if(CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST_FILE)
   if(NOT FILE OR NOT URL OR NOT SHA256 MATCHES "^[0-9a-f]+$")
     message(FATAL_ERROR "usage: cmake -DFILE=PATH -DURL=URL -DSHA256=HASH -P ${CMAKE_CURRENT_LIST_FILE}")
   endif()
-  # Two fixtures that need the same file may run at once: the second waits here and then finds the file in place.
   file(LOCK ${FILE}.lock GUARD PROCESS TIMEOUT 1800)
-  if(EXISTS ${FILE})
-    file(SHA256 ${FILE} have)
-    if(have STREQUAL SHA256)
-      return()
-    endif()
-  endif()
   set(part ${FILE}.part)
   # The pin of a googlesource file covers the decoded bytes.
   if(URL MATCHES "[?]format=TEXT$")

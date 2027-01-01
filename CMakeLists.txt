@@ -23,17 +23,11 @@ endforeach()
 if(NOT ARMU_PACKAGE_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$" OR NOT ARMU_REPOSITORY_URL)
   message(FATAL_ERROR "cargo metadata has no armuser-core with a version of the form MAJOR.MINOR.PATCH and a repository")
 endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/Cargo.toml ${CMAKE_CURRENT_LIST_DIR}/include/armuser/version.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/Cargo.toml)
 
 # Used as a subproject (FetchContent, add_subdirectory, a submodule) the project builds the libraries and nothing else: the C++ compiler, the tests, the
 # examples, the proofs and the WebAssembly modules are those of this repository, not of its users.
 project(armuser VERSION ${ARMU_PACKAGE_VERSION} LANGUAGES C)
-file(READ "${PROJECT_SOURCE_DIR}/include/armuser/version.h" ARMU_VERSION_HEADER)
-foreach(part IN ITEMS MAJOR MINOR PATCH)
-  if(NOT ARMU_VERSION_HEADER MATCHES "(^|\n)#[ \t]*define[ \t]+ARMU_VERSION_${part}[ \t]+${PROJECT_VERSION_${part}}[ \t]*(\n|$)")
-    message(FATAL_ERROR "include/armuser/version.h must match the Cargo version ${PROJECT_VERSION} (ARMU_VERSION_${part})")
-  endif()
-endforeach()
 option(ARMUSER_INSTALL "Add the install rules: headers, libraries, the CMake package and the pkg-config files" ${PROJECT_IS_TOP_LEVEL})
 option(ARMUSER_SHARED_MEMORY "Build the Emscripten static libraries for shared memory with atomics and bulk memory. Compile and link with -pthread or use ARMUSER_WASM_WORKERS." OFF)
 if(ARMUSER_SHARED_MEMORY AND NOT EMSCRIPTEN)

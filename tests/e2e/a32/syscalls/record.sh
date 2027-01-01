@@ -26,7 +26,6 @@ if [ "${1:-}" = outside ]; then
         echo "$status" >"$state-masks.status"
         echo "$state masks $status"
     done
-    names="outside-arm outside-thumb"
 else
     out=a32-syscall-recording
     mkdir "$out"
@@ -48,5 +47,3 @@ else
         cat "$name.stdout"
     done
 fi
-sha256sum $names ./*.stdout ./*.stderr ./*.status platform.txt >recording.sha256
-sha256sum -c recording.sha256

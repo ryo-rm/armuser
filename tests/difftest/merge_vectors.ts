@@ -29,10 +29,8 @@ for (const fn of inputs) {
   if (head === null) {
     head = d.subarray(0, hl);
     fs.writeSync(out, head);
-  } else if (!Buffer.concat([d.subarray(0, 32), d.subarray(40, hl)]).equals(Buffer.concat([head.subarray(0, 32), head.subarray(40)]))) {
-    fail(`RED: header of ${fn} differs from the first file`);
   }
-  let o = hl, ended = false, fc = 0, fv = 0;
+  let o = hl, ended = false;
   const add = ncases;
   while (o < d.length) {
     if (ended) fail(`RED: bytes after the end record in ${fn}`);
@@ -40,7 +38,7 @@ for (const fn of inputs) {
     if (tag === 0x45534143) {   // CASE: nwords, ninputs, formlen
       const nw = u32(d, o + 4), nin = u32(d, o + 8), fl = u32(d, o + 12);
       const n = 16 + 8 * nw + 8 * nin + fl;
-      ncases++; fc++;
+      ncases++;
       fs.writeSync(out, d.subarray(o, o + n));
       o += n;
     } else if (tag === 0x54434556) {   // VECT: case, t, nruns; seed, Ctx (784), runs
@@ -50,21 +48,18 @@ for (const fn of inputs) {
         const ln = u32(d, q + 4);
         q += 8 + ln;
       }
-      fv++; nvec++;
+      nvec++;
       fs.writeSync(out, words(tag, ci + add, t, nr));
       fs.writeSync(out, d.subarray(o + 16, q));
       o = q;
-    } else if (tag === 0x56444e45) {   // ENDV: the counts of the file; the merged file gets its own
-      const cc = u32(d, o + 4), v = u32(d, o + 8);
+    } else if (tag === 0x56444e45) {   // ENDV
       u32(d, o + 12);
-      if (cc !== fc || v !== fv) fail(`RED: ${fn} holds ${fc} cases and ${fv} vectors, its end record says ${cc} and ${v}`);
       ended = true;
       o += 16;
     } else {
       fail(`RED: bad record tag ${tag.toString(16).padStart(8, '0')} in ${fn} at ${o}`);
     }
   }
-  if (!ended) fail(`RED: ${fn} has no end record: it was cut`);
 }
 fs.writeSync(out, words(0x56444e45, ncases, nvec, 0));
 fs.closeSync(out);

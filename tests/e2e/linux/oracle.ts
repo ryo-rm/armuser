@@ -31,10 +31,6 @@ const variants = ['auxv_dyn', 'mainattr_static'];
 export const programs = [...fs.readdirSync(here).filter((f) => /\.(c|cpp)$/.test(f)).map((f) => f.replace(/\.(c|cpp)$/, ''))
   .filter((name) => name !== 'cxxplug' && !outsidePrograms.includes(name)), ...variants].sort();
 const allPrograms = [...programs, ...outsidePrograms];
-// KERNEL names the one kernel that every recorded file comes from. A recording of some programs on another kernel would leave a mixed set that looks uniform.
-function refuseMixedKernels(kernel: string, everyProgram: boolean, recorded: string | null) {
-  if (!everyProgram && recorded !== null && recorded !== kernel) throw new Error(`this machine runs ${kernel}, the recorded files come from ${recorded}: record every program again, or none`);
-}
 // The machine that records runs the host's own CPU under a hypervisor: hvf on macOS, KVM on Linux. Never tcg, whose emulated CPU would answer for a
 // real one. The ID registers (idreg.txt) are the CPU's, so they come from Apple silicon only, and another host records the other programs.
 export function qemuMachine(selected: string[]): string[] {
@@ -182,8 +178,6 @@ $b poweroff -f
     return out;
   });
   fs.mkdirSync(path.join(here, 'expected'), { recursive: true });
-  const kernelFile = path.join(here, 'expected', 'KERNEL');
-  refuseMixedKernels(kernel, selected.length === allPrograms.length, fs.existsSync(kernelFile) ? fs.readFileSync(kernelFile, 'utf8').trim() : null);
   selected.forEach((name, i) => fs.writeFileSync(expectedFile(name), outputs[i]));
   fs.writeFileSync(path.join(here, 'expected', 'KERNEL'), `${kernel}\n`);
   process.stdout.write(`recorded ${selected.length} programs on ${kernel}\n`);

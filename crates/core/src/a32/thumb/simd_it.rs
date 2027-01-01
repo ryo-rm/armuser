@@ -41,3 +41,9 @@ fn half(w: u32) -> bool {
         || w & 0xef80_0e90 == 0xef80_0c10 && w & 0x0030_0000 == 0x0030_0000
         || float_misc
 }
+
+// The unconditional forms of coprocessors 9 to 11 and the half-precision data operations and VMOV to and from a core register are undefined in an IT block,
+// whatever the condition of the slot says. VLDR and VSTR of a half are not.
+pub(super) fn refused_in_it(w: u32) -> bool {
+    w >> 24 == 0xfe && matches!(w >> 8 & 15, 9..=11) || w & 0x0c00_0f00 == 0x0c00_0900 && w >> 24 & 15 == 14 && w >> 28 != 15
+}

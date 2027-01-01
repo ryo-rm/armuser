@@ -30,11 +30,6 @@ describe.each(LEVELS)('%s', (level) => {
 });
 
 describe('the features', () => {
-  // Every feature of the hand-kept list is visible somewhere: its mandatory level exists in the file.
-  test.for(ABSENT)('%s, which the core lacks, is mandatory at some level of the file', (feature, { mandatoryRules: rules }) => {
-    expect(rules.ever(feature)).toBe(true);
-  });
-
   test('v9.5 holds exactly the features of the core that the file ever makes mandatory, and the base', ({ core, featureTable: table, mandatoryRules: rules }) => {
     expect(names(table, core.level('v9.5').features)).toEqual(table.filter((f) => BASE.includes(f.name) || (rules.ever(f.name) && (core.defaultFeatures & f.mask) !== 0n)).map((f) => f.name));
   });

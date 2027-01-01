@@ -12,7 +12,7 @@ const SUITES = ['js-native-api', 'node-api'];
 export interface Row { key: string; dir: string; file: string; unbuilt: string | undefined }
 declare module 'vitest' {
   interface ProvidedContext {
-    nodeSuite: { root: string; rows: Row[]; unbuilt: Record<string, string>; addonFiles: string[] };
+    nodeSuite: { root: string; rows: Row[]; addonFiles: string[] };
   }
 }
 
@@ -49,7 +49,7 @@ export default async function setup(project: TestProject) {
       for (const file of files) rows.push({ key: `${suite}/${name}/${file}`, dir, file, unbuilt: reason });
     }
   }
-  project.provide('nodeSuite', { root, rows, unbuilt, addonFiles: SUITES.flatMap((suite) =>
+  project.provide('nodeSuite', { root, rows, addonFiles: SUITES.flatMap((suite) =>
     fs.readdirSync(path.join(addons, suite)).flatMap((name) => fs.readdirSync(path.join(addons, suite, name)).map((file) => path.join(suite, name, file)))) });
   const files = cleanup.move();
   return () => files.dispose();

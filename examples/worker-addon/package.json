@@ -6,7 +6,6 @@
     "assets": "node -e \"require('node:fs').copyFileSync(process.argv[1], 'src/argon2.bin')\" --",
     "dev": "cf dev",
     "build": "cf build",
-    "deploy": "cf deploy",
     "typecheck": "cf workers types && tsc --noEmit",
     "test": "npm run typecheck && tsc -p test && vitest run"
   },

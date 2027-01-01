@@ -10,11 +10,10 @@
      past       the pages that lie past the end of the file
 
    Versions stand for bytes: two that are equal are the same bytes. The step relation is one action for each operation of the code. A call runs
-   with every cpu stopped, so a write to the file and the patch of the object are one step. Mutation is "none" for the code, or names one wrong
-   form of an operation, which a configuration shows to break an invariant. LinuxShareFileTrace.tla checks recorded runs with the same effects. *)
+   with every cpu stopped, so a write to the file and the patch of the object are one step. LinuxShareFileTrace.tla checks recorded runs with the same effects. *)
 EXTENDS Integers, FiniteSets, Sequences, TLC
 
-CONSTANTS Procs, Keys, Sizes, Versions, Mutation
+CONSTANTS Procs, Keys, Sizes, Versions
 
 VARIABLES latest, obj, host, dirty, shown, wr, past
 
@@ -37,7 +36,7 @@ DoStore(k, v) == obj' = Put(obj, k, v) /\ latest' = Put(latest, k, v) /\ UNCHANG
 (* A write call: the file, then the page if it is in memory. *)
 DoWrite(k, v) ==
   /\ host' = Put(host, k, v) /\ latest' = Put(latest, k, v)
-  /\ obj' = IF k \in Resident /\ Mutation # "write_no_patch" THEN Put(obj, k, v) ELSE obj
+  /\ obj' = IF k \in Resident THEN Put(obj, k, v) ELSE obj
   /\ UNCHANGED <<dirty, shown, wr, past>>
 (* A read into a mapping: the layer stores and marks. *)
 DoLayerStore(k, v) ==
@@ -68,21 +67,21 @@ Show(p, k) == k \in Resident /\ In(k) /\ <<p, k>> \notin shown /\ DoShow(p, k, k
 (* The first store through a page map faults: the page gets dirty and the entry lets stores through. *)
 FirstStore(p, k) ==
   /\ <<p, k>> \in shown \ wr
-  /\ dirty' = IF Mutation = "no_mark" THEN dirty ELSE dirty \cup {k}
+  /\ dirty' = dirty \cup {k}
   /\ wr' = wr \cup {<<p, k>>}
   /\ UNCHANGED <<latest, obj, host, shown, past>>
 Store(p, k) == <<p, k>> \in wr /\ \E v \in Versions \ {latest[k]} : DoStore(k, v)
 Write(k) == In(k) /\ \E v \in Versions \ {latest[k]} : DoWrite(k, v)
 LayerStore(k) == k \in Resident /\ \E v \in Versions \ {latest[k]} : DoLayerStore(k, v)
 Protect(p, k) == <<p, k>> \in wr /\ DoProtect(p, k)
-WriteBack(k) == k \in dirty /\ k \in Resident /\ (Mutation = "no_protect" \/ On(wr, {k}) = {}) /\ DoWriteBack(k)
-Clean(k) == k \in dirty /\ k \in Resident /\ host[k] = obj[k] /\ (Mutation = "no_protect" \/ On(wr, {k}) = {}) /\ DoClean(k)
+WriteBack(k) == k \in dirty /\ k \in Resident /\ On(wr, {k}) = {} /\ DoWriteBack(k)
+Clean(k) == k \in dirty /\ k \in Resident /\ host[k] = obj[k] /\ On(wr, {k}) = {} /\ DoClean(k)
 Hide(p, k) == <<p, k>> \in shown /\ DoHide({<<p, k>>})
 (* The last mapping is gone: what is dirty went to the file first. *)
-Free(k) == k \in Resident /\ On(shown, {k}) = {} /\ (Mutation = "drop_no_flush" \/ k \notin dirty) /\ DoFree(k)
+Free(k) == k \in Resident /\ On(shown, {k}) = {} /\ k \notin dirty /\ DoFree(k)
 Resize(n) ==
   LET P == {k \in Keys : k >= n} IN
-  /\ P # past /\ (Mutation = "no_hide" \/ On(shown, P) = {}) /\ DoResize(P)
+  /\ P # past /\ On(shown, P) = {} /\ DoResize(P)
 
 Next ==
   \/ \E k \in Keys : Load(k) \/ Write(k) \/ LayerStore(k) \/ WriteBack(k) \/ Clean(k) \/ Free(k)

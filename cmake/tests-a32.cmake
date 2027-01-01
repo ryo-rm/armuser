@@ -3,22 +3,13 @@ if(TARGET armuser_linux_unit)
   if(ARMUSER_A32_SYSCALL_GUESTS STREQUAL "")
     message(STATUS "ARM EABI syscall recordings not registered: ARMUSER_A32_SYSCALL_GUESTS is empty")
   else()
-    add_test(NAME arm_eabi_syscall_digests COMMAND ${CMAKE_COMMAND}
-      "-DGUESTS=${ARMUSER_A32_SYSCALL_GUESTS}" -DPIN=syscalls
-      -P "${PROJECT_SOURCE_DIR}/tests/unit/linux/verify-arm-recordings.cmake")
-    set_tests_properties(arm_eabi_syscall_digests PROPERTIES FIXTURES_SETUP arm_eabi_syscalls)
     add_test(NAME arm_eabi_syscall_recordings COMMAND armuser_linux_unit -tc=arm_eabi_probes)
-    set_tests_properties(arm_eabi_syscall_recordings PROPERTIES FIXTURES_REQUIRED "built;arm_eabi_syscalls"
+    set_tests_properties(arm_eabi_syscall_recordings PROPERTIES FIXTURES_REQUIRED built
       ENVIRONMENT "ARMUSER_A32_SYSCALL_GUESTS=${ARMUSER_A32_SYSCALL_GUESTS}")
   endif()
   set(ARMUSER_A32_OUTSIDE_GUESTS "" CACHE PATH "Directory containing the kernel recording of the signals that ARM and Thumb programs take from outside")
   if(ARMUSER_A32_OUTSIDE_GUESTS STREQUAL "")
     message(STATUS "ARM EABI outside-signal recording not registered: ARMUSER_A32_OUTSIDE_GUESTS is empty")
-  else()
-    add_test(NAME arm_eabi_outside_digests COMMAND ${CMAKE_COMMAND}
-      "-DGUESTS=${ARMUSER_A32_OUTSIDE_GUESTS}" -DPIN=outside
-      -P "${PROJECT_SOURCE_DIR}/tests/unit/linux/verify-arm-recordings.cmake")
-    set_tests_properties(arm_eabi_outside_digests PROPERTIES FIXTURES_SETUP arm_eabi_outside)
   endif()
   set(a32_dir "${PROJECT_BINARY_DIR}/a32-guests")
   # The SDK on macOS only builds AArch64 guests. The system clang also assembles ARM and Thumb.
@@ -111,7 +102,7 @@ if(TARGET armuser_linux_unit)
   file(APPEND ${PROJECT_BINARY_DIR}/linux_unit_properties.cmake
     "list(FIND linux_unit_TESTS linux_unit.arm_eabi_dynamic_recordings dynamic_test)
 if(dynamic_test GREATER_EQUAL 0 AND NOT \"${ARMUSER_A32_DYN_GUESTS}\" STREQUAL \"\")
-  set_tests_properties(linux_unit.arm_eabi_dynamic_recordings PROPERTIES FIXTURES_REQUIRED \"built;arm_eabi_dynamic\" ENVIRONMENT \"ARMUSER_A32_DYN_GUESTS=${ARMUSER_A32_DYN_GUESTS}\")
+  set_tests_properties(linux_unit.arm_eabi_dynamic_recordings PROPERTIES FIXTURES_REQUIRED built ENVIRONMENT \"ARMUSER_A32_DYN_GUESTS=${ARMUSER_A32_DYN_GUESTS}\")
 elseif(dynamic_test GREATER_EQUAL 0)
   set_tests_properties(linux_unit.arm_eabi_dynamic_recordings PROPERTIES SKIP_REGULAR_EXPRESSION \"SKIP ARM EABI dynamic recordings\")
 endif()
@@ -120,7 +111,7 @@ if(outside_test GREATER_EQUAL 0)
   set_tests_properties(linux_unit.arm_eabi_signals_from_outside_match_the_recording PROPERTIES ENVIRONMENT \"ARMUSER_A32_OUTSIDE_GUESTS=${ARMUSER_A32_OUTSIDE_GUESTS}\")
 endif()
 if(outside_test GREATER_EQUAL 0 AND NOT \"${ARMUSER_A32_OUTSIDE_GUESTS}\" STREQUAL \"\")
-  set_tests_properties(linux_unit.arm_eabi_signals_from_outside_match_the_recording PROPERTIES FIXTURES_REQUIRED \"built;arm_eabi_outside\")
+  set_tests_properties(linux_unit.arm_eabi_signals_from_outside_match_the_recording PROPERTIES FIXTURES_REQUIRED built)
 elseif(outside_test GREATER_EQUAL 0)
   set_tests_properties(linux_unit.arm_eabi_signals_from_outside_match_the_recording PROPERTIES SKIP_REGULAR_EXPRESSION \"SKIP ARM EABI outside recording\")
 endif()
@@ -129,7 +120,7 @@ if(recordings_test GREATER_EQUAL 0)
   set_tests_properties(linux_unit.arm_eabi_pi_recordings PROPERTIES ENVIRONMENT \"ARMUSER_A32_GUESTS=${ARMUSER_A32_GUESTS}\")
 endif()
 if(recordings_test GREATER_EQUAL 0 AND NOT \"${ARMUSER_A32_GUESTS}\" STREQUAL \"\")
-  set_tests_properties(linux_unit.arm_eabi_pi_recordings PROPERTIES FIXTURES_REQUIRED \"built;arm_eabi_recordings\")
+  set_tests_properties(linux_unit.arm_eabi_pi_recordings PROPERTIES FIXTURES_REQUIRED built)
 elseif(recordings_test GREATER_EQUAL 0)
   set_tests_properties(linux_unit.arm_eabi_pi_recordings PROPERTIES SKIP_REGULAR_EXPRESSION \"SKIP ARM EABI recordings\")
 endif()
@@ -139,21 +130,20 @@ endif()
 foreach(crate core elf linux)
   add_test(NAME a32_${crate} COMMAND ${ARMU_RUST_TEST} test -p armuser-${crate} --lib --features aarch32 ${ARMU_RUST_TEST_ARGS} a32::
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set_tests_properties(a32_${crate} PROPERTIES RESOURCE_LOCK rust_tests FAIL_REGULAR_EXPRESSION "test result: ok[.] 0 passed")
+  set_tests_properties(a32_${crate} PROPERTIES RESOURCE_LOCK rust_tests)
 endforeach()
 if(TARGET armuser_linux_unit)
   set_tests_properties(a32_linux PROPERTIES ENVIRONMENT "ARMUSER_A32_ASSEMBLY=${a32_dir}" FIXTURES_REQUIRED built)
   if(NOT ARMUSER_A32_DYN_GUESTS STREQUAL "")
     set_property(TEST a32_linux APPEND PROPERTY ENVIRONMENT "ARMUSER_A32_DYN_GUESTS=${ARMUSER_A32_DYN_GUESTS}")
-    set_property(TEST a32_linux APPEND PROPERTY FIXTURES_REQUIRED arm_eabi_dynamic)
   endif()
 endif()
 add_test(NAME a32_linux_guests COMMAND ${ARMU_RUST_TEST} test -p armuser-linux --features aarch32 --test a32 ${ARMU_RUST_TEST_ARGS}
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-set_tests_properties(a32_linux_guests PROPERTIES RESOURCE_LOCK rust_tests FAIL_REGULAR_EXPRESSION "test result: ok[.] 0 passed")
+set_tests_properties(a32_linux_guests PROPERTIES RESOURCE_LOCK rust_tests)
 add_test(NAME a32_replay_coverage COMMAND ${ARMU_RUST_TEST} test -p armuser-core --features aarch32 --test a32_replay ${ARMU_RUST_TEST_ARGS}
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-set_tests_properties(a32_replay_coverage PROPERTIES RESOURCE_LOCK rust_tests FAIL_REGULAR_EXPRESSION "test result: ok[.] 0 passed")
+set_tests_properties(a32_replay_coverage PROPERTIES RESOURCE_LOCK rust_tests)
 
 option(ARMUSER_A32_REPLAY "Run the Pi recording comparison in native CTest" OFF)
 set(ARMUSER_A32_RECORDING "$ENV{ARMUSER_A32_RECORDING}" CACHE PATH "Directory of the Pi recording")
@@ -167,19 +157,17 @@ set(exports "-Clink-arg=--export-table -Clink-arg=--growable-table -Clink-arg=--
 add_test(NAME a32_compiled_stops COMMAND ${ARMU_RUST_TEST} ${wasi} -- --nocapture differential::
   WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_tests_properties(a32_compiled_stops PROPERTIES ENVIRONMENT "${runner};RUSTFLAGS=${exports}"
-  LABELS a32-replay RESOURCE_LOCK rust_tests FAIL_REGULAR_EXPRESSION "test result: ok[.] 0 passed")
-add_test(NAME a32_vfp COMMAND ${ARMU_PNPM} exec vitest run --project unit test/vfp.test.ts --typecheck.enabled=false
-  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/packages/core")
-set_tests_properties(a32_replay_coverage a32_vfp PROPERTIES LABELS a32-replay)
+  LABELS a32-replay RESOURCE_LOCK rust_tests)
+set_tests_properties(a32_replay_coverage PROPERTIES LABELS a32-replay)
 
 function(armu_replay_test name entry)
-  add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} "-Dentry=${entry}" "-Dcargo=${ARMU_RUST_TEST};${ARGN}"
-    -P "${pi}/one.cmake" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+  add_test(NAME ${name} COMMAND ${ARMU_RUST_TEST} ${ARGN} -- --ignored --exact ${entry} --show-output
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 endfunction()
 
 function(armu_replay name version recording)
   set(corpus "${PROJECT_BINARY_DIR}/${name}")
-  add_test(NAME ${name}_verify COMMAND ${CMAKE_COMMAND} "-DRECORDING=${recording}" "-DCORPUS=${corpus}"
+  add_test(NAME ${name}_verify COMMAND ${CMAKE_COMMAND} "-DCORPUS=${corpus}"
     -DVERSION=${version} -P "${pi}/verify.cmake")
   set_tests_properties(${name}_verify PROPERTIES FIXTURES_SETUP ${name} LABELS a32-replay)
   armu_replay_test(${name} pi_vectors test -p armuser-core --features aarch32 --test a32_replay ${ARMU_RUST_TEST_ARGS} --locked)

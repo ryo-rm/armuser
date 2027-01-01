@@ -245,29 +245,6 @@ static bool host_stores_fpsr_nzcv() {
   return (readback & kFpsrNzcv) == kFpsrNzcv;
 }
 
-static int report_features(const char *corpus, const char *output, bool stores_fpsr_nzcv) {
-  FILE *cf = fopen(corpus, "r");
-  if (!cf) { perror(corpus); return 2; }
-  std::set<std::string> names;
-  char line[1 << 16];
-  while (fgets(line, sizeof line, cf)) {
-    std::string row(line);
-    while (!row.empty() && (row.back() == '\n' || row.back() == '\r')) row.pop_back();
-    auto fields = split(row, '\t');
-    if (fields.size() <= 6) continue;
-    for (const auto &name : split(fields[6], ' ')) if (!name.empty()) names.insert(name);
-  }
-  const bool read_error = ferror(cf);
-  if (fclose(cf) || read_error) { perror(corpus); return 2; }
-  FILE *out = fopen(output, "w");
-  if (!out) { perror(output); return 2; }
-  for (const auto &name : names) fprintf(out, "%s\t%d\n", name.c_str(), host_has_feature(name));
-  fprintf(out, "FPSR_NZCV_WRITABLE\t%d\n", stores_fpsr_nzcv);
-  const bool write_error = ferror(out);
-  if (fclose(out) || write_error) { perror(output); return 2; }
-  return 0;
-}
-
 static uint8_t *map_window(const char *name, uint64_t address, size_t size) {
   void *want = (void *) address;
   void *got = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -278,7 +255,7 @@ static uint8_t *map_window(const char *name, uint64_t address, size_t size) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 4) { fprintf(stderr, "usage: difftest --host-features corpus.tsv host.tsv\n       difftest corpus.tsv results.tsv fail.txt [trials_single trials_seq seed [vectors.bin cases_per_form [vectors_per_case]]]\n"); return 2; }
+  if (argc < 4) { fprintf(stderr, "usage: difftest corpus.tsv results.tsv fail.txt [trials_single trials_seq seed [vectors.bin cases_per_form [vectors_per_case]]]\n"); return 2; }
   static uint8_t altstack[65536];
   stack_t ss = {}; ss.ss_sp = altstack; ss.ss_size = sizeof altstack;
   if (sigaltstack(&ss, nullptr)) { perror("sigaltstack"); return 2; }
@@ -287,7 +264,6 @@ int main(int argc, char **argv) {
   g_guard = 1;
 
   const bool stores_fpsr_nzcv = host_stores_fpsr_nzcv();
-  if (std::string(argv[1]) == "--host-features") return report_features(argv[2], argv[3], stores_fpsr_nzcv);
   int tsingle = argc > 4 ? atoi(argv[4]) : 32, tseq = argc > 5 ? atoi(argv[5]) : 200;
   const bool has_dit = host_has_feature("FEAT_DIT");
   const int trial_flags = host_has_feature("FEAT_FP16") ? 0 : kNoFz16;

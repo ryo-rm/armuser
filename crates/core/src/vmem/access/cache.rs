@@ -20,8 +20,7 @@ pub(crate) const NEAR: usize = 64;
 // layout empties them, also one that only added: a run does not look at what changed. (The attention word would not do instead: a
 // change publishes its layout before it raises the word, and a run that starts in between is not waited for.)
 // proofs/core/CoreMap.tla has the tables as th[c].nr and th[c].nw with the generation th[c].ng: SLay keeps or empties them, Check fills
-// them, CA2 empties them; the mutations keep_near (tables that survive the check point), kept_any_layout (tables taken over on any
-// layout) and near_unwatched (tables taken over by a run with a hook) show what goes wrong otherwise.
+// them, CA2 empties them.
 #[repr(transparent)]
 pub(super) struct Near([NearPage; NEAR]);
 impl Near {

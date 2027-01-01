@@ -13,8 +13,7 @@
 //      below. An unlisted pair, a changed count, or a listed pair that no longer occurs fails.
 //   4. The class of w in the encoding table, recomputed here by a scan of every cube of the table without the bucket index of decode.rs, agrees with
 //      the outcome: an accepted word is allocated and in scope; the reject "outside the feature list" is given to exactly the words of out-of-scope leaves
-//      and "unallocated" to exactly the words no leaf matches. (That the table is the one tools/gen_a64_encodings.ts derives from the pinned Arm JSON is the
-//      job `generated` of .github/workflows/ci.yml.)
+//      and "unallocated" to exactly the words no leaf matches.
 //   5. decode is a function of (w, pc): a second call after 65535 other words, in the opposite order, returns the same value; whether a word is
 //      accepted, its operation and its reject text do not depend on pc; and the decoded fields depend on pc only for the operations of PC_RELATIVE.
 //   6. No word of the feature list is rejected with a text that says "unclassified", "undecodable" or "not implemented": those are the texts of a

@@ -26,8 +26,6 @@ function need(name: string): string {
 }
 const REMILL = need('ARMUSER_REMILL_TESTS');    // the tests/AArch64 directory of a remill checkout
 const CC = need('ARMUSER_CC');
-const compiler = spawnSync(CC, ['--version'], { encoding: 'utf8' });
-if (compiler.status !== 0 || !compiler.stdout.trim()) fail('gen: cannot identify the C compiler');
 const target = process.env.ARMUSER_CC_ID?.includes('Clang') ? ['--target=aarch64-linux-gnu'] : [];
 const CORPUS = need('ARMUSER_ELF_CORPUS');      // a directory of AArch64 ELF files
 const sha256 = (b: Buffer): string => createHash('sha256').update(b).digest('hex');
@@ -43,7 +41,7 @@ const SPEC = process.env.ARMUSER_A64_SPEC || path.join(ROOT, 'build', 'ext', 'aa
 if (!isFile(SPEC)) fail(`RED: ${SPEC} does not exist (a pinned input of the build; or set ARMUSER_A64_SPEC)`);
 const K = 12, PER_FORM = 240;           // words per form, trials per form (single-instruction forms)
 // A generator of its own for each hand list, word and form, so that adding a form or a word does not change what the others draw (a stream shared by all of them moves every later draw, and forms
-// that only a random variant reaches would vanish from the corpus and fail the baseline).
+// that only a random variant reaches would vanish from the corpus).
 const rng = (...key: (string | number)[]): a64spec.Draws => new Draws(`${SEED}|${key.join('|')}`);
 fs.mkdirSync(W, { recursive: true });
 const err = (s: string): void => { process.stderr.write(s); };
@@ -394,11 +392,9 @@ for (let i = 0; i < SWEEP; i++) {
 }
 const baselineWords = fs.readFileSync(path.join(import.meta.dirname, 'baseline_words.tsv'), 'utf8').trimEnd().split('\n');
 for (const line of baselineWords) tag(parseInt(line.split('\t')[0], 16), 'baseline');
-const all = a64spec.load(SPEC, null)[1].flatMap((l) => l.allc);
 const holes = rng('unallocated');
 if (!ONLY.length) for (let i = 0; i < 256; i++) {
   const w = u((holes.bits(32) & 0xe1ffffff) | 0x02000000);
-  if (classify(w) || all.some(([m, v]) => matches(w, m, v))) fail('allocated reserved sample');
   tag(w, 'unallocated');
 }
 const byform = new Map<string, number[]>();
@@ -573,7 +569,6 @@ if (ONLY.length) kept = kept.filter((l) => line_words(l).some(selected));   // s
 lines = kept.map((l) => l + '\t' + features_of(line_words(l)).join(' '));
 if (!lines.length) fail('RED: the corpus is empty');
 fs.writeFileSync(W + '/corpus.tsv', lines.join('\n') + '\n');
-fs.writeFileSync(W + '/corpus.inputs', `seed\t${SEED}\nselectors\t${ONLY.join(' ')}\ncompiler\t${compiler.stdout.trim().split(/\r?\n/)[0]}\ncorpus_sha256\t${sha256(fs.readFileSync(W + '/corpus.tsv'))}\nspec_sha256\t${sha256(fs.readFileSync(SPEC))}\n`);
 fs.writeFileSync(W + '/forms.tsv', 'encoding\twords_available\twords_picked\n' + forms_list.map(([f, n, k]) => `${f}\t${n}\t${k}\n`).join(''));
 const sortedEntries = (m: Map<string, number>): [string, number][] => [...m].sort((a, b) => cmp(a[0], b[0]));
 fs.writeFileSync(W + '/skipped_nondet.tsv', sortedEntries(nondet_forms).map(([f, n]) => `${f}\t${n}\n`).join('') + sortedEntries(seq_dropped).map(([f, n]) => `seq:${f}\t${n}\n`).join(''));

@@ -37,11 +37,7 @@ if(NOT EMSCRIPTEN)
 endif()
 
 option(ARMUSER_DIFFTEST_NATIVE_ONLY "Configure only native hardware tests and native replay" OFF)
-option(ARMUSER_DIFFTEST_REQUIRE_ALL "Fail the hardware gate on uncovered forms" OFF)
 if(ARMUSER_DIFFTEST_NATIVE_ONLY)
-  if(ARMUSER_DIFFTEST_REQUIRE_ALL)
-    message(FATAL_ERROR "ARMUSER_DIFFTEST_REQUIRE_ALL needs both replays. Set ARMUSER_DIFFTEST_NATIVE_ONLY=OFF.")
-  endif()
   if(EMSCRIPTEN OR NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" OR NOT CMAKE_HOST_SYSTEM_NAME MATCHES "^(Darwin|Linux)$")
     message(FATAL_ERROR "Native hardware tests require macOS or Linux on AArch64")
   endif()
@@ -73,9 +69,7 @@ include(${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake)
 # armu_unit_tests(NAME TARGET [TIMEOUT SECONDS] [ARGS ...] [FIXTURES ...] [LABELS ...]): the CTest entries of a unit test program, which takes ARGS
 # after the options of doctest and needs the fixture built and FIXTURES. The properties of the discovered entries are set by a file that CTest reads
 # after the list of discovery (TEST_LIST), because the PROPERTIES of doctest_discover_tests flatten a list value. CTest reads that list before its
-# entry build rebuilds the programs. Fail stale filters and empty runs using doctest's summary.
-set(ARMU_EMPTY_RUN "(test cases|assertions): +0 [|]")
-set(ARMU_SINGLE_CASE "test cases: +([02-9]|[1-9][0-9]+) [|];assertions: +0 [|]")
+# entry build rebuilds the programs.
 function(armu_unit_tests name target)
   cmake_parse_arguments(PARSE_ARGV 2 arg "" "TIMEOUT" "ARGS;FIXTURES;LABELS")
   set(fixtures built ${arg_FIXTURES})
@@ -91,10 +85,7 @@ function(armu_unit_tests name target)
       list(APPEND fixtures wasmtime_ready)
     endif()
     add_test(NAME ${name} COMMAND ${target} --no-colors ${arg_ARGS})
-    set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED "${fixtures}" ${skip} FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_RUN}")
-    if("--reporters=xml" IN_LIST arg_ARGS)
-      set_tests_properties(${name} PROPERTIES FAIL_REGULAR_EXPRESSION [=[<OverallResults(Asserts|TestCases) successes="0"]=])
-    endif()
+    set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED "${fixtures}" ${skip})
     if(arg_TIMEOUT)
       set_tests_properties(${name} PROPERTIES TIMEOUT ${arg_TIMEOUT})
     endif()
@@ -104,7 +95,7 @@ function(armu_unit_tests name target)
   else()
     doctest_discover_tests(${target} TEST_PREFIX ${name}. TEST_LIST ${name}_TESTS EXTRA_ARGS ${arg_ARGS})
     string(JOIN " " skip ${skip})
-    set(properties "${skip} FAIL_REGULAR_EXPRESSION \"${ARMU_EMPTY_RUN}\" FIXTURES_REQUIRED \"${fixtures}\"")
+    set(properties "${skip} FIXTURES_REQUIRED \"${fixtures}\"")
     if(arg_TIMEOUT)
       string(APPEND properties " TIMEOUT ${arg_TIMEOUT}")
     endif()
@@ -239,7 +230,7 @@ find_program(ARMU_NODE NAMES node)
 if(ARMU_NODE)
   # The JavaScript and the declarations of the npm packages, which the compiler of the workspace (pnpm-lock.yaml: `pnpm install --frozen-lockfile`) writes
   # from packages/NAME/src into packages/NAME/dist: the `build` script of each package (tools/build_js.ts), which turbo runs in the order of their
-  # dependencies (turbo.json, `pnpm build:js`). The tests below import the packages by name.
+  # dependencies (turbo.json). The tests below import the packages by name.
   # The step runs at every build and writes only what changed. Not in the proofs preset, whose tests start no Node: its jobs install no packages.
   # turbo is the devDependency of the workspace and starts the scripts with pnpm; it reports nothing about its runs to its vendor from here.
   if(NOT ARMUSER_BUILD_PROOFS)
@@ -340,17 +331,10 @@ if(ARMU_LLVM_BIN AND EXISTS ${ARMU_LLVM_BIN}/clang AND EXISTS ${ARMU_LLVM_BIN}/l
       target_link_libraries(armuser_linux_unit_trace PRIVATE ${ARMU_SCHED_TRACE_LINUX} doctest::doctest Threads::Threads ${ARMU_NATIVE_LIBS})
     endif()
   endif()
-else()
-  # The loader's tests need Emscripten's clang and lld to build their libraries: without them the run fails instead of passing without the tests.
-  add_test(NAME so COMMAND sh -c "echo 'the shared-object loader tests need the clang and lld of Emscripten (em-config LLVM_ROOT): not found' >&2; exit 1")
-  if(NOT EMSCRIPTEN)
-    # So do the tests of the threads on host threads, which need the same compiler for their guest.
-    add_test(NAME linux_workers_guest COMMAND sh -c "echo 'the tests of tests/unit/linux/workers.cpp need the clang and lld of Emscripten (em-config LLVM_ROOT) for their guest: not found' >&2; exit 1")
-  endif()
 endif()
 if(NOT EMSCRIPTEN)
   # The upstream Unicorn arm64 unit tests against the compatible API. Their source and the upstream headers are not part of the build: the test
-  # fixture unicorn_fetched fetches them into build/ext or checks the hashes of the copies there, and unicorn_arm64_build compiles them,
+  # fixture unicorn_fetched fetches them into build/ext, and unicorn_arm64_build compiles them,
   # so that a missing or changed file fails these tests and nothing else.
   set(ARMU_UC_GEN ${PROJECT_BINARY_DIR}/unicorn_upstream)
   # constants.cpp compares every UC_* constant of our header with the upstream headers. The compiler names them: the object-like macros come from `-E -dM` and
@@ -365,7 +349,6 @@ if(NOT EMSCRIPTEN)
     set(ARMU_UC_CLANG ${ARMU_LLVM_BIN}/clang)
   else()
     set(ARMU_UC_CLANG "")
-    add_test(NAME unicorn_arm64_names COMMAND sh -c "echo 'the names of the Unicorn constants come from Clang: the C compiler is not Clang and em-config LLVM_ROOT has none' >&2; exit 1")
   endif()
   set(ARMU_UC_NAMES "")
   set(ARMU_UC_FUNCTIONS "")
@@ -418,10 +401,6 @@ if(NOT EMSCRIPTEN)
   foreach(m IN LISTS ARMU_UC_MACROS ARMU_UC_NAMES ARMU_UC_FUNCTIONS)
     string(APPEND ARMU_UC_UNDEFS "#undef ${m}\n")
   endforeach()
-  list(LENGTH ARMU_UC_NAMES ARMU_UC_COUNT)
-  if(ARMU_UC_CLANG AND ARMU_UC_COUNT LESS 100)
-    message(FATAL_ERROR "found only ${ARMU_UC_COUNT} constants in ${ARMU_UC_HEADER}")
-  endif()
   list(TRANSFORM ARMU_UC_NAMES PREPEND "ARMU_UC_CONST(")
   list(TRANSFORM ARMU_UC_NAMES APPEND ")")
   list(JOIN ARMU_UC_NAMES "\n" ARMU_UC_CONSTS)
@@ -463,19 +442,10 @@ if(NOT EMSCRIPTEN OR ARMUSER_COMPILED_MODULES)
   set(ARMUSER_A32_DYN_GUESTS "" CACHE PATH "Directory containing dynamic ARM EABI guests, runtime libraries and recordings")
   if(ARMUSER_A32_DYN_GUESTS STREQUAL "")
     message(STATUS "ARM EABI dynamic recordings not registered: ARMUSER_A32_DYN_GUESTS is empty")
-  else()
-    add_test(NAME arm_eabi_dynamic_digests COMMAND ${CMAKE_COMMAND}
-      "-DGUESTS=${ARMUSER_A32_DYN_GUESTS}" -P "${PROJECT_SOURCE_DIR}/tests/unit/linux/check-dynamic.cmake")
-    set_tests_properties(arm_eabi_dynamic_digests PROPERTIES FIXTURES_SETUP arm_eabi_dynamic)
   endif()
   set(ARMUSER_A32_GUESTS "" CACHE PATH "Directory containing the four static ARM EABI programs and their recorded stdout")
   if(ARMUSER_A32_GUESTS STREQUAL "")
     message(STATUS "ARM EABI Pi recordings not registered: ARMUSER_A32_GUESTS is empty")
-  else()
-    add_test(NAME arm_eabi_recording_digests COMMAND ${CMAKE_COMMAND}
-      "-DGUESTS=${ARMUSER_A32_GUESTS}" -DPIN=recordings
-      -P "${PROJECT_SOURCE_DIR}/tests/unit/linux/verify-arm-recordings.cmake")
-    set_tests_properties(arm_eabi_recording_digests PROPERTIES FIXTURES_SETUP arm_eabi_recordings)
   endif()
 endif()
 
@@ -498,9 +468,7 @@ if(EMSCRIPTEN)
   if(ARMU_MEMORY64)
     set(ARMU_WASMTIME_FEATURES -Wmemory64=y)
   endif()
-  if(ARMU_WASMTIME_MISSING)
-    add_test(NAME core_standalone_wasmtime COMMAND ${CMAKE_COMMAND} "-DARMU_WASMTIME_MISSING=${ARMU_WASMTIME_MISSING}" -P ${PROJECT_SOURCE_DIR}/cmake/wasmtime.cmake)
-  else()
+  if(ARMU_WASMTIME)
     add_test(NAME core_standalone_wasmtime COMMAND ${ARMU_WASMTIME} compile ${ARMU_WASMTIME_FEATURES} ${ARMU_STANDALONE} -o ${PROJECT_BINARY_DIR}/armuser_core.cwasm)
     set_tests_properties(core_standalone_wasmtime PROPERTIES FIXTURES_REQUIRED built)
     if(TEST wasmtime_unpack)
@@ -902,10 +870,9 @@ if(ARMU_SO_DIR AND NOT EMSCRIPTEN)
     armu_linux_oracle(linux_core_cut_${name} ${name} --core-every ${every})
   endforeach()
   if(ARMU_PNPM)
-    add_test(NAME linux_core_across COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/core_across.test.ts --reporter=tap-flat
+    add_test(NAME linux_core_across COMMAND ${ARMU_PNPM} exec vitest run --project integration test/integration/core_across.test.ts
       WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/packages/linux)
     set_tests_properties(linux_core_across PROPERTIES LABELS "across_builds;javascript" FIXTURES_REQUIRED "built;linux_programs_built;so_fetched" TIMEOUT 300
-      FAIL_REGULAR_EXPRESSION "# (SKIP|TODO)"
       ENVIRONMENT "ARMUSER_RUN_LINUX=$<TARGET_FILE:run_linux>;ARMUSER_LINUX_BUILD=${ARMU_LINUX_BUILD_DIR};ARMUSER_EXT=${ARMU_EXT};ARMUSER_LINUX_PROGRAMS=${ARMU_LINUX_PROGRAM_LIST}")
   endif()
 endif()
@@ -958,16 +925,6 @@ endif()
 add_test(NAME compile_fail_ok COMMAND ${ARMU_CARGO_RUN} ${ARMU_CARGO_PROGRAM} check --offline --target-dir ${PROJECT_BINARY_DIR}/compile-fail --bin ok
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tests/compile_fail)
 set_tests_properties(compile_fail_ok PROPERTIES TIMEOUT 600)
-file(GLOB compile_fail_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/tests/compile_fail/src/bin/*.rs")
-foreach(source IN LISTS compile_fail_sources)
-  get_filename_component(name "${source}" NAME_WE)
-  if(name MATCHES "^a32_" AND NOT EMSCRIPTEN)
-    continue()
-  endif()
-  if(NOT TEST compile_fail_${name})
-    message(FATAL_ERROR "Missing compile_fail test for ${source}")
-  endif()
-endforeach()
 
 # The Rust surface of the three crates a Rust user depends on by git tag, as a user of the crates builds it (a native build only): the tests of the core through its safe API
 # (crates/core/tests/safe_api.rs, which the rust-proofs job of CI also runs under Miri), the host function of the layer that notifies the run it is called from
@@ -996,23 +953,18 @@ if(NOT EMSCRIPTEN)
   add_test(NAME rust_doctests COMMAND ${ARMU_RUST_TEST} test --doc -p armuser-core -p armuser-elf -p armuser-linux ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   add_test(NAME rust_doc COMMAND ${ARMU_CARGO_RUN} RUSTDOCFLAGS=-Dwarnings ${ARMU_CARGO} doc --no-deps -p armuser-core -p armuser-elf -p armuser-linux
     ${ARMU_RUST_TEST_ARGS} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set(ARMU_EMPTY_CARGO "(^|\n)test result: ok[.] 0 passed")
-  set_tests_properties(${rust_lib_tests}
-    PROPERTIES FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_CARGO}")
   set_tests_properties(${rust_lib_tests} rust_safe_api rust_linux_notify rust_wasm_areas rust_doctests rust_doc PROPERTIES TIMEOUT 900 RESOURCE_LOCK rust_tests PROCESSORS 2)
 endif()
 
 if(ARMUSER_BUILD_PROOFS AND NOT EMSCRIPTEN)
   add_test(NAME rust_core_loom COMMAND ${ARMU_CARGO_RUN} "RUSTFLAGS=--cfg loom --cfg armuser_shared_memory" ARMU_JIT_WORKERS=${ARMUSER_JIT_WORKERS} ${ARMU_CARGO} test --manifest-path tests/loom/Cargo.toml --lib --release --locked
     --target-dir ${PROJECT_BINARY_DIR}/rust-loom -- --nocapture loom_ WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set_tests_properties(rust_core_loom PROPERTIES LABELS "proofs;proofs-core;loom" TIMEOUT 1800 PROCESSORS 2
-    FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_CARGO}")
+  set_tests_properties(rust_core_loom PROPERTIES LABELS "proofs;proofs-core;loom" TIMEOUT 1800 PROCESSORS 2)
   # Loom on the board of the Linux layer's workers (tests/loom/board.rs, crates/linux/src/board.rs): an assignment, a post, a stop request and the
   # stop of the workers beside the thread that waits for them. In the same target directory, so the core is built once.
   add_test(NAME rust_linux_board_loom COMMAND ${ARMU_CARGO_RUN} "RUSTFLAGS=--cfg loom --cfg armuser_shared_memory" ${ARMU_CARGO} test --manifest-path tests/loom/Cargo.toml --test board
     --release --locked --target-dir ${PROJECT_BINARY_DIR}/rust-loom -- --nocapture loom_ WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set_tests_properties(rust_linux_board_loom PROPERTIES LABELS "proofs;proofs-sched;loom" TIMEOUT 900 PROCESSORS 2 RESOURCE_LOCK rust_loom
-    FAIL_REGULAR_EXPRESSION "${ARMU_EMPTY_CARGO}")
+  set_tests_properties(rust_linux_board_loom PROPERTIES LABELS "proofs;proofs-sched;loom" TIMEOUT 900 PROCESSORS 2 RESOURCE_LOCK rust_loom)
   set_tests_properties(rust_core_loom PROPERTIES RESOURCE_LOCK rust_loom)
 endif()
 

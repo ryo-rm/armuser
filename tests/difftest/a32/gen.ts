@@ -24,7 +24,6 @@ import { scalarInIt, sbo } from './gen-v16.ts';
 import { dsp } from './gen-dsp.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { Draws } from '../../../tools/a64spec.ts';
 
 const dir = process.argv[2];
@@ -42,7 +41,6 @@ const v6 = !legacy && process.argv[3] !== '--v5';
 const pc = 0x30000100, data = 0x31000f80;
 fs.mkdirSync(dir, { recursive: true });
 const output = fs.openSync(path.join(dir, 'corpus.bin'), 'w');
-const hash = createHash('sha256');
 const slots = v13 ? 7 : 3;
 const stride = legacy ? 204 : v6 ? 480 + 4 * (slots - 3) : 464;
 const block = Buffer.allocUnsafe(stride * 1024);
@@ -51,7 +49,6 @@ const forms: string[] = [];
 function flush(): void {
   const bytes = block.subarray(0, used);
   fs.writeFileSync(output, bytes);
-  hash.update(bytes);
   used = 0;
 }
 const edge = [0, 1, 0xffffffff, 0x7fffffff, 0x80000000, 0x80000001, 0x55555555, 0xaaaaaaaa];
@@ -269,5 +266,3 @@ flush();
 fs.closeSync(output);
 const index = forms.join('\n') + '\n';
 fs.writeFileSync(path.join(dir, 'forms.txt'), index);
-fs.writeFileSync(path.join(dir, 'corpus.inputs'), hash.digest('hex') + '  corpus.bin\n' +
-  createHash('sha256').update(index).digest('hex') + '  forms.txt\n');

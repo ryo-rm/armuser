@@ -99,7 +99,7 @@ fn placement(w: u32, encoding: Encoding, class: Result<Family, Stop>) -> super::
             return Outside;
         }
         if w >> 24 == 0xfe && reference32::VFP_OUTSIDE_IT.iter().any(|&(mask, value)| w & mask == value)
-            || class == Ok(Family::Vfp) && super::super::vfp::oracle::refused_in_it(w)
+            || class == Ok(Family::Vfp) && simd_it::refused_in_it(w)
         {
             return Undefined;
         }
