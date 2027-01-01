@@ -34,7 +34,7 @@ export interface LoadOptions {
 
 /** A host for one start and independent seeks, with no live inputs or external effects. */
 export function replay(tape: Tape): Replay {
-  return reader(tape, start, session => (session as SessionImpl).snapshotView());
+  return reader(tape, start);
 }
 
 // An Emscripten ES module can start a run. Only the plain module can restore one.
@@ -521,7 +521,8 @@ export interface Session extends Disposable {
    * After an exit, a signal or a stop every later step returns the same outcome. This includes a stop from `drive`, even after restore.
    * Throws an ArmuserError (ERR_ARMUSER_STATE) if the session is not running, one (ERR_ARMUSER_INTERNAL) when an attached
    * worker overflowed its stack (`attachWorkers`), which fails the session, and a RangeError unless `budget` is a whole number from 0 to 4294967295.
-   * A later release may take an options object in place of the number.
+   * On replay, stop at the next recorded step or sooner if the budget runs out. A hostcall outcome exposes the parked
+   * registers until the next step supplies the recorded answer. With no recorded step left and no final outcome, throws ERR_ARMUSER_STATE.
    */
   step(budget?: number): Outcome;
   /** After a step that returned a wait: waits as the host of the session waits (`DriveHooks.wait`), until the time of the outcome has passed or something new has come. Rejects with `signal.reason` when it aborts. */
@@ -1833,6 +1834,11 @@ class SessionImpl implements Session {
     if (!Number.isInteger(budget) || budget < 0 || budget > 0xffffffff) throw new RangeError('a budget is a whole number from 0 to 4294967295');
     this.idle('step');
     if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: it does not run`);
+    if (this.log && !this.log.live) return this.log.advance(this, budget);
+    return this.stepModule(budget);
+  }
+
+  stepModule(budget: number): Outcome {
     const stopped = this.driverStop;
     if (stopped) return stopped;
     this.pump();
@@ -2606,19 +2612,13 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
       directMmap: options.directMmap ?? false, waitForSignal: options.waitForSignal ?? false, stdioPty: size && { rows: size.rows, columns: size.columns },
       fds: 'fds' in options ? options.fds : undefined,
     } });
+    log.coreFile = core;
     if (log.snapshot) {
       const snapshot = log.snapshot;
       log.snapshot = undefined;
       await writeSnapshot(m, print, snapshot, 'base' in snapshot ? snapshot.base : undefined);
-      if (!m._armu_wasm_linux_replay_restore) unsupported('replay checkpoints with this module');
-      if (m._armu_wasm_linux_replay_restore(snapshot.handle) !== 0) throw new ArmuserError('ERR_ARMUSER_FORMAT', 'invalid replay checkpoint');
-      m.compiled?.giveSlots();
-      const session = new SessionImpl(m, snapshot.handle, print, why, host);
-      session.attachLog(log);
-      if (core) m.coreSource = log.core(() => ARMU_ERR_HOST);
-      else if (!path) session.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };
-      session.log = log;
-      session.boundary();
+      const session = restoredSession(m, snapshot, print, why, host, log);
+      if (!core && !path) session.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };
       return finishRestore(session, undefined, undefined, undefined, code);
     }
   }
@@ -2739,9 +2739,8 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
 
 // The start from a core file: the read function goes on the module for the life of the session, since the run reads pages through it when the guest
 // touches them. A read that throws or answers another length is a failure of the host, which the layer reports by name.
-function startCore(s: SessionImpl, core: CoreFile, refuse: (code: ArmuserErrorCode | (string & {}), message: string) => ArmuserError): SessionImpl {
-  const m = s.m;
-  m.coreSource = (offset, dst) => {
+function coreSource(core: CoreFile): (offset: bigint, dst: Uint8Array) => number {
+  return (offset, dst) => {
     try {
       const bytes = core.read(offset, dst.length);
       if (!(bytes instanceof Uint8Array) || bytes.length !== dst.length) return ARMU_ERR_HOST;
@@ -2751,7 +2750,11 @@ function startCore(s: SessionImpl, core: CoreFile, refuse: (code: ArmuserErrorCo
       return ARMU_ERR_HOST;
     }
   };
-  if (s.log) m.coreSource = s.log.core(m.coreSource);
+}
+
+function startCore(s: SessionImpl, core: CoreFile, refuse: (code: ArmuserErrorCode | (string & {}), message: string) => ArmuserError): SessionImpl {
+  const m = s.m, read = coreSource(core);
+  m.coreSource = s.log ? s.log.core(read) : read;
   const r = m._armu_wasm_linux_exec_core(s.p, BigInt(core.size));
   if (r === 6) throw new TypeError(messageOf(s));
   if (r !== 0) throw refuse(EXEC_CODES[r] ?? 'ERR_ARMUSER_HOST', messageOf(s));
@@ -2778,7 +2781,8 @@ function startCore(s: SessionImpl, core: CoreFile, refuse: (code: ArmuserErrorCo
 // had swap when the snapshot was taken has it again, and writes through this one, which must find the blocks written before the snapshot as they were then.
 export async function restore(options: {
   module: ModuleSource; fingerprint?: string; host: Host & DriveHooks;
-  /** A snapshot of format 1 in any of its three forms, or the head of a compact snapshot. */
+  /** A snapshot of format 1 in any of its three forms, or the head of a compact snapshot.
+   * With a recording host, pass checkpoint.snapshot directly to continue the tape from that position. */
   snapshot: Snapshot | SparseSnapshot | ArrivingSnapshot | Pick<CompactSnapshot, 'format' | 'head'>;
   /**
    * With a compact snapshot: what gives the guest pages back (`compactPageSource` makes one over the groups). The memory of the new instance is then
@@ -2798,7 +2802,7 @@ export async function restore(options: {
   /** `StartOptions.waitForSignal` of the restored run. Default: the setting of the snapshot. */
   waitForSignal?: boolean;
 } & CompiledCodeOptions): Promise<Session> {
-  if (logs.has(options.host)) unsupported('a snapshot with a separate page source and host state');
+  const log = logs.get(options.host);
   const { module, fingerprint: given, host, snapshot, pageSource, fetchPages, residentLimitBytes, swapOut, waitForSignal, jit, aot, aotRecord, compile } = options;
   if (waitForSignal !== undefined && typeof waitForSignal !== 'boolean') throw new TypeError('waitForSignal is a boolean');
   // A snapshot holds no settings of compiled code: the restored run has those given here (linux.h, "Compiled code").
@@ -2810,6 +2814,11 @@ export async function restore(options: {
   if (swapOut !== undefined && typeof swapOut !== 'function') throw new TypeError('swapOut is a function (block, page, count, bytes) => boolean');
   if (swapOut !== undefined && pageSource === undefined) throw new TypeError(SWAP_NEEDS_SOURCE);
   const compact = snapshot?.format === COMPACT_FORMAT;
+  if (log) {
+    if (compact || pageSource || fetchPages || swapOut) unsupported('a snapshot with a separate page source');
+    if (waitForSignal !== undefined || residentLimitBytes !== undefined) unsupported('changes to checkpoint session settings');
+    log.branch(snapshot as Snapshot);
+  }
   // The head is read before the module is: a snapshot that was cut or made wrongly is refused by name, with nothing allocated.
   const parsed = compact ? parseHead((snapshot as Pick<CompactSnapshot, 'format' | 'head'>).head) : null;
   if (compact && pageSource === undefined && fetchPages === undefined) throw new TypeError('a compact snapshot is restored with the pageSource option (compactPageSource(snapshot) makes one) or with fetchPages');
@@ -2818,14 +2827,27 @@ export async function restore(options: {
   if (print === null) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', why ?? 'the build of this module is not known: give the fingerprint option with the module');
   if (compact) return restoreCompact({ m, print, why, host, parsed, head: (snapshot as Pick<CompactSnapshot, 'format' | 'head'>).head, pageSource, residentLimitBytes, swapOut, waitForSignal, code });
   await writeSnapshot(m, print, snapshot);
-  const stop = snapshot.driverStop;
   m.pageSource = pageSource ?? null;
-  afterRestore(m, snapshot.handle);
-  // The memory holds the range of slots of compiled code of the instance that wrote it: the core gets this instance's (compiled.ts).
+  const session = restoredSession(m, snapshot, print, why, host, log);
+  return finishRestore(session, residentLimitBytes, swapOut, waitForSignal, code);
+}
+
+function restoredSession(m: PlainMod, snapshot: Pick<Snapshot, 'handle' | 'driverStop'>, print: string, why: string | undefined, host: Host & DriveHooks, log?: Log): SessionImpl {
+  if (log) {
+    // A tape continues with the same host state. Ordinary restore rebases clocks and invalidates descriptors.
+    if (!m._armu_wasm_linux_replay_restore) unsupported('replay checkpoints with this module');
+    if (m._armu_wasm_linux_replay_restore(snapshot.handle) !== 0) throw new ArmuserError('ERR_ARMUSER_FORMAT', 'invalid replay checkpoint');
+  } else afterRestore(m, snapshot.handle);
   m.compiled?.giveSlots();
   const session = new SessionImpl(m, snapshot.handle, print, why, host);
-  if (stop) session.ended = { message: stop.message, pid: stop.pid };
-  return finishRestore(session, residentLimitBytes, swapOut, waitForSignal, code);
+  if (snapshot.driverStop) session.ended = { ...snapshot.driverStop };
+  if (log) {
+    session.attachLog(log);
+    if (log.coreFile) m.coreSource = log.core(coreSource(log.coreFile));
+    session.log = log;
+    session.boundary();
+  }
+  return session;
 }
 
 async function writeSnapshot(m: PlainMod, print: string, snapshot: Snapshot | SparseSnapshot | ArrivingSnapshot, base?: Uint8Array): Promise<void> {

@@ -6,7 +6,7 @@ import { terminal, withDevices } from '@armuser/linux/devices';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { REPLAY } from './step_guests.ts';
 
-function state(session: Session) {
+export function state(session: Session): { instructions: number; core: string } {
   const profile = Profile.decode(session.profile({ raw: true })!);
   const instructions = profile.sample.reduce((n, sample) => n + Number(sample.value[0]), 0);
   const hash = createHash('sha256');
@@ -64,7 +64,7 @@ export async function roundTrip(source: Engine, targets: Engine[]): Promise<void
   const expected = Buffer.concat([time, Buffer.from('CCCCdiskred\nblue\n'), Buffer.from([41, 0, 103, 0, 0, 0, 0, 0])]);
   expect(Buffer.concat(out)).toEqual(expected);
 
-  const tape = decodeTape(encodeTape(structuredClone(host.tape())));
+  const tape = await decodeTape(encodeTape(structuredClone(host.tape())));
   expect(tape.entries.at(-1)).toMatchObject({ kind: 'end', instructions: BigInt(first.instructions) });
   expect(tape.entries.find((e) => e.kind === 'notify')).toMatchObject({ step: 1, instructions: 4097n, pc: 0x40007cn });
   changed = true;
@@ -109,7 +109,7 @@ export async function seekReplay(engine: Engine): Promise<void> {
     return inspect(session);
   };
   const tape = await recordTo(120000);
-  const reader = replay(decodeTape(encodeTape(tape)));
+  const reader = replay(await decodeTape(encodeTape(tape)));
   const entry = tape.entries.findIndex(e => e.kind === 'host' && e.name === 'write');
   // The first write follows clock_gettime. Each syscall adds 1024 to the step charge.
   const cases: [ReplayTarget, number, bigint][] = [

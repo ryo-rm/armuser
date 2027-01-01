@@ -106,6 +106,11 @@ describe('start with core', () => {
     const core = inMemory(file), host = record(memoryHost());
     using session = await start({ ...loaded, host, core });
     expect(session.step()).toEqual({ kind: 'exit', code: 42 });
+    const past = replay(host.tape());
+    using loadedCore = await past.seekTo({ ...loaded, core }, { step: 0 });
+    const branch = record(memoryHost());
+    using continued = await restore({ ...loaded, snapshot: past.checkpoint(loadedCore).snapshot, host: branch });
+    expect(continued.step()).toEqual({ kind: 'exit', code: 42 });
     const asked = core.asked;
     file.fill(0);
     const reader = replay(host.tape());
