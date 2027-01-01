@@ -1,4 +1,4 @@
-import type { CoreStartOptions, HostcallState, Outcome, RunOutcome, Session, Snapshot, SparseSnapshot, StartOptions, Termios2 } from './armuser.js';
+import type { CoreFile, CoreStartOptions, HostcallState, Outcome, RunOutcome, Session, Snapshot, SparseSnapshot, StartOptions, Termios2 } from './armuser.js';
 import type { Terminal } from './devices/terminal.js';
 import type { Host, DriveHooks, IoctlCall, KillCall, ProcessExit } from './host.js';
 import { ArmuserError, HostError } from './error.js';
@@ -6,7 +6,7 @@ import { PAGE, copyPages, isZero, writePages } from './compact.js';
 import { fingerprint } from './digest.js';
 import { deviceChoices } from './stdio.js';
 
-export const TAPE_FORMAT = 3;
+export const TAPE_FORMAT = 4;
 /** Bump when a guest instruction or step boundary counts differently. */
 export const TAPE_COUNTING = 1;
 
@@ -46,7 +46,7 @@ export type StreamAction =
   | { kind: 'connClose'; handle: number };
 
 type Checks = { kind: 'check'; count: number; hash: number };
-type Step = { kind: 'step'; count?: number; hash?: number; budget: number; holdsConnection: boolean; outcome: Outcome | null; charged: number };
+type Step = { kind: 'step'; limit?: bigint; count?: number; hash?: number; budget: number; holdsConnection: boolean; outcome: Outcome | null; charged: number };
 type Position = { instructions: bigint; pc: bigint };
 type End = { kind: 'end'; step: number } & Position;
 type Entry = (Call | Checks | Step | { kind: 'drive'; outcome: RunOutcome } | (Action & Position & { result: number | boolean | null; output?: Uint8Array })) & { step: number };
@@ -74,7 +74,12 @@ export interface Tape {
   steps: number;
 }
 
-export interface Recording extends Host, DriveHooks {
+interface Checkpoints {
+  /** Save this session between steps. With previous, store only the pages that differ from that checkpoint. */
+  checkpoint(session: Session, options?: { previous?: ReplayCheckpoint }): ReplayCheckpoint;
+}
+
+export interface Recording extends Host, DriveHooks, Checkpoints {
   /** A copy between steps or after free. Replay repeats the budgets and checks the outcome and charge of each step. */
   tape(): Tape;
   /** Use this handle for input, resize and advance of a device on the recorded host. */
@@ -85,9 +90,9 @@ export interface Recording extends Host, DriveHooks {
 export type ReplayTarget = { step: number } | { entry: number } | { instructions: bigint; pc?: bigint };
 export type ReplayOptions = Omit<StartOptions, 'host'> | Omit<CoreStartOptions, 'host'>;
 
-/** A cache for this replay and module. Entry is the next tape entry. Keep the snapshot private and unchanged. */
+/** A cache for this tape prefix and module. Entry is the next tape entry. Keep the snapshot private and unchanged. */
 export interface ReplayCheckpoint {
-  /** Reading this assembles a full snapshot for an incremental checkpoint. */
+  /** Reading this assembles a full snapshot for an incremental checkpoint. Restore it directly with a fresh recording host to branch here. */
   readonly snapshot: Snapshot;
   /** Linear memory bytes saved here, excluding earlier checkpoints. */
   readonly bytes: number;
@@ -97,17 +102,13 @@ export interface ReplayCheckpoint {
   readonly pc: bigint;
 }
 
-export interface Replay extends Host, DriveHooks {
+export interface Replay extends Host, DriveHooks, Checkpoints {
   /** Open an independent session at the target, using the nearest preceding checkpoint supplied. */
   seekTo(options: ReplayOptions, target: ReplayTarget, checkpoints?: readonly ReplayCheckpoint[]): Promise<Session>;
-  /** Save a stopped replay session, including its progress through a partially executed step.
-   * With previous, keep only pages that differ from that checkpoint of this replay and build.
-   * Drop checkpoints from the tail to free their pages. */
-  checkpoint(session: Session, options?: { previous?: ReplayCheckpoint }): ReplayCheckpoint;
-  /** Run the recorded steps once with the session started on this host. Return the last step or drive outcome, or null for neither.
-   * Repeat any final inspections that call the host, such as writeCore, before freeing the session. A mismatch or an
-   * unconsumed tail at free throws an ArmuserError with code ERR_ARMUSER_DIVERGENCE. */
-  play(session: Session): Outcome | null;
+  /** Advance to a target or the end, returning the last step or drive outcome, or null for neither.
+   * For one recorded step at a time, call session.step() and inspect session.hostcall() on a hostcall outcome.
+   * Repeat final inspections that call the host, such as writeCore, before freeing a completed session. */
+  play(session: Session, target?: ReplayTarget): Outcome | null;
 }
 
 // A buffer in these positions receives bytes. Every other buffer is a request, including the entire attempted write on EAGAIN.
@@ -122,20 +123,41 @@ function hook(key: string): key is Hook {
   return key !== 'core' && Object.hasOwn(outputs, key);
 }
 
-function json(value: unknown, references?: Map<Uint8Array, string>): string {
+function json(value: unknown, reference?: { bytes: Uint8Array; hash: string }): string {
   return JSON.stringify(value, (_, v: unknown) => {
     if (typeof v === 'bigint') return { $bigint: String(v) };
     if (v instanceof Uint8Array) {
-      const hash = references?.get(v);
-      return hash ? { $sha256: hash } : { $bytes: Array.from(v) };
+      return reference?.bytes === v ? { $sha256: reference.hash } : { $bytes: Array.from(v) };
     }
     return v;
   });
 }
 
-/** UTF-8 JSON. Integers wider than a Number and byte strings have distinct tags. */
-export function encodeTape(tape: Tape): Uint8Array {
-  return new TextEncoder().encode(json(tape));
+/** UTF-8 JSON lines, one for the header and step count, then one per entry. */
+export function encodeTape(tape: Tape): ReadableStream<Uint8Array<ArrayBuffer>> {
+  return encode(tape);
+}
+
+function encode({ format, header, steps, entries }: Tape, inputs?: Map<string, Uint8Array>): ReadableStream<Uint8Array<ArrayBuffer>> {
+  let index = 0;
+  return new ReadableStream<string>({
+    start(controller) { controller.enqueue(json({ format, header, steps }) + '\n'); },
+    async pull(controller) {
+      let chunk = '';
+      while (index < entries.length && chunk.length < 65536) {
+        const e = entries[index++];
+        let reference;
+        if (inputs && e.kind === 'host' && (e.name === 'read' || e.name === 'core') && e.buffers[0]?.length) {
+          const bytes = e.buffers[0], hash = await fingerprint(bytes);
+          inputs.set(hash, bytes.slice());
+          reference = { bytes, hash };
+        }
+        chunk += json(e, reference) + '\n';
+      }
+      if (chunk) controller.enqueue(chunk);
+      if (index === entries.length) controller.close();
+    },
+  }).pipeThrough(new TextEncoderStream());
 }
 
 function malformed(): never {
@@ -155,7 +177,7 @@ function check(tape: Tape): Tape {
     if ((e.kind === 'check' || (e.kind === 'step' && e.count !== undefined)) &&
         (!Number.isSafeInteger(e.count) || e.count! < 1 || !Number.isInteger(e.hash))) malformed();
     if (e.kind !== 'host' && e.kind !== 'check' && e.kind !== 'step' && e.kind !== 'drive' && (typeof e.instructions !== 'bigint' || typeof e.pc !== 'bigint')) malformed();
-    if (e.kind === 'step' && (!Number.isInteger(e.budget) || e.budget < 0 || e.budget > 0xffffffff || typeof e.holdsConnection !== 'boolean')) malformed();
+    if (e.kind === 'step' && ((e.limit !== undefined && typeof e.limit !== 'bigint') || !Number.isInteger(e.budget) || e.budget < 0 || e.budget > 0xffffffff || typeof e.holdsConnection !== 'boolean')) malformed();
     if (e.kind === 'host') {
       if (!Object.hasOwn(outputs, e.name) || !Array.isArray(e.args) || !Array.isArray(e.buffers) || !e.buffers.every((b) => b instanceof Uint8Array)) malformed();
       if ('error' in e) {
@@ -177,68 +199,56 @@ function check(tape: Tape): Tape {
 }
 
 /** Read a tape made by encodeTape. */
-export function decodeTape(bytes: Uint8Array): Tape {
-  return parse(bytes);
+export function decodeTape(stream: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<Tape> {
+  return decode(stream);
 }
 
-function parse(bytes: Uint8Array, resolve?: (hash: string) => Uint8Array): Tape {
-  try {
-    return check(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes), (_, value) => {
-      if (value && typeof value === 'object') {
-        if ('$sha256' in value) return resolve?.(value.$sha256) ?? malformed();
-        if ('$bigint' in value) return BigInt(value.$bigint);
-        if ('$bytes' in value) {
-          if (!Array.isArray(value.$bytes) || !value.$bytes.every((n: number) => Number.isInteger(n) && n >= 0 && n <= 255)) malformed();
-          return Uint8Array.from(value.$bytes);
-        }
+async function decode(stream: ReadableStream<Uint8Array<ArrayBuffer>>, inputs?: ReadonlyMap<string, Uint8Array>): Promise<Tape> {
+  const used = new Map<string, Uint8Array>();
+  const parse = (line: string) => JSON.parse(line, (_, value) => {
+    if (value && typeof value === 'object') {
+      if ('$sha256' in value) {
+        const hash = value.$sha256;
+        const bytes = used.get(hash) ?? inputs?.get(hash)?.slice() ?? malformed();
+        used.set(hash, bytes);
+        return bytes;
       }
-      return value;
+      if ('$bigint' in value) return BigInt(value.$bigint);
+      if ('$bytes' in value) {
+        if (!Array.isArray(value.$bytes) || !value.$bytes.every((n: number) => Number.isInteger(n) && n >= 0 && n <= 255)) malformed();
+        return Uint8Array.from(value.$bytes);
+      }
+    }
+    return value;
+  });
+  let tape: Tape | undefined, pending = '';
+  try {
+    await stream.pipeThrough(new TextDecoderStream('utf-8', { fatal: true })).pipeTo(new WritableStream<string>({
+      write(chunk) {
+        const lines = (pending + chunk).split('\n');
+        pending = lines.pop()!;
+        for (const line of lines) {
+          if (!tape) tape = { ...parse(line), entries: [] };
+          else tape.entries.push(parse(line));
+        }
+      },
     }));
   } catch { return malformed(); }
+  if (pending || !tape) malformed();
+  for (const [hash, bytes] of used) if (await fingerprint(bytes) !== hash) malformed();
+  return check(tape);
 }
 
-/** Independent gzip chunks in order. An optional store receives each nonempty file or core read by SHA-256. */
-export async function packTape(tape: Tape, inputs?: Map<string, Uint8Array>): Promise<Uint8Array[]> {
+/** A gzip stream. An optional store receives each nonempty file or core read by SHA-256. */
+export function packTape(tape: Tape, inputs?: Map<string, Uint8Array>): ReadableStream<Uint8Array<ArrayBuffer>> {
   if (typeof CompressionStream === 'undefined') unsupported('gzip compression in this runtime');
-  const references = new Map<Uint8Array, string>();
-  if (inputs) {
-    for (const e of tape.entries) {
-      if (e.kind !== 'host' || (e.name !== 'read' && e.name !== 'core')) continue;
-      const bytes = e.buffers[0];
-      if (!bytes?.length) continue;
-      const hash = await fingerprint(bytes);
-      inputs.set(hash, bytes.slice());
-      references.set(bytes, hash);
-    }
-  }
-  const bytes = new TextEncoder().encode(json(tape, references));
-  const chunks: Uint8Array[] = [];
-  const size = 64 * 1024;
-  for (let at = 0; at < bytes.length; at += size) {
-    const stream = new Blob([bytes.subarray(at, at + size)]).stream().pipeThrough(new CompressionStream('gzip'));
-    chunks.push(new Uint8Array(await new Response(stream).arrayBuffer()));
-  }
-  return chunks;
+  return encode(tape, inputs).pipeThrough(new CompressionStream('gzip'));
 }
 
 /** Verify and restore any external input ranges before making a tape available for replay. */
-export async function unpackTape(chunks: readonly Uint8Array[], inputs?: ReadonlyMap<string, Uint8Array>): Promise<Tape> {
+export function unpackTape(stream: ReadableStream<Uint8Array<ArrayBuffer>>, inputs?: ReadonlyMap<string, Uint8Array>): Promise<Tape> {
   if (typeof DecompressionStream === 'undefined') unsupported('gzip decompression in this runtime');
-  const parts: ArrayBuffer[] = [];
-  try {
-    for (const chunk of chunks) {
-      const stream = new Blob([chunk.slice()]).stream().pipeThrough(new DecompressionStream('gzip'));
-      parts.push(await new Response(stream).arrayBuffer());
-    }
-  } catch { return malformed(); }
-  const used = new Map<string, Uint8Array>();
-  const tape = parse(new Uint8Array(await new Blob(parts).arrayBuffer()), (hash) => {
-    const bytes = used.get(hash) ?? inputs?.get(hash)?.slice() ?? malformed();
-    used.set(hash, bytes);
-    return bytes;
-  });
-  for (const [hash, bytes] of used) if (await fingerprint(bytes) !== hash) malformed();
-  return tape;
+  return decode(stream.pipeThrough(new DecompressionStream('gzip')), inputs);
 }
 
 export function unsupported(what: string): never {
@@ -287,15 +297,19 @@ function hashBytes(hash: number, data: Uint8Array, length = data.length): number
 const success = new Set<Hook>(['close', 'mkdir', 'unlink', 'rename', 'utimens', 'sleep', 'chmod', 'fchmod', 'chown', 'fchown',
   'symlink', 'link', 'ftruncate', 'connectStatus', 'shutdown', 'ioctl', 'mappable', 'kill', 'jobChange', 'processExit']);
 
+function hashString(hash: number, value: string): number {
+  for (let i = 0; i < value.length; i++) hash = mix(hash, value.charCodeAt(i));
+  return hash;
+}
+
 function requestHash(hash: number, name: string, args: Argument[]): number {
-  for (let i = 0; i < name.length; i++) hash = mix(hash, name.charCodeAt(i));
+  hash = hashString(hash, name);
   for (const v of args) {
     if (v instanceof Uint8Array) hash = hashBytes(hash, v);
     else if (typeof v === 'number' && (v | 0) === v) hash = mix(hash, v);
     else {
       const str = json(v);
-      hash = mix(hash, str.length);
-      for (let i = 0; i < str.length; i++) hash = mix(hash, str.charCodeAt(i));
+      hash = hashString(mix(hash, str.length), str);
     }
   }
   return hash;
@@ -338,7 +352,7 @@ class Transfers {
     return data;
   }
 
-  publish(entries: Entry[]): void {
+  publish(entries: (Entry | Transfers)[]): void {
     const data = this.bytes.slice(0, this.used);
     let at = 0;
     for (let i = 0; i < this.records.length; i += 4) {
@@ -403,7 +417,10 @@ export class Log {
   private readonly other?: string;
   readonly entries: (Entry | Transfers)[];
   private header?: TapeHeader;
-  session?: Session;
+  session?: Session & { snapshotView(): Snapshot; stepModule(budget: number): Outcome };
+  private readonly prefixes: Prefix[] = [];
+  private sealed = 0;
+  private boundaryIndex = 0;
   stream?: Stream;
   private index = 0;
   private step = 0;
@@ -425,12 +442,14 @@ export class Log {
   private connection = false;
   limit?: (instructions: bigint) => void;
   snapshot?: Snapshot | Overlay;
+  coreFile?: CoreFile;
   private readonly states = new Map<number, Parked>();
 
   constructor(source: { host: Table; other?: string } | { tape: Tape } | { parent: Log }) {
     if ('parent' in source) {
       const { entries, end, header, hooks } = source.parent;
       this.entries = entries;
+      this.prefixes = source.parent.prefixes;
       this.end = end;
       this.header = header;
       this.hooks = hooks;
@@ -483,6 +502,7 @@ export class Log {
   }
 
   boundary(instructions: bigint, pc: bigint): void {
+    this.boundaryIndex = this.entries.length;
     this.position = { instructions: BigInt.asUintN(64, instructions), pc: BigInt.asUintN(64, pc) };
   }
 
@@ -534,7 +554,7 @@ export class Log {
     if (this.phase === 'closed' || this.phase === 'failed' || data.length > 65536) return this.call(name, [fd, data], () => this.live![name](fd, data)) as number;
     const prev = this.entries.at(-1);
     let block: Transfers;
-    if (prev?.kind === 'transfers' && prev.step === this.step && this.entries.length > this.index && prev.fits(data.length)) block = prev;
+    if (prev?.kind === 'transfers' && prev.step === this.step && this.entries.length > this.index && this.entries.length > this.sealed && prev.fits(data.length)) block = prev;
     else {
       block = new Transfers(this.step);
       this.entries.push(block);
@@ -594,7 +614,7 @@ export class Log {
         if (name !== 'core' && success.has(name) && !call.copies?.length && (value === 0 || value === undefined)) {
           this.entries.pop();
           const prev = this.entries.at(-1);
-          if (prev?.kind === 'check' && prev.step === this.step && this.entries.length > this.index) {
+          if (prev?.kind === 'check' && prev.step === this.step && this.entries.length > this.index && this.entries.length > this.sealed) {
             prev.hash = requestHash(prev.hash, name, request);
             prev.count++;
           } else this.entries.push({ kind: 'check', step: this.step, count: 1, hash: requestHash(SEED, name, request) });
@@ -698,6 +718,14 @@ export class Log {
     else this.entries.splice(at, 0, entry);
   }
 
+  advance(s: Session, budget: number): Outcome {
+    if (this.step >= this.end!.step) {
+      if (this.last?.kind === 'exit' || this.last?.kind === 'signal' || this.last?.kind === 'stop') return this.last;
+      throw new ArmuserError('ERR_ARMUSER_STATE', 'no recorded step remains');
+    }
+    return this.play(s, { step: this.step + 1 }, budget)!;
+  }
+
   startStep(budget: number, held: boolean): void {
     if (this.parked) {
       this.registers();
@@ -708,7 +736,7 @@ export class Log {
       this.index = this.entries.length;
       this.budget = budget;
       this.connection = held;
-    } else if (this.phase !== 'playing') this.diverged('play(session)', 'step');
+    }
     this.phase = 'stepping';
   }
 
@@ -727,7 +755,7 @@ export class Log {
     const budget = this.budget, holdsConnection = this.connection;
     const prev = this.entries[this.index - 1];
     if (outcome.kind === 'hostcall' && this.index === this.entries.length) {
-      if (prev?.kind === 'step' && prev.count && prev.budget === budget && prev.holdsConnection === holdsConnection) {
+      if (this.index > this.sealed && prev?.kind === 'step' && prev.count && prev.budget === budget && prev.holdsConnection === holdsConnection) {
         prev.hash = this.hostHash(prev.hash!, outcome, charged);
         prev.count++;
       } else {
@@ -739,6 +767,7 @@ export class Log {
       this.entries.splice(this.index, 0, entry);
     }
     this.step++;
+    this.last = outcome;
   }
 
   private inject(s: Session, a: Action & { output?: Uint8Array }): number | boolean | void {
@@ -778,12 +807,98 @@ export class Log {
     }
   }
 
-  cursor(s: Session): Cursor {
-    if (this.session !== s || !this.position || (this.phase !== 'ready' && this.phase !== 'played')) throw new ArmuserError('ERR_ARMUSER_STATE', 'checkpoint needs a stopped replay session');
-    return {
-      step: this.step, entry: this.index, partial: this.partial, last: this.last, hash: this.hash,
-      hostIndex: this.hostIndex, calls: this.calls, checkHash: this.checkHash, target: this.target, ...this.position,
+  // A checkpoint uses published entry numbers. Expand only transfers added since the last checkpoint.
+  private publish(): void {
+    let first = this.prefixes.length;
+    while (first < this.entries.length && this.entries[first].kind !== 'transfers') first++;
+    if (first < this.entries.length) {
+      const boundary = this.boundaryIndex === this.entries.length;
+      for (const e of this.entries.splice(first)) {
+        if (e.kind === 'transfers') e.publish(this.entries);
+        else this.entries.push(e);
+      }
+      if (boundary) this.boundaryIndex = this.entries.length;
+    }
+    this.sealed = this.entries.length;
+  }
+
+  // Each link points backwards so a saved prefix cannot retain a discarded future.
+  private prefix(length: number): Prefix | undefined {
+    while (this.prefixes.length < length) {
+      const entry = this.entries[this.prefixes.length], previous = this.prefixes.at(-1);
+      if (entry.kind === 'transfers') malformed();
+      this.prefixes.push({ entry, previous, digest: hashString(previous?.digest ?? SEED, json(entry)) });
+    }
+    return this.prefixes[length - 1];
+  }
+
+  lookup(checkpoint: ReplayCheckpoint): Saved {
+    const c = saved.get(checkpoint);
+    if (!c || c.length > this.entries.length || json(c.header) !== json(this.header) || c.prefix?.digest !== this.prefix(c.length)?.digest) {
+      throw new ArmuserError('ERR_ARMUSER_STATE', 'checkpoint does not match the tape header or entry prefix');
+    }
+    return c;
+  }
+
+  checkpoint(s: Session, { previous }: { previous?: ReplayCheckpoint } = {}): ReplayCheckpoint {
+    if (!this.session || this.session !== s || !this.position || (this.phase !== 'ready' && this.phase !== 'played')) {
+      throw new ArmuserError('ERR_ARMUSER_STATE', 'checkpoint needs a session on this host between steps');
+    }
+    const step = this.step, { instructions, pc } = this.position;
+    let target = this.target;
+    if (this.live) {
+      this.registers();
+      if (this.entries.length === this.boundaryIndex) target = { step };
+      this.publish();
+    }
+    const entry = this.live ? this.entries.length : this.index;
+    const next = this.entries[entry];
+    // An unfinished checksum depends on the folded entry still under the cursor.
+    const length = entry + Number(this.calls > 0 || (next?.kind === 'step' && next.step < step));
+    const image = previous ? incremental(this.session.snapshotView(), this.lookup(previous).image) : s.snapshot();
+    const item: Saved = {
+      step, entry, instructions, pc, image, target, partial: this.partial, last: this.last, hash: this.hash,
+      hostIndex: this.hostIndex, calls: this.calls, checkHash: this.checkHash,
+      length, prefix: this.prefix(length), header: this.header!, coreFile: this.coreFile,
     };
+    const checkpoint = {
+      step, entry, instructions, pc, bytes: 'memory' in image ? image.memory.length : image.bytes,
+      get snapshot(): Snapshot {
+        const snapshot = full(image);
+        saved.set(snapshot, item);
+        return snapshot;
+      },
+    };
+    saved.set(checkpoint, item);
+    return checkpoint;
+  }
+
+  branch(snapshot: Snapshot): void {
+    const c = saved.get(snapshot);
+    if (!this.live || !c) unsupported('a snapshot without a recording checkpoint and its tape prefix');
+    if (this.header || this.phase !== 'ready') throw new ArmuserError('ERR_ARMUSER_STATE', 'a tape host belongs to one run');
+    this.match(c.header.hooks, this.hooks);
+    this.header = structuredClone(c.header);
+    this.coreFile = c.coreFile;
+    this.step = c.step;
+    this.last = c.last;
+    for (let link = c.prefix; link; link = link.previous) this.entries.push(link.entry);
+    this.entries.reverse();
+    const next = this.entries[c.entry];
+    if (next?.kind === 'step') this.entries[c.entry] = { ...next, count: c.step - next.step, hash: c.hash };
+    if (next?.kind === 'check') this.entries[c.entry] = { ...next, count: c.calls, hash: c.checkHash };
+    if (c.partial) {
+      // Keep the same scheduler continuation when the branch starts inside a recorded step.
+      const e = this.entries[c.partial.index];
+      if (e.kind !== 'step') malformed();
+      const split: Entry = {
+        kind: 'step', step: this.step++, budget: e.budget, holdsConnection: e.holdsConnection,
+        outcome: { kind: 'yield' }, charged: c.partial.charged, limit: c.instructions,
+      };
+      if (e.step < c.step) this.entries.splice(c.partial.index, 1, { ...e, count: c.step - e.step, hash: c.hash }, split);
+      else this.entries[c.partial.index] = split;
+    }
+    this.sealed = this.entries.length;
   }
 
   resume(c: Saved): void {
@@ -809,17 +924,21 @@ export class Log {
     return false;
   }
 
-  private replayStep(s: Session, e: Step & { step: number }, index: number): void {
+  private replayStep(e: Step & { step: number }, index: number, budget: number): void {
     this.held = e.holdsConnection;
     const used = this.partial?.charged ?? 0;
     if (!this.partial) this.index++;
-    const outcome = s.step(e.budget ? e.budget - used : 0);
+    const target = this.target;
+    const limit = target && 'instructions' in target ? target.instructions : 0xffffffffffffffffn;
+    if (e.limit !== undefined && e.limit < limit) this.limit!(e.limit);
+    const remaining = e.budget ? e.budget - used : 0;
+    const outcome = this.session!.stepModule(budget && (!remaining || budget < remaining) ? budget : remaining);
+    if (e.limit !== undefined) this.limit!(limit);
     this.phase = 'playing';
     if (outcome.kind === 'stop' && outcome.reason === 'memory') unsupported('allocation failures');
-    const charged = used + s.charged();
-    const target = this.target;
-    if (outcome.kind === 'yield' && (!e.budget || charged < e.budget) && target &&
-        ('instructions' in target || ('entry' in target && this.index > target.entry))) {
+    const charged = used + this.session!.charged();
+    if (outcome.kind === 'yield' && this.position!.instructions !== e.limit && (!e.budget || charged < e.budget) && target &&
+        (budget || 'instructions' in target || ('entry' in target && this.index > target.entry))) {
       this.partial = { index, charged };
       this.last = outcome;
       return;
@@ -848,8 +967,22 @@ export class Log {
     this.last = outcome;
   }
 
-  play(s: Session, target?: ReplayTarget): Outcome | null {
-    if (this.session !== s || this.phase !== 'ready') throw new ArmuserError('ERR_ARMUSER_STATE', 'play needs the session started with this host');
+  validate(target: ReplayTarget): void {
+    if ('instructions' in target ? typeof target.instructions !== 'bigint' || target.instructions < 0n || target.instructions > 0xffffffffffffffffn :
+        'step' in target ? !Number.isSafeInteger(target.step) || target.step < 0 || target.step > this.end!.step :
+        !Number.isSafeInteger(target.entry) || target.entry < 0 || target.entry > this.entries.length) throw new RangeError('invalid replay target');
+  }
+
+  play(s: Session, target?: ReplayTarget, budget = 0): Outcome | null {
+    if (this.session !== s || s.state !== 'running' || this.phase !== 'ready') throw new ArmuserError('ERR_ARMUSER_STATE', 'play needs the session started with this host');
+    if (target) {
+      this.validate(target);
+      target = { ...target };
+      if ('step' in target ? target.step < this.step || (target.step === this.step && this.partial) :
+          'instructions' in target && target.instructions < this.position!.instructions) {
+        throw new RangeError('use seekTo to replay an earlier target');
+      }
+    }
     this.target = target;
     this.paused = false;
     this.phase = 'playing';
@@ -866,7 +999,12 @@ export class Log {
         const e = this.entries[index];
         if (e.kind === 'step') {
           if (this.step < e.step || this.step >= e.step + (e.count ?? 1)) this.diverged(e.step, this.step);
-          this.replayStep(s, e, index);
+          this.replayStep(e, index, budget);
+          if (budget && this.partial) {
+            this.phase = 'ready';
+            this.paused = true;
+            return this.last;
+          }
           continue;
         }
         if (e.step !== this.step) this.diverged(e.step, this.step);
@@ -924,6 +1062,7 @@ export class Log {
   tape(): Tape {
     if (!this.position || !this.header || (this.phase !== 'ready' && this.phase !== 'closed')) throw new ArmuserError('ERR_ARMUSER_STATE', 'no reproducible run on this host');
     this.registers();
+    this.sealed = this.entries.length;
     const end: End = { kind: 'end', step: this.step, ...this.position };
     const entries: Entry[] = [];
     for (const e of this.entries) {
@@ -941,6 +1080,7 @@ export function record(host: Host & DriveHooks, options: { otherWidthFingerprint
   const log = new Log({ host, other: options.otherWidthFingerprint });
   return Object.assign(log.table(), deviceChoices(host, {}), {
     tape: () => log.tape(),
+    checkpoint: (session: Session, options?: { previous?: ReplayCheckpoint }) => log.checkpoint(session, options),
     terminal: (device: Terminal): Terminal => ({
       ...device,
       input(bytes) { log.action({ kind: 'input', bytes }); device.input(bytes); },
@@ -951,13 +1091,15 @@ export function record(host: Host & DriveHooks, options: { otherWidthFingerprint
 }
 
 function precedes(c: Cursor, target: ReplayTarget): boolean {
-  if ('step' in target) return c.step < target.step || (c.step === target.step && !!c.target && 'step' in c.target);
+  if ('step' in target) return c.step < target.step || (c.step === target.step && !c.partial && !!c.target && 'step' in c.target);
   if ('entry' in target) return c.entry <= target.entry || (!!c.target && 'entry' in c.target && c.target.entry === target.entry);
   return c.instructions < target.instructions || (c.instructions === target.instructions && !!c.target && 'instructions' in c.target && c.target.pc === target.pc);
 }
 
 type Delta = SparseSnapshot & { previous: Snapshot | Delta };
-type Saved = Cursor & { image: Snapshot | Delta };
+type Prefix = { entry: Entry; digest: number; previous?: Prefix };
+type Saved = Cursor & { image: Snapshot | Delta; header: TapeHeader; coreFile?: CoreFile; length: number; prefix?: Prefix };
+const saved = new WeakMap<ReplayCheckpoint | Snapshot, Saved>();
 type Overlay = SparseSnapshot & { base: Uint8Array };
 
 // Only the last copy of a page matters, even when the same page changed at every checkpoint.
@@ -1002,38 +1144,19 @@ function incremental({ memory, ...state }: Snapshot, previous: Snapshot | Delta)
   return { ...state, previous, size: memory.length, pages, bytes: pages.length * PAGE };
 }
 
-export function reader(tape: Tape, start: (options: ReplayOptions & { host: Host }) => Promise<Session>, view: (session: Session) => Snapshot): Replay {
+export function reader(tape: Tape, start: (options: ReplayOptions & { host: Host }) => Promise<Session>): Replay {
   const log = new Log({ tape });
-  const steps = tape.steps, length = tape.entries.length;
   const sessions = new WeakMap<Session, Log>();
-  const saved = new WeakMap<ReplayCheckpoint, Saved>();
-  const lookup = (checkpoint: ReplayCheckpoint) => {
-    const item = saved.get(checkpoint);
-    if (!item) throw new ArmuserError('ERR_ARMUSER_STATE', 'checkpoint belongs to another replay');
-    return item;
-  };
   const owner = (s: Session): Log => sessions.get(s) ?? log;
   return Object.assign(log.table(), {
-    play: (session: Session) => owner(session).play(session),
-    checkpoint(session: Session, { previous }: { previous?: ReplayCheckpoint } = {}): ReplayCheckpoint {
-      const cursor = owner(session).cursor(session);
-      const { step, entry, instructions, pc } = cursor;
-      const image = previous ? incremental(view(session), lookup(previous).image) : session.snapshot();
-      const checkpoint = {
-        step, entry, instructions, pc, bytes: 'memory' in image ? image.memory.length : image.bytes,
-        get snapshot(): Snapshot { return full(image); },
-      };
-      saved.set(checkpoint, { ...cursor, image });
-      return checkpoint;
-    },
+    play: (session: Session, target?: ReplayTarget) => owner(session).play(session, target),
+    checkpoint: (session: Session, options?: { previous?: ReplayCheckpoint }) => owner(session).checkpoint(session, options),
     async seekTo(options: ReplayOptions, target: ReplayTarget, checkpoints: readonly ReplayCheckpoint[] = []): Promise<Session> {
-      if ('instructions' in target ? typeof target.instructions !== 'bigint' || target.instructions < 0n || target.instructions > 0xffffffffffffffffn :
-          'step' in target ? !Number.isSafeInteger(target.step) || target.step < 0 || target.step > steps :
-          !Number.isSafeInteger(target.entry) || target.entry < 0 || target.entry >= length) throw new RangeError('invalid replay target');
+      log.validate(target);
       const next = new Log({ parent: log });
       let best: Saved | undefined;
       for (const checkpoint of checkpoints) {
-        const c = lookup(checkpoint);
+        const c = log.lookup(checkpoint);
         if (!precedes(c, target)) continue;
         if (!best || c.instructions > best.instructions || (c.instructions === best.instructions && (c.step > best.step || c.entry > best.entry))) {
           best = c;
@@ -1043,7 +1166,7 @@ export function reader(tape: Tape, start: (options: ReplayOptions & { host: Host
       const session = await start({ ...options, host: next.table() });
       try {
         if (best) next.checkPosition(best);
-        next.play(session, { ...target });
+        next.play(session, target);
         sessions.set(session, next);
         return session;
       } catch (error) {

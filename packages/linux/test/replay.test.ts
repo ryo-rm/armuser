@@ -1,10 +1,10 @@
 import { expect } from 'vitest';
-import { HostError, decodeTape, encodeTape, packTape, unpackTape, record, replay, run, start, type Tape } from '@armuser/linux';
+import { HostError, decodeTape, encodeTape, packTape, unpackTape, record, replay, restore, run, start, type Tape } from '@armuser/linux';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { replayTest as test } from './fixtures.ts';
-import { CAT, EXIT_ZERO, GROUP_OF_TWO, SERVER_AND_STDIN, WRITE_LOOP } from './step_guests.ts';
-import { roundTrip, seekReplay } from './replay.ts';
+import { CAT, EXIT_ZERO, GROUP_OF_TWO, REPLAY, SERVER_AND_STDIN, WRITE_LOOP } from './step_guests.ts';
+import { roundTrip, seekReplay, state } from './replay.ts';
 
 test('replays time, random bytes, a file, terminal input and resize across fork and wait', async ({ moduleBytes }) => {
   await roundTrip({ module: moduleBytes }, [{ module: moduleBytes }]);
@@ -36,8 +36,9 @@ test('checks writes including the bytes, their order and the end of the tape', a
   const short = host.tape();
   short.entries.pop();
   expect(() => replay(short)).toThrow(format);
-  expect(() => decodeTape(encodeTape(short))).toThrow(format);
-  expect(() => decodeTape(encodeTape(host.tape()).slice(0, -1))).toThrow(format);
+  await expect(decodeTape(encodeTape(short))).rejects.toThrow(format);
+  const bytes = await new Response(encodeTape(host.tape())).blob();
+  await expect(decodeTape(bytes.slice(0, -1).stream())).rejects.toThrow(format);
   const moved = host.tape();
   const end = moved.entries.at(-1);
   if (end?.kind !== 'end') throw new Error('missing end');
@@ -54,6 +55,7 @@ test('cannot seal a step that is still running or failed unexpectedly', async ({
     ...memoryHost({ stdin: Buffer.from('one') }),
     write() {
       expect(() => host.tape()).toThrow(state);
+      expect(() => host.checkpoint(s)).toThrow(state);
       throw new Error('interrupted');
     },
   });
@@ -62,25 +64,125 @@ test('cannot seal a step that is still running or failed unexpectedly', async ({
   expect(() => host.tape()).toThrow(state);
 });
 
-test('reads independent gzip chunks and verifies separately supplied input bytes', async ({ loaded }) => {
+test('streams many entries through gzip and verifies separately supplied input bytes', async ({ loaded }) => {
   const stdin = new Uint8Array(8192).fill(71);
   const options = { ...loaded, argv: ['cat'], elf: CAT };
   const host = record(memoryHost({ stdin }));
   using session = await start({ ...options, host });
   expect(session.step()).toEqual({ kind: 'exit', code: 0 });
   const tape = host.tape();
-  expect(encodeTape(await unpackTape(await packTape(tape)))).toEqual(encodeTape(tape));
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  await encodeTape(tape).pipeTo(new WritableStream({ write(chunk) { chunks.push(chunk); } }));
+  expect(chunks.length).toBeGreaterThan(2);
+  const packed = await unpackTape(packTape(tape));
+  expect(await new Response(encodeTape(packed)).text()).toEqual(await new Blob(chunks).text());
   const inputs = new Map<string, Uint8Array>();
-  const chunks = await packTape(tape, inputs);
-  expect(chunks.length).toBeGreaterThan(1);
+  const bytes = await new Response(packTape(tape, inputs)).blob();
   expect(inputs.size).toBe(1);
-  await expect(unpackTape(chunks.slice(0, -1), inputs)).rejects.toThrow(format);
-  await expect(unpackTape(chunks)).rejects.toThrow(format);
-  const reader = replay(await unpackTape(chunks, inputs));
+  await expect(unpackTape(bytes.slice(0, -1).stream(), inputs)).rejects.toThrow(format);
+  await expect(unpackTape(bytes.stream())).rejects.toThrow(format);
+  const reader = replay(await unpackTape(bytes.stream(), inputs));
   using again = await start({ ...options, host: reader });
   expect(reader.play(again)).toEqual({ kind: 'exit', code: 0 });
   for (const bytes of inputs.values()) bytes[0]++;
-  await expect(unpackTape(chunks, inputs)).rejects.toThrow(format);
+  await expect(unpackTape(bytes.stream(), inputs)).rejects.toThrow(format);
+});
+
+test('seeks on a finished tape from live and replay checkpoints of its prefix', async ({ loaded }) => {
+  const options = { ...loaded, elf: CAT, argv: ['cat'], profilePeriod: 1 };
+  let input: string | undefined = 'one';
+  const writer = record({
+    ...memoryHost(),
+    read(_fd, bytes) {
+      if (input === undefined) return -11;
+      const n = input.length;
+      bytes.set(Buffer.from(input));
+      input = undefined;
+      return n;
+    },
+  });
+  using live = await start({ ...options, host: writer });
+  expect(live.step().kind).toBe('wait');
+  const first = writer.checkpoint(live);
+  const prefix = replay(writer.tape());
+  using early = await prefix.seekTo(options, { step: 1 });
+  const saved = prefix.checkpoint(early);
+  input = 'two';
+  live.notify();
+  expect(live.step().kind).toBe('wait');
+  const second = writer.checkpoint(live, { previous: first });
+  expect(second.bytes).toBeLessThan(first.bytes);
+  input = '';
+  live.notify();
+  expect(live.step()).toEqual({ kind: 'exit', code: 0 });
+  const final = state(live);
+  const tape = await unpackTape(packTape(writer.tape()));
+  const reader = replay(tape);
+  for (const checkpoint of [first, second, saved]) {
+    using later = await reader.seekTo(options, { step: 3 }, [checkpoint]);
+    expect(state(later)).toEqual(final);
+  }
+
+  const changed = structuredClone(tape);
+  const read = changed.entries.find(e => e.kind === 'host' && e.name === 'read');
+  if (read?.kind !== 'host') throw new Error('missing read');
+  read.buffers[0][0]++;
+  const mismatch = { code: 'ERR_ARMUSER_STATE' };
+  await expect(replay(changed).seekTo(options, { step: 3 }, [saved])).rejects.toMatchObject(mismatch);
+  tape.header.config.argv = ['other'];
+  await expect(replay(tape).seekTo({ ...options, argv: ['other'] }, { step: 3 }, [first])).rejects.toMatchObject(mismatch);
+});
+
+test('continues recording at a replay checkpoint and replays just the chosen future', async ({ loaded }) => {
+  const options = { ...loaded, elf: CAT, argv: [], profilePeriod: 1 };
+  const initial = memoryHost({ stdin: Buffer.from('before') });
+  let read = false;
+  const writer = record({ ...initial, read(fd, bytes) {
+    if (read) return -11;
+    read = true;
+    return initial.read(fd, bytes);
+  } });
+  using live = await start({ ...options, host: writer });
+  expect(live.step().kind).toBe('wait');
+  live.sendSignal('SIGKILL');
+  expect(live.step().kind).toBe('signal');
+  const past = replay(writer.tape());
+  using stopped = await past.seekTo(options, { step: 1 });
+  const branch = record(memoryHost({ stdin: Buffer.from('after') }));
+  using next = await restore({ ...loaded, host: branch, snapshot: past.checkpoint(stopped).snapshot });
+  next.notify();
+  expect(next.step()).toEqual({ kind: 'exit', code: 0 });
+  const final = state(next);
+  const reader = replay(branch.tape());
+  const output: Buffer[] = [], write = reader.write;
+  reader.write = (fd, bytes) => { output.push(Buffer.from(bytes)); return write(fd, bytes); };
+  using again = await start({ ...options, host: reader });
+  expect(reader.play(again)).toEqual({ kind: 'exit', code: 0 });
+  expect(Buffer.concat(output).toString()).toBe('beforeafter');
+  expect(state(again)).toEqual(final);
+});
+
+test('steps within a recorded budget, then branches at an instruction target', async ({ loaded }) => {
+  const options = { ...loaded, elf: REPLAY, argv: [], profilePeriod: 1000 };
+  const writer = record(memoryHost());
+  using live = await start({ ...options, host: writer });
+  expect(live.step(50000)).toEqual({ kind: 'yield' });
+  const reader = replay(writer.tape());
+  using paused = await start({ ...options, host: reader });
+  expect(paused.step(500)).toEqual({ kind: 'yield' });
+  expect(reader.checkpoint(paused).instructions).toBe(500n);
+  expect(reader.play(paused, { instructions: 1025n })).toEqual({ kind: 'yield' });
+  const point = reader.checkpoint(paused);
+  expect(point.instructions).toBe(1025n);
+  expect(reader.play(paused)).toEqual({ kind: 'yield' });
+  const branch = record(memoryHost());
+  using next = await restore({ ...loaded, host: branch, snapshot: point.snapshot });
+  expect(next.step(10000)).toEqual({ kind: 'yield' });
+  const final = state(next);
+  const combined = replay(branch.tape());
+  using again = await start({ ...options, host: combined });
+  expect(combined.play(again)).toEqual({ kind: 'yield' });
+  expect(state(again)).toEqual(final);
 });
 
 test('refuses a different program, configuration, module fingerprint or counting version', async ({ loaded, moduleBytes }) => {
@@ -95,7 +197,7 @@ test('refuses a different program, configuration, module fingerprint or counting
   await expect(start({ ...options, module: moduleBytes, fingerprint: '0'.repeat(64), host: replay(tape) })).rejects.toMatchObject({ code: 'ERR_ARMUSER_FINGERPRINT' });
   Object.assign(tape.header, { counting: 0 });
   expect(() => replay(tape)).toThrow(format);
-  expect(() => decodeTape(new TextEncoder().encode('{"format":1}'))).toThrow(format);
+  await expect(decodeTape(new Blob(['{"format":1}\n']).stream())).rejects.toThrow(format);
 });
 
 test('refuses workers and deadlines on a recording', async ({ sharedLinux }) => {
@@ -207,7 +309,7 @@ test('loads a deferred executable and replays EAGAIN without fetching or waiting
   expect(s.step()).toMatchObject({ kind: 'wait' });
   await s.wait();
   expect(s.step()).toEqual({ kind: 'exit', code: 0 });
-  const reader = replay(decodeTape(encodeTape(host.tape())));
+  const reader = replay(await decodeTape(encodeTape(host.tape())));
   using again = await start({ ...options, host: reader });
   expect(reader.play(again)).toEqual({ kind: 'exit', code: 0 });
   expect([fetched, waits]).toEqual([1, 1]);
@@ -219,7 +321,7 @@ test('repeats a host error without repeating the failed write', async ({ loaded 
   const host = record({ ...memoryHost({ stdin: Buffer.from('x') }), write() { writes++; throw new HostError('broken output'); } });
   using session = await start({ ...options, host });
   expect(() => session.step()).toThrow(HostError);
-  const reader = replay(decodeTape(encodeTape(host.tape())));
+  const reader = replay(await decodeTape(encodeTape(host.tape())));
   using again = await start({ ...options, host: reader });
   expect(() => reader.play(again)).toThrow(HostError);
   expect(writes).toBe(1);
@@ -273,6 +375,7 @@ test('checks a folded range even when resuming from inside it', async ({ loaded 
   for (let i = 5; i; i--) {
     expect(s.step().kind).toBe('hostcall');
     expect(s.hostcall()!.state!.x(0)).toBe(BigInt(i));
+    s.hostcall()!.state!.setX(0, BigInt(i));
   }
   expect(s.step()).toEqual({ kind: 'exit', code: 0 });
   const tape = host.tape();
@@ -280,6 +383,21 @@ test('checks a folded range even when resuming from inside it', async ({ loaded 
   using middle = await reader.seekTo(options, { step: 3 });
   expect(middle.hostcall()!.state!.x(0)).toBe(3n);
   const checkpoint = reader.checkpoint(middle);
+  const seen: bigint[] = [];
+  for (let step = 4; step <= 5; step++) {
+    expect(middle.step().kind).toBe('hostcall');
+    seen.push(middle.hostcall()!.state!.x(0));
+    await Promise.resolve();
+  }
+  expect(seen).toEqual([2n, 1n]);
+  expect(reader.play(middle, { step: 6 })).toEqual({ kind: 'exit', code: 0 });
+  const branch = record(memoryHost());
+  using next = await restore({ ...loaded, host: branch, snapshot: checkpoint.snapshot });
+  next.hostcall()!.state!.setX(0, 1n);
+  expect(next.step()).toEqual({ kind: 'exit', code: 0 });
+  const combined = replay(branch.tape());
+  using again = await start({ ...options, host: combined });
+  expect(combined.play(again)).toEqual({ kind: 'exit', code: 0 });
   const { instructions, pc } = checkpoint;
   using parked = await reader.seekTo(options, { instructions, pc });
   expect(parked.hostcall()!.state!.x(0)).toBe(3n);

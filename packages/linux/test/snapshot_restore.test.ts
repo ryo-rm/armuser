@@ -285,7 +285,7 @@ describe('an open regular file restored by another Node process', () => {
     ['unverified', true, UNVERIFIED],
     ['original', false, UNVERIFIED],
     ['replacement', true, STALE],
-  ] as const)('%s with an identity at snapshot time: %s', async ([file, identifyAtOpen, expected], { runChild, snapshotRoot, loaded, snapshotElf: elf }) => {
+  ] as const)('%s with an identity at snapshot time: %s', async ([file, identifyAtOpen, expected], { runChild, snapshotRoot, loaded, modulePath, snapshotElf: elf }) => {
     const root = snapshotRoot, target = path.join(root, 'file.txt'), saved = path.join(root, 'snapshot');
     const original = fs.openSync(target, 'r');
     try {
@@ -304,7 +304,7 @@ describe('an open regular file restored by another Node process', () => {
       const replacement = file === 'replacement' ? fs.openSync(target, 'r') : undefined;
       try {
         const child = fileURLToPath(new URL('./snapshot_writer_restore.ts', import.meta.url));
-        const args = [child, root, saved, file, String(fs.fstatSync(original, { bigint: true }).ino)];
+        const args = [child, modulePath, root, saved, file, String(fs.fstatSync(original, { bigint: true }).ino)];
         const result = JSON.parse((await runChild(process.execPath, args, { fd3: replacement ?? original })).stdout);
         if (expected === 'exit') {
           expect(result).toEqual({ kind: 'exit', code: 0 });
