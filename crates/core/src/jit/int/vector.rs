@@ -152,6 +152,16 @@ fn shifts(e: &mut E, x: &Insn) -> bool {
         shift(e, v);
     } else if v.kind == VectorShift::Long {
         widen(e, v.map_code(VectorShift::code), x.op);
+    } else if v.kind == VectorShift::Narrow {
+        // The shuffle selects the low bytes after the wide lanes have shifted.
+        let Some(order) = crate::simd_lanes::shift_imm(Integer { immediate: 0, ..v }, FIRST, SECOND) else { return false };
+        e.get(ST);
+        e.vget(v.regs.rn.number());
+        e.i32c(i64::from(v.immediate));
+        e.simd(I16X8_SHL + 2 + 32 * u32::from(v.size.code()));
+        e.vget(v.regs.rd.number());
+        e.shuffle(crate::simd_lanes::join(order));
+        e.store_vector(v.regs.rd.number(), Shape::vector(v.length.code()));
     } else {
         return false;
     }

@@ -10,6 +10,7 @@ for (const sf of [0, 1]) for (const signed of [0, 1]) {
   cases[(signed ? 'sdiv' : 'udiv') + (sf ? ' X' : ' W')] = [0x1ac20821 | (sf << 31) | (signed << 10)];
 }
 for (const [name, word] of Object.entries({
+  'adc W': 0x1a020021, 'adc X': 0x9a020021, 'umulh X': 0x9bc27c21,
   'fmov top to X': 0x9eae0021, 'fmov X to top': 0x9eaf0021, 'fcsel': 0x1e220c21, 'fabs': 0x1e20c021, 'fneg': 0x1e614021,
   'fmov W,S': 0x1e260021, 'fmov S,W': 0x1e270021, 'fmov X,D': 0x9e660021, 'fmov D,X': 0x9e670021,
   'mov X,V.D[1]': 0x4e183c21, 'mov W,V.B[7]': 0x0e0f3c21, 'mov W,V.H[3]': 0x0e0e3c21, 'mov W,V.S[2]': 0x0e143c21,
@@ -78,6 +79,10 @@ for (const q of [0, 1]) {
       smin: 0x0e226c21, umin: 0x2e226c21, smax: 0x0e226421, umax: 0x2e226421, add: 0x0e228421, sub: 0x2e228421,
     })) vectorCases[name + q + size] = word | bits;
     vectorCases['shll' + q + size] = 0x2e213821 | bits;
+    const width = 8 << size;
+    for (const shift of [1, width]) {
+      vectorCases[`shrn ${q} ${width} ${shift}`] = 0x0f008421 | (q << 30) | ((2 * width - shift) << 16);
+    }
     for (const u of [0, 1]) {
       const id = [u, q, size].join('');
       vectorCases['shift long' + id] = 0x0f01a421 | (8 << (16 + size)) | (u << 29) | (q << 30);

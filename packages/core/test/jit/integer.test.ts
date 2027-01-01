@@ -22,6 +22,10 @@ function program(sequences: number[][]): Buffer {
 const forms: number[][] = [];
 for (const sf of [0, 0x80000000]) {
   const last = sf ? 63 : 31;
+  for (const rm of [3, 4, 31]) {
+    forms.push([sf | 0x6b04007f, sf | 0x1a000065 | (rm << 16)]); // cmp, adc
+    if (sf) forms.push([0x9bc07c65 | (rm << 16)]); // umulh
+  }
   for (const op of [0x13000000, 0x33000000, 0x53000000]) for (const r of [0, 1, last]) for (const end of [0, last - 1, last]) {
     forms.push([sf | op | (sf ? 1 << 22 : 0) | (r << 16) | (end << 10) | 0x65]); // sbfm, bfm, ubfm
   }

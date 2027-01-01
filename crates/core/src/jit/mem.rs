@@ -56,6 +56,7 @@ enum Range {
     Single,
     Span,
 }
+struct Refill(bool);
 #[derive(Clone, Copy)]
 struct Access {
     n: u32,
@@ -114,7 +115,7 @@ impl E<'_> {
         if self.pieces.is_none() {
             self.access_direct(direction);
         }
-        self.remembered(direction);
+        self.remembered(direction, Refill(false));
         if !cfg!(armuser_shared_memory) {
             self.mapped_address(direction, module);
         }
@@ -248,7 +249,7 @@ impl E<'_> {
         self.byte(RETURN);
         self.end();
     }
-    fn remembered(&mut self, direction: Direction) {
+    fn remembered(&mut self, direction: Direction, Refill(refill): Refill) {
         const A: u32 = 2;
         const B: u32 = 4;
         const N: u32 = 5;
@@ -269,7 +270,31 @@ impl E<'_> {
             self.code_count(B);
             self.op(I32_OR);
         }
-        self.remembered_result();
+        self.byte(BR_IF);
+        self.u(INNER);
+        self.get(HA);
+        self.mem(I64_LOAD, 0);
+        self.get(B);
+        self.op(I64_EQ);
+        self.block(IF);
+        self.get(HA);
+        self.pload(8);
+        if refill {
+            const HOST: u32 = 7;
+            self.tee(HOST);
+            self.remember_mapped();
+        }
+        self.return_mapped();
+        self.end();
+    }
+    fn return_mapped(&mut self) {
+        const ADDR: u32 = 2;
+        self.get(ADDR);
+        self.ptr_of_i64();
+        self.pconst(PAGE.cast_signed() - 1);
+        self.pand();
+        self.padd();
+        self.byte(RETURN);
     }
     fn near_entry(&mut self, addr: u32, page: u32, direction: Direction) {
         self.get(CTX);
@@ -296,30 +321,6 @@ impl E<'_> {
         self.pshl();
         self.padd();
         self.mem(I32_LOAD, 0);
-    }
-    fn remembered_result(&mut self) {
-        const A: u32 = 2;
-        const B: u32 = 4;
-        const HA: u32 = 6;
-        self.byte(BR_IF);
-        self.u(INNER);
-        self.get(HA);
-        self.mem(I64_LOAD, 0);
-        self.get(B);
-        self.op(I64_EQ);
-        self.block(IF);
-        self.near_host(HA, A);
-        self.byte(RETURN);
-        self.end();
-    }
-    fn near_host(&mut self, entry: u32, addr: u32) {
-        self.get(entry);
-        self.pload(8);
-        self.get(addr);
-        self.ptr_of_i64();
-        self.pconst(PAGE.cast_signed() - 1);
-        self.pand();
-        self.padd();
     }
     fn access_miss(&mut self, module: Module) {
         const S: u32 = 0;
@@ -496,23 +497,17 @@ impl E<'_> {
         self.padd();
         self.tee(EXT);
         self.pstore(8);
-        self.remember_mapped(module);
+        if matches!(module.target, super::container::Target::A64) {
+            self.remember_mapped();
+        }
         self.get(EXT);
-        self.get(ADDR);
-        self.ptr_of_i64();
-        self.pconst(PAGE.cast_signed() - 1);
-        self.pand();
-        self.padd();
-        self.byte(RETURN);
+        self.return_mapped();
         self.end();
     }
 
-    // Only a successful extent lookup can fill a mapped slot. Near has
-    // already checked the whole access and the code filter for a store.
-    fn remember_mapped(&mut self, module: Module) {
-        if !matches!(module.target, super::container::Target::A64) {
-            return;
-        }
+    // A Near hit and an extent lookup both cover the whole page and
+    // have passed the crossing and decoded-code checks.
+    fn remember_mapped(&mut self) {
         const PAGE_NUM: u32 = 4;
         const SLOT: u32 = 6;
         const HOST: u32 = 7;
@@ -759,7 +754,9 @@ impl E<'_> {
     // On a site miss, try Near and the direct region before resolving the address.
     pub(super) fn check_body(&mut self, direction: Direction, super::container::Recording(recording): super::container::Recording) {
         self.access_locals();
-        self.remembered(direction);
+        // Bundles share the refill code. Standalone modules would pay for
+        // both copies on every page, even pages without memory instructions.
+        self.remembered(direction, Refill(recording));
         self.end();
         if self.pieces.is_none() {
             self.access_direct(direction);

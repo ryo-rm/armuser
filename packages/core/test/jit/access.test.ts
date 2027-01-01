@@ -290,20 +290,19 @@ test.for(['load', 'store'])('a cached %s faults after its mapping or permission 
     using e = core.newEngine();
     e.map(CODE, PAGE, { read: true, execute: true });
     e.map(MAPPED, PAGE, RW);
-    // b next, ldr or str x1,[x0], brk
-    e.write(CODE, new Uint8Array(new Uint32Array([0x14000001, op === 'load' ? 0xf9400001 : 0xf9000001, 0xd4200000]).buffer));
+    // Prime the remembered page at the first site and retry only the second after invalidation.
+    const word = op === 'load' ? 0xf9400001 : 0xf9000001;
+    e.write(CODE, new Uint8Array(new Uint32Array([0x14000001, word, 0x14000001, word, 0xd4200000]).buffer));
     using cpu = e.newCpu();
     cpu.state.setX(0, MAPPED);
     cpu.state.setX(1, 17);
-    const access = (): CoreEvent => {
-      cpu.state.pc = BigInt(CODE);
-      return cpu.run();
-    };
-    expect(access()).toMatchObject({ fault: 'brk' });
+    cpu.state.pc = BigInt(CODE);
+    expect(cpu.run()).toMatchObject({ fault: 'brk' });
     if (op === 'load') e.unmap(MAPPED, PAGE);
     else e.protect(MAPPED, PAGE, { read: true });
     cpu.state.setX(1, 93);
-    const fault = access();
+    cpu.state.pc = BigInt(CODE + 8);
+    const fault = cpu.run();
     expect(fault).toMatchObject({ kind: 'fault', fault: op === 'load' ? 'read' : 'write', protection: op === 'store', addr: BigInt(MAPPED), size: 8 });
     if (op === 'store') expect(e.read(MAPPED, 1)[0]).toBe(17);
     return [fault, cpu.state.pc, cpu.state.x(1)];
