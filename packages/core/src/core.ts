@@ -643,7 +643,12 @@ class CoreImpl implements Core {
     const v = x.armu_version();
     this.version = { major: v >>> 16, minor: (v >>> 8) & 255, patch: v & 255 };
   }
-  dv(): DataView { return new DataView(this.memory.buffer); }
+  private view?: DataView;
+  dv(): DataView {
+    const buffer = this.memory.buffer;
+    if (this.view?.buffer !== buffer) this.view = new DataView(buffer);
+    return this.view;
+  }
   bytes(ptr: Pointer, n: number): Uint8Array { return new Uint8Array(this.memory.buffer, address(ptr), n); }
   // A zeroed block of the module's memory. 0 if the memory could not grow, and for a size a wasm32 module cannot count: the allocator would read it modulo
   // 2^32 and hand back a small block for a large request.
