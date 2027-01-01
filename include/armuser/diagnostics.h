@@ -183,8 +183,8 @@ int32_t armu_linux_profile_clear(armu_linux *p);
    hole. With a page source, a page in the source is asked of the source for the call and gets no frame: the core of a run adds nothing to what
    the run keeps resident. The hostcall region (linux.h) is not in it.
    Returns ARMU_OK; ARMU_ERR_ARG for NULL p or sink and a pid with no live process; ARMU_ERR_BUSY from a function of the host table or of the page
-   source; ARMU_ERR_UNIMPL when the page source answers ARMU_HOST_FETCH_FIRST for a page and ARMU_ERR_HOST when it fails (the run goes on either
-   way); the code of the sink. */
+   source; ARMU_ERR_UNIMPL for an ARM EABI process or when the page source answers ARMU_HOST_FETCH_FIRST for a page; ARMU_ERR_HOST when
+   the page source fails (the run goes on); the code of the sink. */
 int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn sink, void *user, uint64_t *size);
 
 /* The note of armuser in a core file: name "ARMUSER", type ARMU_LINUX_CORE_NOTE. It holds what a standard core does not and a run started from the

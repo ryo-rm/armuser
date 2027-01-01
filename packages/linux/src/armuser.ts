@@ -608,7 +608,7 @@ export interface Session extends Disposable {
    * opens with the program, and returns its size. The file goes to `sink` in pieces at increasing offsets; the bytes between two pieces are zeros, and
    * the file ends at the size returned, past the last piece. Each piece is a copy. Between two steps, also of a process a signal killed until the next
    * step. Pages a page source holds are read without bringing them in. Throws a RangeError for a pid that names no process of the run, an ArmuserError
-   * (ERR_ARMUSER_UNIMPL) for a page that a fetching page source does not give at once, and what `sink` throws, which ends the file there.
+   * (ERR_ARMUSER_UNIMPL) for an ARM EABI process or a page that a fetching page source does not give at once, and what `sink` throws, which ends the file there.
    */
   writeCore(pid: number, sink: (offset: bigint, bytes: Uint8Array) => void): bigint;
   /**
@@ -1721,7 +1721,9 @@ class SessionImpl implements Session {
     this.memCopy(pid, 0, new Uint8Array(0), false);   // a pid the run does not have is a RangeError here; a later ARMU_ERR_ARG is the file's own
     const m = this.m, at = this.scratch(), big = typeof this.p === 'bigint' ? BigInt : Number;
     let thrown: { error: unknown } | null = null;
+    let started = false;
     m.coreSink = (offset, bytes) => {
+      started = true;
       try {
         sink(offset, bytes.slice());
         return 0;
@@ -1739,7 +1741,12 @@ class SessionImpl implements Session {
       m.coreSink = null;
     }
     if (thrown !== null) throw (thrown as { error: unknown }).error;
-    if (r === ARMU_ERR_UNIMPL) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'the page source did not give a page at once: a core file fetches nothing (diagnostics.h, "Core file")');
+    if (r === ARMU_ERR_UNIMPL) {
+      // The layer refuses an unsupported architecture before the ELF header. Only the segments need the page source.
+      throw new ArmuserError('ERR_ARMUSER_UNIMPL', started
+        ? 'the page source did not give a page at once: a core file fetches nothing (diagnostics.h, "Core file")'
+        : messageOf(this));
+    }
     if (r !== 0) throw refused('armu_linux_core_write', r);
     this.views();
     return this.words!.getBigUint64(at, true);

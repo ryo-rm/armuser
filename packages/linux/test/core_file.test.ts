@@ -7,6 +7,7 @@ import { drive, record, replay, restore, run, start, type CoreFile, type RunOpti
 import { moduleFingerprint } from '@armuser/linux/fingerprint';
 import { memoryHost } from '@armuser/linux/host-memory';
 import { BOOTTIME, WAITING_FAMILY } from './step_guests.ts';
+import { elf as armElf } from '../../../tests/support/arm_guest.ts';
 import { movz, tinyElf } from '../../../tests/support/guest.ts';
 
 // x20 = 0x1234; str xzr, [x9] with x9 = 8: SIGSEGV at the third word.
@@ -56,6 +57,11 @@ describe('writeCore', () => {
     expect(prstatus.getBigUint64(112 + 8 * 32, true)).toBe(0x400078n + 8n);   // pc: the store
     const [siginfo] = notes(core!.file, 0x53494749);
     expect(siginfo.getBigUint64(16, true)).toBe(8n);                        // si_addr
+  });
+
+  test('reports unsupported ARM EABI thread state when writing a core', async ({ module }) => {
+    using session = await start(options(module, { elf: armElf }));
+    expect(() => session.writeCore(100, () => {})).toThrow(/ARM EABI/);
   });
 
   test('refuses a process the run does not have, and throws what the sink throws', async ({ module }) => {
