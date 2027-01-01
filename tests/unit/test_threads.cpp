@@ -1502,6 +1502,58 @@ void restore(Bed *b) {
   REQUIRE_EQ(armu_jit_slots_again(), ARMU_OK);
 }
 
+TEST_CASE("test_repeated_compiled_hostcalls_observe_changes_between_runs") {
+  Bed b; bed_new(&b, 1);
+  const uint32_t words[] = {0xf9400040, 0xd61f0020};  // ldr x0, [x2]; br x1
+  put_words(&b, kBase, words, 2);
+  REQUIRE_EQ(armu_engine_set_hostcall_region(b.e, kHost, kHostSize), ARMU_OK);
+  REQUIRE_EQ(armu_mem_map(b.e, kPm, kP, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+  const uint64_t value = 42;
+  REQUIRE_EQ(armu_mem_write(b.e, kPm, &value, sizeof value), ARMU_OK);
+  armu_cpu *c = b.cpus[0];
+  auto *st = start_at(c, kBase);
+  st->x[1] = kHost;
+  st->x[2] = kPm;
+  st->x[30] = kBase;
+  const auto run = [&](uint64_t budget, uint32_t flags, uint32_t kind, uint32_t code, uint64_t ran, uint64_t pc) {
+    armu_event ev, expected{};
+    memset(&ev, 0xff, sizeof ev);
+    REQUIRE_EQ(armu_cpu_run(c, budget, flags, &ev), ARMU_OK);
+    expected.kind = kind;
+    expected.code = code;
+    expected.addr = kind == ARMU_EV_HOSTCALL ? st->x[1] : 0;
+    expected.ran = ran;
+    CHECK_EQ(memcmp(&ev, &expected, sizeof ev), 0);
+    CHECK_EQ(st->pc, pc);
+  };
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  st->x[1] += 4;
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  CHECK_EQ(jit_counters(&b).insns, 4);
+  armu_cpu_request_stop(c);
+  run(0, 0, ARMU_EV_YIELD, ARMU_YIELD_STOP_REQUEST, 0, kBase);
+  run(2, 0, ARMU_EV_YIELD, ARMU_YIELD_BUDGET, 2, kHost + 4);
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 0, kBase);
+  run(1, ARMU_RUN_EXACT, ARMU_EV_YIELD, ARMU_YIELD_BUDGET, 1, kBase + 4);
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 1, kBase);
+
+  int reads = 0;
+  auto hook = [](void *p, armu_cpu *cpu, uint32_t kind, uint64_t addr, uint32_t, uint64_t) {
+    if (kind == ARMU_MEM_HOOK_READ && addr == kPm && armu_cpu_state_ptr(cpu)->pc == kBase) ++*static_cast<int *>(p);
+  };
+  REQUIRE_EQ(armu_mem_set_hook(b.e, hook, &reads), ARMU_OK);
+  run(0, ARMU_RUN_MEM_HOOK, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  CHECK_EQ(st->x[0], value);
+  const uint32_t add = 0x91000400;  // add x0, x0, #1
+  put_words(&b, kBase, &add, 1);
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  CHECK_EQ(st->x[0], value + 1);
+  restore(&b);
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  CHECK_EQ(st->x[0], value + 2);
+  CHECK_EQ(reads, 1);
+}
+
 // Each test below holds in a process of its own as well (cmake/compiled_modules.cmake), where its workers ask for a number for the first time.
 
 // The main thread compiles the xorshift loop into its table before the restore; after it, a thread compiles the counting loop, which the main

@@ -514,8 +514,12 @@ impl<A: Arch, const EXACT: bool> Run<'_, '_, '_, A, EXACT> {
     fn compiled(&mut self, cur: &Cursor, limit: u64) -> Entered {
         match (cur.page_of(), self.cache.as_deref_mut()) {
             (Some((page, base)), Some(cache)) if A::aligned(self.st, self.pc) && self.pc.wrapping_sub(base) < PAGE => {
-                let entry = Entry { page, base, pc: self.pc, used: &mut self.used, limit };
-                self.arch.compiled(Machine { st: self.st, m: self.m }, entry, cache)
+                // Only the count needs an address across the compiled call.
+                let mut used = self.used;
+                let entry = Entry { page, base, pc: self.pc, used: &mut used, limit };
+                let result = self.arch.compiled(Machine { st: self.st, m: self.m }, entry, cache);
+                self.used = used;
+                result
             }
             _ => Entered::No,
         }
@@ -993,7 +997,8 @@ pub fn state_defined(features: u64, st: &CpuState) -> bool {
     let fpcr_bits = FPCR_BITS & if features & crate::features::Feat::FP16.id() != 0 { !0 } else { !FPCR_FZ16 };
     let pstate_bits = 0xf000_0000 | if features & crate::features::Feat::DIT.id() != 0 { 1 << 24 } else { 0 };
     let invalid = (st.fpcr & !fpcr_bits) | (st.fpsr & !FPSR_BITS) | (st.pstate & !pstate_bits) | st.pad[0] | st.pad[1] | st.pad[2];
-    st.reserved.iter().fold(u64::from(invalid), |bits, word| bits | word) == 0
+    // Limit the number of live loads when the WebAssembly engine unrolls the reduction.
+    invalid == 0 && st.reserved.chunks(8).all(|words| words.iter().fold(0, |bits, word| bits | word) == 0)
 }
 
 // The rest of cpu_run, for a cpu whose running flag this thread holds.
