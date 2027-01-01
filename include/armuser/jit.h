@@ -94,6 +94,8 @@ void armu_jit_forget_slots(void);
    shared-memory builds, the count stays at threshold. ARMU_JIT_CONFIG_INIT and a size that omits
    threshold use 30000 entries. A low threshold compiles cold pages and can be slower than the interpreter. The entries of all the engine's cpus add up,
    except with shared memory (Workers, above), where each cpu counts its own, with room for 1024 pages.
+   With shared memory, ARMUSER_JIT_WORKERS limits JIT and AOT code to 8 host workers per module by default.
+   Workers without a number interpret guest code. armu_jit_counters.worker_refusals counts refused requests for a worker number.
    max_code_bytes limits the emitted bytes of the engine's live compiled pages (armu_jit_counters.code_bytes), with 0 for unlimited.
    After a refused first compilation, that worker interprets the page until the page is decoded again or its slot is reset (Forgetting, above). No page is evicted for the limit. */
 typedef struct {

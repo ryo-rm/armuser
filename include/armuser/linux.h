@@ -1108,7 +1108,10 @@ int32_t armu_linux_jit_stats(const armu_linux *p, armu_jit_counters *out);
 /* armu_jit_enable for the engine of every process, including armu_jit_group_config. ARMU_JIT_CONFIG_INIT uses the default of 30000 page entries.
    The same size and flag checks apply (ARMU_ERR_ARG for NULL, ARMU_ERR_SIZE).
    armu_jit_disable likewise disables every engine.
-   Grouped compilation is unsupported for ARM EABI (ARMU_ERR_UNIMPL), including on exec with those settings. */
+   Grouped compilation is unsupported for ARM EABI (ARMU_ERR_UNIMPL), including on exec with those settings.
+   With shared memory, ARMUSER_JIT_WORKERS limits JIT and AOT code to 8 host workers per module by default.
+   The limit is independent of the guest thread count. Other workers interpret guest code until a worker number becomes available.
+   armu_linux_jit_stats reports refused requests for a worker number in worker_refusals. */
 int32_t armu_linux_jit_enable(armu_linux *p, const armu_jit_config *cfg);
 int32_t armu_linux_jit_disable(armu_linux *p);
 /* armu_jit_record for the engine of every process: on = 1 hands the program each page they compile (armu_jit_recorded), 0 stops; another value is ARMU_ERR_ARG. */

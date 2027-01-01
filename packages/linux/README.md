@@ -126,6 +126,8 @@ To debug a crash, `armuser --core FILE` writes an ELF core file when a signal th
 
 ## Threads on workers
 
+For guest threads on an arm64 host, use Node 27 or later. On Node 26, start Node with `--wasm-wrapper-tiering-budget=1000000000`.
+
 The default module runs every thread of the guest on the thread that steps. `armuser_linux_threads.wasm` is the same interpreter over a shared memory: worker threads of yours, attached to a session, run guest threads beside the stepping thread. It runs the interpreter; it has no compiled code. Load it instead of the default module for a multi-threaded guest that spends its time computing, in Node or in a browser; keep the default module for a reproducible run, for compact snapshots, and in workerd, which has no threads of its own. The guest is told of `processors` processors (1 to 64, default 1, and only this module takes more than 1), whatever the number of workers attached.
 
 ```js
@@ -189,6 +191,10 @@ Two more modules in each package run guest code compiled to WebAssembly. The mod
 | default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter |
 | jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code |
 | aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code |
+
+The JIT and AOT modules in `@armuser/linux` run all guest threads on the stepping thread. Both reject `attachWorkers` and `processors` values from 2 to 64 with `ERR_ARMUSER_UNIMPL`.
+
+In shared-memory builds of the C library, up to 8 host workers per module can use JIT or AOT code by default. Other workers interpret guest code until a worker number becomes available. Each refused request for a worker number increments `worker_refusals` in the counters returned by `armu_linux_jit_stats`. To change the limit, set `ARMUSER_JIT_WORKERS` to a value from 1 to 64 in CMake.
 
 To measure the module sizes, build the wasm32 preset with `-DARMUSER_COMPILED_MODULES=ON` and run `wc -c packages/core/dist/armuser_core{,_jit,_aot}.wasm packages/linux/dist/armuser_linux{,_jit,_aot}.wasm` from the repository root. Divide each byte count by 1024.
 
