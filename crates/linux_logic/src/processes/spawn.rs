@@ -10,6 +10,7 @@ flags! { CloneFlags: u64 {
 
 const CSIGNAL: u64 = 0xff;
 const PARENT: u64 = 0x8000;
+const NEWNS: u64 = 0x20000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -117,6 +118,7 @@ impl Spawn {
             || clear && (thread || known.contains(CloneFlags::SIGHAND))
             || thread && !known.contains(CloneFlags::SIGHAND)
             || known.contains(CloneFlags::SIGHAND) && !known.contains(CloneFlags::VM)
+            || known.contains(CloneFlags::FS) && bits & NEWNS != 0
         {
             return Err(Refusal::Error(Errno::EINVAL));
         }

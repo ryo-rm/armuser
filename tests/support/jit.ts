@@ -9,15 +9,15 @@ import { inject } from 'vitest';
 const build = inject('jit');
 
 /** The path of a module with compiled code (armuser_core_jit.wasm and the like) or of a guest of the Linux tests (jit_frames, jit_clean, jit_spawn, jit_link). */
-export function jitBuilt(name: string): string {
-  const file = path.join(build.dir, name);
+export function jitBuilt(name: string, dir = build.dir): string {
+  const file = path.join(dir, name);
   assert.ok(fs.existsSync(file), `missing ${file}: a wasm32 or wasm64 preset configured with -DARMUSER_COMPILED_MODULES=ON builds it`);
   return file;
 }
 
-/** The path of the plain Linux module (armuser_linux.wasm, without compiled code) that the preset of ARMUSER_JIT_DIR builds. */
-export function plainBuilt(): string {
-  const file = path.join(build.dir, '..', 'armuser_linux.wasm');
+/** The path of the plain Linux module (armuser_linux.wasm) of the same preset as the compiled modules. */
+export function plainBuilt(dir = build.dir): string {
+  const file = path.join(dir, '..', 'armuser_linux.wasm');
   assert.ok(fs.existsSync(file), `missing ${file}: the preset that builds the modules with compiled code builds it`);
   return file;
 }

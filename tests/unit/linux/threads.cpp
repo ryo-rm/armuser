@@ -60,7 +60,8 @@ TEST_CASE("test_clone_of_a_thread_checks_its_pointers_and_flags_and_stops_by_nam
   Guest c;
   c.sys(NR_clone, {kThreadFlags, kStacks, kTop, 0, kBuf}, 19)        // the parent tid pointer is outside guest memory
       .sys(NR_clone, {0x10000, kStacks, 0, 0, 0}, 20)                // CLONE_THREAD without the memory and the handlers
-      .sys(NR_clone, {kThreadFlags | 0x20000, kStacks, kBuf, 0, kBuf}, 21)   // CLONE_NEWNS
+      .sys(NR_clone, {kThreadFlags | 0x20000, kStacks, kBuf, 0, kBuf}, 21)   // CLONE_FS conflicts with CLONE_NEWNS
+      .sys(NR_clone, {0x20011, 0, 0, 0, 0})                         // CLONE_NEWNS | SIGCHLD
       .finish();
   g.start(c);
   g.run();
@@ -68,6 +69,7 @@ TEST_CASE("test_clone_of_a_thread_checks_its_pointers_and_flags_and_stops_by_nam
   CHECK_EQ(std::string(armu_linux_message(g.p)), "unimplemented clone flags 0x20000 (CLONE_NEWNS)");
   CHECK_EQ(g.x(19), -kEfault);
   CHECK_EQ(g.x(20), -kEinval);
+  CHECK_EQ(g.x(21), -kEinval);
 }
 
 TEST_CASE("test_a_loop_of_clones_ends_with_eagain_at_1536_threads") {
