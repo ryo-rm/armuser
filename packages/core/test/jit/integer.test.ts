@@ -104,6 +104,40 @@ test('an aliased extract uses a shorter rotate', async ({ ways }) => {
   expect(sizes[0]).toBeLessThan(sizes[1]);
 });
 
+test('adjacent integer operations forward the result at the consumer width', async ({ ways }) => {
+  const nop = 0xd503201f;
+  for (const [first, second] of [
+    [0x31000465, 0xca050085], // adds w5, w3, #1 followed by eor x5, x4, x5
+    [0xca040065, 0x2b050ca5], // eor x5, x3, x4 followed by adds w5, w5, w5, lsl #3
+    [0x91000467, 0x910004e5], // add x7, x3, #1 followed by add x5, x7, #1
+  ]) {
+    const sizes = [];
+    for (const seq of [[nop, first, second], [first, nop, second]]) {
+      const r = await ways.run(core => runLoop(core, program([seq]), input, pairs, 16 * pairs));
+      for (const way of WAYS) {
+        expect(r[way].result.out.equals(r.interp.result.out)).toBe(true);
+        expect(r[way].result.state.equals(r.interp.result.state)).toBe(true);
+      }
+      sizes.push(ways.recorded[0].code.length);
+    }
+    expect(sizes[0]).toBeLessThan(sizes[1]);
+  }
+});
+
+test('an overwritten result can stay local while its flags remain visible', async ({ ways }) => {
+  const sizes = [];
+  for (const rd of [5, 7]) {
+    const seq = [0xab040060 | rd, 0x91000465]; // adds xd, x3, x4 followed by add x5, x3, #1
+    const r = await ways.run(core => runLoop(core, program([seq]), input, pairs, 16 * pairs));
+    for (const way of WAYS) {
+      expect(r[way].result.out.equals(r.interp.result.out)).toBe(true);
+      expect(r[way].result.state.equals(r.interp.result.state)).toBe(true);
+    }
+    sizes.push(ways.recorded[0].code.length);
+  }
+  expect(sizes[0]).toBeLessThan(sizes[1]);
+});
+
 test('a compare forwards its unsigned predicate to the next select', async ({ ways }) => {
   const nop = 0xd503201f, cmp = 0x6b04007f, sel = 0x9a848065; // cmp w3, w4; csel x5, x3, x4, hi
   const sizes = [];

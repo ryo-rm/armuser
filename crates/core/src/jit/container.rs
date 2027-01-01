@@ -966,6 +966,7 @@ fn encoder(b: &mut [u8], Frames(frames): Frames, pieces: Option<PieceRegion>) ->
         lvl: [0; PAGE_WORDS],
         g_ok: false,
         acc: 0,
+        r_reg: None,
         base: 0,
         frames,
         pieces,
@@ -1459,6 +1460,7 @@ impl<'p> BlockState<'p> {
                 self.live = false;
                 continue;
             };
+            e.r_reg = self.previous.and_then(int::result_reg);
             if let Some(n) = self.span(e, (page, ent), (k, x)) {
                 indices.nth(n - 2);
                 self.previous = None;

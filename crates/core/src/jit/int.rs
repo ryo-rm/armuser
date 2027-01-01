@@ -85,6 +85,13 @@ fn addsub_inputs(e: &mut E, x: &Insn) -> (AddSub, Reg31) {
     }
 }
 
+// These forms always leave their full, zero-extended destination in R.
+// Register 31 can name either SP or the zero register.
+pub(super) fn result_reg(x: &Insn) -> Option<Reg> {
+    let writes = matches!(x.op, add_immediate_ops!() | Op::ADDR | Op::ADDX | logical_immediate_ops!() | Op::LOGR);
+    (writes && x.rd != 31).then_some(Reg::new(x.rd))
+}
+
 impl Width {
     fn constant(self, e: &mut E, n: i64) {
         if self == Width::X64 {
@@ -97,6 +104,8 @@ impl Width {
         let n = reg.number();
         if n == 31 && role == Reg31::Zero {
             self.constant(e, 0);
+        } else if e.r_reg == Some(reg) {
+            self.local(e, R);
         } else {
             e.get(ST);
             e.mem(if self == Width::X64 { I64_LOAD } else { I32_LOAD }, 8 * u32::from(n));
@@ -453,6 +462,8 @@ struct Site<'a> {
     i: u32,
     pc: u64,
     previous: Option<&'a Insn>,
+    flags: Flags,
+    store: bool,
 }
 pub(super) fn insn(e: &mut E, x: &Insn, (i, pc): (u32, u64), (page, previous): (Page<'_, Insn>, Option<&Insn>)) -> bool {
     let next = index(i) + 1;
@@ -460,6 +471,8 @@ pub(super) fn insn(e: &mut E, x: &Insn, (i, pc): (u32, u64), (page, previous): (
     if dead && (x.op == Op::CCMP || x.rd == 31) {
         return true;
     }
-    let site = Site { i, pc, previous };
-    scalar::emit(e, x, site, if dead { Flags::Keep } else { Flags::Set }) || lanes::emit(e, x, previous) || vector::emit(e, x)
+    // The next operation reads R before replacing it. An alternate entry must read the state instead.
+    let overwritten = result_reg(x).is_some_and(|rd| e.lvl.get(next) == Some(&0) && page.load(next).insn().and_then(result_reg) == Some(rd));
+    let site = Site { i, pc, previous, flags: if dead { Flags::Keep } else { Flags::Set }, store: !overwritten };
+    scalar::emit(e, x, site) || lanes::emit(e, x, previous) || vector::emit(e, x)
 }

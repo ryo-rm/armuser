@@ -11,14 +11,14 @@ use crate::int::{
 };
 use crate::sys;
 
-pub(super) fn emit(e: &mut E, x: &Insn, site: Site, live: Flags) -> bool {
-    let Site { i, pc, previous } = site;
+pub(super) fn emit(e: &mut E, x: &Insn, site: Site) -> bool {
+    let Site { i, pc, previous, .. } = site;
     match (x.op, x.b) {
         (Op::NOP, _) => {}
         (Op::CACHE_WAIT, _) if cache_wait::CacheWait::of(x).kind == cache_wait::Kind::Wait => {}
         (Op::MOVI | Op::MOVK, _) => move_value(e, moves::Move::of(x, x.op)),
-        (add_immediate_ops!() | Op::ADDR | Op::ADDX, _) => arithmetic(e, x, live),
-        (logical_immediate_ops!() | Op::LOGR, _) => logic(e, x, live),
+        (add_immediate_ops!() | Op::ADDR | Op::ADDX, _) => arithmetic(e, x, site),
+        (logical_immediate_ops!() | Op::LOGR, _) => logic(e, x, site),
         (Op::BFM, _) => bitfield(e, bitfield::Move::of(x)),
         (Op::EXTR, _) => extract(e, bitfield::Extract::of(x)),
         (Op::CCMP, _) => compare(e, CondCompare::of(x), previous),
@@ -64,23 +64,27 @@ fn move_value(e: &mut E, x: moves::Move) {
         }
     }
 }
-fn arithmetic(e: &mut E, x: &Insn, live: Flags) {
+fn arithmetic(e: &mut E, x: &Insn, site: Site) {
     let (op, form) = addsub_inputs(e, x);
-    let flags = if live == Flags::Set { op.flags } else { Flags::Keep };
+    let flags = if site.flags == Flags::Set { op.flags } else { Flags::Keep };
     e.addsub(op.arith, op.width, flags);
     if flags == Flags::Set {
         e.put_flags();
     }
-    e.put_result(op.rd, op.destination(form));
+    if site.store {
+        e.put_result(op.rd, op.destination(form));
+    }
 }
-fn logic(e: &mut E, x: &Insn, live: Flags) {
+fn logic(e: &mut E, x: &Insn, site: Site) {
     let (op, form) = logical_inputs(e, x);
-    if op.flags() == Flags::Set && live == Flags::Set {
+    if op.flags() == Flags::Set && site.flags == Flags::Set {
         e.nz(op.width);
         e.set(F);
         e.put_flags();
     }
-    e.put_result(op.rd, op.destination(form));
+    if site.store {
+        e.put_result(op.rd, op.destination(form));
+    }
 }
 fn bitfield(e: &mut E, x: bitfield::Move) {
     let word = x.width;

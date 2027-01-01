@@ -579,6 +579,7 @@ fn encoder(buf: &mut [u8], n: usize, base: u64, frames: crate::jit::key::Frames)
         lvl: [0; PAGE_WORDS],
         g_ok: false,
         acc: 0,
+        r_reg: None,
         base,
         frames: frames.0,
         pieces: None,
