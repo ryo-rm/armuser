@@ -97,6 +97,10 @@ impl MemFd {
         p.shared_bytes_changed(&self.data.object);
         self.data.mtime.set(p.h.clock(ARMU_HOST_CLOCK_REALTIME).max(0));
     }
+    pub(crate) fn read_bytes(&self, at: u64, buf: &mut [u8]) {
+        self.data.object.copy_out(at, buf);
+    }
+
     pub(crate) fn size(&self) -> u64 {
         self.data.object.size()
     }

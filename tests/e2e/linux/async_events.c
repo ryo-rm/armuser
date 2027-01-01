@@ -2,7 +2,7 @@
 // crates/linux/src/calls/async_events.rs and timers_state.rs. Times are shown as relations, never as values, so that two runs print the same.
 #include "sys.h"
 
-enum { CLOCK_MONOTONIC = 1, ITIMER_REAL = 0, ITIMER_VIRTUAL = 1, ITIMER_PROF = 2, SIGVTALRM = 26, SIGPROF = 27 };
+enum { CLOCK_MONOTONIC = 1, CLOCK_PROCESS_CPUTIME_ID = 2, ITIMER_REAL = 0, ITIMER_VIRTUAL = 1, ITIMER_PROF = 2, SIGVTALRM = 26, SIGPROF = 27 };
 
 struct itimerval {
   long interval_sec, interval_usec, value_sec, value_usec;
@@ -27,28 +27,22 @@ static void on_timer(int sig, void *info, void *ctx) {
   if (hits < 8) order[hits] = sig;
   hits++;
 }
-// Computes for a while with no system call (a call is system time, which ITIMER_VIRTUAL does not count): the program reads the counter of the
-// processor, which a program may read at EL0, until it has run for ns nanoseconds or n signals have arrived.
-static u64 counter(void) {
-  u64 v;
-  __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
-  return v;
-}
-static u64 frequency(void) {
-  u64 v;
-  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
-  return v;
+// A wall clock can advance during a deschedule or at every read on a virtual host.
+// Spend most of the interval in user code because ITIMER_VIRTUAL excludes system calls.
+static long cpu_ns(void) {
+  struct timespec now = {0, 0};
+  sys(NR_clock_gettime, CLOCK_PROCESS_CPUTIME_ID, &now);
+  return now.sec * 1000000000L + now.nsec;
 }
 static void compute(long ns) {
-  const u64 until = counter() + (u64)ns * (frequency() / 1000000) / 1000;
-  while (counter() < until) {
+  const long until = cpu_ns() + ns;
+  while (cpu_ns() < until) {
+    for (int i = 0; i < 100000; i++) __asm__ volatile("");
   }
 }
-// Waits at most two seconds of that time for n signals; returns the signals that came.
 static int spin_for(int n) {
-  const u64 until = counter() + 2 * frequency();
-  while (hits < n && counter() < until) {
-  }
+  const long until = cpu_ns() + 2000000000L;
+  while (hits < n && cpu_ns() < until) compute(1000000L);
   return hits;
 }
 // Each handler blocks the other signal, so that order[] is the order of delivery: two signals that are pending at once are delivered lowest first, and
@@ -153,8 +147,7 @@ static void cpu_timers(void) {
     bad.value_sec = 0;
     show("an old value outside the address space", sys(NR_setitimer, which, &bad, 8));
   }
-  // Two timers at once: each counts the same time and the shorter one comes first. The gap is far longer than one stretch of computing that a
-  // busy host may count at once, after which both would be due together.
+  // Both timers count the same computation. The shorter one must signal first.
   hits = 0;
   struct itimerval a = tv(0, 300), b = tv(0, 30);
   sys(NR_setitimer, ITIMER_PROF, &a, 0);

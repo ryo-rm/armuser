@@ -428,6 +428,10 @@ struct Guest {
     code[from] |= (uint32_t) (code.size() - from) << 5;
     return *this;
   }
+  Guest &compute(uint64_t iterations) {
+    mov(9, iterations);
+    return raw({0xf1000529u, 0x54ffffe1u});   // subs x9, x9, #1; b.ne .-4
+  }
   Guest &spin() { return raw({0x14000000u}); }   // b .
   std::vector<size_t> forks;
 };

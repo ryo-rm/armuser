@@ -1,29 +1,13 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::{ArmuLinux, Fd};
+use crate::{ArmuLinux, Fd, Startup};
 use armuser_linux_logic::terminal::dimensions;
 use core::mem::MaybeUninit;
-
-#[derive(Default, Clone, Copy)]
-pub(super) enum Startup {
-    #[default]
-    Unavailable,
-    Ready,
-    Used,
-}
 
 pub(crate) struct Master(Rc<RefCell<Pair>>);
 
 impl Global {
-    pub(crate) fn program_loaded(&mut self) {
-        self.startup = Startup::Ready;
-    }
-
-    pub(crate) fn stepping(&mut self) {
-        self.startup = Startup::Unavailable;
-    }
-
     fn master(&self) -> Option<Master> {
         self.pairs.get(&self.stdio?).cloned().map(Master)
     }
@@ -38,9 +22,9 @@ impl ArmuLinux {
     }
 
     pub(crate) fn open_stdio(&mut self, rows: u32, columns: u32) -> Result<i32, Errno> {
-        match self.state.terminals.borrow().startup {
+        match self.state.startup.get() {
             Startup::Unavailable => return Err(Errno::EPERM),
-            Startup::Used => return Err(Errno::EEXIST),
+            Startup::PtyOpened => return Err(Errno::EEXIST),
             Startup::Ready => {}
         }
         let size = dimensions(rows, columns)?;
@@ -59,14 +43,12 @@ impl ArmuLinux {
             state.index
         };
         let file = p.terminal_file(pair, Node { n, ..Node::of(What::Slave) }, 2);
-        {
-            let mut table = self.state.terminals.borrow_mut();
-            table.stdio = Some(n);
-            table.startup = Startup::Used;
-        }
+        self.state.terminals.borrow_mut().stdio = Some(n);
+        self.state.startup.set(Startup::PtyOpened);
         // Publish all three before any host close callback.
-        let streams = vec![Fd { file: Some(file), cloexec: false }; 3];
-        drop(core::mem::replace(&mut p.fds, streams));
+        let streams = core::array::from_fn::<_, 3, _>(|_| Fd { file: Some(file.clone()), cloexec: false });
+        let slots = p.fds.first_chunk_mut::<3>().ok_or(Errno::EPERM)?;
+        drop(core::mem::replace(slots, streams));
         Ok(0)
     }
 
@@ -139,6 +121,14 @@ impl Master {
             run.state.notified.set(true);
         }
         Ok(i32::try_from(len).unwrap_or(i32::MAX))
+    }
+
+    pub(crate) fn getattr(&self) -> [u8; 44] {
+        *self.0.borrow().termios.all()
+    }
+
+    pub(crate) fn setattr(&self, bytes: [u8; 44]) {
+        self.0.borrow_mut().set(Termios::extended(bytes), Pending::Keep);
     }
 
     pub(crate) fn resize(&self, run: &mut ArmuLinux, rows: u32, columns: u32) -> Result<i32, Errno> {

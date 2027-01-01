@@ -501,13 +501,13 @@ TEST_CASE("test_a_cpu_timer_wakes_an_earlier_waiter_when_the_running_thread_mask
   c.fork(0, 0x10f00)
       .sys(NR_rt_sigprocmask, {0, kBuf, 0, 8})
       .sys(NR_sched_yield, {})
+      .compute(1000)
       .sys(NR_ppoll, {0, 0, 0, 0, 8}).finish().parent()
       .sys(NR_sched_yield, {})
       .sys(NR_setitimer, {1, kBuf + 32, 0})
       .sys(NR_futex, {kBuf + 64, 0, 0, 0}).finish();
   g.start(c);
-  // The futex and ppoll each cost one microsecond. Only the futex waiter can take SIGVTALRM.
-  g.host.step_ns = 1000;
+  // The child runs for two microseconds. Only the futex waiter can take SIGVTALRM.
   const uint64_t mask = 1ull << 25, spec[4] = {0, 0, 0, 2};
   g.put(kBuf, &mask, sizeof mask);
   g.put(kBuf + 32, spec, sizeof spec);

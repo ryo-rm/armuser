@@ -248,6 +248,70 @@ test('recorded code reuses both mapped translations beside a frame region', asyn
   }
 });
 
+test.for(['frames', 'page map'])('load and store sites keep colliding mappings on %s', async (mapping, { module, aotModule }) => {
+  const pages: AotPage[] = [];
+  const run = (core: Core, aot?: WebAssembly.Module[]): number => {
+    using e = core.newEngine({ aot });
+    if (mapping === 'frames') frames(core, e);
+    const other = MAPPED + 64 * PAGE;
+    e.map(CODE, PAGE, { read: true, execute: true });
+    e.map(MAPPED, PAGE, RW);
+    e.map(other, PAGE, RW);
+    e.write(MAPPED, Uint8Array.of(17));
+    e.write(other, Uint8Array.of(93));
+    // b next, ldr x1,[x0], str x1,[x3,#8], ldr x2,[x3], str x2,[x0,#8], subs x4,x4,#1, b.ne loop, brk
+    e.write(CODE, new Uint8Array(new Uint32Array([0x14000001, 0xf9400001, 0xf9000461, 0xf9400062, 0xf9000402, 0xf1000484, 0x54ffff61, 0xd4200000]).buffer));
+    using cpu = e.newCpu();
+    cpu.state.setX(0, MAPPED);
+    cpu.state.setX(3, other);
+    cpu.state.setX(4, 8);
+    cpu.state.pc = BigInt(CODE);
+    expect(cpu.run()).toMatchObject({ fault: 'brk' });
+    expect(cpu.state.x(4)).toBe(0n);
+    expect(e.read(MAPPED + 8, 1)[0]).toBe(93);
+    expect(e.read(other + 8, 1)[0]).toBe(17);
+    return e.jitStats().aotMatches;
+  };
+  run(await makeCore(module, 0, pages));
+  const core = await makeCore(aotModule, null);
+  const r = raw(core), counter = r.malloc(4);
+  try {
+    new DataView(r.memory.buffer).setUint32(counter, 0, true);
+    const aot = install(pages.map((p) => ({ ...p, code: countAccessHelpers(p.code, counter, r.wide) })));
+    expect(run(core, aot)).toBeGreaterThan(0);
+    expect(new DataView(r.memory.buffer).getUint32(counter, true)).toBe(4);
+  } finally {
+    r.release(counter);
+  }
+});
+
+test.for(['load', 'store'])('a cached %s faults after its mapping or permission goes away', async (op, { ways }) => {
+  const runs = await ways.run((core) => {
+    using e = core.newEngine();
+    e.map(CODE, PAGE, { read: true, execute: true });
+    e.map(MAPPED, PAGE, RW);
+    // Prime the remembered page at the first site and retry only the second after invalidation.
+    const word = op === 'load' ? 0xf9400001 : 0xf9000001;
+    e.write(CODE, new Uint8Array(new Uint32Array([0x14000001, word, 0x14000001, word, 0xd4200000]).buffer));
+    using cpu = e.newCpu();
+    cpu.state.setX(0, MAPPED);
+    cpu.state.setX(1, 17);
+    cpu.state.pc = BigInt(CODE);
+    expect(cpu.run()).toMatchObject({ fault: 'brk' });
+    if (op === 'load') e.unmap(MAPPED, PAGE);
+    else e.protect(MAPPED, PAGE, { read: true });
+    cpu.state.setX(1, 93);
+    cpu.state.pc = BigInt(CODE + 8);
+    const fault = cpu.run();
+    expect(fault).toMatchObject({ kind: 'fault', fault: op === 'load' ? 'read' : 'write', protection: op === 'store', addr: BigInt(MAPPED), size: 8 });
+    if (op === 'store') expect(e.read(MAPPED, 1)[0]).toBe(17);
+    return [fault, cpu.state.pc, cpu.state.x(1)];
+  });
+  expect(runs.jit0.stats.compiled).toBeGreaterThan(0);
+  expect(runs.aot.stats.aotMatched).toBeGreaterThan(0);
+  for (const way of WAYS) expect(runs[way].result, way).toEqual(runs.interp.result);
+});
+
 test('a remembered store beside a frame region checks the whole address, permissions and newly decoded code', async ({ ways }) => {
   const runs = await ways.run((core) => {
     using e = core.newEngine();

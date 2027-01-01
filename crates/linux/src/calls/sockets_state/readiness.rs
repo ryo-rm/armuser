@@ -181,7 +181,7 @@ impl Sock {
 
     // The host exposes neither a peek nor a byte count. Poll and receive share this queue so that
     // checking a threshold never loses data. Each read is charged against the run's memory budget.
-    pub(super) fn buffer_host(&self, h: &Host, fd: i32, want: usize) -> bool {
+    pub(in crate::syscall::calls) fn buffer_host(&self, h: &Host, fd: i32, want: usize) -> bool {
         let Some((_, _, size)) = self.view(|st| st.stream) else { return false };
         while self.held() < want && !self.view(|st| st.fin || st.rd_shut) {
             let room = (want.saturating_sub(self.held())).min(CAP);

@@ -4,13 +4,15 @@
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](https://github.com/ryo-rm/armuser/blob/main/LICENSE)
 ![WebAssembly](https://img.shields.io/badge/WebAssembly-654ff0)
 
-Run unmodified arm64 and 32-bit Arm Linux programs, static or dynamically linked, from JavaScript. This is the Linux user-mode layer of [armuser](https://github.com/ryo-rm/armuser), as one WebAssembly module (32-bit memory). The guest reaches files, time and randomness only through a host object: the package has a Node host (one directory of this machine is the guest's `/`) and an in-memory host (no Node API, virtual time).
+Run unmodified arm64 and 32-bit Arm Linux programs, static or dynamically linked, from JavaScript. This is the Linux user-mode layer of [armuser](https://github.com/ryo-rm/armuser), as one WebAssembly module (32-bit memory). The host supplies files, wall time, monotonic time and random bytes. The thread and process CPU clocks count one nanosecond per guest instruction. The package has a Node host (one directory of this machine is the guest's `/`) and an in-memory host (no Node API, virtual time).
 
 Install [@armuser/linux from npm](https://www.npmjs.com/package/@armuser/linux) with `npm install @armuser/linux`. Tested in Node 24.19 and 26 and in workerd, the runtime of Cloudflare Workers. The default module interprets the instructions; two others also run guest code compiled to WebAssembly. It is not a whole Linux system: there is no kernel. A system call it does not have, and most options it does not have, fail with the errno a kernel without them gives. The run stops with a name where going on would compute something wrong.
 
 ## ARM EABI
 
 The ELF file selects 32-bit Arm automatically in every module. Static and dynamically linked little-endian EABI (version 1 or later) programs run in ARM and Thumb state, hard-float or soft-float. The same `jit`, `aot` and recording options apply on both architectures. A bundle for the other architecture gives `ERR_ARMUSER_MODULE`.
+
+For both ABIs, `uname` reports `aarch64` as the machine by default and `armv8l` with the `PER_LINUX32` personality.
 
 The loader refuses EABI version 0. A dynamic segment needs an interpreter and the interpreter needs mapped program headers. Guest memory must end below the kuser page at `0xffff0000`. Big-endian data is unsupported. `SETEND BE` and writes setting CPSR.E stop with `AArch32 unsupported instruction`.
 
@@ -94,6 +96,86 @@ Sessions, Node hosts and the process, libraries and callbacks from `@armuser/lin
 
 In a worker, import `@armuser/linux/armuser_linux.wasm` and pass it as `module`, with `fingerprint` set to `moduleFingerprint` of `@armuser/linux/fingerprint` when the run takes snapshots (the fingerprint names the build in a snapshot, and with a `WebAssembly.Module` nothing else is checked against it, so `spawn` needs none); the repository's `examples/worker-server` and `examples/worker-command` are projects to copy.
 
+## Record and replay
+
+Wrap the host once for each run. Pass that object directly to `start`. Here `module` is the Linux module's bytes, `elf` is the guest executable and `host` supplies the live files, streams, clock and random bytes.
+
+```js
+import { start, drive, record, replay, restore, encodeTape, decodeTape } from '@armuser/linux';
+
+const options = { module, elf, argv: ['/app'] };
+const writer = record(host);
+using first = await start({ ...options, host: writer });
+const result = await drive(first);
+const stream = encodeTape(writer.tape());
+
+// The replay can use another engine and pointer width.
+const reader = replay(await decodeTape(stream));
+using second = await start({ ...options, host: reader });
+const repeated = reader.play(second);
+```
+
+You can also call `first.step(budget)` yourself. For a whole run, use `await run({ ...options, host: writer })` and later `await run({ ...options, host: replay(writer.tape()) })` with the same total budget. A tape includes the steps through the call of `tape()`, including waits and fetch retries. `play(session)` runs the remaining steps, returns the last step or drive outcome (null for neither), and leaves the session available for inspection. It supplies every answer from the tape, checks the guest's writes byte for byte and drops them. It never opens files or sockets, sleeps, or calls a live host. Repeat final inspections that reach the host in the same order before freeing the replay session. For example, `writeCore` reads the clock. Use `profile({ raw: true })` to read a profile without opening symbol files.
+
+Send signals, notify the session, write memory, change parked registers, hold and resume host calls, use a connection or operate `ptyMaster` between the recording's steps. Replay does this for you. For a device from `@armuser/linux/devices`, put the terminal on the live host with `withDevices` before calling `record`. Use `writer.terminal(device)` for `input`, `resize` and `advance`. The tape records these actions and supplies their effects through the recorded device answers and signals. Connection transfers are recorded when they reach the guest, after stream backpressure.
+
+Write an answer register only when a host call returns a value, since an unchanged write still folds but any changed value must be replayed.
+
+### Seeking and checkpoints
+
+Call `session.step()` on a replay to run one recorded step. A smaller `step(budget)` can yield within that step. On a `hostcall` outcome, read `session.hostcall()` to see the arguments before the next step applies the recorded answer. You can return to the event loop between calls. Replay supplies recorded waits and file fetches when you step again.
+
+Use `reader.play(session, target)` to advance to a target. For an independent session, `await reader.seekTo(options, target, checkpoints?)` starts with the same options without `host` and advances from the closest preceding checkpoint you supply or from the beginning. You can free a paused session or continue it with `step` or `play`.
+
+- `{ step: n }` stops after `n` recorded steps, before any actions at that boundary. Step zero is the loaded program.
+- `{ entry: i }` consumes the zero-based tape entry `i`. A host call stops at the first safe boundary after its answer. Calls in one system call, action or program load can share that boundary. A folded entry ends after the whole range.
+- `{ instructions: n, pc }` stops after exactly `n` guest instructions. Both values are bigints. Omit `pc` to take the first matching count. The PC can distinguish a branch into the hostcall region from the parked call. The remaining budget of an interrupted step includes its outstanding scheduler charges.
+
+Take checkpoints between steps while recording or replaying. For example, replace the code from `drive(first)` onward with these calls for a program whose first two steps yield.
+
+```js
+first.step(4096);
+const saved = writer.checkpoint(first);
+first.step(4096);
+const next = writer.checkpoint(first, { previous: saved });
+const reader = replay(writer.tape());
+using back = await reader.seekTo(options, { step: 1 }, [saved, next]);
+```
+
+A checkpoint holds a session snapshot and the tape position, including any unfinished step or checksum. Keep it unchanged and outside the tape. It works with the same module build on any tape with the same header and entries through that position. A header or running checksum mismatch raises `ERR_ARMUSER_STATE`.
+
+`writer.checkpoint(session)` and `reader.checkpoint(session)` start a chain with a full copy. With `{ previous }`, capture compares linear memory in 4096-byte pages and saves only pages that differ. `checkpoint.bytes` counts the memory bytes saved at this link. Reading `checkpoint.snapshot` assembles a full snapshot on demand.
+
+You can pass just `next` to seek from it. It retains the earlier pages it needs even if you discard `saved`. Drop checkpoints from the tail to release their pages, or start a new chain and discard the old one.
+
+To branch, give a fresh recording host the checkpoint snapshot directly. The new tape keeps the prefix and records your next steps in place of the old future.
+
+```js
+const branch = record(hostAtCheckpoint);
+const point = reader.checkpoint(back);
+using live = await restore({ module, host: branch, snapshot: point.snapshot });
+live.step(4096);
+const combined = branch.tape();
+```
+
+Supply the same host hooks and restore open descriptor numbers and offsets, file contents and metadata, clocks, streams, connections, device state and any core file backing the guest to their values at the branch point.
+
+### Tape representation
+
+**Tape format 4** is a structured-cloneable object with `format`, `header`, `entries` and `steps`. Interpreter, JIT and AOT runs on wasm32 and wasm64 can replay one another. Supply the target module and its own compiled code options to `start`. The header records the module version, counting version, program (ELF SHA-256, path or core size), arguments, environment, session settings, total budget of `run` and host hook names. The recording module's SHA-256 and width identify its origin. Give `start` the module's own `fingerprint` with a precompiled `WebAssembly.Module`. To restrict replay on the other width to one particular module, pass `{ otherWidthFingerprint: await fingerprint(otherModuleBytes) }` to `record`.
+
+**Counting version 1** (`TAPE_COUNTING`) counts instructions as `armu_event.ran` does, across all guest processes and threads. System calls, host calls, faults, signals acted on and turns spent waiting cost another 1024 units of step budget each. These charges add no CPU time.
+
+Entries are in call order. Each `step` number counts completed calls of `Session.step`, beginning at zero. A step entry holds the budget, connection state affecting sleep, outcome and charge. A step cut short by a branch also records its instruction limit. Consecutive hostcall steps with the same budget and connection state can share one entry. Its `count` and rolling `hash` cover every call's address, process, thread, charge and register arguments. Changes to parked registers carry the affected byte range. Memory reads by the embedder check the requested range and a checksum of the returned bytes. Memory writes keep the bytes written. A drive entry gives the result returned by the driver, which can end a wait with a stop. Host entries hold the function name, arguments (lengths for output buffers), result or error, returned bytes and any ioctl memory transfers. A `check` entry groups successful host operations that return no data. It holds a count and a rolling checksum of their names, arguments and outgoing bytes. A write returning a byte count keeps the exact request and count. Replay checks a folded range when it ends and reports its positions on divergence. The 32-bit checksums detect accidental differences and can collide. Each action records its arguments and result. Replay checks the cumulative instruction count and the selected program counter at the step boundary of each action and at the final `end` entry. A tape without this marker is incomplete.
+
+`encodeTape(tape)` returns a readable byte stream of UTF-8 JSON lines. The first line holds `format`, `header` and `steps`. Each entry occupies one more line. A bigint is a decimal string under `$bigint` and a Uint8Array is an array of octets under `$bytes`. Pass the stream to `await decodeTape(stream)`. For gzip, use `packTape(tape)` and `await unpackTape(stream)`. These use the runtime's `CompressionStream` and `DecompressionStream`. Keep the tape unchanged until the stream finishes.
+
+A directly supplied ELF is always identified by hash and supplied again at replay. To keep immutable copies of read data separately, pass a `Map<string, Uint8Array>` as the second argument of `packTape`. It stores each nonempty host read (including standard input, files opened by path and core ranges) by SHA-256 and writes a `$sha256` reference in the JSON. Supply the map to `unpackTape` as its second argument. It checks every referenced digest before replay. Keep tapes and their inputs private and use trusted inputs. They can contain file contents, terminal input, environment strings and random bytes.
+
+An unexpected request, position, argument, result or unconsumed tail at `free` outside a paused replay raises `ArmuserError` with code `ERR_ARMUSER_DIVERGENCE`, the step, entry and both values. Incomplete tapes, unknown format or counting versions and missing or changed read data raise `ERR_ARMUSER_FORMAT`. A missing or mismatched module fingerprint raises `ERR_ARMUSER_FINGERPRINT`.
+
+Format 4 starts from a program or core with one stepping thread. Guest threads and forked processes can run on that thread. Worker scheduling, abort deadlines, the reader grace timer and allocation failures cannot be reproduced. These cases, glue without a fingerprint, `ended` callbacks, and starting from a snapshot without a checkpoint or using a separate page source are unsupported (`ERR_ARMUSER_UNIMPL`). A module allocation can also fail directly with `ERR_ARMUSER_NOMEM`. Keep embedder actions between steps. JavaScript callbacks and event-loop timing are outside the tape.
+
 ## Small memory
 
 Lazy restore: a compact snapshot (`session.compactSnapshot()` of a run started with `compactReserveBytes`) keeps the state of the layer apart from the guest pages, and `restore` begins with that kept memory alone. Demand paging: a page comes from the page source when the guest first touches it. In a worker the pages are fetched in parts (`readSnapshotParts` of `@armuser/linux/snapshot`), and `writeSnapshotParts` stores first the parts that one request touched first.
@@ -125,6 +207,8 @@ To see it for your program: `armuser --memory-report` prints the mappings of eve
 To debug a crash, `armuser --core FILE` writes an ELF core file when a signal that dumps core kills the program, and `session.writeCore(pid, sink)` writes one between two steps. `lldb program -c FILE` opens it with the registers, the memory and a backtrace. A run can also start from a core file: `armuser --from-core FILE` or `start({ core })`. It brings pages in from the file as the program touches them. By default a core written by armuser preserves elapsed monotonic time and absolute deadlines. For older cores without elapsed time, the guest clock continues from the saved monotonic reading. With `monotonicPassthrough: true`, the guest reads the host monotonic clock unchanged, including after a snapshot restore or a core restart. Changing this option at core restart preserves the remaining time of interval timers. With passthrough enabled in both runs, `ITIMER_REAL` keeps its absolute host deadline.
 
 ## Threads on workers
+
+For guest threads on an arm64 host, use Node 27 or later. On Node 26, start Node with `--wasm-wrapper-tiering-budget=1000000000`.
 
 The default module runs every thread of the guest on the thread that steps. `armuser_linux_threads.wasm` is the same interpreter over a shared memory: worker threads of yours, attached to a session, run guest threads beside the stepping thread. It runs the interpreter; it has no compiled code. Load it instead of the default module for a multi-threaded guest that spends its time computing, in Node or in a browser; keep the default module for a reproducible run, for compact snapshots, and in workerd, which has no threads of its own. The guest is told of `processors` processors (1 to 64, default 1, and only this module takes more than 1), whatever the number of workers attached.
 
@@ -175,7 +259,7 @@ for (const w of workers) w.terminate();
 - Attaching is refused with `ERR_ARMUSER_UNIMPL` for another module, for a thread that cannot block (the main thread of a page), when `crossOriginIsolated` is false, or when the `SharedArrayBuffer` constructor is unavailable.
 - The stepping thread keeps the host functions: the host is called only from it. It also keeps the threads of a run with a page source, a fetch, a resident limit, `exactBudget`, first touches, a hostcall region, or more than one process.
 - While workers are attached, `snapshot`, `save` and `compactSnapshot` fail with `ERR_ARMUSER_STATE`: detach first. This module has no compact snapshot.
-- A run with workers is not reproducible: which thread runs when, and so the order of racing threads and the CPU-time clocks, follow the host's scheduling. Use the default module for a run that must repeat.
+- Host scheduling can change the order of racing threads. The thread and process CPU clocks count one nanosecond per instruction when the stepping thread receives a worker's results. Use the default module for a run that must repeat.
 - A snapshot belongs to one module: the fingerprint of this one is `threadsModuleFingerprint`, and a snapshot does not restore in the default module or the other way round.
 
 Measure your guest with and without workers before choosing a module.
@@ -189,6 +273,10 @@ Two more modules in each package run guest code compiled to WebAssembly. The mod
 | default | `@armuser/core/armuser_core.wasm`, `@armuser/linux/armuser_linux.wasm` | the interpreter |
 | jit | `@armuser/core/armuser_core_jit.wasm`, `@armuser/linux/armuser_linux_jit.wasm` | the interpreter, the compiler, and running installed code |
 | aot | `@armuser/core/armuser_core_aot.wasm`, `@armuser/linux/armuser_linux_aot.wasm` | the interpreter and running installed code |
+
+The JIT and AOT modules in `@armuser/linux` run all guest threads on the stepping thread. Both reject `attachWorkers` and `processors` values from 2 to 64 with `ERR_ARMUSER_UNIMPL`.
+
+In shared-memory builds of the C library, up to 8 host workers per module can use JIT or AOT code by default. Other workers interpret guest code until a worker number becomes available. Each refused request for a worker number increments `worker_refusals` in the counters returned by `armu_linux_jit_stats`. To change the limit, set `ARMUSER_JIT_WORKERS` to a value from 1 to 64 in CMake.
 
 To measure the module sizes, build the wasm32 preset with `-DARMUSER_COMPILED_MODULES=ON` and run `wc -c packages/core/dist/armuser_core{,_jit,_aot}.wasm packages/linux/dist/armuser_linux{,_jit,_aot}.wasm` from the repository root. Divide each byte count by 1024.
 
@@ -269,7 +357,7 @@ Compiled code lives in the runtime's code space, outside the module's memory and
 
 Loader failures. A custom loader must complete synchronously and never throw or trap through WebAssembly. It must undo partial table writes before returning a nonzero refusal from `armu_jit_load`. See [jit.h](https://github.com/ryo-rm/armuser/blob/main/include/armuser/jit.h) for failure codes and the worker and release contracts. The core releases the slot and byte reservation, interprets the page and backs off after repeated failures. Check `loadFailures` and `lastFailure` in the statistics for the count and most recent stage.
 
-What differs. A guest that follows the architecture gets the same results and events at the same instructions. Where a run with a budget stops is not promised beyond the bound of `cpu.h`: a run with `exact` (`cpu.run`) or `exactBudget` (`start`) is interpreted, as are breakpoints and block events. After a store to code without the cache maintenance the architecture asks for, a cpu may run old instructions of the whole page. A snapshot holds no compiled code. With `@armuser/linux` it holds no settings either: give `jit` or `aot` to `restore` again. With the core, call `engine.afterRestore()` before any cpu runs; the engine keeps its `jit` settings, and code compiled ahead of time runs again only after `engine.aotInstall(bundles)`.
+What differs. A guest that follows the architecture gets the same results and events at the same instructions. A raw `cpu.run` with a budget has the slack described in `cpu.h`. The core interprets runs with `exact`, breakpoints or block events. Linux uses an exact finish for each instruction limit on the stepping thread, so a compiled checkpoint cannot move a step boundary. After a store to code without the cache maintenance the architecture asks for, a cpu may run old instructions of the whole page. A snapshot holds no compiled code. With `@armuser/linux` it holds no settings either: give `jit` or `aot` to `restore` again. With the core, call `engine.afterRestore()` before any cpu runs; the engine keeps its `jit` settings, and code compiled ahead of time runs again only after `engine.aotInstall(bundles)`.
 
 Floating point. The jit and aot modules of the packages are built with the feature `wasm-float`: they use WebAssembly's float operations only where the result and flags equal those of the integer kernels. The default modules use integer arithmetic only.
 
@@ -294,7 +382,7 @@ CTest runs the browser suite in Chromium, Firefox and WebKit on wasm32 and wasm6
 - Where the host has no entry, opening `/dev/ptmx` or `/dev/pts/ptmx` creates a pseudoterminal master. Its slave appears at `/dev/pts/N` until the master closes. While any pair remains open, the layer serves all of `/dev/pts` in place of the host's directory.
 - If the host provides `ioctl` and a character device at `/dev/tty`, the initial session keeps that terminal. A new session can acquire a pseudoterminal. A process with a controlling pseudoterminal sees it at `/dev/tty` in preference to the host's entry. With neither, opening `/dev/tty` fails with `ENXIO`.
 - `Host.jobChange(pid, pgid, wstatus)` optionally observes stops and continuations during a step. Send any response between steps. Raw WebAssembly import providers supply `armu_host_job_change(i32, i32, i32)` with no result, which may do nothing.
-- `Host.processExit(event)` observes each process exit during a step. The event includes the structure size in bytes, `pid`, the wait4 word `wstatus`, and the leader's name `comm`. The `tid` and `threadComm` identify the thread that took the fatal signal even when sent to the process. Without a receiving thread they are zero and empty. The signal's `signalCode`, `faultAddress` (a bigint), `senderPid` and `senderUid` match siginfo and are zero when inapplicable. Raw WebAssembly import providers supply `armu_host_process_exit(pointer)` with no result. The pointer names an `armu_host_process_exit` valid during the call only.
+- `Host.processExit(event)` observes each process exit during a step. The event includes the structure size in bytes, `pid`, the wait4 word `wstatus`, and the leader's name `comm`. The `tid` and `threadComm` identify the thread that took the fatal signal even when sent to the process. Without a receiving thread they are zero and empty. The signal's `signalCode`, `faultAddress` (a bigint), `senderPid` and `senderUid` match siginfo and are zero when inapplicable. Only `SI_USER`, `SI_TKILL` and `SI_QUEUE` carry sender IDs. Both IDs are zero for `session.sendSignal`. Raw WebAssembly import providers supply `armu_host_process_exit(pointer)` with no result. The pointer names an `armu_host_process_exit` valid during the call only.
 - An orphaned process group discards `SIGTSTP`, `SIGTTIN` and `SIGTTOU` with the default action. In other groups their default action stops the process, as `SIGSTOP` does in every group. `SIGCONT` resumes it even when blocked or ignored. `SIGKILL` ends it while stopped. When every process stops, the run waits if a timer can wake one or closing the PTY master can continue the foreground group. Otherwise it reports a deadlock unless `waitForSignal` is set.
 - A working directory and a directory descriptor follow the renames and removals the run makes, not those made from outside it. After a restore, a descriptor of a directory that had been removed stops the run at the first call that needs the host. On a host file system that folds case or normalizes names, a directory the guest reached by another spelling than the one it renames is not followed.
 - Network: loopback sockets between the processes of one run; TCP connections and datagrams to addresses outside it that the host carries for the guest (none unless the embedder lists them; a guest resolves names through the name server of its `/etc/resolv.conf` this way); the connect of a guest to a local socket path that the host answers (`ARMU_HOST_STREAM_UNIX`; none unless the embedder serves it); and the connections the embedder makes to a server of the guest (`armu_linux_conn_open`, `Session.connect`). Local sockets of the run (streams, datagrams and sequenced packets) pass descriptors and credentials (`SCM_RIGHTS`, `SCM_CREDENTIALS`).
@@ -310,11 +398,17 @@ CTest runs the browser suite in Chromium, Firefox and WebKit on wasm32 and wasm6
 - Programs that run in the tests (`examples/node-program/test/`, and `tests/e2e/linux/cxx.cpp`): static busybox; dynamically linked busybox, xz and a C++ program with exceptions on musl; coreutils, grep, sed, gawk, dash, xz, tar and gzip on glibc; Lua, Perl, Python, Ruby, PHP, Node, SQLite and git. All are packages pinned by URL and SHA-256 (`cmake/tests.cmake`, `tests/e2e/inputs.cmake`); processes, threads, signals, `dlopen` and TLS are among what they exercise.
 - The [gVisor and Linux Test Project syscall suites](https://github.com/ryo-rm/armuser/blob/main/CONTRIBUTING.md#third-party-syscall-suites) check the layer against a Linux kernel. The [gVisor](https://github.com/ryo-rm/armuser/tree/main/tests/suites/gvisor/absent) and [Linux Test Project](https://github.com/ryo-rm/armuser/tree/main/tests/suites/ltp/absent) lists group cases by the feature the layer does not implement.
 
+## Inherited descriptors
+
+Pass `fds: [[9, 17]]` to `start` or call `session.installFd(9, 17)` before the first step to expose host handle 17 as guest descriptor 9. The host supplies the open handle and serves it through the same callbacks as standard streams. A new handle is read/write. Reusing a handle shares its access mode and position. The guest inherits these descriptors across fork and exec, and the host receives one close at the last reference. On snapshot restore, supply the same host numbers for streams still open.
+
+The three standard descriptors are already occupied. `fds` takes effect before `stdioPty`, so `fds: [[9, 1]]` preserves the original output on descriptor 9. Both `@armuser/linux/ffi` and `@armuser/node-api` accept the same options at startup. Their terminal is available as `guest.ptyMaster` and `node.guest.ptyMaster` respectively.
+
 ## Interactive terminal
 
 Give `start` a `stdioPty` size to make one pseudoterminal the first process's controlling terminal and its standard input, output and error. Rows and columns are integers from 1 through 65535. The guest gets the slave at `/dev/pts/N` and can open `/dev/tty`. The layer handles editing, echo, foreground process groups and signals. For example, send byte 3 for Ctrl-C. The guest's terminal settings determine whether it reads that byte or its foreground group receives SIGINT.
 
-`session.ptyMaster` is a `PtyMaster`, or `null` without a master. Its `write(bytes: Uint8Array): number` accepts up to 4096 bytes and can return a short count. Keep the remaining bytes in order. When it returns zero, await `ready(): Promise<void>` before retrying. The `readable: ReadableStream<Uint8Array>` delivers copies on demand, including echo that can arrive before the next step. It waits across a temporary gap between slave opens and ends after the final output drains. `resize(rows, columns)` posts SIGWINCH on change. `close()` discards unread bytes and hangs up the terminal, sending SIGHUP and SIGCONT to the attached foreground group. Cancelling the stream closes the master. Closing or ending the run rejects pending readiness.
+`session.ptyMaster` is a `PtyMaster`, or `null` without a master. Its `write(bytes: Uint8Array): number` accepts up to 4096 bytes and can return a short count. Keep the remaining bytes in order. When it returns zero, await `ready(): Promise<void>` before retrying. The `readable: ReadableStream<Uint8Array>` delivers copies on demand, including echo that can arrive before the next step. It waits across a temporary gap between slave opens and ends after the final output drains. `getattr()` returns a copy of the guest’s Linux `Termios2` settings, including a 19-byte `c_cc` array. `setattr(settings)` applies them immediately, even before the first step. `resize(rows, columns)` posts SIGWINCH on change. `close()` discards unread bytes and hangs up the terminal, sending SIGHUP and SIGCONT to the attached foreground group. Cancelling the stream closes the master. Closing or ending the run rejects pending readiness.
 
 Here the widget supplies text and window changes and accepts bytes. Serializing data callbacks keeps a later keystroke behind any unaccepted bytes. Run the output reader alongside `drive` so a guest blocked on output can continue.
 

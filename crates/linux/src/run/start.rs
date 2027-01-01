@@ -235,7 +235,7 @@ fn exec_held(k: &mut ArmuLinux, file: &dyn ElfSource, (args, env): (&[Vec<u8>], 
     }
     match arm_only!(initial!(k, file, interp, args, env, execfn), first.exec(file, interp, args, env, execfn)) {
         Ok(()) => {
-            k.state.terminals.borrow_mut().program_loaded();
+            k.state.startup.set(Startup::Ready);
             ARMU_OK
         }
         Err((code, why)) => {

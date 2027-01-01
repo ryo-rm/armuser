@@ -72,7 +72,7 @@ impl Host {
     }
 
     // Keep the raw answer here. The wrappers apply the Linux limits and account for waits and fetches.
-    // Each wrapper knows the variant, so inlining removes the dispatch even for the two clocks around a stretch.
+    // Each wrapper knows the variant, so inlining removes the dispatch.
     #[inline(always)]
     pub(crate) fn ask(&self, q: Ask<'_>) -> i64 {
         let t = self.t();

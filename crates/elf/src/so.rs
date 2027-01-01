@@ -720,7 +720,7 @@ pub struct Config {
 
 // The embedder's answer for a symbol no object defines. name_z is the name with its NUL; info is the st_info of the reference.
 pub trait Resolver {
-    fn resolve(&mut self, name_z: &[u8], info: u8) -> Option<u64>;
+    fn resolve(&mut self, referrer: u32, name_z: &[u8], info: u8) -> Option<u64>;
 }
 
 // The symbols the resolver declined: the k-th has the address unresolved_lo + 4 * k. An entry is the offset of its name in the pool; the names end with a NUL.
@@ -816,13 +816,14 @@ pub struct Symbol {
 
 pub struct Message {
     text: [u8; 200],
+    pub sym: Option<(u32, u32)>,
 }
 impl Message {
+    fn new(sym: Option<(u32, u32)>) -> Self {
+        Self { text: [0; 200], sym }
+    }
     pub fn as_bytes_z(&self) -> &[u8] {
         &self.text
-    }
-    fn clear(&mut self) {
-        self.text = [0; 200];
     }
     fn append(&mut self, bytes: &[u8]) {
         let used = self.text.iter().position(|&c| c == 0).unwrap_or(self.text.len());
@@ -915,7 +916,7 @@ impl<'a> Set<'a> {
             tls_closed: false,
             next_seq: 0,
             next_init_seq: 0,
-            message: Message { text: [0; 200] },
+            message: Message::new(None),
         }
     }
     // Drop every object: the slots are the caller's memory and are not dropped with the set.
@@ -928,7 +929,7 @@ impl<'a> Set<'a> {
     // Record why a call failed and return its code.
     pub(crate) fn fail(&mut self, f: Fail) -> i32 {
         let Set { message, objs, .. } = self;
-        message.clear();
+        *message = Message::new(f.sym);
         if let Some((obj, _)) = f.sym {
             if let Some(Some(o)) = objs.get(obj as usize) {
                 message.append(o.name());
@@ -947,6 +948,10 @@ impl<'a> Set<'a> {
             }
         }
         f.code
+    }
+    pub fn message_symbol_z(&self) -> Option<(u32, &[u8])> {
+        let (object, name) = self.message.sym?;
+        Some((object, self.object(object).ok()?.string_z(u64::from(name))?))
     }
     pub(crate) fn object(&self, i: u32) -> Result<&Object, Fail> {
         self.objs.get(i as usize).and_then(|o| o.as_ref()).ok_or(NO_OBJECT)
@@ -1319,6 +1324,9 @@ impl<'a> Set<'a> {
         }
         if let Some(slot) = self.objs.get_mut(object as usize) {
             *slot = None;
+        }
+        if self.message.sym.is_some_and(|(from, _)| from == object) {
+            self.message.sym = None;
         }
         // The index will name another object, and a scope without objects of its own is over: the number may be used for a new load.
         let over = !self.objs.iter().flatten().any(|o| o.scope == scope);

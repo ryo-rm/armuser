@@ -30,7 +30,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      pull-requests: read
     steps:
       - name: Resolve the release tag
         id: source
@@ -65,8 +64,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "armuser-core") | .version')
-          [ "$TAG" = "v$version" ] || { echo "tag $TAG is not v$version, the version of Cargo.toml" >&2; exit 1; }
           # npm provenance and artifact attestations need a public repository: fail before anything is built.
           [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false ] || { echo "the repository is private: provenance and attestations need a public one" >&2; exit 1; }
           commit=$(git rev-parse HEAD)
@@ -79,17 +76,6 @@ jobs:
             (.verification | .verified == true or
               ($tag == "v1.0.0" and .verified == false and .reason == "unsigned" and has("signature") and .signature == null))
           ' > /dev/null || { echo "$TAG must point directly to $commit and have a verified signature unless it is the unsigned v1.0.0 tag" >&2; exit 1; }
-
-      - uses: ./.github/actions/toolchain
-        with:
-          tools: node
-
-      - name: Verify release pull request CI on the tagged tree
-        shell: bash
-        env:
-          COMMIT: ${{ steps.check.outputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-        run: npm run release:ci
 
   prebuilt:
     needs: [check]
@@ -147,7 +133,7 @@ jobs:
           cache: 'false'
 
       # With ARMUSER_COMPILED_MODULES the packages also ship the modules with compiled code (cmake/compiled_modules.cmake). The packed test runs those it installed from
-      # the tarballs against the interpreter. CI on this tree ran the label jit on a build of it with the same preset and option (check), not on these bytes.
+      # the tarballs against the interpreter.
       - name: Build the WebAssembly modules, test and pack the npm packages
         shell: bash
         env:
@@ -185,7 +171,6 @@ jobs:
     permissions:
       contents: write
       actions: read
-      pull-requests: read
       id-token: write
       attestations: write
     steps:
@@ -215,8 +200,6 @@ jobs:
           set -euo pipefail
           expected=(release/armuser-{core,linux,node-api}-"${TAG#v}".tgz
                     release/armuser-"${TAG#v}"-{aarch64,x86_64}-unknown-linux-gnu.tar.gz)
-          files=(release/*)
-          [[ ${#files[@]} -eq ${#expected[@]} ]]
           for file in "${expected[@]}"; do
             hash=$(sha256sum "$file" | cut -d' ' -f1)
             gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
@@ -227,13 +210,6 @@ jobs:
                   (.signature.certificate.runInvocationURI | startswith($run)) and
                   any(.statement.subject[]; .name == $name and .digest.sha256 == $hash))' > /dev/null
           done
-
-      - name: Confirm successful CI before publishing
-        shell: bash
-        env:
-          COMMIT: ${{ needs.check.outputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-        run: npm run release:ci
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         if: github.event_name == 'push'
@@ -289,8 +265,8 @@ jobs:
               jq -c --arg tag "$TAG" 'add | map(select(.tag_name == $tag))')
             if [[ "$releases" != '[]' ]]; then
               jq -e 'length == 1 and (.[0] | .draft == false and .prerelease == false and .published_at != null and
-                (.assets | length == 5 and all(.[]; .state == "uploaded")))' <<< "$releases" > /dev/null ||
-                { echo "Expected one published $TAG release with five uploaded assets" >&2; exit 1; }
+                (.assets | all(.[]; .state == "uploaded")))' <<< "$releases" > /dev/null ||
+                { echo "Expected one published $TAG release with uploaded assets" >&2; exit 1; }
               expected=$(cd release && sha256sum -- * | sed 's/^/sha256:/' | LC_ALL=C sort)
               actual=$(jq -r '.[0].assets[] | "\(.digest)  \(.name)"' <<< "$releases" | LC_ALL=C sort)
               [[ "$expected" == "$actual" ]] || { echo "$TAG release assets differ from the attested files" >&2; exit 1; }

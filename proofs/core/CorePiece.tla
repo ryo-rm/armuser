@@ -6,7 +6,6 @@
    The set abstracts addresses and assumes acquire visibility. No eviction,
    partial piece, competing publisher or compiled cache is represented. *)
 EXTENDS Naturals
-CONSTANT FirstEarly
 VARIABLES published, view, accessed
 vars == <<published, view, accessed>>
 Pages == 0..15
@@ -14,7 +13,7 @@ Init == published = {} /\ view = "outside" /\ accessed = {}
 Publish ==
     /\ published # Pages
     /\ LET i == CHOOSE j \in Pages \ published : \A k \in Pages \ published : j >= k
-       IN published' = published \cup {IF FirstEarly /\ published = {} THEN 0 ELSE i}
+       IN published' = published \cup {i}
     /\ UNCHANGED <<view, accessed>>
 Enter ==
     /\ view = "outside"

@@ -95,6 +95,10 @@ impl Proc {
         ipc.semaphores.sets.get(id).map_or(0, |s| s.data.count())
     }
 
+    fn name_semops(&self, &[_, addr, count, ..]: &Args) {
+        self.mem.name(addr, u64::from(uint(count)).saturating_mul(6));
+    }
+
     fn name_semctl(&self, &[id, _, cmd, arg, ..]: &Args) {
         match uint(cmd) & !0x100 {
             1 | 2 | 18 | 20 => self.mem.name(arg, 104),
@@ -204,10 +208,10 @@ pub(crate) const ROWS: &[Call] = &[
         "clock",
         &[bits("flags", 8, &[("IPC_NOWAIT", IPC_NOWAIT)], &[("SEM_UNDO", 0x1000)])],
         &[],
-        &[Sized(1, 2, 6), Bytes(3, TIMESPEC)],
+        &[By(Proc::name_semops), Bytes(3, TIMESPEC)],
         Proc::semtimedop,
     ),
-    typed("semop", "clock", &[bits("flags", 8, &[("IPC_NOWAIT", IPC_NOWAIT)], &[("SEM_UNDO", 0x1000)])], &[], &[Sized(1, 2, 6)], Proc::semop),
+    typed("semop", "clock", &[bits("flags", 8, &[("IPC_NOWAIT", IPC_NOWAIT)], &[("SEM_UNDO", 0x1000)])], &[], &[By(Proc::name_semops)], Proc::semop),
     typed("shmget", "clock", &[bits("flags", 8, KEY_FLAGS, &[("SHM_HUGETLB", 0o4000), ("SHM_NORESERVE", 0o10000)])], &[], &[], Proc::shmget),
     typed(
         "shmctl",

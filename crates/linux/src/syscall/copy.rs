@@ -44,15 +44,30 @@ fn window(len: u64) -> usize {
 impl Proc {
     pub(super) fn send_range(&mut self, (out_fd, in_fd): (u64, u64), offset_addr: u64, n: u64) -> Answer {
         // The offset is read first but checked only after the input descriptor.
-        let from = if offset_addr == 0 { 0 } else { self.mem.read_u64(offset_addr).ok_or(Errno::EFAULT)?.cast_signed() };
-        let input = self.data_file(in_fd).filter(|f| f.can_read()).ok_or(Errno::EBADF)?;
+        let offset = self.copy_offset(offset_addr)?;
+        let input = self.io_file(in_fd).filter(|f| f.can_read()).ok_or(Errno::EBADF)?;
+        if offset.is_some() && (input.pipe.is_some() || matches!(input.special, Some(Special::Terminal(_)))) {
+            return Err(Errno::ESPIPE.into());
+        }
+        let from = offset.unwrap_or_else(|| input.pos.get());
         if from < 0 || from.checked_add_unsigned(n).is_none() {
             return Err(Errno::EINVAL.into());
+        }
+        if let Some(Special::Terminal(end)) = &input.special {
+            let output = self.data_file(out_fd).filter(|f| f.can_write()).ok_or(Errno::EBADF)?;
+            let pipe = output.out_pipe().ok_or(Errno::EINVAL)?;
+            let mode = if u64::from(output.status.get()) & O_NONBLOCK == 0 { Mode::Blocking } else { Mode::Nonblocking };
+            return end.splice_to(self, &input, (pipe, n, mode));
+        }
+        if input.memfd().is_some() {
+            if let Some(output) = self.data_file(out_fd).filter(|f| matches!(f.special, Some(Special::Terminal(_)))) {
+                return self.send_memory(&input, &output, (from, offset_addr, n));
+            }
         }
         if offset_addr == 0 {
             return self.copy_file(out_fd, &input, n);
         }
-        if input.pipe.is_some() || input.special.is_some() || input.dir {
+        if input.special.is_some() || input.dir {
             return Err(Errno::EINVAL.into());
         }
         let fd = input.handle();
@@ -72,6 +87,24 @@ impl Proc {
         signed_answer(raw)
     }
 
+    fn send_memory(&mut self, input: &File, output: &File, (from, offset_addr, n): (i64, u64, u64)) -> Answer {
+        let mem = input.memfd().ok_or(Errno::EINVAL)?;
+        let Some(Special::Terminal(end)) = &output.special else { return Err(Errno::EINVAL.into()) };
+        if !output.can_write() {
+            return Err(Errno::EBADF.into());
+        }
+        let mut bytes = vec![0; window(n.min(mem.size().saturating_sub(from.cast_unsigned())))];
+        mem.read_bytes(from.cast_unsigned(), &mut bytes);
+        let sent = end.write_bytes(self, output, &bytes)?;
+        let next = from.saturating_add_unsigned(sent);
+        if offset_addr == 0 {
+            input.pos.set(next);
+        } else {
+            self.put(offset_addr, &next.to_le_bytes()).ok_or(Errno::EFAULT)?;
+        }
+        Ok(sent)
+    }
+
     fn copy_file(&mut self, out_fd: u64, input: &File, n: u64) -> Answer {
         let output = self.data_file(out_fd).filter(|f| f.can_write()).ok_or(Errno::EBADF)?;
         if u64::from(output.status.get()) & O_APPEND != 0 || matches!(input.special, Some(Special::Proc(_))) {
@@ -80,7 +113,11 @@ impl Proc {
         if matches!(input.special, Some(Special::Mem(_))) || matches!(output.special, Some(Special::Mem(_))) {
             return Err(self.limit_halt("sendfile", "of a memfd", ""));
         }
-        if input.pipe.is_some() || input.special.is_some() || input.dir || output.special.is_some() && output.socket().is_none() {
+        if input.pipe.is_some()
+            || input.special.is_some()
+            || input.dir
+            || output.special.is_some() && output.socket().is_none() && !matches!(output.special, Some(Special::Terminal(_)))
+        {
             return Err(Errno::EINVAL.into());
         }
         let inf = input.handle();
@@ -92,6 +129,9 @@ impl Proc {
         if output.pipe.is_some() {
             return self.copy_to_pipe(src, &output, n);
         }
+        if matches!(output.special, Some(Special::Terminal(_))) {
+            return self.copy_to_terminal(src, &output, n);
+        }
         let outf = output.handle();
         if outf < -1 {
             return Err(Halt::from_error(i64::from(outf)));
@@ -101,6 +141,31 @@ impl Proc {
         }
         self.settle_before_io(input)?;
         self.copy_files(src, HostFile { file: &output, fd: outf }, n)
+    }
+
+    fn copy_to_terminal(&mut self, HostFile { file: input, fd: inf }: HostFile<'_>, output: &File, n: u64) -> Answer {
+        let Some(Special::Terminal(end)) = &output.special else { return Err(Errno::EINVAL.into()) };
+        if !input.plain() {
+            return Err(Errno::EINVAL.into());
+        }
+        self.settle_before_io(input)?;
+        let mut bytes = vec![0; window(n)];
+        let got = self.h.read(inf, &mut bytes);
+        if got <= 0 {
+            return signed_answer(i64::from(got));
+        }
+        input.read_done(got);
+        let count = usize::try_from(got).map_err(|_| Errno::EIO)?;
+        let result = end.write_bytes(self, output, bytes.get(..count).ok_or(Errno::EIO)?);
+        let sent = result.as_ref().copied().unwrap_or(0);
+        if sent < byte_count(count) {
+            let at = self.h.seek(inf, sent.cast_signed().saturating_sub(i64::from(got)), ARMU_HOST_SEEK_CUR);
+            if at < 0 {
+                return Err(Halt::host("sendfile: the host did not rewind the unwritten input"));
+            }
+            input.seek_done(at);
+        }
+        result
     }
 
     fn copy_to_pipe(&mut self, src: HostFile<'_>, output: &File, n: u64) -> Answer {
@@ -168,6 +233,8 @@ impl Proc {
 
     pub(super) fn copy_between(&mut self, [in_fd, out_fd]: [u64; 2], pointers: [u64; 2], (n, flags): (u64, u32)) -> Answer {
         let (Some(input), Some(output)) = (self.data_file(in_fd), self.data_file(out_fd)) else { return Err(Errno::EBADF.into()) };
+        let [src, dst] = pointers;
+        let offsets = [self.copy_offset(src)?, self.copy_offset(dst)?];
         if flags != 0 {
             return Err(Errno::EINVAL.into());
         }
@@ -186,7 +253,7 @@ impl Proc {
         if input.pipe.is_some() || output.pipe.is_some() || input.special.is_some() || output.special.is_some() {
             return Err(Errno::EINVAL.into());
         }
-        let (offsets, len) = self.copy_offsets([&input, &output], pointers, n)?;
+        let len = Self::copy_length([&input, &output], offsets, n)?;
         let (inf, outf) = (input.handle(), output.handle());
         check(i64::from(inf))?;
         check(i64::from(outf))?;
@@ -214,13 +281,15 @@ impl Proc {
         Ok(bytes)
     }
 
-    fn copy_offsets(&self, files: [&File; 2], pointers: [u64; 2], n: u64) -> Result<([Option<i64>; 2], u64), Errno> {
-        let mut offsets = [None, None];
-        for (slot, at) in offsets.iter_mut().zip(pointers) {
-            if at != 0 {
-                *slot = Some(self.mem.read_u64(at).ok_or(Errno::EFAULT)?.cast_signed());
-            }
+    fn copy_offset(&self, at: u64) -> Result<Option<i64>, Errno> {
+        if at == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(self.mem.read_u64(at).ok_or(Errno::EFAULT)?.cast_signed()))
         }
+    }
+
+    fn copy_length(files: [&File; 2], offsets: [Option<i64>; 2], n: u64) -> Result<u64, Errno> {
         if offsets.iter().zip(files).any(|(off, f)| off.unwrap_or(f.pos.get()).cast_unsigned().checked_add(n).is_none()) {
             return Err(Errno::EOVERFLOW);
         }
@@ -237,7 +306,7 @@ impl Proc {
                 len = len.min(room);
             }
         }
-        Ok((offsets, len))
+        Ok(len)
     }
 
     fn check_overlap(&self, q: &mut Copy<'_>) -> Result<(), Halt> {
@@ -306,22 +375,26 @@ impl Proc {
     }
 
     fn copy_distinct(&mut self, q: &Copy<'_>) -> Answer {
-        let mut saved = [0; 2];
+        let mut saved = [None; 2];
         let ends = [q.src, q.dst];
-        for ((was, f), off) in saved.iter_mut().zip(ends).zip(q.offsets) {
-            if let Some(at) = off {
-                *was = check(self.h.seek(f.fd, 0, ARMU_HOST_SEEK_CUR))?;
-                let resume = at.saturating_add(self.th.wrote.min(q.len).cast_signed());
-                if self.h.seek(f.fd, resume, ARMU_HOST_SEEK_SET) < 0 {
-                    return Err(Errno::EIO.into());
+        // A failed second seek must still restore the first cursor.
+        let result = (|| {
+            for ((slot, f), off) in saved.iter_mut().zip(ends).zip(q.offsets) {
+                if let Some(at) = off {
+                    let was = check(self.h.seek(f.fd, 0, ARMU_HOST_SEEK_CUR))?;
+                    let resume = at.saturating_add(self.th.wrote.min(q.len).cast_signed());
+                    if self.h.seek(f.fd, resume, ARMU_HOST_SEEK_SET) < 0 {
+                        return Err(Errno::EIO.into());
+                    }
+                    *slot = Some(was);
                 }
             }
-        }
+            self.copy_files(q.src, q.dst, q.len)
+        })();
         // Record a stop before cleanup. A failed restore has the last word.
-        let result = self.copy_files(q.src, q.dst, q.len);
         let raw = self.finish_call(result);
-        for ((was, f), off) in saved.into_iter().zip(ends).zip(q.offsets) {
-            if off.is_some() {
+        for (position, f) in saved.into_iter().zip(ends) {
+            if let Some(was) = position {
                 self.fetch_at_position(f.fd);
                 if self.h.seek(f.fd, was, ARMU_HOST_SEEK_SET) < 0 {
                     return Err(Halt::host(RESTORE));

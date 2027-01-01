@@ -710,6 +710,38 @@ TEST_CASE("test_cpus_on_threads_run_on_while_the_page_map_changes_beside_them") 
   }
 }
 
+TEST_CASE("test_repeated_mapped_access_faults_at_the_same_instruction_after_unmap_or_protect") {
+  Bed b;
+  bed_new(&b, 1);
+  const uint32_t program[] = {0x14000001, 0xf9400001, 0xf9000041, kSvc0};  // b next; ldr x1, [x0]; str x1, [x2]; svc #0
+  put_words(&b, kBase, program, 4);
+  REQUIRE_EQ(armu_mem_map(b.e, kPm, 2 * kP, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+  auto run = [&] {
+    armu_cpu_state *st = start_at(b.cpus[0], kBase);
+    st->x[0] = kPm;
+    st->x[2] = kPm + kP;
+    armu_event ev{};
+    REQUIRE_EQ(armu_cpu_run(b.cpus[0], 0, 0, &ev), ARMU_OK);
+    return ev;
+  };
+  REQUIRE_EQ(run().kind, ARMU_EV_SYSCALL);
+  int result = ARMU_OK;
+  std::thread([&] { result = armu_mem_protect(b.e, kPm + kP, kP, ARMU_PROT_R); }).join();
+  REQUIRE_EQ(result, ARMU_OK);
+  const auto store = run();
+  REQUIRE_EQ(store.kind, ARMU_EV_FAULT);
+  CHECK_EQ(store.code, ARMU_FAULT_WRITE | ARMU_FAULT_PROT);
+  CHECK_EQ(store.addr, kPm + kP);
+  CHECK_EQ(store.ran, 2);
+  std::thread([&] { result = armu_mem_unmap(b.e, kPm, kP); }).join();
+  REQUIRE_EQ(result, ARMU_OK);
+  const auto load = run();
+  REQUIRE_EQ(load.kind, ARMU_EV_FAULT);
+  CHECK_EQ(load.code, ARMU_FAULT_READ);
+  CHECK_EQ(load.addr, kPm);
+  CHECK_EQ(load.ran, 1);
+}
+
 // ---- (c) one cpu stores over an instruction that the others execute in a loop ----
 
 // The readers' loop, in a page of the page map. Its first word is replaced by kNew. An iteration counts the instruction it executed (x1 old,
@@ -1468,6 +1500,58 @@ TEST_CASE("test_eight_workers_fill_the_compiled_byte_limit" * doctest::skip(kWor
 void restore(Bed *b) {
   REQUIRE_EQ(armu_jit_after_restore(b->e), ARMU_OK);
   REQUIRE_EQ(armu_jit_slots_again(), ARMU_OK);
+}
+
+TEST_CASE("test_repeated_compiled_hostcalls_observe_changes_between_runs") {
+  Bed b; bed_new(&b, 1);
+  const uint32_t words[] = {0xf9400040, 0xd61f0020};  // ldr x0, [x2]; br x1
+  put_words(&b, kBase, words, 2);
+  REQUIRE_EQ(armu_engine_set_hostcall_region(b.e, kHost, kHostSize), ARMU_OK);
+  REQUIRE_EQ(armu_mem_map(b.e, kPm, kP, ARMU_PROT_R | ARMU_PROT_W, nullptr), ARMU_OK);
+  const uint64_t value = 42;
+  REQUIRE_EQ(armu_mem_write(b.e, kPm, &value, sizeof value), ARMU_OK);
+  armu_cpu *c = b.cpus[0];
+  auto *st = start_at(c, kBase);
+  st->x[1] = kHost;
+  st->x[2] = kPm;
+  st->x[30] = kBase;
+  const auto run = [&](uint64_t budget, uint32_t flags, uint32_t kind, uint32_t code, uint64_t ran, uint64_t pc) {
+    armu_event ev, expected{};
+    memset(&ev, 0xff, sizeof ev);
+    REQUIRE_EQ(armu_cpu_run(c, budget, flags, &ev), ARMU_OK);
+    expected.kind = kind;
+    expected.code = code;
+    expected.addr = kind == ARMU_EV_HOSTCALL ? st->x[1] : 0;
+    expected.ran = ran;
+    CHECK_EQ(memcmp(&ev, &expected, sizeof ev), 0);
+    CHECK_EQ(st->pc, pc);
+  };
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  st->x[1] += 4;
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  CHECK_EQ(jit_counters(&b).insns, 4);
+  armu_cpu_request_stop(c);
+  run(0, 0, ARMU_EV_YIELD, ARMU_YIELD_STOP_REQUEST, 0, kBase);
+  run(2, 0, ARMU_EV_YIELD, ARMU_YIELD_BUDGET, 2, kHost + 4);
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 0, kBase);
+  run(1, ARMU_RUN_EXACT, ARMU_EV_YIELD, ARMU_YIELD_BUDGET, 1, kBase + 4);
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 1, kBase);
+
+  int reads = 0;
+  auto hook = [](void *p, armu_cpu *cpu, uint32_t kind, uint64_t addr, uint32_t, uint64_t) {
+    if (kind == ARMU_MEM_HOOK_READ && addr == kPm && armu_cpu_state_ptr(cpu)->pc == kBase) ++*static_cast<int *>(p);
+  };
+  REQUIRE_EQ(armu_mem_set_hook(b.e, hook, &reads), ARMU_OK);
+  run(0, ARMU_RUN_MEM_HOOK, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  CHECK_EQ(st->x[0], value);
+  const uint32_t add = 0x91000400;  // add x0, x0, #1
+  put_words(&b, kBase, &add, 1);
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  CHECK_EQ(st->x[0], value + 1);
+  restore(&b);
+  run(0, 0, ARMU_EV_HOSTCALL, 0, 2, kBase);
+  CHECK_EQ(st->x[0], value + 2);
+  CHECK_EQ(reads, 1);
 }
 
 // Each test below holds in a process of its own as well (cmake/compiled_modules.cmake), where its workers ask for a number for the first time.

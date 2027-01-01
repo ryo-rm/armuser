@@ -8,7 +8,8 @@ impl Arm<'_, '_> {
     // runs the original instruction before any architectural write.
     pub(super) fn arm_address(&mut self, size: u32, access: Access) -> u32 {
         self.op(I64_EXTEND_I32_U);
-        self.e.i32c((i64::from(size) << 16) | (i64::from(access.store()) << 24) | (i64::from(self.e.frames) << 25));
+        let direction = if access.store() { crate::mem_ops::Direction::Store } else { crate::mem_ops::Direction::Load };
+        self.e.access_param(size, direction, 0);
         self.op(CALL);
         self.u(u64::from(if access.store() { WRITE } else { READ }));
         let host = if WIDE { A } else { F };

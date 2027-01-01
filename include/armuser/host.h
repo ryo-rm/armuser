@@ -10,7 +10,7 @@
    File descriptors. A host fd is a small non-negative integer the host chooses. Host fds 0, 1 and 2 are open at start: standard input, output and error.
    The Linux layer owns the guest's fd table and maps guest fds to host fds, so dup and close-on-exec never reach the host.
    A host fd is a cache of the open file, which the layer describes by its path, its flags and its position: after a snapshot is restored (linux.h) the
-   host has no handle but 0, 1 and 2, and the layer calls open again for each file it uses, with the flags of the first open less ARMU_HOST_O_CREAT,
+   host has only the inherited streams (0, 1 and 2 and those of armu_linux_install_fd), and the layer calls open again for each file it uses, with the flags of the first open less ARMU_HOST_O_CREAT,
    ARMU_HOST_O_EXCL and ARMU_HOST_O_TRUNC and with mode 0, then seek to the position it kept. So the only state a host has to keep for a run is its files,
    its handle table, and its clocks; the layer never closes a handle of the host that served the snapshotted run.
    The path of an open file is the one it has after the renames of the run. A directory that a rename moved is closed and opened again by its new
@@ -24,7 +24,7 @@
 
    packages/linux/test/host_conformance.test.ts runs the checks in packages/linux/test/conformance.ts on both JavaScript hosts.
 
-   Not now. A read or a write of host fd 0, 1 or 2 may return ARMU_ERRNO_EAGAIN when the stream has no bytes yet (and has not ended) or no room: the host
+   Not now. A read or a write of an inherited stream (including 0, 1 and 2) may return ARMU_ERRNO_EAGAIN when the stream has no bytes yet (and has not ended) or no room: the host
    says "not now, I will tell you". A guest descriptor without O_NONBLOCK then waits inside the layer: the call is made again at each turn of its
    thread, and when nothing else can run armu_linux_step returns ARMU_LINUX_WAIT (linux.h). The host tells by armu_linux_notify, or by calling
    armu_linux_step again. poll says the same without moving bytes, for ppoll, pselect6 and epoll of the guest. A file opened by its path never waits:
@@ -35,8 +35,8 @@
    the guest had not read are not in the snapshot.
 
    Streams. A connection to the world outside the run is a host fd too: connect makes it, read, write, poll and close are the functions above,
-   and connect_status and shutdown are its own. The layer keeps the guest's socket (its options, its state, the errors it has told) and no byte of the
-   stream: a read of the guest is a read of the host. "Not now" is the same answer as for a standard stream: ARMU_ERRNO_EAGAIN from read when no byte
+   and connect_status and shutdown are its own. The layer may buffer input for peeking, readiness thresholds and bytes already readable before
+   read shutdown. "Not now" is the same answer as for a standard stream: ARMU_ERRNO_EAGAIN from read when no byte
    has arrived and the peer has not ended, from write when there is no room, and from connect_status while the connection is being made; the guest
    thread waits or its descriptor reports EAGAIN, poll, ppoll and epoll of the guest ask poll, and the host tells by armu_linux_notify or by
    calling armu_linux_step again. No function waits. A stream that failed (refused, reset, timed out) says so by the errno of connect_status, read and
@@ -77,7 +77,7 @@
    that cannot take bytes into a file before it holds what the file has) and ftruncate (likewise, for a size above 0). The function has then done
    nothing: no byte moved, the position and the file are as they were. Everything else about the file is at hand from the start: open, stat,
    fstat, seek, readdir and the other functions answer from what the host knows of the file without its contents (its size among it), and never
-   with this value; a standard stream, a stream of connect and an endpoint of datagrams say "not now" (ARMU_ERRNO_EAGAIN), never this.
+   with this value; an inherited stream, a stream of connect and an endpoint of datagrams say "not now" (ARMU_ERRNO_EAGAIN), never this.
    The guest never sees it. The layer ends the step: armu_linux_step returns ARMU_LINUX_FETCH, the embedder learns what is wanted from
    armu_linux_fetch_requests (linux.h, "Fetch": the host fd, the path the file was opened by, and the range of the file the system call needs),
    brings the contents into its host, and calls armu_linux_step again; the system call that needed them is then made again from its start, as if it
@@ -234,7 +234,9 @@ typedef struct {
 } armu_host_kill_call;
 
 /* One process exit (armu_host.process_exit). The host reads only members covered by size. New members go at the end.
-   The signal fields are those a handler would see in siginfo, all zero on a normal exit. */
+   The signal fields are those a handler would see in siginfo, all zero on a normal exit.
+   SI_USER, SI_TKILL and SI_QUEUE carry the sender's si_pid and si_uid. Both are zero for signals
+   from armu_linux_send_signal and for all other signal codes. */
 typedef struct {
   uint32_t size;           /* sizeof(armu_host_process_exit) in the layer */
   int32_t pid;             /* process that ended */
@@ -242,8 +244,8 @@ typedef struct {
   uint32_t wstatus;        /* complete wait4 word, including the core bit */
   int32_t signal_code;     /* si_code, SI_KERNEL (0x80) for an out-of-memory kill or an invalid or unwritable signal frame */
   uint64_t fault_address;  /* si_addr for a fault, 0 otherwise */
-  int32_t sender_pid;      /* si_pid for a signal sent by a process, 0 otherwise */
-  uint32_t sender_uid;     /* si_uid for a signal sent by a process, 0 otherwise */
+  int32_t sender_pid;      /* si_pid */
+  uint32_t sender_uid;     /* si_uid */
   char comm[16];           /* NUL-terminated name of the leader, even after its exit */
   char thread_comm[16];    /* NUL-terminated name of the receiving thread, empty for tid 0 */
 } armu_host_process_exit;
@@ -257,7 +259,7 @@ typedef struct {
   uint8_t state;           /* udiag_state, TCP_ESTABLISHED (1), TCP_CLOSE (7) or TCP_LISTEN (10) */
   uint32_t inode;          /* udiag_ino, zero for a connection awaiting accept */
   uint32_t name_len;       /* UNIX_DIAG_NAME payload length in bytes, zero for an unnamed socket */
-  uint8_t name[108];       /* sun_path bytes, no newline. A leading NUL marks an abstract name and counts in
+  uint8_t name[108];       /* sun_path bytes, including any newlines. A leading NUL marks an abstract name and counts in
                               name_len along with any embedded NULs. A pathname may include one trailing NUL. */
 } armu_host_sock_diag;
 
@@ -285,7 +287,7 @@ typedef struct armu_host {
   uint32_t reserved;  /* 0, else ARMU_ERR_ARG */
   void *user;  /* passed back as the first argument of every function */
   /* Read or write at most n bytes at the position of fd and advance it. They return the number of bytes moved. A read returns 0 at the end of the file.
-     ARMU_ERRNO_EAGAIN from a standard stream is "not now" (above). ARMU_HOST_FETCH_FIRST from a file opened by its path is "fetch first" (above): nothing moved. */
+     ARMU_ERRNO_EAGAIN from an inherited stream is "not now" (above). ARMU_HOST_FETCH_FIRST from a file opened by its path is "fetch first" (above): nothing moved. */
   int32_t (*read)(void *user, int32_t fd, void *buf, size_t n);
   /* ARMU_ERRNO_EPIPE from write means the read end is closed. The writing guest thread gets SIGPIPE. If the call returns, it reports
      the bytes already written by this system call, or EPIPE if none were written. */
@@ -356,7 +358,7 @@ typedef struct armu_host {
   /* The facts of the file system of the file at path, which is the target of a symbolic link. ARMU_ERRNO_ENOENT, ARMU_ERRNO_ENOTDIR, ARMU_ERRNO_ELOOP as stat. */
   int32_t (*statfs)(void *user, const char *path, size_t path_len, armu_host_statfs *out);
   /* Optional. An endpoint of datagram is ready for ARMU_HOST_POLL_IN when a datagram has arrived and for ARMU_HOST_POLL_OUT when sendto would take one.
-     Which of events the host fd 0, 1 or 2, or a stream of connect, is ready for now: ARMU_HOST_POLL_IN when a read would return bytes or the end,
+     Which of events an inherited stream, or a stream of connect, is ready for now: ARMU_HOST_POLL_IN when a read would return bytes or the end,
      ARMU_HOST_POLL_OUT when a write would take bytes, of those asked in events; with ARMU_HOST_POLL_HUP when the other side is gone and
      ARMU_HOST_POLL_ERR for a stream that failed, asked or not. A stream of connect that failed reports both, and ARMU_HOST_POLL_RDHUP, asked or not,
      once the host knows that the peer ended its side (a host may learn it only when the bytes before the end were read). A host whose streams
@@ -388,7 +390,7 @@ typedef struct armu_host {
      18), and return its whole length, which may be more than n: the bytes beyond n are dropped with the datagram. ARMU_ERRNO_EAGAIN when none has
      arrived. The layer takes a length above 65535 as 65535. It does not wait. */
   int32_t (*recvfrom)(void *user, int32_t fd, void *name, size_t name_len, void *buf, size_t n);
-  /* Optional, and called only with armu_linux_config.host_devices 1 ("Devices of the host" in linux.h). The ioctl of a guest on fd, a standard stream
+  /* Optional, and called only with armu_linux_config.host_devices 1 ("Devices of the host" in linux.h). The ioctl of a guest on fd, an inherited stream
      or a character device that the host opened by path. Returns the result of the ioctl (>= 0), a negated errno (ARMU_ERRNO_ENOTTY for a request the
      device does not know), ARMU_HOST_NOT_NOW (above), or ARMU_HOST_FETCH_FIRST exactly as armu_linux_ioctl_read or _write returned it, having changed
      nothing: the host reads its inputs and touches its output range before it acts, and the call is made again after the fetch (linux.h, "Devices of the
@@ -418,9 +420,10 @@ typedef struct armu_host {
      No notice for exec, an individual thread exit, or a live process dropped when the run ends. Restoring a snapshot
      does not replay notices. */
   void (*process_exit)(void *user, const armu_host_process_exit *event);
-  /* Optional. Report sockets outside the run for sock_diag_req.sdiag_family (currently AF_UNIX, 1, for /proc/net/unix).
+  /* Optional. Report sockets outside the run for sock_diag_req.sdiag_family (AF_UNIX, 1, for /proc/net/unix and NETLINK_SOCK_DIAG).
      For an unknown family return 0 without emitting rows. NULL adds none. Called once when a nonempty read builds
      a snapshot, including on a read at offset zero. Later reads at nonzero offsets reuse the snapshot.
+     Each AF_UNIX diagnostic dump also takes a snapshot. A failed dump replies with NLMSG_ERROR.
      Call emit(rows, &socket) synchronously on this thread for each socket. Neither argument may be retained.
      Return 0 on success, the first nonzero result of emit, or a negated Linux errno. A null or short row, a different
      family or an invalid type, state, name or result fails the read with EIO. If the snapshot exceeds the remaining

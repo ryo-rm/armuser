@@ -1,7 +1,7 @@
 use crate::answer::{signed_answer, Answer, Halt};
 use crate::shared_file::key;
 use crate::syscall::{IO_MAX, O_APPEND, O_NONBLOCK, RDEV_NULL, RDEV_RANDOM, RDEV_URANDOM, RDEV_ZERO};
-use crate::{File, Pipe, Proc, PAGE};
+use crate::{File, Pipe, Proc, Special, PAGE};
 use alloc::rc::Rc;
 use armuser_linux_logic::args::Args;
 use armuser_linux_logic::descriptors::files::{Move, Splice, VmSplice};
@@ -76,7 +76,8 @@ impl File {
     fn splice_destination(&self) -> bool {
         let stream = !self.reopen && self.special.is_none() && self.hfd.get() >= 0;
         let device = self.chr && matches!(self.rdev, RDEV_NULL | RDEV_ZERO | RDEV_RANDOM | RDEV_URANDOM);
-        (stream || device || self.plain() || self.memfd().is_some()) && u64::from(self.status.get()) & O_APPEND == 0
+        (stream || device || matches!(self.special, Some(Special::Terminal(_))) || self.plain() || self.memfd().is_some())
+            && u64::from(self.status.get()) & O_APPEND == 0
     }
 }
 
@@ -88,18 +89,27 @@ impl Proc {
         self.move_bytes(args, Move::Tee)
     }
 
-    fn move_bytes(&mut self, args: Args, op: Move) -> Answer {
-        let Some(mut q) = Splice::parse(args, op)? else { return Ok(0) };
-        let fin = self.data_file(u64::from(q.input.get())).filter(|f| f.can_read()).ok_or(Errno::EBADF)?;
-        let fout = self.data_file(u64::from(q.output.get())).filter(|f| f.can_write()).ok_or(Errno::EBADF)?;
+    fn check_splice(&mut self, fin: &File, fout: &File, (q, op): (&Splice, Move)) -> Result<(), Halt> {
+        let terminal = |f: &File| matches!(f.special, Some(Special::Terminal(_)));
+        if (fin.pipe.is_some() || terminal(fin)) && q.from != 0 || (fout.pipe.is_some() || terminal(fout)) && q.to != 0 {
+            return Err(Errno::ESPIPE.into());
+        }
+        if fin.pipe.is_none() && fout.pipe.is_none() && (terminal(fin) || terminal(fout)) {
+            return Err(Errno::EINVAL.into());
+        }
         if op == Move::Splice && (fin.socket().is_some() || fout.socket().is_some()) {
             return Err(self.limit_halt("splice", "of a socket", ""));
         }
+        Ok(())
+    }
+
+    fn move_bytes(&mut self, args: Args, op: Move) -> Answer {
+        let Some(mut q) = Splice::parse(args, op)? else { return Ok(0) };
+        let fin = self.io_file(u64::from(q.input.get())).filter(|f| f.can_read()).ok_or(Errno::EBADF)?;
+        let fout = self.data_file(u64::from(q.output.get())).filter(|f| f.can_write()).ok_or(Errno::EBADF)?;
+        self.check_splice(&fin, &fout, (&q, op))?;
         if fin.nonblocking_pipe() || fout.nonblocking_pipe() {
             q.mode = Mode::Nonblocking;
-        }
-        if fin.pipe.is_some() && q.from != 0 || fout.pipe.is_some() && q.to != 0 {
-            return Err(Errno::ESPIPE.into());
         }
         match (&fin.pipe, &fout.pipe) {
             (Some(i), Some(o)) => {
@@ -117,6 +127,9 @@ impl Proc {
                 self.pipe_to_file(i, Stream::new(&fout, pos, &q)?)
             }
             (None, Some(o)) if op == Move::Splice => {
+                if let Some(Special::Terminal(end)) = &fin.special {
+                    return end.splice_to(self, &fin, (o, q.len, q.mode));
+                }
                 if !fin.plain() && fin.memfd().is_none() {
                     return Err(Errno::EINVAL.into());
                 }
@@ -185,6 +198,9 @@ impl Proc {
 
     fn splice_write(&mut self, dst: &Stream<'_>, data: &[u8]) -> Result<i32, Halt> {
         let out = dst.file;
+        if let Some(Special::Terminal(end)) = &out.special {
+            return i32::try_from(end.write_bytes(self, out, data)?).map_err(|_| Errno::EIO.into());
+        }
         let hfd = out.io_handle()?;
         match dst.pos {
             Position::Current => {

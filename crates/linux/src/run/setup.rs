@@ -79,6 +79,8 @@ fn host_state(cfg: &ArmuLinuxConfig, table: ArmuHost) -> Result<Shared, i32> {
     };
     let state = Shared::new(HostState {
         table,
+        #[cfg(target_family = "wasm")]
+        replay_limit: core::cell::Cell::new(u64::MAX),
         reported_memory_bytes: cfg.reported_memory_bytes,
         monotonic_passthrough: cfg.monotonic_passthrough == 1,
         ..HostState::default()
@@ -145,9 +147,7 @@ pub(super) fn initial_run(
         waiting: 0,
         ran_pid: 0,
         calls: 0,
-        stretch: FIRST_STRETCH,
         turn_ran: 0,
-        stretch_left: 0,
         charged: 0,
         exact: cfg.exact_budget != 0,
         wait_for_signal: false,

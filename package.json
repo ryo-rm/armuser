@@ -4,17 +4,10 @@
   "packageManager": "pnpm@12.26.0+sha512.5b4e5e08e703dcbc8bfe091e747d1cf70b3449d96da39137b050cb4904f3eaa4ce3cf9e45fb09a3290a64f03d8e8b370f95b90ef9a937fd00fb39f83348345a9",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "release:ci": "node .github/release-ci.ts",
-    "test:release": "node --test .github/release-ci.test.ts",
     "encodings:a32": "node tests/difftest/a32/encoding-table.ts build/ext/aarchmrs-Instructions.json",
     "corpus:a32": "node tests/difftest/a32/gen.ts",
     "record:linux": "node tests/e2e/linux/oracle.ts",
-    "bench:core": "vitest bench --run --reporter verbose packages/core/test/core.bench.ts",
-    "build:js": "turbo run build --filter=./packages/*",
-    "test:js": "turbo run test",
-    "lint:js": "turbo run lint",
-    "build": "cmake --build --preset wasm32 --target armuser_package",
-    "test:packages": "turbo run lint test --filter=./packages/*"
+    "bench:core": "vitest bench --run --reporter verbose packages/core/test/core.bench.ts"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

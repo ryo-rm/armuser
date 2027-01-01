@@ -113,6 +113,10 @@ impl Proc {
             r.pc = handler;
             self.core.set_frame_registers(&r);
         });
+        if self.th.autodisarm {
+            self.th.alt = (0, 0);
+            self.th.autodisarm = false;
+        }
         self.handler_mask(sig, flags, mask);
         Ok(true)
     }
@@ -182,7 +186,7 @@ impl Proc {
             address.wrapping_add(byte_count(SIGTRAMP))
         };
         self.frame_info(&mut bytes, info);
-        self.frame_stack(&mut bytes, sp);
+        self.frame_stack(&mut bytes);
         Some(Frame { bytes, address, record, restorer })
     }
 
@@ -210,19 +214,8 @@ impl Proc {
         }
     }
 
-    fn frame_stack(&mut self, f: &mut [u8], sp: u64) {
-        let (alt_lo, alt_size) = self.th.alt;
-        let on_alt = self.th.on_alt(sp);
-        let ss_flags = if alt_size == 0 {
-            SS_DISABLE
-        } else if on_alt {
-            SS_ONSTACK
-        } else {
-            0
-        };
-        put(f, UC_STACK, &alt_lo.to_le_bytes());
-        put(f, UC_STACK + 8, &ss_flags.to_le_bytes());
-        put(f, UC_STACK + 16, &alt_size.to_le_bytes());
+    fn frame_stack(&mut self, f: &mut [u8]) {
+        put(f, UC_STACK, &self.altstack());
         // The mask rt_sigreturn puts back is the thread's, or the one that a call which waits under a mask of its own replaced.
         let saved = sigevents_state::frame_mask(self).unwrap_or(self.th.sigmask);
         put(f, UC_MASK, &saved.to_le_bytes());
@@ -272,9 +265,7 @@ impl Proc {
         self.th.sigmask = mask & !UNBLOCKABLE;
         self.core.set_frame_registers(&r);
         // uc_stack is applied as sigaltstack would apply it at the restored sp, and a value it refuses changes nothing, as in Linux.
-        if uint(stack[1]) & (1 << 31) == 0 {
-            let _ = self.set_altstack(stack[0], uint(stack[1]), stack[2]);
-        }
+        let _ = self.set_altstack(stack[0], uint(stack[1]), stack[2]);
         self.after = After::Resume;
         0
     }

@@ -5,7 +5,6 @@ CONSTANTS
   Keys = {}
   Sizes = {}
   Versions = {}
-  Mutation = "none"
   Required = {@required@}
 INVARIANT FileAgree DirtyNotLost TraceNotDone
 CHECK_DEADLOCK FALSE

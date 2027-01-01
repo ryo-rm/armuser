@@ -4,7 +4,7 @@ use crate::answer::Answer;
 use crate::syscall::*;
 use crate::{Proc, PAGE};
 use armuser_linux_logic::addr::untagged;
-use armuser_linux_logic::args::{int, Args};
+use armuser_linux_logic::args::{int, uint, Args};
 use armuser_linux_logic::errno::Errno;
 use armuser_linux_logic::io::Buffer;
 use armuser_linux_logic::mm::lock::{lock_all, sync_range, Lock, Operation};
@@ -46,7 +46,7 @@ impl Proc {
         if flags != 0 {
             return Err(Errno::EINVAL.into());
         }
-        for (base, count) in [(local, nlocal), (remote, nremote)] {
+        for (base, count) in [(local, u64::from(uint(nlocal))), (remote, nremote)] {
             let parts = self.read_iovec(base, count)?;
             if parts.iter().all(|part| part.1 == 0) {
                 return Ok(0);
@@ -282,6 +282,16 @@ mod tests {
             assert_eq!(p.test_call(MADVISE, [AT, 3 * PAGE, 4, 0, 0, 0]), Errno::ENOMEM.negated());
             for start in [AT, AT + 2 * PAGE] {
                 assert_eq!(p.mem.read_array(start), Some([0]));
+            }
+        });
+    }
+
+    #[test]
+    fn process_vm_imports_the_low_word_of_the_local_count() {
+        process(|p| {
+            assert!(p.mem.take(GUEST_LO, PAGE));
+            for call in [270, 271] {
+                assert_eq!(p.test_call(call, [0, GUEST_LO, (1 << 32) | 1, 0, 1, 0]), 0);
             }
         });
     }

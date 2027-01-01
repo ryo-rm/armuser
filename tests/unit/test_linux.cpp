@@ -901,6 +901,26 @@ TEST_CASE("test_uname_reports_the_baseline_release") {
   CHECK_EQ(std::string((const char *) release.data()), "5.10.0");
 }
 
+TEST_CASE("uname_machine_follows_personality") {
+  Proc g;
+  Guest c;
+  constexpr uint64_t machine = kBuf + 4 * 65;
+  c.sys(NR_personality, {8}, 19)  // PER_LINUX32
+      .sys(NR_uname, {kBuf}, 20)
+      .sys(NR_personality, {0}, 21)
+      .sys(NR_uname, {kBuf + 512}, 22)
+      .finish();
+  g.start(c);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(text(g, machine, 65), "armv8l");
+  CHECK_EQ(g.x(21), 8);
+  CHECK_EQ(g.x(22), 0);
+  CHECK_EQ(text(g, machine + 512, 65), "aarch64");
+}
+
 // Loads a one-segment file after patching it, in a process of its own. Returns the result of armu_linux_exec.
 int32_t exec_patched(std::string *message, uint64_t at, uint64_t value, size_t width, uint64_t at2 = 0, uint64_t value2 = 0, size_t width2 = 0) {
   Fake host;
@@ -1449,10 +1469,9 @@ TEST_CASE("test_fork_copies_the_memory_and_shares_the_position_of_an_open_file")
 // A child's time goes to the parent once, when the parent waits for it.
 TEST_CASE("test_the_time_of_a_child_is_added_to_the_children_of_its_parent_once_when_it_is_waited_for") {
   Proc g;
-  g.host.step_ns = 1000000;
   Guest c;
   c.sys(NR_getrusage, {~0ull, kBuf}, 19)                // no child has been waited for
-      .fork()
+      .fork().compute(500000)
       .sys(NR_exit_group, {0})
       .parent()
       .sys(NR_getrusage, {~0ull, kBuf + 0x100}, 20)      // a child that has not been waited for adds nothing
@@ -1469,7 +1488,7 @@ TEST_CASE("test_the_time_of_a_child_is_added_to_the_children_of_its_parent_once_
   const auto micro = [&](uint64_t at) { return g.get64(at) * 1000000 + g.get64(at + 8); };
   CHECK_EQ(micro(kBuf), 0);
   CHECK_EQ(micro(kBuf + 0x100), 0);
-  CHECK_LE(1000, micro(kBuf + 0x200));                    // the child ran for at least one step of the clock
+  CHECK_EQ(micro(kBuf + 0x200), 1000);   // one million instructions
   CHECK_EQ(micro(kBuf + 0x300), micro(kBuf + 0x200));
 }
 
@@ -1533,7 +1552,7 @@ TEST_CASE("test_wait4_and_waitid_report_children_and_bad_arguments") {
       .parent()
       .sys(NR_wait4, {~0ull, kBuf, 1, 0}, 20)              // WNOHANG: the child has not run yet
       .sys(NR_wait4, {102, kBuf, 0, 0}, 21)                // not a child
-      .sys(NR_wait4, {101, 8, 0, 0}, 22)                   // waits, then cannot store the status: the child stays
+      .sys(NR_wait4, {101, 8, 0, 0}, 22)                   // the child is reaped before the status store faults
       .sys(NR_wait4, {101, kBuf, 0, 0}, 23)
       .fork()
       .sys(NR_exit_group, {5})
@@ -1552,8 +1571,8 @@ TEST_CASE("test_wait4_and_waitid_report_children_and_bad_arguments") {
   CHECK_EQ(g.x(20), 0);
   CHECK_EQ(g.x(21), -kEchild);
   CHECK_EQ(g.x(22), -kEfault);
-  CHECK_EQ(g.x(23), 101);
-  CHECK_EQ(g.get32(kBuf), 3 << 8);
+  CHECK_EQ(g.x(23), -kEchild);
+  CHECK_EQ(g.get32(kBuf), 0);
   CHECK_EQ(g.x(24), 0);
   CHECK_EQ(g.get32(kBuf + 0x100), 17);                     // si_signo: SIGCHLD
   CHECK_EQ(g.get32(kBuf + 0x108), 1);                      // si_code: CLD_EXITED

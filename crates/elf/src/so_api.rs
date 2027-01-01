@@ -11,7 +11,7 @@ extern "C" {
     fn free(p: *mut c_void);
 }
 
-type ResolveFn = unsafe extern "C" fn(user: *mut c_void, name: *const c_char, info: u32, addr: *mut u64) -> i32;
+type ResolveFn = unsafe extern "C" fn(user: *mut c_void, referrer: u32, name: *const c_char, info: u32, addr: *mut u64) -> i32;
 
 // armu_so_config, as this library knows it: a caller's structure is copied into it by its size (armu_so_new).
 #[repr(C)]
@@ -55,10 +55,11 @@ struct Callback {
     user: *mut c_void,
 }
 impl Resolver for Callback {
-    fn resolve(&mut self, name_z: &[u8], info: u8) -> Option<u64> {
+    fn resolve(&mut self, referrer: u32, name_z: &[u8], info: u8) -> Option<u64> {
         let mut addr = 0u64;
         // name_z ends with its NUL (so.rs, Object::string_z), so the callback gets a C string.
-        let taken = name_z.last() == Some(&0) && unsafe { (self.resolve?)(self.user, name_z.as_ptr() as *const c_char, info as u32, &mut addr) } != 0;
+        let taken =
+            name_z.last() == Some(&0) && unsafe { (self.resolve?)(self.user, referrer, name_z.as_ptr().cast(), u32::from(info), &mut addr) } != 0;
         taken.then_some(addr)
     }
 }
@@ -209,6 +210,17 @@ pub unsafe extern "C" fn armu_so_message(s: *const ArmuSo) -> *const c_char {
     (*s).set.message.as_bytes_z().as_ptr() as *const c_char
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn armu_so_message_symbol(s: *const ArmuSo, referrer: *mut u32, name: *mut *const c_char) -> i32 {
+    if s.is_null() || referrer.is_null() || name.is_null() {
+        return ARMU_ERR_ARG;
+    }
+    let Some((object, symbol)) = (*s).set.message_symbol_z() else { return ARMU_SO_NONE };
+    referrer.write(object);
+    name.write(c_ptr(Some(symbol)));
+    ARMU_OK
+}
+
 fn code(r: Result<(), i32>) -> i32 {
     match r {
         Ok(()) => ARMU_OK,
@@ -334,10 +346,11 @@ pub unsafe extern "C" fn armu_so_soname(s: *const ArmuSo, object: u32) -> *const
 
 #[no_mangle]
 pub unsafe extern "C" fn armu_so_relocate(s: *mut ArmuSo, e: *mut RawEngine) -> i32 {
-    if s.is_null() || e.is_null() {
+    let Some(ArmuSo { set, callback, .. }) = s.as_mut() else { return ARMU_ERR_ARG };
+    set.message.sym = None;
+    if e.is_null() {
         return ARMU_ERR_ARG;
     }
-    let ArmuSo { set, callback, .. } = &mut *s;
     code(set.relocate(&EngineMem::new(e), callback))
 }
 

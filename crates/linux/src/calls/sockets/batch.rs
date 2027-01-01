@@ -53,13 +53,17 @@ impl Proc {
             {
                 let bytes = replace(&mut self.th.wrote, sent);
                 self.th.partial_send = (bytes != 0).then_some(PartialSend { length_addr, bytes });
-                return result;
+                return result.map(|(n, _)| n);
             }
-            let written = result.and_then(|n| self.put_length(length_addr, n).map_err(Halt::from));
-            if let Err(e) = written {
-                return if sent != 0 { Ok(sent) } else { Err(e) };
+            let written = result.and_then(|(n, requested)| {
+                self.put_length(length_addr, n)?;
+                Ok(n < requested)
+            });
+            match written {
+                Err(e) => return if sent != 0 { Ok(sent) } else { Err(e) },
+                Ok(true) => return Ok(sent.saturating_add(1)),
+                Ok(false) => sent = sent.saturating_add(1),
             }
-            sent = sent.saturating_add(1);
         }
         Ok(sent)
     }

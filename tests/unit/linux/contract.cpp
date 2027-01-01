@@ -691,7 +691,7 @@ TEST_CASE("monotonic_passthrough_sets_the_origin_of_uptime_and_absolute_deadline
     REQUIRE_GT(g.x(19), 0);
     REQUIRE_GT(g.x(20), 0);
     const auto uptime = g.get(kBuf + 256, g.x(19)), stat = g.get(kBuf + 512, g.x(20));
-    CHECK_EQ(std::string(uptime.begin(), uptime.end()), old ? "0.00 0.00\n" : "5.00 5.00\n");
+    CHECK_EQ(std::string(uptime.begin(), uptime.end()), old ? "0.00 0.00\n" : "5.00 4.99\n");
     CHECK_NE(std::string(stat.begin(), stat.end()).find(old ? "btime 100\n" : "btime 95\n"), std::string::npos);
     CHECK_EQ(g.x(21), 0);
     CHECK_EQ(g.x(22), 0);

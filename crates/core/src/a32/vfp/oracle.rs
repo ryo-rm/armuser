@@ -36,12 +36,6 @@ fn half(w: u32) -> Option<Result<u32, Stop>> {
     Some(Ok(single))
 }
 
-// The unconditional forms of coprocessors 9 to 11 and the half-precision data operations and VMOV to and from a core register are undefined in an IT block,
-// whatever the condition of the slot says. VLDR and VSTR of a half are not.
-pub(crate) fn refused_in_it(w: u32) -> bool {
-    w >> 24 == 0xfe && matches!(w >> 8 & 15, 9..=11) || w & 0x0c00_0f00 == 0x0c00_0900 && w >> 24 & 15 == 14 && w >> 28 != 15
-}
-
 pub(crate) fn classify(bits: u32, thumb: impl Into<bool>) -> Option<Result<(), Stop>> {
     let bits = if bits & 0x0c00_0f00 == 0x0c00_0900 && bits >> 24 & 15 != 15 {
         let w = if bits >> 28 == 15 { bits } else { 0xe000_0000 | bits & 0x0fff_ffff };

@@ -2,6 +2,7 @@
 
 // The line discipline runs synchronously. Once a byte reaches the other
 // end's input queue, flushing the sender's output can no longer recall it.
+use super::io::Target;
 use super::{Batch, Pair, Read, CAP, ECHO_ROOM, OUTPUT, O_NONBLOCK, PENDING};
 use crate::answer::Answer;
 use crate::events::Parked;
@@ -57,7 +58,7 @@ impl Input {
         }
     }
 
-    fn copy(&mut self, p: &mut Proc, addr: u64, n: usize) -> Result<u64, Errno> {
+    fn copy(&mut self, p: &mut Proc, target: Target<'_>, n: usize) -> Result<u64, Errno> {
         let mut bytes = Vec::with_capacity(n.min(self.committed));
         let mut eof = false;
         for c in self.buf.iter().take(self.committed) {
@@ -74,7 +75,7 @@ impl Input {
             }
         }
         if !bytes.is_empty() {
-            p.put(addr, &bytes).ok_or(Errno::EFAULT)?;
+            target.put(p, &bytes)?;
         }
         let used = bytes.len().saturating_add(usize::from(eof));
         self.buf.drain(..used);
@@ -117,7 +118,7 @@ impl Pair {
         self.termios.read_settings().ready(self.input.committed, None)
     }
 
-    pub(super) fn read_input(&mut self, p: &mut Proc, f: &Rc<File>, (addr, n): (u64, usize)) -> Answer {
+    pub(super) fn read_input(&mut self, p: &mut Proc, f: &Rc<File>, (target, n): (Target<'_>, usize)) -> Answer {
         let read = if let Wait::TerminalRead(Read { settings: Some(settings), .. }) = &p.th.wait { *settings } else { self.termios.read_settings() };
         let have = self.input.committed;
         if !read.ready(have, Some(n)) {
@@ -130,7 +131,7 @@ impl Pair {
                 return Ok(0);
             }
         }
-        Ok(self.input.copy(p, addr, n)?)
+        Ok(self.input.copy(p, target, n)?)
     }
 
     fn park_read(&self, p: &mut Proc, f: &Rc<File>, read: Settings) -> Parked {

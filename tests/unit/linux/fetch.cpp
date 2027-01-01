@@ -209,6 +209,28 @@ TEST_CASE("test_capset_setxattr_and_pkey_mprotect_name_what_they_read") {
   }
 }
 
+TEST_CASE("semaphore_operation_count_does_not_fetch_unrelated_pages") {
+  for (unsigned nr : {192u, 193u}) {
+    Proc g;
+    Guest c;
+    c.spin().sys(nr, {0, kD, (1ull << 32) | 1, 0}, 19).finish();
+    g.start(c, kMemSize, 0, kImage);
+    to_pause(g, c);
+    const std::vector<uint8_t> unrelated(kPage, 0xa5);
+    g.put(kD + kPage, unrelated.data(), unrelated.size());
+    Late s;
+    s.store.fill(g.p);
+    for (const auto &[key, page] : s.store.pages) {
+      if (page != unrelated) s.at_hand.insert(key);
+    }
+    REQUIRE_EQ(armu_linux_set_page_source(g.p, Late::give, &s), ARMU_OK);
+    resume(g);
+    g.run();
+    REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), -ARMU_ERRNO_EINVAL);
+  }
+}
+
 // Vectors of iovec: the vector lies across two pages, and its buffers in pages of the source far apart; the layer reads the vector to find them.
 TEST_CASE("test_vectors_of_iovec_and_their_buffers_are_brought_before_the_call_begins") {
   Program p;

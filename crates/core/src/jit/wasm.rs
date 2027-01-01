@@ -9,6 +9,8 @@ pub(super) const UNALIGNED: u64 = 0;
 #[cfg(armuser_shared_memory)]
 pub(super) const ALIGN_I32: u64 = 2;
 pub(super) const MEMORY_ZERO: u8 = 0;
+pub(super) const MISC_PREFIX: u8 = 0xfc;
+pub(super) const MEMORY_FILL: u8 = 11;
 pub(super) const LOW_LANE: u8 = 0;
 pub(super) const HIGH_LANE: u8 = 1;
 

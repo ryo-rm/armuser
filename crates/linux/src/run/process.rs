@@ -49,7 +49,7 @@ pub(crate) struct Proc {
     pub no_new_privs: bool,
     pub program: Option<Rc<()>>,             // held while the process runs the file it execed (lock.rs, Busy)
     pub itimer: Option<(i64, i64)>, // the real-time interval timer: when it fires (the monotonic clock) and its interval, both in ns. A fork does not copy it.
-    pub cpu_ns: u64,                // the host time the threads of the process have run, ended threads too: CLOCK_PROCESS_CPUTIME_ID
+    pub cpu_ns: u64,                // the CPU time the threads of the process have run, ended threads too: CLOCK_PROCESS_CPUTIME_ID
     pub cpu_itimer: [Option<(u64, u64)>; 2], // ITIMER_VIRTUAL and ITIMER_PROF: the cpu_ns at which each expires, and its interval in ns. A fork does not copy them.
     pub children_cpu_ns: u64, // the same for the children the process has waited for and their own waited-for children: RUSAGE_CHILDREN, times
     pub children_peak: u64,   // the most bytes of guest memory one of those children held at a time: ru_maxrss of RUSAGE_CHILDREN
@@ -155,7 +155,7 @@ impl Proc {
     // A process with empty guest memory, no program, and the host's standard streams as fds 0, 1 and 2. Err is the ARMU_ERR_* code.
     #[expect(clippy::too_many_arguments, reason = "process creation and restore interface")]
     pub(crate) fn new(h: Host, size: u64, uid: u32, gid: u32, code_chunk_insns: u32) -> Result<Box<Proc>, i32> {
-        let fds = (0..3).map(|fd| Fd { file: Some(Rc::new(File::new(h, fd, if fd == 0 { 0 } else { 1 }))), cloexec: false }).collect();
+        let fds = (0..3).map(|fd| Fd::inherited(h, fd, &[])).collect();
         let mut p = Self::bare(h, size, uid, gid, code_chunk_insns)?;
         p.fds = fds;
         Ok(p)

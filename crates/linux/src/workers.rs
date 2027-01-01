@@ -12,7 +12,6 @@
 pub(crate) mod board;
 
 use crate::guest::Core;
-use crate::host::ARMU_HOST_CLOCK_MONOTONIC;
 use crate::thread::Worker;
 use crate::{ArmuLinux, Piece, ARMU_STOP_INTERNAL, SLICE};
 use armuser_core::ffi::{
@@ -78,14 +77,6 @@ pub(crate) enum Origin {
     Worker,
 }
 
-fn since(from: i64, now: i64) -> u64 {
-    if from >= 0 && now >= from {
-        now.abs_diff(from)
-    } else {
-        0
-    }
-}
-
 // The longest the stepping thread blocks for a worker before it looks at the run again: a deadline, a timer or the host may have ended a wait.
 const LOOK_AGAIN: Duration = Duration::from_millis(1);
 
@@ -118,9 +109,7 @@ impl crate::Proc {
                 elapsed = elapsed.saturating_add(core::mem::take(ns));
             }
         }
-        self.cpu_ns = self.cpu_ns.saturating_add(elapsed);
-        self.h.state().ran_ns.set(self.h.state().ran_ns.get().saturating_add(elapsed));
-        self.fire_cpu_timers();
+        self.account_process(elapsed);
     }
 }
 
@@ -154,7 +143,6 @@ impl ArmuLinux {
             return;
         }
         let (cpu, tid) = (p.core.lend(Dispatch(())), p.th.tid);
-        let began = p.h.clock(ARMU_HOST_CLOCK_MONOTONIC);
         if !board.assign(cpu, given, tid) {
             board.wait_posted(LOOK_AGAIN);
             self.collect();
@@ -165,7 +153,7 @@ impl ArmuLinux {
         *used = used.saturating_add(whole);
         self.lent = self.lent.saturating_add(1);
         if let Some(p) = self.procs.get_mut(self.cur) {
-            p.th.worker = Worker::Running { began, piece: began, given, left: whole };
+            p.th.worker = Worker::Running { ns: 0, given, left: whole };
             p.th.slice_rest = 0;
         }
         self.waiting = 0;
@@ -180,13 +168,11 @@ impl ArmuLinux {
         if self.lent == 0 {
             return false;
         }
-        let mut now = None;
         let mut again = false;
         while let Some((tid, ended)) = self.board().and_then(|b| b.take()) {
             self.lent = self.lent.saturating_sub(1);
-            let now = *now.get_or_insert_with(|| self.procs.first().map_or(-1, |p| p.h.clock(ARMU_HOST_CLOCK_MONOTONIC)));
-            let back = self.posted(tid, ended, now);
-            if matches!(pieces, Pieces::Continue) && self.next_piece(tid, ended, now) {
+            let back = self.posted(tid, ended);
+            if matches!(pieces, Pieces::Continue) && self.next_piece(tid, ended) {
                 again = true;
                 continue;
             }
@@ -200,26 +186,26 @@ impl ArmuLinux {
         again
     }
 
-    fn posted(&mut self, tid: i64, ended: Ended, now: i64) -> i64 {
+    fn posted(&mut self, tid: i64, ended: Ended) -> i64 {
         let profile = self.profile;
         let Some(p) = self.procs.iter_mut().find(|p| p.each_thread().any(|t| t.tid == tid)) else { return 0 };
         let Some(t) = p.each_thread_mut().find(|t| t.tid == tid) else { return 0 };
-        let Worker::Running { began, piece, given, left } = t.worker else { return 0 };
-        t.worker = Worker::Posted { ended, began, ns: since(began, now), given, left };
+        let Worker::Running { ns, given, left } = t.worker else { return 0 };
+        t.worker = Worker::Posted { ended, ns: ns.saturating_add(ended.ran), given, left };
         if profile && ended.result == ARMU_OK {
-            p.profile_ran_of(tid, ended.ran, since(piece, now));
+            p.profile_ran_of(tid, ended.ran);
         }
         i64::try_from(left).unwrap_or(i64::MAX).saturating_sub(i64::try_from(ended.ran).unwrap_or(i64::MAX))
     }
 
-    fn next_piece(&mut self, tid: i64, ended: Ended, now: i64) -> bool {
+    fn next_piece(&mut self, tid: i64, ended: Ended) -> bool {
         if !self.profile || ended.result != ARMU_OK || ended.kind != ARMU_EV_YIELD || ended.code != ARMU_YIELD_BUDGET {
             return false;
         }
         let Some(at) = self.procs.iter().position(|p| p.each_thread().any(|t| t.tid == tid)) else { return false };
         let Some(p) = self.procs.get(at).filter(|p| p.job == crate::proc::Job::Running) else { return false };
         let Some(t) = p.each_thread().find(|t| t.tid == tid) else { return false };
-        let Worker::Posted { began, left, .. } = t.worker else { return false };
+        let Worker::Posted { ns, left, .. } = t.worker else { return false };
         if ended.ran >= left {
             return false;
         }
@@ -231,7 +217,7 @@ impl ArmuLinux {
         }
         self.lent = self.lent.saturating_add(1);
         if let Some(t) = self.procs.get_mut(at).and_then(|p| p.each_thread_mut().find(|t| t.tid == tid)) {
-            t.worker = Worker::Running { began, piece: now, given, left: rest };
+            t.worker = Worker::Running { ns, given, left: rest };
         }
         true
     }
@@ -314,7 +300,7 @@ impl ArmuLinux {
         match worker {
             Worker::None => {}
             Worker::Running { .. } => self.pass_running(),
-            Worker::Posted { ended, ns, given, left, .. } => {
+            Worker::Posted { ended, ns, given, left } => {
                 if let Some(p) = self.procs.get_mut(self.cur) {
                     p.th.worker = Worker::None;
                 }
@@ -349,10 +335,7 @@ impl ArmuLinux {
         let ev = ended.event();
         let Some(p) = self.procs.get_mut(self.cur) else { return };
         p.th.slice_rest = 0;
-        p.cpu_ns = p.cpu_ns.saturating_add(ns);
-        p.h.state().ran_ns.set(p.h.state().ran_ns.get().saturating_add(ns));
-        p.th.cpu_ns = p.th.cpu_ns.saturating_add(ns);
-        p.fire_cpu_timers();
+        p.account_cpu(ns);
         let ran = if ended.result == ARMU_OK { Ok(ev) } else { Err(ended.result) };
         let handled = self.handle(ran, Origin::Worker);
         // Piece and the decision do not encode that a worker can neither enter a host call nor end the step.

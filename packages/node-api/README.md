@@ -20,6 +20,8 @@ In a worker the bytes are an import of the file (Wrangler imports a name that en
 
 An add-on's methods can return promises. If the top-level export itself has a `then` method or accessor, `loadAddon` closes the guest and rejects with `ERR_ARMUSER_STATE`. Use the synchronous `require(path)` on a guest from `start` to receive that export directly. Use the same entry for a Proxy that changes the value of `then` between reads. With `using guest = await start(options)`, scope exit runs the guest's cleanup hooks and finalizers.
 
+`start` accepts [inherited descriptors](https://github.com/ryo-rm/armuser/blob/main/packages/linux/README.md#inherited-descriptors) in `fds` before `stdioPty` replaces the standard streams. With `const node = await start(options)`, use `node.guest.ptyMaster` to read or change the terminal settings. Omit both options from `restore`.
+
 `start` and `restore` are the lower entry: several add-ons in one guest, another host, snapshots and the stepping of the guest. The declarations document them, `NodeApiGuest` and the limits. Which add-ons of Node's own tests (`test/js-native-api` and `test/node-api`) pass, and why the others fail, is the table of `packages/node-api/test/node_tests.test.ts` in the repository.
 
 ## Licence

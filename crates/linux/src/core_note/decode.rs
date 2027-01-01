@@ -31,9 +31,13 @@ fn image(r: &mut Input<'_>) -> Option<ArmuElfImage> {
 
 impl RunNote {
     fn thread(&mut self, mut r: Input<'_>) -> Option<()> {
-        let thread = ThreadNote::parse(&mut r)?;
+        let mut thread = ThreadNote::parse(&mut r)?;
         if self.threads.is_empty() {
             self.image = image(&mut r)?;
+        }
+        // Older records end after the name or, for the first thread, the image.
+        if !r.done() {
+            thread.cpu_ns = r.u64()?;
         }
         THREADS.push(&mut self.threads, thread).ok()
     }

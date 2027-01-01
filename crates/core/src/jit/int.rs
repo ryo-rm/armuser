@@ -85,6 +85,13 @@ fn addsub_inputs(e: &mut E, x: &Insn) -> (AddSub, Reg31) {
     }
 }
 
+// These forms always leave their full, zero-extended destination in R.
+// Register 31 can name either SP or the zero register.
+pub(super) fn result_reg(x: &Insn) -> Option<Reg> {
+    let writes = matches!(x.op, add_immediate_ops!() | Op::ADDR | Op::ADDX | logical_immediate_ops!() | Op::LOGR);
+    (writes && x.rd != 31).then_some(Reg::new(x.rd))
+}
+
 impl Width {
     fn constant(self, e: &mut E, n: i64) {
         if self == Width::X64 {
@@ -97,6 +104,8 @@ impl Width {
         let n = reg.number();
         if n == 31 && role == Reg31::Zero {
             self.constant(e, 0);
+        } else if e.r_reg == Some(reg) {
+            self.local(e, R);
         } else {
             e.get(ST);
             e.mem(if self == Width::X64 { I64_LOAD } else { I32_LOAD }, 8 * u32::from(n));
@@ -368,13 +377,17 @@ fn sets_flags(x: &Insn) -> bool {
         || (matches!(x.op, logical_immediate_ops!() | Op::LOGR) && Logical::of(x).flags() == Flags::Set)
 }
 
+fn unconditional_compare(x: &Insn) -> bool {
+    x.op == Op::CCMP && matches!(CondCompare::of(x).cond, Cond::Al | Cond::Nv)
+}
+
 fn flags_overwritten(e: &E, page: Page<'_, Insn>, start: usize) -> bool {
     for k in start..PAGE_WORDS {
         if k != start && e.lvl.get(k) != Some(&0) {
             break;
         }
         let Some(next) = page.load(k).insn() else { break };
-        if sets_flags(next) || (next.op == Op::CCMP && matches!(CondCompare::of(next).cond, Cond::Al | Cond::Nv)) {
+        if sets_flags(next) || unconditional_compare(next) {
             return true;
         }
         if !matches!(
@@ -402,6 +415,57 @@ fn flags_overwritten(e: &E, page: Page<'_, Insn>, start: usize) -> bool {
     false
 }
 
+fn addsub_for_condition(e: &mut E, x: &Insn) -> AddSub {
+    let (op, form) = addsub_inputs(e, x);
+    e.addsub_result(op.arith, op.width);
+    e.put_result(op.rd, op.destination(form));
+    op
+}
+
+// The adjacent reader uses the operands and result in A, B and R.
+// A taken branch still needs architectural NZCV at its stop check or page exit.
+pub(super) fn flag_pair(e: &mut E, page: Page<'_, Insn>, k: usize, x: &Insn) -> bool {
+    if !sets_flags(x) || e.lvl.get(k + 1) != Some(&0) {
+        return false;
+    }
+    let Some(reader) = page.load(k + 1).insn() else { return false };
+    let last_use = if reader.op == Op::CCMP {
+        !unconditional_compare(reader)
+    } else {
+        matches!(reader.op, Op::CSEL | Op::FCSEL | Op::BCOND) && e.lvl.get(k + 2) == Some(&0) && flags_overwritten(e, page, k + 2)
+    };
+    if !last_use {
+        return false;
+    }
+    let logic = matches!(x.op, logical_immediate_ops!() | Op::LOGR);
+    if logic {
+        let (op, form) = logical_inputs(e, x);
+        e.put_result(op.rd, op.destination(form));
+    } else {
+        addsub_for_condition(e, x);
+    }
+    let i = u32::try_from(k + 1).unwrap_or_default();
+    if reader.op != Op::BCOND {
+        e.r_reg = result_reg(x);
+        return insn(e, reader, (i, e.base + 4 * u64::from(i)), (page, Some(x)));
+    }
+    let branch = Relative::of(reader, Form::Flags);
+    let crate::branch::Predicate::Flags(cond) = branch.predicate else { return false };
+    e.cond(cond.code(), Some(x));
+    e.block(IF);
+    if logic {
+        e.nz(Logical::of(x).width);
+        e.set(F);
+    } else {
+        let op = AddSub::of(x);
+        e.addsub_flags(op.arith, op.width);
+    }
+    e.put_flags();
+    e.taken_const(i, branch.target);
+    e.end();
+    true
+}
+
 // A taken back edge can discard NZCV only if the next iteration overwrites it before
 // any flag read, helper or exit. Both fall-through and a stop at the target need the flags.
 pub(super) fn loop_branch(e: &mut E, page: Page<'_, Insn>, (head, i): (usize, usize), x: &Insn) -> bool {
@@ -413,9 +477,7 @@ pub(super) fn loop_branch(e: &mut E, page: Page<'_, Insn>, (head, i): (usize, us
     if branch.op != Op::BCOND || branch.imm.cast_unsigned() != target || !flags_overwritten(e, page, head) {
         return false;
     }
-    let (op, reg31) = addsub_inputs(e, x);
-    e.addsub_result(op.arith, op.width);
-    e.put_result(op.rd, op.destination(reg31));
+    let op = addsub_for_condition(e, x);
     let crate::branch::Predicate::Flags(cond) = Relative::of(branch, Form::Flags).predicate else { return false };
     e.cond(cond.code(), Some(x));
     e.tee(K);
@@ -453,6 +515,8 @@ struct Site<'a> {
     i: u32,
     pc: u64,
     previous: Option<&'a Insn>,
+    flags: Flags,
+    store: bool,
 }
 pub(super) fn insn(e: &mut E, x: &Insn, (i, pc): (u32, u64), (page, previous): (Page<'_, Insn>, Option<&Insn>)) -> bool {
     let next = index(i) + 1;
@@ -460,6 +524,8 @@ pub(super) fn insn(e: &mut E, x: &Insn, (i, pc): (u32, u64), (page, previous): (
     if dead && (x.op == Op::CCMP || x.rd == 31) {
         return true;
     }
-    let site = Site { i, pc, previous };
-    scalar::emit(e, x, site, if dead { Flags::Keep } else { Flags::Set }) || lanes::emit(e, x, previous) || vector::emit(e, x)
+    // The next operation reads R before replacing it. An alternate entry must read the state instead.
+    let overwritten = result_reg(x).is_some_and(|rd| e.lvl.get(next) == Some(&0) && page.load(next).insn().and_then(result_reg) == Some(rd));
+    let site = Site { i, pc, previous, flags: if dead { Flags::Keep } else { Flags::Set }, store: !overwritten };
+    scalar::emit(e, x, site) || lanes::emit(e, x, previous) || vector::emit(e, x)
 }

@@ -9,7 +9,7 @@ pub enum Kind {
     Local(u8),
     Stream(u16),
     Datagram(u16),
-    Netlink(NetlinkType),
+    Netlink(NetlinkType, i32),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,8 +34,8 @@ impl Kind {
                 _ => Err(Errno::ESOCKTNOSUPPORT),
             },
             AF_NETLINK if !matches!(kind, 2 | 3) => Err(Errno::ESOCKTNOSUPPORT),
-            AF_NETLINK if protocol != 0 => Err(Errno::EPROTONOSUPPORT),
-            AF_NETLINK => Ok(Self::Netlink(if kind == 3 { NetlinkType::Raw } else { NetlinkType::Datagram })),
+            AF_NETLINK if !matches!(protocol, 0 | 4) => Err(Errno::EPROTONOSUPPORT),
+            AF_NETLINK => Ok(Self::Netlink(if kind == 3 { NetlinkType::Raw } else { NetlinkType::Datagram }, protocol)),
             17 => Err(Errno::EPERM),
             AF_INET if kind == 10 => Err(Errno::EPERM),
             AF_INET | AF_INET6 if !(0..263).contains(&protocol) => Err(Errno::EINVAL),

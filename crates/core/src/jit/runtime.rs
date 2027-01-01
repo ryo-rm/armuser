@@ -74,9 +74,7 @@ pub struct JitCtx {
     pub spans: usize,
     pub span_mask: usize,
     pub empty_operands: usize,
-    // Preserve the offsets in installed AArch32 modules.
-    #[cfg(feature = "aarch32")]
-    _reserved: u64,
+    pub operand_gen: u64,
     #[cfg(feature = "aarch32")]
     pub arm_event: Option<RawEvent>,
     #[cfg(feature = "aarch32")]
@@ -273,17 +271,18 @@ pub(crate) fn set_view(ctx: &mut JitCtx, m: &Mem) {
 }
 
 #[cfg(feature = "jit")]
-pub(super) const PROBE: u32 = 1 << 25;
+pub(super) const PROBE: u32 = 1 << 30;
 #[cfg(any(feature = "jit", not(armuser_shared_memory)))]
-#[repr(C)]
+// WebAssembly loads these fields unaligned. Each site fixes the access width
+// and direction. Slot zero holds the generation shared by the whole bank.
+#[repr(C, packed(4))]
 #[derive(Clone, Copy)]
 pub(crate) struct OperandSpan {
-    pub lo: u64,
-    pub starts: u32,
+    pub page: u64,
     pub bias: usize,
 }
 #[cfg(not(armuser_shared_memory))]
-pub(crate) static EMPTY_OPERANDS: [OperandSpan; 64] = [OperandSpan { lo: 0, starts: 0, bias: 0 }; 64];
+pub(crate) static EMPTY_OPERANDS: [OperandSpan; PAGE_WORDS + 1] = [OperandSpan { page: u64::MAX, bias: 0 }; PAGE_WORDS + 1];
 #[cfg(any(feature = "jit", not(armuser_shared_memory)))]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -431,7 +430,7 @@ fn installed(m: &mut Mem, page: PageHead<'_>, base: u64, w: Worker) -> Option<Lo
         f
     }?;
     let _loading = Loading::begin(e, w);
-    compare(m, page, (module, function), &words)?;
+    compare(e, (module, function), &words)?;
     let slot = *w.of(&slot);
     if slot != 0 {
         return Some(Lookup::Slot(slot + function));
@@ -439,11 +438,7 @@ fn installed(m: &mut Mem, page: PageHead<'_>, base: u64, w: Worker) -> Option<Lo
     load_module(e, w, (module, function), count)
 }
 
-fn compare(m: &Mem, page: PageHead<'_>, (module, function): (u32, u32), words: &[u32; PAGE_WORDS]) -> Option<()> {
-    let e = m.engine();
-
-    #[cfg(armuser_shared_memory)]
-    let _ = page;
+fn compare(e: &RawEngine, (module, function): (u32, u32), words: &[u32; PAGE_WORDS]) -> Option<()> {
     match crate::api::aot_compare(e, module, function, words) {
         ARMU_OK => {}
         // A worker that has not installed the modules yet: the page is looked up again once it has (control.rs, install).
@@ -458,16 +453,26 @@ fn compare(m: &Mem, page: PageHead<'_>, (module, function): (u32, u32), words: &
             return None;
         }
     }
-    #[cfg(not(armuser_shared_memory))]
-    if e.jit.spans.load(Relaxed) == 0 && m.layout().dframes.fixed {
-        control::bind(&mut e.lock(), e);
-    }
-    #[cfg(not(armuser_shared_memory))]
-    if e.jit.spans.load(Relaxed) != 0 {
-        page.bind_operands();
-    }
     e.jit.bump(AOT_MATCHES, 1);
     Some(())
+}
+
+#[cfg(not(armuser_shared_memory))]
+fn bind_installed(m: &Mem, page: PageHead<'_>, slot: u32) {
+    #[cfg(feature = "aarch32")]
+    if m.engine().aarch32 {
+        return;
+    }
+    bind_frames(m);
+    page.bind_operands(slot);
+}
+
+#[cfg(not(armuser_shared_memory))]
+pub(super) fn bind_frames(m: &Mem) {
+    let e = m.engine();
+    if m.layout().dframes.fixed && e.jit.spans.load(Relaxed) == 0 {
+        control::bind(&mut e.lock(), e);
+    }
 }
 
 fn load_module(e: &RawEngine, w: Worker, (module, function): (u32, u32), count: u32) -> Option<Lookup> {
@@ -623,14 +628,6 @@ pub(crate) fn enter(
     let run_limit = cache.run_limit;
     let (ctx, view_gen) = prepare(m, site, cache);
     ctx.begin(site, *used, limit);
-    #[cfg(all(feature = "aot", feature = "aarch32"))]
-    {
-        ctx.arm_event = None;
-        ctx.arm_rights = m.engine().arm_rights_addr();
-        ctx.arm_window = *used;
-        ctx.arm_helpers = 0;
-        ctx.slack = usize::try_from(run_limit.saturating_sub(limit)).unwrap_or(usize::MAX);
-    }
     let j = &m.engine().jit;
     j.bump_by(w, ENTRIES, 1);
     #[cfg(not(all(feature = "aot", feature = "aarch32")))]
@@ -640,7 +637,14 @@ pub(crate) fn enter(
     #[cfg(all(feature = "aot", feature = "aarch32"))]
     let r = match &mut st {
         Bank::A64(st) => crate::api::jit_call(idx, st, ctx, entry),
-        Bank::Arm(st) => crate::api::jit_call_arm(idx, st, ctx, st.entry()),
+        Bank::Arm(st) => {
+            ctx.arm_event = None;
+            ctx.arm_rights = m.engine().arm_rights_addr();
+            ctx.arm_window = *used;
+            ctx.arm_helpers = 0;
+            ctx.slack = usize::try_from(run_limit.saturating_sub(limit)).unwrap_or(usize::MAX);
+            crate::api::jit_call_arm(idx, st, ctx, st.entry())
+        }
     };
     *view_gen = m.view_gen();
     j.bump_by(w, INSNS, ctx.used.wrapping_sub(*used));
@@ -737,6 +741,8 @@ fn lookup(m: &mut Mem, Site { page, base, w }: Site, mut idx: u32, k: u32) -> Op
                 page.jit_looked().fetch_and(!worker_bit(w), Relaxed);
                 return None;
             };
+            #[cfg(not(armuser_shared_memory))]
+            bind_installed(m, page, i);
             #[cfg(armuser_jit_trace)]
             traced_store(trace::STORE_SLOT, (page, w), slot, i);
             #[cfg(not(armuser_jit_trace))]
@@ -817,37 +823,42 @@ fn prepare<'a>(m: &mut Mem, Site { page, base, w }: Site, cache: &'a mut Context
     let ctx = cache.ctx.get_or_insert_with(JitCtx::default);
     if refresh {
         set_view(ctx, m);
+        // The context belongs to one CPU and the filter lives with its engine.
+        ctx.attn = m.attn_addr();
+        ctx.code_map = m.engine().jit.filter.load(Relaxed);
+        (ctx.near_rd, ctx.near_wr, ctx.nlive, ctx.code) = m.near_addrs();
         cache.layout_gen = m.layout().gen();
     }
     addresses(ctx, m, w);
-    (ctx.near_rd, ctx.near_wr, ctx.nlive, ctx.code) = m.near_addrs();
     ctx.read_extent = 0;
     ctx.write_extent = 0;
-    ctx.fp_tests = 0;
-    ctx.fp_fails = 0;
-    ctx.fp_inline = 0;
-    ctx.fp_fallback = 0;
-    ctx.fp_mid = 0;
-    ctx.fp_zero = 0;
+    if stats::COUNT {
+        ctx.fp_tests = 0;
+        ctx.fp_fails = 0;
+        ctx.fp_inline = 0;
+        ctx.fp_fallback = 0;
+        ctx.fp_mid = 0;
+        ctx.fp_zero = 0;
+    }
     ctx.mem = core::ptr::from_mut(m).expose_provenance();
     (ctx, &mut cache.view_gen)
 }
 #[inline(always)]
 fn addresses(ctx: &mut JitCtx, m: &mut Mem, w: Worker) {
-    let j = &m.engine().jit;
     ctx.trap = u32::from(m.cx.flags & ARMU_RUN_TRAP_SYSREG != 0);
     ctx.jit_off = jit_off(w);
-    ctx.code_map = j.filter.load(Relaxed);
-    ctx.attn = m.attn_addr();
     (ctx.extents, ctx.nextents) = m.jit_extents();
     ctx.mon_addr = (&raw mut m.cx.mon_addr).expose_provenance();
     ctx.mon_val = (&raw mut m.cx.mon_val).expose_provenance();
     ctx.mon_ok = (&raw mut m.cx.mon_ok).expose_provenance();
     #[cfg(not(armuser_shared_memory))]
     {
-        let bound = j.spans.load(Relaxed);
+        let j = &m.engine().jit;
+        let bound = if m.cx.hook.is_some() { 0 } else { j.spans.load(Relaxed) };
         ctx.spans = if bound == 0 { core::ptr::from_ref(&EMPTY_SPAN).expose_provenance() } else { bound };
-        ctx.span_mask = j.span_mask.load(Relaxed);
+        ctx.span_mask = if bound == 0 { 0 } else { j.span_mask.load(Relaxed) };
+        // Like Remembered, page-owned spans expire on layout changes, checkpoints and runs with a hook.
+        ctx.operand_gen = m.layout().gen().wrapping_add(j.operand_epoch.load(Relaxed));
         ctx.empty_operands = EMPTY_OPERANDS.as_ptr().expose_provenance();
     }
 }

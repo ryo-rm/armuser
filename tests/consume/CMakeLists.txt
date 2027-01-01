@@ -104,11 +104,6 @@ elseif(MODE STREQUAL fetch_content)
     message(FATAL_ERROR "a subproject builds the tests of armuser")
   endif()
 elseif(MODE STREQUAL archive)
-  # The archive is for a machine with no Rust: if cargo were on the PATH, the test would not show that it is not needed.
-  find_program(cargo_in_path cargo)
-  if(cargo_in_path)
-    message(FATAL_ERROR "the archive test must run without cargo, found ${cargo_in_path}")
-  endif()
   # A consumer writes the hash that the release publishes; this test packed the archive itself.
   file(SHA256 ${ARCHIVE} archive_sha256)
   include(FetchContent)

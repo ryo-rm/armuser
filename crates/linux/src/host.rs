@@ -185,9 +185,9 @@ pub struct ArmuHostProcessExit {
     pub signal_code: i32,
     /// The fault's si_addr, zero otherwise.
     pub fault_address: u64,
-    /// The sender's si_pid, zero without a sender.
+    /// The sender's si_pid for SI_USER, SI_TKILL and SI_QUEUE, zero otherwise.
     pub sender_pid: i32,
-    /// The sender's si_uid, zero without a sender.
+    /// The sender's si_uid for SI_USER, SI_TKILL and SI_QUEUE, zero otherwise.
     pub sender_uid: u32,
     /// NUL-terminated name of the leader.
     pub comm: [u8; 16],
@@ -218,7 +218,8 @@ pub struct ArmuHostSockDiag {
 /// Opaque destination of a host's rows, borrowed only during `sock_diag`.
 pub struct ArmuHostSockRows {
     pub(crate) family: u8,
-    pub(crate) text: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) dump: Option<armuser_linux_logic::sockets::netlink::UnixDump>,
     pub(crate) limit: u64,
     pub(crate) error: Option<Errno>,
 }

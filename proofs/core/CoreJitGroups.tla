@@ -9,7 +9,6 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS Cells, Groups, Limit, FirstWorker, FourPages
 VARIABLES slot, refs, bytes, selected, detached, table, pending, installed
 vars == <<slot, refs, bytes, selected, detached, table, pending, installed>>
-ReleaseWhole == FALSE
 Held(g, s) == Cardinality({c \in s : slot[c] = g})
 Size(gs) == Cardinality(UNION {{<<g, i>> : i \in 1..g} : g \in gs})
 Credit(s) == Size({g \in Groups : refs[g] > 0 /\ Held(g, s) = refs[g]})
@@ -62,7 +61,7 @@ Invalidate(s) == /\ s \cap detached = {} /\ detached' = detached \cup s
 Collect(c) == LET g == slot[c] IN
               /\ c \in detached
               /\ \A page \in Invalidations : c \in page => page \cap Pinned = {}
-              /\ bytes' = IF g # 0 /\ (ReleaseWhole \/ refs[g] = 1) THEN bytes - g ELSE bytes
+              /\ bytes' = IF g # 0 /\ refs[g] = 1 THEN bytes - g ELSE bytes
               /\ refs' = IF g = 0 THEN refs ELSE [refs EXCEPT ![g] = @ - 1]
               /\ slot' = [slot EXCEPT ![c] = 0] /\ detached' = detached \ {c}
               /\ IF FourPages THEN /\ pending' = pending \cup Live({c}) /\ table' = table

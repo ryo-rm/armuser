@@ -51,6 +51,7 @@ fn pipe_end(q: &mut Proc, pipes: &mut Vec<Rc<Pipe>>, f: &FileNote) -> Start<File
                 return Err(bad("a pipe of the note ARMUSER holds more than a pipe"));
             }
             let p = Rc::new(Pipe {
+                created_ns: h.clock(crate::host::ARMU_HOST_CLOCK_REALTIME).max(0),
                 ino: h.state().new_ino(),
                 slots: Default::default(),
                 tail_room: Cell::new(0),

@@ -226,8 +226,27 @@ TEST_CASE("test_sched_getattr_refuses_a_size_above_a_page") {
   CHECK_EQ(g.x(20), -kEinval);
 }
 
-// clone3 names the exit signal in a field of its own, and a thread has none: the two together are EINVAL, where clone ignores the low byte.
-TEST_CASE("test_clone3_of_a_thread_with_an_exit_signal_is_einval") {
+TEST_CASE("clone_requires_shared_memory_to_share_signal_handlers") {
+  Proc g;
+  Guest c;
+  c.sys(NR_clone, {0x811, 0}, 19).finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEinval);
+}
+
+TEST_CASE("sched_getaffinity_of_a_missing_task_returns_esrch") {
+  Proc g;
+  Guest c;
+  c.sys(NR_sched_getaffinity, {~0ull, 8, kBuf}, 19).finish();
+  g.start(c);
+  g.run();
+  CHECK_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), -kEsrch);
+}
+
+TEST_CASE("clone3_rejects_invalid_flags_and_stacks") {
   Proc g;
   Guest c;
   c.sys(NR_clone3, {kBuf, 64}, 19);
@@ -237,7 +256,13 @@ TEST_CASE("test_clone3_of_a_thread_with_an_exit_signal_is_einval") {
   c.sys(NR_sched_yield, {}).finish();
   g.start(c);
   // clone_args: flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls
-  const uint64_t args[8] = {0x10f00, 0, 0, 0, 17, 0x900000 - 0x10000, 0x10000, 0};   // CLONE_VM | FS | FILES | SIGHAND | THREAD, SIGCHLD
+  uint64_t args[8] = {0x10f00, 0, 0, 0, 0, 0x900000 - 0x10000, 0x10000, 0};
+  SUBCASE("thread with an exit signal") { args[4] = 17; }
+  SUBCASE("CLONE_DETACHED") { args[0] |= 0x400000; }
+  SUBCASE("stack wraps") {
+    args[5] = ~0ull;
+    args[6] = 1;
+  }
   g.put(kBuf, args, sizeof args);
   g.run();
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
@@ -297,8 +322,8 @@ TEST_CASE("test_proc_self_status_reports_the_ids_the_name_and_the_threads_of_the
 
 TEST_CASE("test_proc_stat_has_one_cpu_whose_times_follow_the_clock_of_the_run") {
   Proc g;
-  g.host.step_ns = 20000000;   // every read of the clock moves it 20 ms: a slice of the guest takes time
   Guest c;
+  c.compute(5000000);
   c.sys(NR_openat, {uint64_t(-100), kPath, 0, 0}, 19).sys(NR_read, {3, kBuf, 1024}, 20).finish();
   g.start(c);
   g.put_str(kPath, "/proc/stat");
@@ -327,7 +352,7 @@ TEST_CASE("test_proc_stat_has_one_cpu_whose_times_follow_the_clock_of_the_run") 
   const unsigned long long user = sum[0], user0 = one[0], idle = sum[3], idle0 = one[3];
   CHECK_EQ(user, user0);
   CHECK_EQ(idle, idle0);
-  CHECK_EQ(user >= 1, true);   // the guest ran, and the ticks are 10 ms
+  CHECK_EQ(user, 1);   // ten million instructions are one tick
   CHECK_EQ(stat.back(), '\n');
 }
 

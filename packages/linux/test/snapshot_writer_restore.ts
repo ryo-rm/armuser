@@ -2,10 +2,10 @@
 import fs from 'node:fs';
 import { deserialize } from 'node:v8';
 import { drive, restore } from '@armuser/linux';
-import { moduleOptions, nodeHost } from '@armuser/linux/host-node';
+import { nodeHost } from '@armuser/linux/host-node';
 import { pinnedIdentity } from './snapshot_run.ts';
 
-const [root, saved, file, originalInode] = process.argv.slice(2);
+const [modulePath, root, saved, file, originalInode] = process.argv.slice(2);
 const fileIdentity = file === 'unverified' ? () => undefined : pinnedIdentity(3, file === 'replacement' ? 2n : 1n);
 using host = nodeHost({ root, fileIdentity });
 if (file === 'replacement') {
@@ -17,5 +17,5 @@ if (file === 'replacement') {
     return r;
   };
 }
-using session = await restore({ ...moduleOptions(), host, snapshot: deserialize(fs.readFileSync(saved)) });
+using session = await restore({ module: fs.readFileSync(modulePath), host, snapshot: deserialize(fs.readFileSync(saved)) });
 console.log(JSON.stringify(await drive(session)));

@@ -10,6 +10,7 @@ flags! { CloneFlags: u64 {
 
 const CSIGNAL: u64 = 0xff;
 const PARENT: u64 = 0x8000;
+const NEWNS: u64 = 0x20000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -92,7 +93,7 @@ impl Spawn {
         }
         let [flags, pidfd, child, parent, signal, stack, size, tls, set_tid, count, _] = words;
         if flags >> 34 != 0
-            || flags & CSIGNAL != 0
+            || flags & (CSIGNAL | CloneFlags::DETACHED.bits()) != 0
             || signal > CSIGNAL
             || (stack == 0) != (size == 0)
             || flags & (CloneFlags::THREAD.bits() | PARENT) != 0 && signal != 0
@@ -102,8 +103,8 @@ impl Spawn {
         if count != 0 || set_tid != 0 {
             return Err(Refusal::SetTid);
         }
-        // The existing ABI computes the top modulo the register width.
-        Self::parse([flags | signal, stack.wrapping_add(size), parent, tls, child, pidfd])
+        let top = stack.checked_add(size).ok_or(Refusal::Error(Errno::EINVAL))?;
+        Self::parse([flags | signal, top, parent, tls, child, pidfd])
     }
 
     fn parse([raw, stack, parent, tls, tid, fd]: Args) -> Result<Self, Refusal> {
@@ -115,7 +116,9 @@ impl Spawn {
         let parent_tid = known.contains(CloneFlags::PARENT_SETTID).then_some(parent);
         if pidfd.is_some() && (thread || known.contains(CloneFlags::DETACHED) || pidfd == parent_tid)
             || clear && (thread || known.contains(CloneFlags::SIGHAND))
-            || thread && !known.contains(CloneFlags::VM.union(CloneFlags::SIGHAND))
+            || thread && !known.contains(CloneFlags::SIGHAND)
+            || known.contains(CloneFlags::SIGHAND) && !known.contains(CloneFlags::VM)
+            || known.contains(CloneFlags::FS) && bits & NEWNS != 0
         {
             return Err(Refusal::Error(Errno::EINVAL));
         }

@@ -2,9 +2,11 @@ use super::Signo;
 use crate::args::{int, uint, Args};
 use crate::errno::Errno;
 
-pub const SI_TKILL: i32 = -6;
+const SI_USER: i32 = 0;
+const SI_QUEUE: i32 = -1;
 const SI_TIMER: i32 = -2;
 const SI_SIGIO: i32 = -5;
+pub const SI_TKILL: i32 = -6;
 const SIGCHLD: u64 = 17;
 
 // Guests may supply SI_TIMER. Only a timer can set the private pid word behind a tail.
@@ -41,9 +43,11 @@ impl Instance {
     }
 
     pub fn sender(&self, uid: u32) -> (i32, u32) {
-        let [_, pid, _] = self.info;
+        let [code, pid, _] = self.info;
+        if !matches!(code.cast_signed(), SI_USER | SI_TKILL | SI_QUEUE) {
+            return (0, 0);
+        }
         match self.tail {
-            Some(_) if self.is_timer() => (0, 0),
             Some([a, b, c, d, e, f, g, h, ..]) => (i32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])),
             None if pid == 0 => (0, 0),
             None => (pid.cast_signed(), uid),

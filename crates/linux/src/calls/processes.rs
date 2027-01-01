@@ -236,8 +236,7 @@ pub(crate) const ROWS: &[Call] = &[
     typed(
         "personality",
         "",
-        // PER_LINUX32 is EINVAL as in a kernel without AArch32 (the low byte of the value decides). The bits taken change nothing here: addresses are
-        // not randomized, and READ_IMPLIES_EXEC adds PROT_EXEC to no mapping.
+        // Addresses are not randomized, and READ_IMPLIES_EXEC adds PROT_EXEC to no mapping.
         &[bits(
             "persona",
             16,
@@ -296,14 +295,12 @@ fn personality(p: &mut Proc, [raw, ..]: Args) -> Answer {
     if persona == u32::MAX {
         return Ok(old);
     }
-    // PER_LINUX32 is a 32-bit persona, which a kernel without AArch32 refuses; the kernel looks at the low byte only.
-    if persona & 0xff == 8 {
-        return Err(Errno::EINVAL.into());
-    }
-    // A persona that is not taken stops the run: the call then returns what the run is told to ignore.
-    let flags = if matches!(persona & 0xff, 6 | 16) { persona & !0xff } else { persona };
+    let kind = persona & PER_MASK;
+    let flags = if matches!(kind, 6 | PER_LINUX32 | 16) { persona & !PER_MASK } else { persona };
     match Proc::check_arg("personality", "persona", u64::from(flags)) {
         Ok(()) => p.identity.persona = persona,
+        // Keep the recorded EINVAL for PER_LINUX32 with unsupported flags.
+        Err(_) if kind == PER_LINUX32 => return Err(Errno::EINVAL.into()),
         Err(halt) => {
             p.halt(halt);
         }

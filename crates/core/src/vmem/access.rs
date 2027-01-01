@@ -64,6 +64,10 @@ impl<'r> Mem<'r> {
         let d = pin.layout().direct_view;
         let gen = pin.layout().gen();
         pin.near().start(gen, cx.hook);
+        #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+        if cx.hook.is_some() {
+            pin.engine().jit.operand_epoch.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         let f = pin.layout().frame_view;
         Mem {
             pin,
@@ -97,6 +101,8 @@ impl<'r> Mem<'r> {
     #[inline(never)]
     fn forget(&mut self) {
         self.pin.near().forget();
+        #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+        self.engine().jit.operand_epoch.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     // Invalidate decoded code only after a successful store through a remembered page.
     #[inline(always)]

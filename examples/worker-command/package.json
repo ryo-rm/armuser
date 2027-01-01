@@ -6,12 +6,11 @@
     "assets": "armuser --write-assets assets --root",
     "dev": "cf dev",
     "build": "cf build",
-    "deploy": "cf deploy",
     "typecheck": "cf workers types && tsc --noEmit",
     "test": "npm run typecheck && tsc -p test && vitest run"
   },
   "dependencies": {
-    "@armuser/linux": "^2.4.0",
+    "@armuser/linux": "^2.5.0",
     "hono": "5.0.3"
   },
   "overrides": {

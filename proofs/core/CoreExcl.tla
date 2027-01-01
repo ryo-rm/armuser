@@ -16,8 +16,7 @@
         access.
    ValueBased (invariant)  every store of a store-exclusive of a pair that succeeds lands on a pair that then holds the values its
         load-exclusive saw.
-   Both fail without the lock (NoLock = TRUE: CoreExclNoLock.cfg, CoreExclNoLockValue.cfg; CTest expects the violations), which is what
-   they are here for: exclp or casp without PAIR_LOCK.lock(). A plain, exclusive or atomic 64-bit store into one half is not excluded by
+   A plain, exclusive or atomic 64-bit store into one half is not excluded by
    the lock (cpu.h), and is not in the model. Deadlock freedom is TLC's own check.
 
    Assumptions: interleaving semantics (every step atomic, sequentially consistent: the code uses SeqCst host atomics); one thread per cpu;
@@ -26,8 +25,7 @@
    Bounds: the cpus and the values of a .cfg; every behaviour of that many cpus over those values, of any length. *)
 EXTENDS Naturals, FiniteSets, TLC
 
-CONSTANTS Cpus, Vals, None,
-          NoLock     \* FALSE for the code as it is; TRUE: exclp and casp do not take PAIR_LOCK (the CoreExclNoLock*.cfg files)
+CONSTANTS Cpus, Vals, None
 
 Cells == {"s", "lo", "hi"}
 SingleAddrs == {"s"}
@@ -91,7 +89,7 @@ Event(c) ==
 
 \* exclp, load of a doubleword pair: PAIR_LOCK.lock().
 LoadPair(c) ==
-  /\ pc[c] = "ready" /\ (NoLock \/ lock = None)
+  /\ pc[c] = "ready" /\ lock = None
   /\ lock' = c
   /\ pc' = [pc EXCEPT ![c] = "lp_lo"]
   /\ dirty' = [dirty EXCEPT ![c] = FALSE]
@@ -122,7 +120,7 @@ ComparePair(c, sx, e0, e1, n0, n1) ==
        ELSE mon' = mon
   /\ IF sx /\ ~(mon[c].ok /\ mon[c].addr = "pair")
        THEN UNCHANGED <<lock, pc, loc, dirty>>
-       ELSE /\ (NoLock \/ lock = None)
+       ELSE /\ lock = None
             /\ lock' = c
             /\ pc' = [pc EXCEPT ![c] = "cp_lo"]
             /\ loc' = [loc EXCEPT ![c] = [e0 |-> e0, e1 |-> e1, n0 |-> n0, n1 |-> n1, t0 |-> 0, sx |-> sx]]

@@ -279,6 +279,26 @@ pub(super) fn address_message(family: u8, seq: u32, portid: u32) -> Vec<u8> {
     }
     b.finish()
 }
+impl UnixDump {
+    pub fn message(self, row: UnixDiag<'_>) -> Vec<u8> {
+        let UnixDiag { kind, state, inode, name } = row;
+        if self.states & 1u32.checked_shl(u32::from(state)).unwrap_or(0) == 0 {
+            return Vec::new();
+        }
+        let mut b = Builder::new(SOCK_DIAG_BY_FAMILY, NLM_F_MULTI, self.seq, self.port);
+        b.bytes(&[AF_UNIX, kind, state, 0]);
+        b.word(inode);
+        b.bytes(&[0; 8]); // No socket cookie in the records.
+        if self.names && !name.is_empty() {
+            b.bytes(&u16::try_from(name.len().saturating_add(4)).unwrap_or_default().to_le_bytes());
+            b.bytes(&[0, 0]); // UNIX_DIAG_NAME
+            b.bytes(name);
+            b.pad();
+        }
+        b.finish()
+    }
+}
+
 pub(super) fn done_message(seq: u32, portid: u32) -> Vec<u8> {
     let mut b = Builder::new(NLMSG_DONE, NLM_F_MULTI, seq, portid);
     b.word(0);

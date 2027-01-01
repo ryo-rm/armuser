@@ -8,8 +8,7 @@ use armuser_linux_logic::io::{byte_count, Buffer};
 impl Proc {
     pub(super) fn uname(&mut self, addr: u64) -> Answer {
         // struct utsname: sysname, nodename, release, version, machine, domainname
-        // A 32-bit program is named the machine a kernel names under the personality of a 32-bit system (PER_LINUX32), as AT_PLATFORM is "v8l".
-        let machine: &[u8] = crate::abi!(self, b"armv8l", b"aarch64");
+        let machine: &[u8] = if self.identity.persona & PER_MASK == PER_LINUX32 { b"armv8l" } else { b"aarch64" };
         let fields: [&[u8]; 6] = [b"Linux", b"armuser", table::BASELINE_RELEASE, UNAME_VERSION, machine, b"(none)"];
         let mut u = [0u8; 6 * 65];
         for (field, f) in u.as_chunks_mut::<65>().0.iter_mut().zip(fields) {
@@ -150,13 +149,13 @@ impl Proc {
 
     // sched_getaffinity: the processors of the configuration, at most 64, which a kernel answers with a mask of one word.
     pub(super) fn sched_getaffinity(&mut self, pid: i64, Buffer { addr: mask, len: size }: Buffer) -> Answer {
-        if pid != 0 && pid != self.pid && pid != self.th.tid {
-            return Err(self.limit_halt("sched_getaffinity", "of another process", ""));
-        }
         let processors = u64::from(self.h.state().processors.get().clamp(1, 64));
         // The mask is counted in the words of the guest: a 32-bit one takes a multiple of four bytes, and a kernel writes at most one word of 64 bits.
         if !size.is_multiple_of(crate::abi!(self, 4u64, 8u64)) || size.saturating_mul(8) < processors {
             return Err(Errno::EINVAL.into());
+        }
+        if pid < 0 {
+            return Err(Errno::ESRCH.into());
         }
         let n = size.min(8);
         let bytes = (u64::MAX >> 64u64.saturating_sub(processors)).to_le_bytes();

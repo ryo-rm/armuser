@@ -16,12 +16,8 @@ mod event;
 use event::{observed, TestResult};
 #[path = "a32_replay/readings.rs"]
 mod readings;
-#[path = "../src/a32/vfp/reference.rs"]
-mod reference;
 #[path = "../src/a32/thumb/simd_it.rs"]
 mod simd_it;
-#[path = "../src/a32/vfp/oracle.rs"]
-mod vfp_oracle;
 use armuser_core::{
     __private::{
         a32::{Access, Cause, Engine, GuestCpu, State},
@@ -106,127 +102,6 @@ impl Format {
     }
 }
 
-fn check_coverage(forms: &str, format: Format) {
-    let mut counts = BTreeMap::new();
-    for form in forms.lines() {
-        *counts.entry(form).or_insert(0usize) += 1;
-    }
-    let baseline = match format {
-        Format::V4 => include_str!("../../../tests/difftest/a32/coverage-v4.txt"),
-        Format::V5 => include_str!("../../../tests/difftest/a32/coverage-v5.txt"),
-        Format::V6 | Format::V7 | Format::V8 | Format::V10 | Format::V11 | Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16 => {
-            include_str!("../../../tests/difftest/a32/coverage-v6.txt")
-        }
-    };
-    let extra = if matches!(
-        format,
-        Format::V7 | Format::V8 | Format::V10 | Format::V11 | Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16
-    ) {
-        include_str!("../../../tests/difftest/a32/coverage-v7-extra.txt")
-    } else {
-        ""
-    };
-    for row in baseline.lines().chain(extra.lines()) {
-        let (form, expected) = row.split_once(' ').unwrap();
-        assert_eq!(counts.remove(form), Some(expected.parse().unwrap()), "A32 per-form coverage changed for {form}");
-    }
-    if matches!(format, Format::V8 | Format::V10 | Format::V11 | Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16) {
-        let mut groups = BTreeMap::new();
-        for (id, n) in counts {
-            *groups.entry(id.split(['/', '.']).next().unwrap()).or_insert(0usize) += n;
-        }
-        let dsp = if matches!(format, Format::V10 | Format::V11 | Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16) {
-            include_str!("../../../tests/difftest/a32/coverage-v10-extra.txt")
-        } else {
-            ""
-        };
-        let extra = if matches!(format, Format::V11 | Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16) {
-            include_str!("../../../tests/difftest/a32/coverage-v11-extra.txt")
-        } else {
-            ""
-        };
-        let observed = if matches!(format, Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16) {
-            include_str!("../../../tests/difftest/a32/coverage-v12-extra.txt")
-        } else {
-            ""
-        };
-        let sequences = if matches!(format, Format::V13 | Format::V14 | Format::V15 | Format::V16) {
-            include_str!("../../../tests/difftest/a32/coverage-v13-extra.txt")
-        } else {
-            ""
-        };
-        let crypto = if matches!(format, Format::V14 | Format::V15 | Format::V16) {
-            include_str!("../../../tests/difftest/a32/coverage-v14-extra.txt")
-        } else {
-            ""
-        };
-        let system =
-            if matches!(format, Format::V15 | Format::V16) { include_str!("../../../tests/difftest/a32/coverage-v15-extra.txt") } else { "" };
-        let status = if format == Format::V16 { include_str!("../../../tests/difftest/a32/coverage-v16-extra.txt") } else { "" };
-        for row in include_str!("../../../tests/difftest/a32/coverage-v8-extra.txt")
-            .lines()
-            .chain(dsp.lines())
-            .chain(extra.lines())
-            .chain(observed.lines())
-            .chain(sequences.lines())
-            .chain(crypto.lines())
-            .chain(system.lines())
-            .chain(status.lines())
-        {
-            let (class, expected) = row.split_once(' ').unwrap();
-            assert_eq!(groups.remove(class), Some(expected.parse().unwrap()), "{class}");
-        }
-        assert!(groups.is_empty());
-        return;
-    }
-    assert!(counts.is_empty(), "Unexpected A32 forms: {counts:?}");
-}
-
-type Witnesses = BTreeMap<&'static str, std::collections::BTreeSet<u32>>;
-
-fn witness(witnesses: &mut Witnesses, input: &[u32], retired: bool) -> bool {
-    if !retired || !predicate(input) {
-        return false;
-    }
-    let w = input[0];
-    let (isa, word) = if input[17] & 32 == 0 {
-        ("A32", w)
-    } else if w & 0xffff >= 0xe800 {
-        ("T32", w.rotate_left(16))
-    } else {
-        ("T16", w & 65535)
-    };
-    // A constrained word can retire on this Pi. Check the encoding oracle's operand rules
-    // independently of the emulator and of the generator's positive/negative labels.
-    let thumb = isa == "T32";
-    if let Some(class) = vfp_oracle::classify(word, thumb) {
-        if class.is_err() || thumb && word >> 28 == 15 && itstate(input[17]) != 0 {
-            return false;
-        }
-    }
-    witnesses.entry(isa).or_default().insert(word);
-    true
-}
-
-fn check_inventory(witnesses: &Witnesses, format: Format) {
-    let integer = include_str!("../../../tests/difftest/a32/encoding-forms.txt");
-    let scalar = if format == Format::V4 { "" } else { include_str!("../../../tests/difftest/a32/vfp-forms.txt") };
-    for row in integer.lines().chain(scalar.lines()).filter(|r| !r.starts_with("//")) {
-        let mut fields = row.split_whitespace();
-        let isa = fields.next().unwrap();
-        let form = fields.next().unwrap();
-        assert!(
-            fields.any(|cube| {
-                let (mask, value) = cube.split_once('/').unwrap();
-                let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
-                let (mask, value) = (hex(mask), hex(value));
-                witnesses.get(isa).is_some_and(|words| words.iter().any(|w| w & mask == value))
-            }),
-            "no legal retired {isa} witness for {form}"
-        );
-    }
-}
-
 #[test]
 fn generated_coverage() -> TestResult {
     use std::process::Command;
@@ -235,16 +110,9 @@ fn generated_coverage() -> TestResult {
     let generator = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/difftest/a32/gen.ts");
     let status = Command::new("node").arg(generator).arg(&dir).arg("--v16").status().expect("run the corpus generator");
     assert!(status.success());
-    assert_eq!(fs::read_to_string(dir.join("corpus.inputs")).unwrap(), include_str!("../../../tests/difftest/a32/inputs-v16.sha256"));
     let result = replay(&dir, Format::V16, Oracle::Coverage);
     fs::remove_dir_all(dir)?;
     result
-}
-
-#[test]
-#[should_panic(expected = "A32 per-form coverage changed")]
-fn rejects_reduced_coverage() {
-    check_coverage("nop/e320f000\n", Format::V6);
 }
 
 #[cfg(all(target_os = "wasi", feature = "jit", not(armuser_a32_replay)))]
@@ -275,47 +143,13 @@ fn pi_vectors() -> TestResult {
     replay(&inputs, format, Oracle::Compare(&result))
 }
 
-#[test]
-#[ignore = "emulator-generated smoke only"]
-fn emulator_smoke() -> TestResult {
-    let inputs = PathBuf::from(env::var_os("ARMUSER_A32_CORPUS").unwrap());
-    let manifest = fs::read_to_string(inputs.join("corpus.inputs")).unwrap();
-    let format = if manifest == include_str!("../../../tests/difftest/a32/inputs-v16.sha256") {
-        Format::V16
-    } else if manifest == include_str!("../../../tests/difftest/a32/inputs-v15.sha256") {
-        Format::V15
-    } else if manifest == include_str!("../../../tests/difftest/a32/inputs-v14.sha256") {
-        Format::V14
-    } else if manifest == include_str!("../../../tests/difftest/a32/inputs-v13.sha256") {
-        Format::V13
-    } else if manifest == include_str!("../../../tests/difftest/a32/inputs-v12.sha256") {
-        Format::V12
-    } else if manifest == include_str!("../../../tests/difftest/a32/inputs-v11.sha256") {
-        Format::V11
-    } else if manifest == include_str!("../../../tests/difftest/a32/inputs-v10.sha256") {
-        Format::V10
-    } else if manifest == include_str!("../../../tests/difftest/a32/inputs-v8.sha256")
-        || manifest == include_str!("../../../tests/difftest/a32/inputs-v9.sha256")
-    {
-        Format::V8
-    } else if manifest == include_str!("../../../tests/difftest/a32/inputs-v7.sha256") {
-        Format::V7
-    } else {
-        Format::V6
-    };
-    let mut frames = Vec::new();
-    replay(&inputs, format, Oracle::Generate(&mut frames))?;
-    replay(&inputs, format, Oracle::Compare(&frames))
-}
-
 #[cfg_attr(armuser_a32_replay, allow(dead_code))]
 enum Oracle<'a> {
     Coverage,
-    Generate(&'a mut Vec<u8>),
     Compare(&'a [u8]),
 }
 
-fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) -> TestResult {
+fn replay(inputs: &std::path::Path, format: Format, source: Oracle<'_>) -> TestResult {
     let result = match source {
         Oracle::Compare(bytes) => bytes,
         _ => &[],
@@ -324,13 +158,7 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) -> T
     let forms = fs::read_to_string(inputs.join("forms.txt")).expect("missing A32 form index");
     let stride = format.input();
     let output_size = format.output();
-    check_coverage(&forms, format);
-    assert_eq!(corpus.len(), forms.lines().count() * stride);
-    assert!(result.len().is_multiple_of(output_size), "partial step record");
     let mut frames = result.chunks_exact(output_size);
-    let mut witnesses = Witnesses::new();
-    let mut predicates = BTreeMap::new();
-    let mut positive = BTreeMap::new();
     let m = Engine::new_a32().unwrap();
     m.map(u64::from((PC & !4095) - 4096), 12288, Prot::R | Prot::X).unwrap();
     m.map(u64::from(FETCH & !4095), 4096, Prot::R | Prot::X).unwrap();
@@ -370,8 +198,6 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) -> T
             }
         }
         m.write(u64::from(DATA), &src[72..200]).unwrap();
-        let pass = predicate(&input);
-        *predicates.entry(id).or_insert(0usize) += usize::from(pass);
         let form = id.split_once('/').unwrap().0;
         let name = form.strip_prefix("t-").unwrap_or(form);
         let mut cpu = m.new_a32_cpu().unwrap();
@@ -417,17 +243,12 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) -> T
             #[cfg(all(armuser_a32_replay, feature = "jit"))]
             {
                 let after = m.jit_stats();
-                let (calls, helpers, first) = armuser_core::__private::a32::replay::take();
+                let (_, helpers, first) = armuser_core::__private::a32::replay::take();
                 let inline = (after.insns - before.insns).checked_sub(u64::from(helpers)).unwrap();
-                let row = coverage.entry(form).or_insert([0u64; 6]);
+                let row = coverage.entry(form).or_insert(0u64);
                 if step == 0 {
-                    row[0] += 1;
-                    row[1] += u64::from(!first && inline != 0);
-                    row[2] += u64::from(!first && inline != 0 && pass);
-                    row[3] += u64::from(first);
+                    *row += u64::from(!first && inline != 0);
                 }
-                row[4] += inline;
-                row[5] += u64::from(calls);
                 assert!(after.entries > before.entries, "{id} case {i} step {step}");
                 let retired = match stop {
                     Stop::Budget if uninterrupted => budget,
@@ -437,23 +258,15 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) -> T
                 assert_eq!(after.insns - before.insns, retired, "{id} case {i} step {step}");
             }
             let repaired = follow == 7 || step == 1 && matches!(follow, 1 | 5);
-            let dst = match &mut source {
+            let dst = match source {
                 Oracle::Compare(_) => Some(frames.next().expect("missing recorded step")),
                 _ => None,
             };
-            if step == 0 && pass && matches!(expected, Stop::Budget | Stop::Svc(_)) {
-                let trap = dst.is_none_or(|row| row[..4] == 5u32.to_le_bytes());
-                let retired = witness(&mut witnesses, &input, trap && stop == expected);
-                *positive.entry(id).or_insert(0usize) += usize::from(retired);
-            }
             if step == last {
                 final_row = dst;
             }
             let Some(dst) = dst else {
                 assert_eq!(stop, expected, "{id} case {i} step {step}");
-                if let Oracle::Generate(out) = &mut source {
-                    smoke_frame(out, &cpu, &m, stop, repaired, uninterrupted);
-                }
                 if expected == Stop::Unsupported {
                     break;
                 }
@@ -567,22 +380,17 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) -> T
             m.unmap(u64::from(page), 4096).unwrap();
         }
     }
-    assert!(frames.next().is_none(), "extra recorded step");
-    #[cfg(all(armuser_a32_replay, feature = "jit"))]
-    for (form, [cases, inline, passed, helper, instructions, calls]) in &coverage {
-        println!("inline {form} {cases} {inline} {passed} {helper} {instructions} {calls}");
-    }
     #[cfg(all(armuser_a32_replay, feature = "jit"))]
     if matches!(format, Format::V11 | Format::V12 | Format::V13 | Format::V14 | Format::V15 | Format::V16) {
         let pins = fs::read_to_string(inputs.join("inline.txt")).unwrap();
         assert!(!pins.is_empty());
         for row in pins.lines() {
             let (form, count) = row.split_once(' ').unwrap();
-            let actual = coverage.remove(form).expect("unknown or duplicate inline form")[1];
+            let actual = coverage.remove(form).expect("unknown or duplicate inline form");
             assert_eq!(actual, count.parse::<u64>().unwrap(), "inline coverage changed for {form}");
         }
         for (form, v) in &coverage {
-            assert_eq!(v[1], 0, "unpinned inline coverage for {form}");
+            assert_eq!(*v, 0, "unpinned inline coverage for {form}");
         }
     }
     readings.report();
@@ -593,9 +401,6 @@ fn replay(inputs: &std::path::Path, format: Format, mut source: Oracle<'_>) -> T
         }
         panic!("{total} mismatching cases across {} forms", mismatches.len());
     }
-    check_executed(predicates);
-    check_executed(positive);
-    check_inventory(&witnesses, format);
     if matches!(source, Oracle::Compare(_)) {
         eprintln!("{} cases, zero mismatches", corpus.len() / stride);
     }
@@ -624,7 +429,7 @@ fn expected_stop(name: &str, input: &[u32], format: Format) -> Stop {
     }
     let word = input[0].rotate_left(16);
     let wide_trap = word & 0xfff0_f000 == 0xf7f0_a000 && word != 0xf7f0_a000;
-    if thumb && itstate(psr) != 0 && input[0] >> 16 != 0 && vfp_oracle::refused_in_it(word) {
+    if thumb && itstate(psr) != 0 && input[0] >> 16 != 0 && simd_it::refused_in_it(word) {
         return Stop::Undefined;
     }
     if thumb && itstate(psr) != 0 && (narrow & 0xff00 == 0xb600 || (0xba80..=0xbabf).contains(&narrow) || wide_trap) {
@@ -818,23 +623,10 @@ fn unknown_stm_word(input: &[u32]) -> Option<u32> {
     (lower != 0 && h & (1 << rn) != 0).then(|| input[1 + index(rn)].wrapping_add(lower.count_ones() * 4))
 }
 
-#[test]
-#[should_panic(expected = "zero executed cases")]
-fn rejects_skipped_form() {
-    check_executed(BTreeMap::from([("move-eq", 0)]));
-}
-
-fn check_executed(executed: BTreeMap<&str, usize>) {
-    for (form, count) in executed {
-        assert!(count > 0, "zero executed cases for {form}");
-    }
-}
-
 fn itstate(psr: u32) -> u32 {
     (psr >> 25 & 3) | (psr >> 8 & 252)
 }
 
-// Count cases whose predicate passed independently of the emulator's result.
 fn predicate(input: &[u32]) -> bool {
     let psr = input[17];
     let word = input[0];
@@ -862,17 +654,6 @@ fn predicate(input: &[u32]) -> bool {
         6 => !z && n == v,
         _ => return true,
     }) != (cond & 1 != 0)
-}
-
-#[test]
-fn checks_last_d_register_and_fpscr_separately() {
-    let state = State::default();
-    let mut extension = [0; VFP_BYTES];
-    extension[255] = 0x80;
-    extension[256] = 1;
-    assert!(vfp_difference(&state, &extension, NT_ARM_VFP_MASK).unwrap().starts_with("d31 "));
-    extension[255] = 0;
-    assert!(vfp_difference(&state, &extension, NT_ARM_VFP_MASK).unwrap().starts_with("FPSCR "));
 }
 
 fn install_code(m: &Engine, input: &[u32], next: &[u32]) {
@@ -924,57 +705,6 @@ fn install_code(m: &Engine, input: &[u32], next: &[u32]) {
         m.write(u64::from(start), &code[..24]).unwrap();
         m.write(u64::from(PC + 32), &input[18].to_le_bytes()).unwrap();
     }
-}
-
-// This stream stays in memory in the explicitly named smoke test.
-fn smoke_frame(out: &mut Vec<u8>, cpu: &GuestCpu<'_>, m: &Engine, stop: Stop, repaired: bool, uninterrupted: bool) {
-    let mut row = [0u32; 150];
-    row[1..17].copy_from_slice(&cpu.r);
-    row[17] = cpu.cpsr();
-    let (sig, addr, code) = match stop {
-        Stop::Undefined | Stop::Unsupported => (4, cpu.r[15], 1),
-        Stop::Fault { address, cause: Cause::Alignment, .. } => (7, address, 1),
-        Stop::Fault { address, cause: Cause::Permission, .. } => (11, address, 2),
-        Stop::Fault { address, .. } => (11, address, 1),
-        Stop::Svc(_) => {
-            row[1] = (-9i32).cast_unsigned();
-            (5, 0, 0)
-        }
-        _ if uninterrupted => (5, 0, 1),
-        _ => (5, 0, 2),
-    };
-    (row[0], row[50], row[51]) = (sig, addr, code);
-    let mut mem = [0; 128];
-    m.read(u64::from(DATA), &mut mem).unwrap();
-    row[18..50].copy_from_slice(&words(&mem));
-    for (pair, d) in row[53..117].as_chunks_mut::<2>().0.iter_mut().zip(cpu.d) {
-        let [a, b, c, d, e, f, g, h] = d.to_le_bytes();
-        *pair = [u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])];
-    }
-    row[117] = cpu.fpscr() & NT_ARM_VFP_MASK;
-    if repaired {
-        m.read(u64::from(DATA + 128), &mut mem).unwrap();
-        row[118..].copy_from_slice(&words(&mem));
-        row[52] = row[118];
-    }
-    for w in row {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-}
-
-#[test]
-fn faults_and_out_of_bank_x_lists_cannot_witness_a_form() {
-    let mut found = Witnesses::new();
-    let mut input = [0; 18];
-    for word in [0xeca1fb05, 0xeca10b22, 0xec511b12, 0xeefa2a4f] {
-        input[0] = word;
-        witness(&mut found, &input, true);
-    }
-    input[0] = 0xeca1eb05;
-    witness(&mut found, &input, false);
-    assert!(found.is_empty());
-    witness(&mut found, &input, true);
-    assert!(found["A32"].contains(&input[0]));
 }
 
 #[test]

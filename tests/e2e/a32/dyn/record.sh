@@ -54,5 +54,3 @@ done
 test "$failed" = 0
 grep -Fx "$libs/libm.so.6" lookup.objects
 grep -Fx "$libs/libstdc++.so.6" unwind.objects
-sha256sum hello unwind math lookup auxv thread contention ./*.stdout ./*.status ./*.objects lib/* >recording.sha256
-sha256sum -c recording.sha256

@@ -24,11 +24,8 @@ CONSTANTS
   ModCount <- TrModCount
   Compile = FALSE
   Links = FALSE
-  Avoid = {}
-  Mut = {}
   NoT = 0
   Track = FALSE
-  ProbeTag = "none"
   AnyCpu <- TRUE
   GroupPairs <- TrPairs
 INVARIANT TraceNotDone

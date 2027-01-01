@@ -93,7 +93,7 @@ impl GuestMem {
             if let Some(ptr) = if n == 0 { Some(core::ptr::NonNull::<u8>::dangling().as_ptr()) } else { self.far_run(addr, n) } {
                 return Some(f(GuestSpanMut { ptr, len: range.size(), _mem: core::marker::PhantomData }).0);
             }
-            let mut copy = self.read_vec(addr, n)?;
+            let mut copy = self.span_copy(addr, n)?;
             let (r, filled) = f(GuestSpanMut { ptr: copy.as_mut_ptr(), len: copy.len(), _mem: core::marker::PhantomData });
             filled_pieces(addr, &copy, filled, |at, piece| self.far_write(at, piece, WriteMode::Sparse))?;
             return Some(r);

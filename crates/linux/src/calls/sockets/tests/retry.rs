@@ -83,6 +83,28 @@ fn a_shortened_vector_cannot_reduce_the_queued_length() {
 }
 
 #[test]
+fn sendmmsg_stops_at_a_short_element_without_raising_sigpipe() {
+    let mut run = run();
+    let p = &mut run.procs[0];
+    let (sender, _) = pair(p, 1);
+    let mask = 1u64 << 12;
+    p.put(LEN, &mask.to_le_bytes()).unwrap();
+    assert_eq!(p.test_call(135, [0, LEN, 0, 8, 0, 0]), 0);
+    message(p, NAME, 65_537);
+    message(p, NAME + 64, 1);
+    block(&mut run, 269, [sender, NAME, 2, 0, 0, 0]);
+    let p = &mut run.procs[0];
+    p.rotate();
+    assert_eq!(p.test_call(210, [sender, 1, 0, 0, 0, 0]), 0);
+    p.rotate();
+    assert_eq!(finish(&mut run), 1);
+    let p = &mut run.procs[0];
+    assert_eq!(p.mem.read_u32(NAME + 56), Some(65_536));
+    assert_eq!(p.test_call(136, [DATA, 8, 0, 0, 0, 0]), 0);
+    assert_eq!(p.mem.read_u64(DATA), Some(0));
+}
+
+#[test]
 fn sendmmsg_keeps_its_prefix_after_shutdown_and_an_empty_retry() {
     let mut run = partial_batch(1);
     let p = &mut run.procs[0];

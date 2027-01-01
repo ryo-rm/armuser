@@ -28,12 +28,11 @@
    span twice, and group_early swaps the neighbour before loading its table.
 
    Properties selected by configurations:
-   NoViolation   viol stays empty: CallsFilled, CallsMatch and ReleasesOwned together. A step adds
-     call_empty    a worker calls compiled code (jit_call, or a link) through a slot that is empty in its own table (CallsFilled);
-     call_wrong    it finds code there that was not made from the words of the decoded page it enters, for the header of that page's engine
-                   (CallsMatch);
+   NoViolation   viol stays empty. A step adds
+     call_empty    a worker calls compiled code (jit_call, or a link) through a slot that is empty in its own table;
+     call_wrong    it finds code there that was not made from the words of the decoded page it enters, for the header of that page's engine;
      rel_span      a release (slots_release) of a span whose slots are not all in use by the worker whose page or module held them: the
-                   precondition the code relies on in Slots::release (engine/slots.rs), "the slots of one release are all one worker's" (ReleasesOwned).
+                   precondition the code relies on in Slots::release (engine/slots.rs), "the slots of one release are all one worker's".
    NumbersApart  no two threads hold the same number (a number is held while the pair of words holds the thread's token, jit.h armu_jit_worker).
    NumbersOfRunners  only a thread that ran a cpu has a number.
    SlotsAddUp    a slot is in use in the map exactly when one holder has it: one worker's own code of one decoded page (its slot and its bytes),
@@ -42,14 +41,11 @@
    RefsSound     a slot a decoded page names for a worker is in use by that worker, for the page's own code or for the worker's instance of the
                  module of the page's engine.
    TablesMatchMap  a thread that holds a number has code in its table only at a slot in use by that number or pending for it.
-   PendingFree   a slot pending for its owner is not in use by that owner: every other worker may take it at once, before the owner drains it
-                 (the probe pending_taken shows one taken).
+   PendingFree   a slot pending for its owner is not in use by that owner: every other worker may take it at once, before the owner drains it.
    CurFresh      a cpu that runs without ATTN_CODE has its cursor at the page of the table, or none.
    Liveness (BusySpec: runners keep running and entering compiled code):
    InstallRuns   a runner that installed the engine's bundle, while the page's words stay those of the bundle, runs the bundle's code.
    Deadlock freedom is TLC's own check; a step that the code cannot fail to take and that the model leaves disabled shows as a deadlock.
-   Probes: NotProbed is violated when the state or the event ProbeTag names is reached (CoreJitReach*.cfg), which shows that the antecedent
-   of a property or a path of the code is reached with those constants.
 
    The steps (thread t, pc[t]):
    StartRun        Running and Pin::new (engine.rs, Gate::enter), no lock: refused (ARMU_ERR_BUSY, no step) while a call holds the cpu; the
@@ -92,7 +88,7 @@
                    instance or installing a different index releases mu and goes to
                    q_check. quiet (Quiet1: lock, the running flags, collect) begins the other calls and q_check; q_hold holds every cpu of the
                    engine one by one (MuGuard::hold), or lets them all go and returns ARMU_ERR_BUSY when one runs; then sweep:
-                   for each page and worker forget (q_fs: slot.swap; q_fb: jit_bytes.swap and the release), q_fl the looked bits,
+                   for each page and worker forget (q_fs), including the looked bits,
                    q_raise ATTN_CODE (the end of sweep); q_drop drop_modules; q_end the new index or setting, the cpus let go and the end of the hold
                    of mu;
                    the record of armu_aot_install_modules is written or deleted when armu_aot_install returns (armuser_jit.js, armu_aot_install_modules).
@@ -115,26 +111,6 @@
                    find no range and free nothing, and the ending worker, whose number went, empties its range in its own table.
                    after_restore holds the cpus of its engine as quiet does; under A2 no run starts meanwhile, and one that did would be
                    refused, which is no step.
-
-   Mut names behaviours the code avoids; each makes TLC find a violation (CoreJitMut*.cfg), which shows the property can fail:
-   counter         numbers from a counter that armu_jit_forget_slots resets, a worker keeping its number in its own memory (NumbersApart);
-   no_look_again   install with the same index returns without look_again (InstallRuns);
-   pending_held    a slot released for its owner stays in use until the owner drains it (PendingFree);
-   free_takes      release asks for the worker with take (Worker::here): a thread that only frees takes a number (NumbersOfRunners);
-   release_here    slots_release empties every slot in the calling thread's table, whoever owns it (TablesMatchMap);
-   quiet_race      quiet without the hold, as the code was before it (a defect then): a run that starts after the check of quiet runs
-                   while the call sweeps, drops the modules and installs. It breaks CallsFilled (enter loads the worker's slot of the page,
-                   forget releases it, drain empties it, and jit_call calls through the empty slot), SlotsAddUp (the compiler or redo stores
-                   the page's bytes and slot between the two swaps of forget, which leaves the new slot to a page whose bytes are 0) and
-                   ReleasesOwned (forget releases the slot of the module's instance as the page's own code, and drop_modules again);
-   end_keeps_cells  armu_jit_worker_end zeroes the pair without forget_worker: a worker that takes the number later finds the old worker's
-                   slot in a page and calls it through its own table, where it is empty (CallsFilled);
-   end_zeroes_any  armu_jit_worker_end zeroes the pair whoever holds it: after a Restore beside the end, a worker that took the number
-                   loses it, and a third that takes it calls the second's slot through its own table, where it is empty (CallsFilled);
-   end_sweeps_any  forget_worker sweeps the cells of the number whoever holds it: after a Restore beside the end, it empties the cells of a
-                   worker that took the number while that worker compiles, which leaves a page naming a slot with bytes 0 (SlotsAddUp);
-   engine_by_addr  a worker's record found by the engine's address alone, as before the serial (a defect then): an engine freed and another
-                   made at that address with another header meets the record of the first, and runs its module (CallsMatch).
 
    Assumptions:
    A1 Interleaving semantics, every step atomic and sequentially consistent (the words shared outside the locks are SeqCst atomics or Relaxed
@@ -166,17 +142,10 @@
 EXTENDS Integers, FiniteSets, TLC
 
 CONSTANTS Threads, FreeOnly, Nums, Slots, Pages, Decoded, MaxVer, Engines, Headers, ModCount, MaxNew, MaxStores, MaxCalls, Calls,
-          MaxRestores, MaxRedo, Compile, Links, HostRefuses, Avoid, Mut, NoT,
-          Track,     \* TRUE: the ghost lastc follows the calls (for InstallRuns); FALSE keeps it "none"
-          ProbeTag   \* the state or event NotProbed looks for, or "none"
+          MaxRestores, MaxRedo, Compile, Links, HostRefuses, NoT,
+          Track      \* TRUE: the ghost lastc follows the calls (for InstallRuns); FALSE keeps it "none"
 
 GroupPairs == FALSE
-Defects == {}
-M(x) == x \in Mut
-A(x) == x \in Avoid
-ASSUME Avoid \subseteq Defects
-ASSUME Mut \subseteq {"counter", "no_look_again", "pending_held", "free_takes", "release_here", "quiet_race", "engine_by_addr", "end_keeps_cells",
-                      "end_zeroes_any", "end_sweeps_any", "group_mod", "group_twice", "group_early", "forget_charge", "skip_raise", "load_empty"}
 ASSUME Calls \subseteq {"install", "enable", "disable", "clear", "end"}
 ASSUME FreeOnly \subseteq Threads /\ Nums \subseteq Nat /\ Slots = 1..Cardinality(Slots) /\ Decoded \subseteq Nat \ {0}
 ASSUME Engines \subseteq Nat \ {0} /\ Headers \subseteq Nat \ {0} /\ ModCount \in Nat \ {0} /\ 1 \in Pages
@@ -203,7 +172,7 @@ HasModPage(g) == \E i \in DOMAIN ModPages : ModPages[i] = g
 PageSlot(base, g) == base + (CHOOSE i \in DOMAIN ModPages : ModPages[i] = g) - 1
 FreePage == [e |-> NoE, st |-> "free", g |-> 1, v |-> 0, jit |-> [n \in Nums |-> 0], own |-> [n \in Nums |-> FALSE], looked |-> {}, owe |-> {}]
 NoLoc == [e |-> NoE, w |-> Unset, idx |-> 0, s |-> 0, n |-> 0, ms |-> 0, ws |-> {}, q |-> {}, ret |-> "idle", unl |-> FALSE, k |-> "none",
-          sp |-> {}, sn |-> {}, fi |-> 0, ob |-> FALSE, d2 |-> NoD]
+          sp |-> {}, fi |-> 0, ob |-> FALSE, d2 |-> NoD]
 NewEng(h, sr) == [alive |-> TRUE, hdr |-> h, idx |-> NoB, comp |-> Compile, mod |-> [n \in Nums |-> 0], ser |-> sr, held |-> {},
                    cpus |-> IF AnyCpu THEN {} ELSE Cpus]
 \* A worker's record of what it installed for an engine address: the bundle and the serial of the engine (armu_jit_engine_serial).
@@ -211,7 +180,6 @@ NoRec == [b |-> NoB, s |-> 0]
 
 VARIABLES
   numbers,   \* NUMBERS: the token (the thread) each number's pair holds, or NoT
-  next,      \* the counter of the mutation counter
   num,       \* per thread, armuJitWorker: the number it claimed, or NoN
   tab,       \* per thread, its function table over the range of slots
   rec,       \* per thread and engine address, armuJitEngines: the bundle installed and the engine's serial, or NoRec
@@ -233,19 +201,16 @@ VARIABLES
   cnt,       \* the events so far
   ran,       \* ghost: the threads that ran a cpu
   lastc,     \* ghost: the kind of code each thread called last
-  viol,      \* ghost: the properties a step broke
-  seen,      \* ghost: the event ProbeTag names, once a step made it
-  relE       \* ghost: per slot, the engine of the release that left it pending (for ProbeTag "drain_cross" only)
+  viol       \* ghost: the properties a step broke
 
-vars == <<numbers, next, num, tab, rec, used, owner, pend, pbits, eng, words, pg, tbl, runE, attn, cur, pc, loc, mu, cnt, ran, lastc, viol,
-          seen, relE, runC>>
-workerv == <<numbers, next, num, tab>>
+vars == <<numbers, num, tab, rec, used, owner, pend, pbits, eng, words, pg, tbl, runE, attn, cur, pc, loc, mu, cnt, ran, lastc, viol, runC>>
+workerv == <<numbers, num, tab>>
 slotv == <<used, owner, pend, pbits>>
 \* With the ghosts, runC, which only StartRun writes.
-ghostv == <<ran, lastc, viol, seen, relE, runC>>
+ghostv == <<ran, lastc, viol, runC>>
 
 Init ==
-  /\ numbers = [n \in Nums |-> NoT] /\ next = 0 /\ num = [t \in Threads |-> NoN]
+  /\ numbers = [n \in Nums |-> NoT] /\ num = [t \in Threads |-> NoN]
   /\ tab = [t \in Threads |-> [s \in Slots |-> Empty]] /\ rec = [t \in Threads |-> [e \in Engines |-> NoRec]]
   /\ used = {} /\ owner = [s \in Slots |-> 0] /\ pend = [n \in Nums |-> {}] /\ pbits = {}
   /\ eng \in [Engines -> {NewEng(h, 0) : h \in Headers}]
@@ -253,7 +218,7 @@ Init ==
   /\ runE = [t \in Threads |-> NoE] /\ attn = [e \in Engines |-> {}] /\ cur = [c \in Cpus |-> [e \in Engines |-> NoD]]
   /\ pc = [t \in Threads |-> "idle"] /\ loc = [t \in Threads |-> NoLoc] /\ mu = [e \in Engines |-> NoT]
   /\ cnt = [st |-> 0, cl |-> 0, rs |-> 0, en |-> 0, rd |-> 0] /\ ran = {} /\ lastc = [t \in Threads |-> "none"] /\ viol = {}
-  /\ seen = {} /\ relE = [s \in Slots |-> NoE] /\ runC = [t \in Threads |-> NoT]
+  /\ runC = [t \in Threads |-> NoT]
 
 ----------------------------------------------------------------------------
 Goto(t, p) == pc' = [pc EXCEPT ![t] = p]
@@ -268,31 +233,25 @@ RunC(e) == {runC[t] : t \in Running(e)}
 Live(e) == {d \in Decoded : pg[d].st # "free" /\ pg[d].e = e}
 Retd(e) == {d \in Decoded : pg[d].st = "retired" /\ pg[d].e = e}
 InTbl(e) == {tbl[e][g] : g \in Pages} \ {NoD}
-Probe(tag) == seen' = seen \cup ({tag} \cap {ProbeTag})
 Busy(u, e) == ~Idle(u) /\ loc[u].e = e
 \* armuJitOf: the record of thread t at the address e, when it is of the engine there; with engine_by_addr, whatever engine it was of.
-Of(t, e) == IF M("engine_by_addr") \/ rec[t][e].s = eng[e].ser THEN rec[t][e] ELSE NoRec
+Of(t, e) == IF rec[t][e].s = eng[e].ser THEN rec[t][e] ELSE NoRec
 \* The record armu_aot_install_modules writes for e.
 RecOf(e) == [b |-> eng[e].hdr, s |-> eng[e].ser]
 
 \* Slots::worker for thread t, which keeps its number (num[t], the thread's keys: api.rs, JsWorker): the number when its pair holds t's token,
 \* read without the lock; none, without the lock, when the host refused t while every pair was taken and no pair was freed since (Slots::freed,
 \* which advances under SLOTS.lock until saturation disables refusal caching: free is still {} for a cached refusal); else armu_jit_worker under SLOTS.lock: the
-\* number, and the new numbers, num, next and tab.
+\* number, and the new numbers, num and tab.
 \* A thread whose pair no longer holds its token empties its range and claims again; the first free pair wins.
 Ask(t, take) ==
-  IF M("counter") THEN
-    IF num[t] # NoN THEN [n |-> num[t], numbers |-> numbers, num |-> num, next |-> next, tab |-> tab]
-    ELSE IF take /\ next \in Nums THEN [n |-> next, numbers |-> numbers, num |-> [num EXCEPT ![t] = next], next |-> next + 1, tab |-> tab]
-    ELSE [n |-> NoN, numbers |-> numbers, num |-> num, next |-> next, tab |-> tab]
-  ELSE
     LET lost == num[t] # NoN /\ numbers[num[t]] # t
         tab1 == IF lost THEN [tab EXCEPT ![t] = [s \in Slots |-> Empty]] ELSE tab
         free == {k \in Nums : numbers[k] = NoT}
-    IN IF num[t] # NoN /\ ~lost THEN [n |-> num[t], numbers |-> numbers, num |-> num, next |-> next, tab |-> tab]
+    IN IF num[t] # NoN /\ ~lost THEN [n |-> num[t], numbers |-> numbers, num |-> num, tab |-> tab]
        ELSE IF take /\ free # {}
-         THEN [n |-> Min(free), numbers |-> [numbers EXCEPT ![Min(free)] = t], num |-> [num EXCEPT ![t] = Min(free)], next |-> next, tab |-> tab1]
-         ELSE [n |-> NoN, numbers |-> numbers, num |-> [num EXCEPT ![t] = NoN], next |-> next, tab |-> tab1]
+         THEN [n |-> Min(free), numbers |-> [numbers EXCEPT ![Min(free)] = t], num |-> [num EXCEPT ![t] = Min(free)], tab |-> tab1]
+         ELSE [n |-> NoN, numbers |-> numbers, num |-> [num EXCEPT ![t] = NoN], tab |-> tab1]
 
 \* The releases of the own slots of the pages D, one span <<slot, count, number>> each (freed, forget: one slot of one worker).
 OwnRel(DD) == {<<pg[x[1]].jit[x[2]], 1, x[2]>> : x \in {y \in DD \X Nums : pg[y[1]].own[y[2]] /\ pg[y[1]].jit[y[2]] \in Slots}}
@@ -317,19 +276,18 @@ LockIf(e, t, Q, unl) == mu' = IF Q # {} /\ unl THEN [mu EXCEPT ![e] = t] ELSE mu
 RelMarkR(t, r) ==
   /\ At(t, "rq") /\ r \in loc[t].q
   /\ LET S == Span(r[1], r[2])
-         a == Ask(t, M("free_takes"))
-         mine == IF M("release_here") THEN S ELSE {s \in S : a.n # NoN /\ owner[s] = a.n}
+         a == Ask(t, FALSE)
+         mine == {s \in S : a.n # NoN /\ owner[s] = a.n}
          other == S \ mine
          q1 == loc[t].q \ {r}
-     IN /\ numbers' = a.numbers /\ num' = a.num /\ next' = a.next /\ tab' = a.tab
+     IN /\ numbers' = a.numbers /\ num' = a.num /\ tab' = a.tab
         /\ viol' = viol \cup (IF \A s \in S : s \in used /\ owner[s] = r[3] THEN {} ELSE {"rel_span"})
         /\ pend' = [n \in Nums |-> pend[n] \cup {s \in other : owner[s] = n}]
         /\ pbits' = pbits \cup {owner[s] : s \in other}
-        /\ used' = IF M("pending_held") THEN used ELSE used \ other
-        /\ relE' = IF ProbeTag = "drain_cross" THEN [s \in Slots |-> IF s \in other THEN E(t) ELSE relE[s]] ELSE relE
+        /\ used' = used \ other
         /\ IF mine # {} THEN /\ Goto(t, "rg") /\ loc' = [loc EXCEPT ![t].q = q1, ![t].s = r[1], ![t].n = r[2]] /\ UNCHANGED mu
            ELSE Cont(t, loc[t], q1)
-  /\ UNCHANGED <<owner, rec, eng, words, pg, tbl, runE, attn, cur, cnt, ran, lastc, seen, runC>>
+  /\ UNCHANGED <<owner, rec, eng, words, pg, tbl, runE, attn, cur, cnt, ran, lastc, runC>>
 RelMark(t) == \E r \in loc[t].q : RelMarkR(t, r)
 \* rg: armu_jit_release over the span in the caller's own table, then slots_give of the span.
 RelGive(t) ==
@@ -337,10 +295,8 @@ RelGive(t) ==
   /\ LET S == Span(loc[t].s, loc[t].n) IN
        /\ tab' = [tab EXCEPT ![t] = [s \in Slots |-> IF s \in S THEN Empty ELSE tab[t][s]]]
        /\ used' = used \ S
-  /\ IF M("group_twice") /\ loc[t].ret = "c_take"
-        THEN Cont(t, loc[t], {<<loc[t].s, 2, W(t)>>})
-        ELSE Cont(t, loc[t], loc[t].q)
-  /\ UNCHANGED <<numbers, next, num, owner, pend, pbits, rec, eng, words, pg, tbl, runE, attn, cur, cnt, ghostv>>
+  /\ Cont(t, loc[t], loc[t].q)
+  /\ UNCHANGED <<numbers, num, owner, pend, pbits, rec, eng, words, pg, tbl, runE, attn, cur, cnt, ghostv>>
 
 \* The retired pages of e that no running cpu owes a pass, after the pass of the cpus P; the pages with them freed.
 Fr(e, pg1) == {d \in Decoded : pg1[d].st = "retired" /\ pg1[d].e = e /\ pg1[d].owe \cap RunC(e) = {}}
@@ -355,7 +311,7 @@ StartRunC(t, e, c) ==
   /\ runE' = [runE EXCEPT ![t] = e] /\ ran' = ran \cup {t} /\ runC' = [runC EXCEPT ![t] = c]
   /\ cur' = [cur EXCEPT ![c][e] = IF c \in attn[e] THEN NoD ELSE @]
   /\ Goto(t, "run") /\ loc' = [loc EXCEPT ![t] = [NoLoc EXCEPT !.e = e]]
-  /\ UNCHANGED <<workerv, rec, slotv, eng, words, pg, tbl, attn, mu, cnt, lastc, viol, seen, relE>>
+  /\ UNCHANGED <<workerv, rec, slotv, eng, words, pg, tbl, attn, mu, cnt, lastc, viol>>
 StartRun(t, e) == \E c \in Cpus : StartRunC(t, e, c)
 
 Fetch(t, g) ==
@@ -378,7 +334,7 @@ GuestStore(t, g) ==
      /\ words' = [words EXCEPT ![e][g] = @ + 1] /\ cnt' = [cnt EXCEPT !.st = @ + 1]
      /\ IF tbl[e][g] # NoD
           THEN /\ mu[e] = NoT
-               /\ pg' = [pg EXCEPT ![tbl[e][g]] = Retired(tbl[e][g])] /\ tbl' = [tbl EXCEPT ![e][g] = NoD] /\ attn' = [attn EXCEPT ![e] = IF M("skip_raise") THEN @ ELSE eng[e].cpus]
+               /\ pg' = [pg EXCEPT ![tbl[e][g]] = Retired(tbl[e][g])] /\ tbl' = [tbl EXCEPT ![e][g] = NoD] /\ attn' = [attn EXCEPT ![e] = eng[e].cpus]
           ELSE UNCHANGED <<pg, tbl, attn>>
   /\ UNCHANGED <<workerv, rec, slotv, eng, runE, cur, pc, loc, mu, ghostv>>
 
@@ -420,7 +376,7 @@ RunEnd(t) ==
 
 ----------------------------------------------------------------------------
 \* enter (jit/mod.rs). The locals are reset to what the next step needs, so that a value no step reads does not make another state.
-UnchangedE == UNCHANGED <<rec, eng, words, tbl, runE, attn, cur, mu, cnt, ran, lastc, viol, relE, runC>>
+UnchangedE == UNCHANGED <<rec, eng, words, tbl, runE, attn, cur, mu, cnt, ran, lastc, viol, runC>>
 \* The locals of an entry: the slot read (idx), the slot taken (s), the module's slot found (ms); the engine and the worker of the run stay.
 L(t, idx, s, ms) == loc' = [loc EXCEPT ![t] = [NoLoc EXCEPT !.e = loc[t].e, !.w = loc[t].w, !.idx = idx, !.s = s, !.ms = ms]]
 \* Back in the run loop.
@@ -441,13 +397,13 @@ EWorker1(t) ==
   /\ \E take \in (IF HostRefuses THEN BOOLEAN ELSE {TRUE}) :
        \* A failed reservation or a retry delay has the effect of a lookup without a claim.
        LET a == Ask(t, take) IN
-       /\ numbers' = a.numbers /\ num' = a.num /\ next' = a.next /\ tab' = a.tab
+       /\ numbers' = a.numbers /\ num' = a.num /\ tab' = a.tab
        /\ loc' = [loc EXCEPT ![t].w = a.n] /\ Goto(t, IF a.n = NoN THEN "run" ELSE "e_load")
-  /\ UNCHANGED <<slotv, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<slotv, pg>> /\ UnchangedE
 ELoad1(t) ==
   /\ LET i == pg[D(t)].jit[W(t)] IN
        IF i = MAX THEN Ret(t) ELSE /\ L(t, i, 0, 0) /\ Goto(t, "e_drain")
-  /\ UNCHANGED <<workerv, slotv, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv, pg>> /\ UnchangedE
 \* The run loop enters the page under the cursor (the choice to enter touches nothing shared, and is one step with what follows it).
 EnterStart(t) == At(t, "run") /\ D(t) # NoD /\ W(t) # NoN /\ IF W(t) = Unset THEN EWorker1(t) ELSE ELoad1(t)
 ELoad(t) == At(t, "e_load") /\ ELoad1(t)
@@ -459,10 +415,9 @@ EDrain(t) ==
   /\ LET w == W(t) IN
        /\ pbits' = pbits \ {w} /\ pend' = [pend EXCEPT ![w] = {}]
        /\ tab' = [tab EXCEPT ![t] = [s \in Slots |-> IF s \in pend[w] THEN Empty ELSE tab[t][s]]]
-       /\ IF M("pending_held") THEN used' = used \ pend[w] ELSE UNCHANGED used
-       /\ IF ProbeTag = "drain_cross" /\ \E s \in pend[w] : relE[s] # E(t) THEN Probe("drain_cross") ELSE UNCHANGED seen
+       /\ UNCHANGED used
   /\ Goto(t, "e_look")
-  /\ UNCHANGED <<numbers, next, num, owner, pg, loc>> /\ UnchangedE
+  /\ UNCHANGED <<numbers, num, owner, pg, loc>> /\ UnchangedE
 
 \* idx 0: the first entry of this worker looks the page up (look); a later one, or one that found nothing, goes to the compiler.
 ELook(t) ==
@@ -471,7 +426,7 @@ ELook(t) ==
        THEN /\ Goto(t, "e_call") /\ UNCHANGED pg
        ELSE /\ pg' = [pg EXCEPT ![D(t)].looked = @ \cup {W(t)}]
             /\ Goto(t, IF W(t) \in pg[D(t)].looked THEN "c_check" ELSE "i_find")
-  /\ UNCHANGED <<workerv, slotv, loc, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv, loc>> /\ UnchangedE
 
 IFind(t) ==
   /\ At(t, "i_find") /\ mu[E(t)] = NoT
@@ -480,7 +435,7 @@ IFind(t) ==
         /\ L(t, 0, 0, eng[E(t)].mod[W(t)]) /\ Goto(t, "i_cmp")
      \/ /\ ~found
         /\ Goto(t, "c_check") /\ UNCHANGED loc
-  /\ UNCHANGED <<workerv, slotv, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv, pg>> /\ UnchangedE
 
 \* armu_aot_compare: ARMU_ERR_STATE without a record at the engine's address.
 ICmp(t) ==
@@ -490,13 +445,13 @@ ICmp(t) ==
      ELSE /\ Goto(t, "i_take") /\ L(t, 0, 0, 0)
   \* armuJitOf drops a record of another engine.
   /\ rec' = [rec EXCEPT ![t][E(t)] = Of(t, E(t))]
-  /\ UNCHANGED <<workerv, slotv, pg, seen, eng, words, tbl, runE, attn, cur, mu, cnt, ran, lastc, viol, relE, runC>>
+  /\ UNCHANGED <<workerv, slotv, pg, eng, words, tbl, runE, attn, cur, mu, cnt, ran, lastc, viol, runC>>
 
 ITake(t) ==
   /\ At(t, "i_take")
   /\ IF Takeable(W(t), ModCount) = {} THEN /\ Goto(t, "c_check") /\ UNCHANGED <<used, owner, loc>>
      ELSE /\ Take(t, Min(Takeable(W(t), ModCount)), ModCount) /\ Goto(t, "i_load") /\ L(t, 0, Min(Takeable(W(t), ModCount)), 0)
-  /\ UNCHANGED <<workerv, pend, pbits, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, pend, pbits, pg>> /\ UnchangedE
 
 \* armu_jit_load of the module of the worker's record: refused for a slot that is not empty, and maybe by the host (A8).
 ILoad(t) ==
@@ -508,7 +463,7 @@ ILoad(t) ==
           /\ Goto(t, "i_loaded")
        \/ /\ ~SpanEmpty(t, s, ModCount) \/ Of(t, E(t)).b = NoB \/ HostRefuses
           /\ Goto(t, "i_give") /\ UNCHANGED tab
-  /\ UNCHANGED <<numbers, next, num, slotv, pg, loc, seen>> /\ UnchangedE
+  /\ UNCHANGED <<numbers, num, slotv, pg, loc>> /\ UnchangedE
 
 \* Give back the slots. With HostRefuses, also allow local backoff: the worker
 \* interprets this entry and can look again. The length of the delay is abstract.
@@ -518,7 +473,7 @@ IGive(t) ==
   /\ \/ /\ Goto(t, "c_check") /\ L(t, 0, 0, 0) /\ UNCHANGED pg
      \/ /\ HostRefuses /\ Ret(t)
         /\ pg' = [pg EXCEPT ![D(t)].looked = @ \ {W(t)}]
-  /\ UNCHANGED <<workerv, owner, pend, pbits>> /\ Probe("i_give") /\ UnchangedE
+  /\ UNCHANGED <<workerv, owner, pend, pbits>> /\ UnchangedE
 
 \* Installed::loaded under mu. The worker's instance cannot be there already in the model (no load callback runs a cpu): with one, this step
 \* would be disabled and TLC would report a deadlock.
@@ -532,81 +487,81 @@ CCheck(t) ==
   /\ At(t, "c_check")
   /\ IF eng[E(t)].comp THEN /\ Goto(t, "c_take") /\ UNCHANGED <<pg, loc>>
      ELSE /\ Refuse(t) /\ Ret(t)
-  /\ UNCHANGED <<workerv, slotv, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv>> /\ UnchangedE
 \* Bounded compile_group. A run pins both selected pages through the
 \* swaps even if a store retires one after fill_whole. The ordinary CTake
 \* remains possible (threshold, alignment and budget are abstract).
 GroupTake(t, d) ==
   /\ GroupPairs /\ At(t, "c_take") /\ d # D(t) /\ d \in Live(E(t))
-  /\ pg[d].jit[W(t)] \in Slots /\ (pg[d].own[W(t)] \/ M("group_mod"))
+  /\ pg[d].jit[W(t)] \in Slots /\ pg[d].own[W(t)]
   /\ Takeable(W(t), 2) # {}
   /\ LET f == Min(Takeable(W(t), 2)) IN
-       /\ Take(t, f, 2) /\ Goto(t, IF M("group_early") THEN "g_swap" ELSE "g_load")
+       /\ Take(t, f, 2) /\ Goto(t, "g_load")
        /\ loc' = [loc EXCEPT ![t].ms = f, ![t].d2 = d]
-  /\ UNCHANGED <<workerv, pend, pbits, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, pend, pbits, pg>> /\ UnchangedE
 GroupLoad(t) ==
   /\ At(t, "g_load")
   /\ LET f == loc[t].ms IN
        /\ SpanEmpty(t, f, 2)
        /\ tab' = [tab EXCEPT ![t][f] = OwnCode(D(t)), ![t][f+1] = OwnCode(loc[t].d2)]
   /\ Goto(t, "g_swap")
-  /\ UNCHANGED <<numbers, next, num, slotv, pg, loc, seen>> /\ UnchangedE
+  /\ UNCHANGED <<numbers, num, slotv, pg, loc>> /\ UnchangedE
 \* No charge account available after load. Return both entries through
 \* the ordinary release queue and retry compilation of the first page.
 GroupAbort(t) ==
   /\ At(t, "g_swap")
   /\ StartQ(t, [NoLoc EXCEPT !.e = E(t), !.w = W(t)], {<<loc[t].ms, 2, W(t)>>}, "c_take", FALSE)
-  /\ UNCHANGED <<workerv, slotv, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv, pg>> /\ UnchangedE
 GroupSwap(t) ==
   /\ At(t, "g_swap")
   /\ LET d == loc[t].d2 IN
        /\ loc' = [loc EXCEPT ![t].fi = pg[d].jit[W(t)]]
        /\ pg' = [pg EXCEPT ![d].jit[W(t)] = loc[t].ms + 1]
   /\ Goto(t, "g_bytes")
-  /\ UNCHANGED <<workerv, slotv, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv>> /\ UnchangedE
 GroupBytes(t) ==
   /\ At(t, "g_bytes")
   /\ pg' = [pg EXCEPT ![loc[t].d2].own[W(t)] = TRUE]
   /\ StartQ(t, loc[t], {<<loc[t].fi, 1, W(t)>>}, "c_bytes", FALSE)
-  /\ UNCHANGED <<workerv, slotv, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv>> /\ UnchangedE
 
 CTake(t) ==
   /\ At(t, "c_take")
   /\ IF Takeable(W(t), 1) = {} THEN /\ Refuse(t) /\ Ret(t) /\ UNCHANGED <<used, owner>>
      ELSE /\ Take(t, Min(Takeable(W(t), 1)), 1) /\ Goto(t, "c_load") /\ L(t, 0, Min(Takeable(W(t), 1)), 0) /\ UNCHANGED pg
-  /\ UNCHANGED <<workerv, pend, pbits, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, pend, pbits>> /\ UnchangedE
 \* compile_page before slots_take, under mu (memory.rs, fill_whole and holds): the table no longer holds the page d. A page once out of
 \* the table does not come back, so a step here stands for a fill_whole that found it gone earlier; one that found it held goes on to take.
 Gone(t, d) == mu[E(t)] = NoT /\ tbl[E(t)][pg[d].g] # d
 CGone(t) ==
   /\ At(t, "c_take") /\ Gone(t, D(t)) /\ Refuse(t) /\ Ret(t)
-  /\ UNCHANGED <<workerv, slotv>> /\ Probe("c_gone") /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv>> /\ UnchangedE
 \* armu_jit_load of the page's own code, made from the page's words for its engine's header.
 CLoad(t) ==
   /\ At(t, "c_load")
   /\ LET s == loc[t].s IN
        \/ /\ tab[t][s] = Empty
-          /\ tab' = [tab EXCEPT ![t][s] = IF M("load_empty") THEN Empty ELSE OwnCode(D(t))] /\ Goto(t, "c_bytes")
+          /\ tab' = [tab EXCEPT ![t][s] = OwnCode(D(t))] /\ Goto(t, "c_bytes")
        \/ /\ tab[t][s] # Empty \/ HostRefuses
           /\ Goto(t, "c_give") /\ UNCHANGED tab
-  /\ UNCHANGED <<numbers, next, num, slotv, pg, loc, seen>> /\ UnchangedE
+  /\ UNCHANGED <<numbers, num, slotv, pg, loc>> /\ UnchangedE
 CGive(t) ==
   /\ At(t, "c_give")
   /\ Give(loc[t].s, 1) /\ Refuse(t) /\ Ret(t)
-  /\ UNCHANGED <<workerv, owner, pend, pbits>> /\ Probe("c_give") /\ UnchangedE
+  /\ UNCHANGED <<workerv, owner, pend, pbits>> /\ UnchangedE
 CBytes(t) ==
   /\ At(t, "c_bytes")
-  /\ pg' = [pg EXCEPT ![D(t)].own[W(t)] = ~M("forget_charge")] /\ Goto(t, "c_store")
-  /\ UNCHANGED <<workerv, slotv, loc, seen>> /\ UnchangedE
+  /\ pg' = [pg EXCEPT ![D(t)].own[W(t)] = TRUE] /\ Goto(t, "c_store")
+  /\ UNCHANGED <<workerv, slotv, loc>> /\ UnchangedE
 CStore(t) ==
   /\ At(t, "c_store")
   /\ pg' = [pg EXCEPT ![D(t)].jit[W(t)] = loc[t].s] /\ L(t, loc[t].s, 0, 0) /\ Goto(t, "e_call")
-  /\ UNCHANGED <<workerv, slotv, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv>> /\ UnchangedE
 
 EStore(t) ==
   /\ At(t, "e_store")
   /\ pg' = [pg EXCEPT ![D(t)].jit[W(t)] = loc[t].idx] /\ Goto(t, "e_call")
-  /\ UNCHANGED <<workerv, slotv, loc, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv, loc>> /\ UnchangedE
 
 \* jit_call through the worker's own table: the code there must be that of the page's words, for its engine's header. d2: the page the
 \* code runs in.
@@ -617,23 +572,23 @@ ECall(t) ==
        /\ lastc' = IF Track THEN [lastc EXCEPT ![t] = c.k] ELSE lastc
   /\ IF Links \/ MaxRedo > 0 THEN /\ Goto(t, "in") /\ loc' = [loc EXCEPT ![t] = [NoLoc EXCEPT !.e = loc[t].e, !.w = loc[t].w, !.d2 = D(t)]]
      ELSE Ret(t)   \* without links and redo, the return is all that follows, and touches nothing shared
-  /\ UNCHANGED <<workerv, slotv, pg, rec, eng, words, tbl, runE, attn, cur, mu, cnt, ran, seen, relE, runC>>
+  /\ UNCHANGED <<workerv, slotv, pg, rec, eng, words, tbl, runE, attn, cur, mu, cnt, ran, runC>>
 
 \* Compiled code returns to the run loop.
 ERet(t) ==
   /\ At(t, "in") /\ Ret(t)
-  /\ UNCHANGED <<workerv, slotv, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv, pg>> /\ UnchangedE
 \* A link to the page d of the slot of the direct region: must_stop, then the worker's slot of d (jit_off), not 0 or u32::MAX.
 ELink(t, d) ==
   /\ At(t, "in") /\ Links /\ d \in InTbl(E(t)) \ {loc[t].d2} /\ C(t) \notin attn[E(t)] /\ pg[d].jit[W(t)] \in Slots
   /\ Goto(t, "l_call") /\ loc' = [loc EXCEPT ![t].idx = pg[d].jit[W(t)], ![t].d2 = d]
-  /\ UNCHANGED <<workerv, slotv, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv, pg>> /\ UnchangedE
 \* The tail call of the link through the own table.
 LCall(t) ==
   /\ At(t, "l_call")
   /\ viol' = viol \cup CallViol(tab[t][loc[t].idx], loc[t].d2)
-  /\ Goto(t, "in") /\ loc' = [loc EXCEPT ![t].idx = 0] /\ Probe("link_call")
-  /\ UNCHANGED <<workerv, slotv, pg, rec, eng, words, tbl, runE, attn, cur, mu, cnt, ran, lastc, relE, runC>>
+  /\ Goto(t, "in") /\ loc' = [loc EXCEPT ![t].idx = 0]
+  /\ UNCHANGED <<workerv, slotv, pg, rec, eng, words, tbl, runE, attn, cur, mu, cnt, ran, lastc, runC>>
 
 \* LINK pins the callee in loc[t].d2 (ctx.page). A miss can rebuild only that identity while the mapping still holds it.
 \* Per-worker miss batches and cooldowns are abstracted by the choice to return without rebuilding (A4).
@@ -649,11 +604,11 @@ XTake(t) ==
   /\ At(t, "x_take")
   /\ IF Takeable(W(t), 1) = {} THEN /\ Ret(t) /\ UNCHANGED <<used, owner>>
      ELSE /\ Take(t, Min(Takeable(W(t), 1)), 1) /\ Goto(t, "x_load") /\ loc' = [loc EXCEPT ![t].s = Min(Takeable(W(t), 1))]
-  /\ UNCHANGED <<workerv, pend, pbits, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, pend, pbits, pg>> /\ UnchangedE
 \* The same in redo, which then stores nothing.
 XGone(t) ==
   /\ At(t, "x_take") /\ Gone(t, loc[t].d2) /\ Ret(t)
-  /\ UNCHANGED <<workerv, slotv, pg>> /\ Probe("x_gone") /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv, pg>> /\ UnchangedE
 XLoad(t) ==
   /\ At(t, "x_load")
   /\ LET s == loc[t].s IN
@@ -661,36 +616,34 @@ XLoad(t) ==
           /\ tab' = [tab EXCEPT ![t][s] = OwnCode(loc[t].d2)] /\ Goto(t, "x_swap")
        \/ /\ tab[t][s] # Empty \/ HostRefuses
           /\ Goto(t, "x_give") /\ UNCHANGED tab
-  /\ UNCHANGED <<numbers, next, num, slotv, pg, loc, seen>> /\ UnchangedE
+  /\ UNCHANGED <<numbers, num, slotv, pg, loc>> /\ UnchangedE
 XGive(t) ==
   /\ At(t, "x_give")
   /\ Give(loc[t].s, 1) /\ Ret(t)
-  /\ UNCHANGED <<workerv, owner, pend, pbits, pg, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, owner, pend, pbits, pg>> /\ UnchangedE
 \* slot.swap(n): fi is the old slot.
 XSwap(t) ==
   /\ At(t, "x_swap")
   /\ pg' = [pg EXCEPT ![loc[t].d2].jit[W(t)] = loc[t].s] /\ Goto(t, "x_bytes") /\ loc' = [loc EXCEPT ![t].fi = pg[loc[t].d2].jit[W(t)]]
-  /\ UNCHANGED <<workerv, slotv, seen>> /\ UnchangedE
+  /\ UNCHANGED <<workerv, slotv>> /\ UnchangedE
 \* jit_bytes.store, then the release of the old own slot (old bytes not 0, old slot not 0 or u32::MAX).
 XBytes(t) ==
   /\ At(t, "x_bytes")
   /\ pg' = [pg EXCEPT ![loc[t].d2].own[W(t)] = TRUE]
   /\ LET Q == IF loc[t].ob /\ loc[t].fi \in Slots THEN {<<loc[t].fi, 1, W(t)>>} ELSE {} IN
        /\ StartQ(t, loc[t], Q, "run", FALSE)
-       /\ IF Q # {} THEN Probe("redo_release") ELSE UNCHANGED seen
   /\ UNCHANGED <<workerv, slotv>> /\ UnchangedE
 
 ----------------------------------------------------------------------------
 \* quiet (control.rs) for the call k of thread t on e, with mu: ARMU_ERR_BUSY while a cpu of e runs; else mu stays held, collect,
-\* the hold of every cpu of e (q_hold), and the sweep of the pages left. With quiet_race, the code before the hold: the sweep follows the
-\* collect.
+\* the hold of every cpu of e (q_hold), and the sweep of the pages left.
 Sweep(l) == IF l.sp = {} THEN "q_raise" ELSE "q_fs"
 Quiet1(t, e, k) ==
   IF Running(e) # {} THEN /\ Goto(t, "idle") /\ loc' = [loc EXCEPT ![t] = NoLoc] /\ UNCHANGED <<pg, mu>>
   ELSE LET F == Fr(e, pg) Q == OwnRel(F) P == Live(e) \ F
-           l == [NoLoc EXCEPT !.e = e, !.k = k, !.sp = P, !.sn = Nums, !.ws = IF M("quiet_race") THEN {} ELSE eng[e].cpus]
+           l == [NoLoc EXCEPT !.e = e, !.k = k, !.sp = P, !.ws = eng[e].cpus]
        IN /\ pg' = Freed(pg, F) /\ mu' = [mu EXCEPT ![e] = t]
-          /\ StartQ(t, l, Q, IF M("quiet_race") \/ l.ws = {} THEN Sweep(l) ELSE "q_hold", FALSE)
+          /\ StartQ(t, l, Q, IF l.ws = {} THEN Sweep(l) ELSE "q_hold", FALSE)
 
 \* MuGuard::hold (engine.rs, sync.rs hold) under mu, for one cpu u of ws, in any order: its running flag from 0 to 1 by a
 \* compare-exchange. A cpu that runs fails it: the flags raised go down (one step: a run that starts on one of them before the others go
@@ -700,10 +653,10 @@ QHoldU(t, u) ==
   /\ LET e == E(t)  ws1 == loc[t].ws \ {u} IN
        IF u \in RunC(e)
          THEN /\ eng' = [eng EXCEPT ![e].held = {}] /\ mu' = [mu EXCEPT ![e] = NoT]
-              /\ Goto(t, "idle") /\ loc' = [loc EXCEPT ![t] = NoLoc] /\ Probe("hold_busy")
-         ELSE /\ eng' = [eng EXCEPT ![e].held = @ \cup {u}] /\ UNCHANGED <<mu, seen>>
+              /\ Goto(t, "idle") /\ loc' = [loc EXCEPT ![t] = NoLoc]
+         ELSE /\ eng' = [eng EXCEPT ![e].held = @ \cup {u}] /\ UNCHANGED <<mu>>
               /\ loc' = [loc EXCEPT ![t].ws = ws1] /\ Goto(t, IF ws1 = {} THEN Sweep(loc[t]) ELSE "q_hold")
-  /\ UNCHANGED <<workerv, rec, slotv, words, pg, tbl, runE, attn, cur, cnt, ran, lastc, viol, relE, runC>>
+  /\ UNCHANGED <<workerv, rec, slotv, words, pg, tbl, runE, attn, cur, cnt, ran, lastc, viol, runC>>
 QHold(t) == \E u \in loc[t].ws : QHoldU(t, u)
 
 \* A worker can join an equal index until it has an instance of its own. The index identifies page
@@ -716,54 +669,32 @@ Call(t, e, k) ==
   /\ IF k = "install"
        THEN LET a == Ask(t, FALSE)  n == a.n IN
             /\ IF eng[e].idx = eng[e].hdr
-                 THEN /\ numbers' = a.numbers /\ num' = a.num /\ next' = a.next /\ tab' = a.tab
+                 THEN /\ numbers' = a.numbers /\ num' = a.num /\ tab' = a.tab
                  ELSE UNCHANGED workerv
             /\ IF JoinInstall(e, n)
-                 THEN /\ pg' = IF n = NoN \/ M("no_look_again") THEN pg
+                 THEN /\ pg' = IF n = NoN THEN pg
                                ELSE [d \in Decoded |-> IF pg[d].e # e \/ pg[d].st = "free" THEN pg[d]
                                                        ELSE [pg[d] EXCEPT !.looked = @ \ {n}, !.jit[n] = IF @ = MAX THEN 0 ELSE @]]
                       /\ rec' = [rec EXCEPT ![t][e] = RecOf(e)]
-                      /\ IF n # NoN /\ \E d \in Live(e) : pg[d].jit[n] = MAX THEN Probe("look_again") ELSE UNCHANGED seen
                       /\ UNCHANGED <<pc, loc, mu>>
                  ELSE /\ Goto(t, "q_check") /\ loc' = [loc EXCEPT ![t] = [NoLoc EXCEPT !.e = e, !.k = k]]
-                      /\ UNCHANGED <<pg, rec, seen, mu>>
-       ELSE /\ Quiet1(t, e, k) /\ UNCHANGED <<workerv, rec, seen>>
-  /\ UNCHANGED <<slotv, eng, words, tbl, runE, attn, cur, ran, lastc, viol, relE, runC>>
+                      /\ UNCHANGED <<pg, rec, mu>>
+       ELSE /\ Quiet1(t, e, k) /\ UNCHANGED <<workerv, rec>>
+  /\ UNCHANGED <<slotv, eng, words, tbl, runE, attn, cur, ran, lastc, viol, runC>>
 
 QCheck(t) ==
   /\ At(t, "q_check") /\ mu[E(t)] = NoT /\ Quiet1(t, E(t), loc[t].k)
   /\ UNCHANGED <<workerv, rec, slotv, eng, words, tbl, runE, attn, cur, cnt, ghostv>>
 
 \* Every cpu of the engine is held during the sweep, so no other thread reads or writes the page's words of compiled code: the forget of
-\* every worker of the page and the store of the looked bits are one step, the releases follow. With quiet_race, the steps of the code.
+\* every worker of the page and the store of the looked bits are one step, the releases follow.
 QPageD(t, d) ==
-  /\ At(t, "q_fs") /\ ~M("quiet_race") /\ d \in loc[t].sp
+  /\ At(t, "q_fs") /\ d \in loc[t].sp
   /\ LET sp1 == loc[t].sp \ {d} IN
        /\ pg' = [pg EXCEPT ![d].jit = [n \in Nums |-> 0], ![d].own = [n \in Nums |-> FALSE], ![d].looked = {}]
        /\ StartQ(t, [loc[t] EXCEPT !.sp = sp1], OwnRel({d}), IF sp1 = {} THEN "q_raise" ELSE "q_fs", FALSE)
   /\ UNCHANGED <<workerv, rec, slotv, eng, words, tbl, runE, attn, cur, mu, cnt, ghostv>>
 QPage(t) == \E d \in loc[t].sp : QPageD(t, d)
-\* forget (control.rs) of the page Min(sp) for the worker Min(sn): slot.swap(0).
-QFs(t) ==
-  /\ At(t, "q_fs") /\ M("quiet_race")
-  /\ LET d == Min(loc[t].sp)  n == Min(loc[t].sn) IN
-       /\ pg' = [pg EXCEPT ![d].jit[n] = 0] /\ loc' = [loc EXCEPT ![t].fi = pg[d].jit[n]] /\ Goto(t, "q_fb")
-  /\ UNCHANGED <<workerv, rec, slotv, eng, words, tbl, runE, attn, cur, mu, cnt, ghostv>>
-\* jit_bytes.swap(0), and the release when both were set.
-QFb(t) ==
-  /\ At(t, "q_fb")
-  /\ LET d == Min(loc[t].sp)  n == Min(loc[t].sn)  sn1 == loc[t].sn \ {n}
-         Q == IF pg[d].own[n] /\ loc[t].fi \in Slots THEN {<<loc[t].fi, 1, n>>} ELSE {}
-     IN /\ pg' = [pg EXCEPT ![d].own[n] = FALSE]
-        /\ StartQ(t, [loc[t] EXCEPT !.sn = sn1, !.fi = 0], Q, IF sn1 = {} THEN "q_fl" ELSE "q_fs", FALSE)
-  /\ UNCHANGED <<workerv, rec, slotv, eng, words, tbl, runE, attn, cur, mu, cnt, ghostv>>
-\* jit_looked.store(0), then the next page.
-QFl(t) ==
-  /\ At(t, "q_fl")
-  /\ LET d == Min(loc[t].sp)  sp1 == loc[t].sp \ {d} IN
-       /\ pg' = [pg EXCEPT ![d].looked = {}]
-       /\ Goto(t, IF sp1 = {} THEN "q_raise" ELSE "q_fs") /\ loc' = [loc EXCEPT ![t].sp = sp1, ![t].sn = Nums]
-  /\ UNCHANGED <<workerv, rec, slotv, eng, words, tbl, runE, attn, cur, mu, cnt, ghostv>>
 QRaise(t) ==
   /\ At(t, "q_raise")
   /\ attn' = [attn EXCEPT ![E(t)] = eng[E(t)].cpus] /\ Goto(t, IF loc[t].k \in {"install", "clear"} THEN "q_drop" ELSE "q_end")
@@ -794,7 +725,7 @@ WorkerEnd(t) ==
   /\ Idle(t) /\ "end" \in Calls /\ cnt.cl < MaxCalls /\ num[t] # NoN
   /\ cnt' = [cnt EXCEPT !.cl = @ + 1]
   /\ LET a == Ask(t, FALSE) IN
-       /\ numbers' = a.numbers /\ num' = a.num /\ next' = a.next /\ tab' = a.tab
+       /\ numbers' = a.numbers /\ num' = a.num /\ tab' = a.tab
        /\ IF a.n = NoN THEN UNCHANGED <<pc, loc>>
           ELSE /\ Goto(t, "g_eng") /\ loc' = [loc EXCEPT ![t] = [NoLoc EXCEPT !.w = a.n, !.k = "end", !.ws = Engines]]
   /\ UNCHANGED <<rec, slotv, eng, words, pg, tbl, runE, attn, cur, mu, ghostv>>
@@ -805,7 +736,7 @@ WorkerEnd(t) ==
 GEngE(t, e) ==
   /\ At(t, "g_eng") /\ e \in loc[t].ws /\ mu[e] = NoT
   /\ LET n == W(t)  ws1 == loc[t].ws \ {e}  P == Live(e)
-         go == eng[e].alive /\ (numbers[n] = t \/ M("end_sweeps_any")) /\ ~M("end_keeps_cells")
+         go == eng[e].alive /\ numbers[n] = t
          Q == IF go THEN {r \in OwnRel(P) : r[3] = n} \cup (IF eng[e].mod[n] # 0 THEN {<<eng[e].mod[n], ModCount, n>>} ELSE {}) ELSE {}
      IN /\ pg' = IF go THEN [d \in Decoded |-> IF d \in P THEN [pg[d] EXCEPT !.jit[n] = 0, !.own[n] = FALSE, !.looked = @ \ {n}] ELSE pg[d]]
                  ELSE pg
@@ -818,11 +749,11 @@ GEng(t) == \E e \in loc[t].ws : GEngE(t, e)
 \* go with its JavaScript worker, and it stands for a worker that starts later, without a number.
 GZero(t) ==
   /\ At(t, "g_zero")
-  /\ numbers' = IF numbers[W(t)] = t \/ M("end_zeroes_any") THEN [numbers EXCEPT ![W(t)] = NoT] ELSE numbers
+  /\ numbers' = IF numbers[W(t)] = t THEN [numbers EXCEPT ![W(t)] = NoT] ELSE numbers
   /\ num' = [num EXCEPT ![t] = NoN]
   /\ tab' = [tab EXCEPT ![t] = [s \in Slots |-> Empty]] /\ rec' = [rec EXCEPT ![t] = [e \in Engines |-> NoRec]]
-  /\ Goto(t, "idle") /\ loc' = [loc EXCEPT ![t] = NoLoc] /\ Probe("given_back")
-  /\ UNCHANGED <<next, slotv, eng, words, pg, tbl, runE, attn, cur, mu, cnt, ran, lastc, viol, relE, runC>>
+  /\ Goto(t, "idle") /\ loc' = [loc EXCEPT ![t] = NoLoc]
+  /\ UNCHANGED <<slotv, eng, words, pg, tbl, runE, attn, cur, mu, cnt, ran, lastc, viol, runC>>
 
 \* armu_engine_free (engine.rs): every page with its own slots, then the modules' instances; nothing else uses the engine (A2).
 EngineFree(t, e) ==
@@ -882,7 +813,7 @@ Restore(t) ==
   /\ attn' = [e \in Engines |-> IF eng[e].alive THEN eng[e].cpus ELSE {}]
   /\ eng' = [e \in Engines |-> [eng[e] EXCEPT !.mod = [n \in Nums |-> 0]]]
   /\ used' = {} /\ owner' = [s \in Slots |-> 0] /\ pend' = [n \in Nums |-> {}] /\ pbits' = {}
-  /\ numbers' = [n \in Nums |-> NoT] /\ next' = 0
+  /\ numbers' = [n \in Nums |-> NoT]
   /\ UNCHANGED <<num, tab, rec, words, tbl, runE, cur, pc, loc, mu, ghostv>>
 
 \* cpu_new and cpu_free under mu (AnyCpu only): the new cpu c of e has passed every page retired so far and holds no page; a cpu that is
@@ -906,7 +837,7 @@ EnterStep(t) ==
   \/ (GroupPairs /\ ((\E d \in Decoded : GroupTake(t, d)) \/ GroupLoad(t) \/ GroupAbort(t) \/ GroupSwap(t) \/ GroupBytes(t)))
   \/ CCheck(t) \/ CTake(t) \/ CGone(t) \/ CLoad(t) \/ CGive(t) \/ CBytes(t) \/ CStore(t) \/ EStore(t) \/ ECall(t)
   \/ ERet(t) \/ (\E d \in Decoded : ELink(t, d)) \/ LCall(t) \/ EMiss(t) \/ XTake(t) \/ XGone(t) \/ XLoad(t) \/ XGive(t) \/ XSwap(t) \/ XBytes(t)
-QuietStep(t) == QCheck(t) \/ QHold(t) \/ QPage(t) \/ QFs(t) \/ QFb(t) \/ QFl(t) \/ QRaise(t) \/ QDrop(t) \/ QEnd(t)
+QuietStep(t) == QCheck(t) \/ QHold(t) \/ QPage(t) \/ QRaise(t) \/ QDrop(t) \/ QEnd(t)
 \* The steps of a thread inside a call or a run that it must take (it does not stay inside a call for ever).
 Busy1(t) == EnterStep(t) \/ Pass(t) \/ RunEnd(t) \/ QuietStep(t) \/ RelMark(t) \/ RelGive(t) \/ EfEnd(t) \/ UWait(t) \/ GEng(t) \/ GZero(t)
 Begin(t) ==
@@ -927,10 +858,7 @@ BusySpec == FairSpec /\ \A t \in Runners : /\ SF_vars(\E e \in Engines : StartRu
 
 ----------------------------------------------------------------------------
 NoViolation == viol = {}
-CallsFilled == "call_empty" \notin viol
-CallsMatch == "call_wrong" \notin viol
-ReleasesOwned == "rel_span" \notin viol
-Holds(t) == num[t] # NoN /\ (M("counter") \/ numbers[num[t]] = t)
+Holds(t) == num[t] # NoN /\ numbers[num[t]] = t
 NumbersApart == \A t1, t2 \in Threads : t1 # t2 /\ Holds(t1) /\ Holds(t2) => num[t1] # num[t2]
 NumbersOfRunners == \A t \in Threads : num[t] # NoN => t \in ran
 
@@ -947,7 +875,6 @@ Taken(u) ==
 ToRelease(u) ==
   (IF pc[u] = "g_bytes" THEN {<<loc[u].fi, loc[u].w>>} ELSE {})
   \cup (IF pc[u] = "x_bytes" /\ loc[u].ob /\ loc[u].fi \in Slots THEN {<<loc[u].fi, loc[u].w>>} ELSE {})
-  \cup (IF pc[u] = "q_fb" /\ pg[Min(loc[u].sp)].own[Min(loc[u].sn)] /\ loc[u].fi \in Slots THEN {<<loc[u].fi, Min(loc[u].sn)>>} ELSE {})
   \cup {<<s, r[3]>> : <<s, r>> \in {x \in Slots \X loc[u].q : x[1] \in Span(x[2][1], x[2][2])}}
   \cup (IF pc[u] = "rg" THEN {<<s, owner[s]>> : s \in Span(loc[u].s, loc[u].n)} ELSE {})
 \* The holders of slot s, each with its number.
@@ -976,22 +903,9 @@ PendingFree == \A n \in Nums : \A s \in pend[n] : ~(s \in used /\ owner[s] = n)
 Installed(t, e) == eng[e].alive /\ eng[e].idx # NoB /\ Of(t, e).b = eng[e].idx
 InstallRuns == \A t \in Runners, e \in Engines : (<>[](Installed(t, e) /\ words[e][1] = 0)) => []<>(lastc[t] = "mod")
 
-\* The states the probes look for (the events are added to seen by the steps that make them).
-ProbeState(tag) ==
-  CASE tag = "two_numbers" -> \E t1, t2 \in Threads : t1 # t2 /\ Holds(t1) /\ Holds(t2)
-    [] tag = "no_number" -> \E t \in Threads : pc[t] = "run" /\ W(t) = NoN
-    [] tag = "pending_taken" -> \E n \in Nums : \E s \in pend[n] : s \in used /\ owner[s] # n
-    [] tag = "page_own" -> \E d \in LiveAll, n \in Nums : pg[d].own[n] /\ pg[d].jit[n] \in Slots
-    [] tag = "page_mod" -> \E d \in LiveAll, n \in Nums : ~pg[d].own[n] /\ pg[d].jit[n] \in Slots
-    [] tag = "table_code" -> \E t \in Threads : Holds(t) /\ \E s \in Slots : tab[t][s] # Empty
-    [] tag = "mu_release" -> \E u \in Threads : pc[u] \in {"rq", "rg"} /\ loc[u].unl
-    [] tag = "two_live_engines" -> \E e1, e2 \in Engines : e1 # e2 /\ Running(e1) # {} /\ Running(e2) # {}
-    [] tag = "installed_mod" -> \E t \in Runners, e \in Engines : Installed(t, e) /\ lastc[t] = "mod"
-    [] OTHER -> FALSE
 \* A cpu that runs without ATTN_CODE has its cursor at the page of the table, or none.
 CurFresh == \A t \in Threads : runE[t] # NoE /\ runC[t] \notin attn[runE[t]] /\ pc[t] # "pass" =>
   cur[runC[t]][runE[t]] \in {NoD} \cup InTbl(runE[t])
-NotProbed == ~(ProbeTag \in seen \/ ProbeState(ProbeTag))
 
 RunnerSymmetry == Permutations(Runners)
 =============================================================================

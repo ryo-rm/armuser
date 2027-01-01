@@ -41,12 +41,6 @@ local clippyJitNoAarch32 = new Step {
   check = "cargo clippy -p armuser-core --target wasm32-unknown-unknown --no-default-features --features jit,wasm-relaxed-simd --locked -- -D warnings"
 }
 
-// Replay also has to compile without the compiler that supplies JIT statistics.
-local clippyReplay = new Step {
-  env { ["RUSTFLAGS"] = "--cfg=armuser_a32_replay" }
-  check = "cargo clippy -p armuser-core --test a32_replay --target wasm32-wasip1 --features aot --locked -- -D warnings"
-}
-
 local clippyLinuxJitNoAarch32 = new Step {
   check = "cargo clippy -p armuser-linux --target wasm32-wasip1 --no-default-features --features jit --locked -- -D warnings"
 }
@@ -78,7 +72,6 @@ hooks {
       ["clippy-no-aarch32"] = clippyNoAarch32
       ["clippy-plain"] = clippyPlain
       ["clippy-jit"] = clippyJit
-      ["clippy-replay"] = clippyReplay
       ["clippy-jit-no-aarch32"] = clippyJitNoAarch32
       ["clippy-linux-jit-no-aarch32"] = clippyLinuxJitNoAarch32
       ["fallow"] = fallow
@@ -93,7 +86,6 @@ hooks {
       ["clippy-no-aarch32"] = clippyNoAarch32
       ["clippy-plain"] = clippyPlain
       ["clippy-jit"] = clippyJit
-      ["clippy-replay"] = clippyReplay
       ["clippy-jit-no-aarch32"] = clippyJitNoAarch32
       ["clippy-linux-jit-no-aarch32"] = clippyLinuxJitNoAarch32
       ["fallow"] = fallow

@@ -3,16 +3,23 @@ use crate::syscall::calls::sockets_state::{Addr, UnixSocket, AF_UNIX, TCP_CLOSE,
 use crate::Proc;
 use armuser_linux_logic::errno::Errno;
 use armuser_linux_logic::io::byte_count;
+use armuser_linux_logic::sockets::netlink::{UnixDiag, UnixDump};
 use std::io::{Cursor, Write};
 
 impl Proc {
     pub(super) fn unix_text(&self, charged: u64) -> Result<Vec<u8>, Errno> {
+        self.unix_rows(charged, None)
+    }
+
+    pub(crate) fn unix_rows(&self, charged: u64, dump: Option<UnixDump>) -> Result<Vec<u8>, Errno> {
         // A refresh can reuse the bytes already charged to this open file.
         let held = self.h.state().ipc.try_borrow().map_err(|_| Errno::EIO)?.held();
         let limit = self.ipc_cap().saturating_sub(held).saturating_add(charged);
         let family = u8::try_from(AF_UNIX).map_err(|_| Errno::EIO)?;
-        let mut rows = ArmuHostSockRows { family, text: Vec::new(), limit, error: None };
-        rows.append(b"Num       RefCount Protocol Flags    Type St Inode Path\n")?;
+        let mut rows = ArmuHostSockRows { family, dump, bytes: Vec::new(), limit, error: None };
+        if dump.is_none() {
+            rows.append(b"Num       RefCount Protocol Flags    Type St Inode Path\n")?;
+        }
         for socket in self.unix_sockets()? {
             rows.socket(socket)?;
         }
@@ -23,7 +30,7 @@ impl Proc {
         if result != 0 {
             return Err(Errno::from_negated(i64::from(result)).unwrap_or(Errno::EIO));
         }
-        Ok(rows.text)
+        Ok(rows.bytes)
     }
 }
 
@@ -52,9 +59,6 @@ impl TryFrom<&ArmuHostSockDiag> for UnixSocket {
         };
         let len = usize::try_from(row.name_len).map_err(|_| Errno::EIO)?;
         let bytes = row.name.get(..len).ok_or(Errno::EIO)?;
-        if bytes.contains(&b'\n') {
-            return Err(Errno::EIO);
-        }
         let copy = |bytes: &[u8]| {
             let mut name = Vec::new();
             name.try_reserve_exact(bytes.len()).map_err(|_| Errno::ENOMEM)?;
@@ -86,15 +90,26 @@ impl ArmuHostSockRows {
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), Errno> {
-        if byte_count(bytes.len()) > self.limit.saturating_sub(byte_count(self.text.len())) {
+        if byte_count(bytes.len()) > self.limit.saturating_sub(byte_count(self.bytes.len())) {
             return Err(Errno::ENOMEM);
         }
-        self.text.try_reserve(bytes.len()).map_err(|_| Errno::ENOMEM)?;
-        self.text.extend_from_slice(bytes);
+        self.bytes.try_reserve(bytes.len()).map_err(|_| Errno::ENOMEM)?;
+        self.bytes.extend_from_slice(bytes);
         Ok(())
     }
 
     fn socket(&mut self, socket: UnixSocket) -> Result<(), Errno> {
+        if let Some(dump) = self.dump {
+            let state = match (socket.flags, socket.state) {
+                (0x10000, _) => TCP_LISTEN,
+                (_, 1) => TCP_CLOSE,
+                _ => TCP_ESTABLISHED,
+            };
+            let name = socket.name.encode(AF_UNIX);
+            let kind = u8::try_from(socket.kind).map_err(|_| Errno::EIO)?;
+            let inode = u32::try_from(socket.inode).map_err(|_| Errno::EOVERFLOW)?;
+            return self.append(&dump.message(UnixDiag { kind, state, inode, name: name.get(2..).unwrap_or_default() }));
+        }
         // The numeric columns take at most 73 bytes, followed by a space, up to 108 name bytes and a newline.
         let mut buf = [0; 192];
         let mut row = Cursor::new(buf.as_mut_slice());

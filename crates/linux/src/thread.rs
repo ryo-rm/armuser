@@ -78,9 +78,10 @@ pub(crate) struct Thread {
     pub pending: u64,                  // the signals sent to this thread and not acted on yet, bit sig - 1
     pub info: [[u32; 3]; 65],          // si_code, si_pid and si_status of each of them
     pub tails: [Option<[u8; 16]>; 65], // bytes 16 to 32 of its siginfo, when the sender gave them whole (post_tail)
-    pub alt: (u64, u64),               // the alternate signal stack: its lowest address and its size, 0 when there is none
-    pub clear_tid: u64,                // set_tid_address: the word the exit of the thread zeroes and wakes
-    pub robust: u64,                   // set_robust_list: the list head
+    pub autodisarm: bool,
+    pub alt: (u64, u64), // the alternate signal stack: its lowest address and its size, 0 when there is none
+    pub clear_tid: u64,  // set_tid_address: the word the exit of the thread zeroes and wakes
+    pub robust: u64,     // set_robust_list: the list head
     pub wait: Wait,
     pub timer_wait: crate::timers_state::Interests,
     pub deadline: Option<i64>, // of a parked wait, on the monotonic clock of the host
@@ -91,14 +92,13 @@ pub(crate) struct Thread {
     pub partial_send: Option<PartialSend>,
     pub batch_deadline: Option<i64>,
     pub host: bool,  // the host can end the wait: the call asked it for bytes, room or events and got none (ArmuLinux::syscall sets it)
-    pub cpu_ns: u64, // the host time the thread has run, which CLOCK_THREAD_CPUTIME_ID reads
+    pub cpu_ns: u64, // the CPU time the thread has run, which CLOCK_THREAD_CPUTIME_ID reads
     pub wall: Option<i64>, // the deadline of a wait for an absolute time of real time, on that clock (a restore moves the deadline: lib.rs, after_restore)
     pub comm: [u8; 16],    // the name of the thread (PR_SET_NAME), NUL padded: a new thread and a forked process start with their creator's
     pub pdeathsig: u8,     // PR_SET_PDEATHSIG: a new thread and a forked process start with none
     pub sigevents: crate::syscall::calls::sigevents_state::PerThread,
     pub worker: Worker, // the thread's cpu is with a host thread of armu_linux_worker_run, or back from it with an event (lib.rs)
     pub prof_left: u64,
-    pub prof_ns: u64,
     pub slice_rest: u64,
 }
 
@@ -106,8 +106,8 @@ pub(crate) struct Thread {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Worker {
     None, // on the stepping thread, as without workers
-    Running { began: i64, piece: i64, given: u64, left: u64 },
-    Posted { ended: crate::board::Ended, began: i64, ns: u64, given: u64, left: u64 },
+    Running { ns: u64, given: u64, left: u64 },
+    Posted { ended: crate::board::Ended, ns: u64, given: u64, left: u64 },
 }
 
 impl Thread {
@@ -123,6 +123,7 @@ impl Thread {
             pending: 0,
             info: [[0; 3]; 65],
             tails: [None; 65],
+            autodisarm: false,
             alt: (0, 0),
             clear_tid: 0,
             robust: 0,
@@ -143,7 +144,6 @@ impl Thread {
             sigevents: Default::default(),
             worker: Worker::None,
             prof_left: 0,
-            prof_ns: 0,
             slice_rest: 0,
         })
     }
@@ -161,7 +161,7 @@ impl Thread {
     }
     // Whether sp is on the alternate signal stack.
     pub fn on_alt(&self, sp: u64) -> bool {
-        sp > self.alt.0 && sp.saturating_sub(self.alt.0) <= self.alt.1
+        !self.autodisarm && sp > self.alt.0 && sp.saturating_sub(self.alt.0) <= self.alt.1
     }
     // What a parked wait returns when its deadline passes.
     pub fn timed_out(&self) -> i64 {
@@ -249,6 +249,7 @@ impl Proc {
         }
         self.turn = 0;
         self.th.tid = self.pid;
+        self.th.autodisarm = false;
         (self.th.alt, self.th.clear_tid, self.th.robust) = ((0, 0), 0, 0);
     }
 }

@@ -173,9 +173,6 @@ impl Proc {
     }
 
     fn prlimit64(&mut self, request: Limits) -> Answer {
-        if request.pid != 0 && request.pid != self.pid {
-            return Err(Errno::EPERM.into());
-        }
         let wanted = if request.new == 0 {
             None
         } else {
@@ -184,6 +181,9 @@ impl Proc {
             let [soft, hard] = bytes.as_chunks::<8>().0 else { return Err(Errno::EFAULT.into()) };
             Some((u64::from_le_bytes(*soft), u64::from_le_bytes(*hard)))
         };
+        if request.pid != 0 && request.pid != self.pid {
+            return Err(if self.task(request.pid).is_none() { Errno::ESRCH } else { Errno::EPERM }.into());
+        }
         let resource = request.index(NLIMITS)?;
         let (soft, hard) = limit(self, resource);
         if let Some(pair) = wanted {
@@ -240,6 +240,7 @@ mod tests {
         let mut p = process(&state)?;
         let high = 1 << 40;
         assert_eq!(p.test_call(261, [0, 99, 1, 0, 0, 0]), Errno::EFAULT.negated());
+        assert_eq!(p.test_call(261, [999999, 7, 1, 0, 0, 0]), Errno::EFAULT.negated());
         let mut bytes = [0; 16];
         put_u64(&mut bytes, 0, 42);
         put_u64(&mut bytes, 8, 43);

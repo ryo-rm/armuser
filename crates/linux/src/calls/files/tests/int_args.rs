@@ -22,8 +22,8 @@ const MEMORY: &[Words] = &[
     ("mlock2", &[2]),
     ("mlockall", &[0]),
     ("munlockall", &[]),
-    ("process_vm_readv", &[0]),
-    ("process_vm_writev", &[0]),
+    ("process_vm_readv", &[0, 2]),
+    ("process_vm_writev", &[0, 2]),
     ("pkey_mprotect", &[3]),
 ];
 

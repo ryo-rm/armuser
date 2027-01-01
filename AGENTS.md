@@ -51,8 +51,8 @@ mise exec -- hk check --all
 ```
 
 - For instruction changes, run `ctest --preset native -L difftest-smoke` on AArch64.
-  For [full review](CONTRIBUTING.md#full-hardware-comparison) on macOS or Linux arm64, compare every form the host can run and check the printed count of forms not covered.
-  Run `cmake --preset native -B build/hardware -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=OFF -DARMUSER_DIFFTEST_NATIVE_ONLY=ON && cmake --build build/hardware -j 2 && ctest --test-dir build/hardware -L difftest-full --no-tests=error -j 2 -V`.
+  For [full review](CONTRIBUTING.md#full-hardware-comparison) on macOS or Linux arm64, compare every form the host can run.
+  Run `cmake --preset native -B build/hardware -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_NATIVE_ONLY=ON && cmake --build build/hardware -j 2 && ctest --test-dir build/hardware -L difftest-full --no-tests=error -j 2 -V`.
 - For a release that changes the 32-bit core or its compiler, the only local check is ARM and Thumb replay on both engines.
   Configure with `cmake --preset native -DARMUSER_A32_REPLAY=ON -DARMUSER_A32_RECORDING="$ARMUSER_A32_RECORDING"` and run `ctest --preset native -L a32-replay --no-tests=error`.
 - For compiled code, configure a WebAssembly preset with `-DARMUSER_COMPILED_MODULES=ON` and run
@@ -67,9 +67,6 @@ mise exec -- hk check --all
   Use `ctest --preset proofs -L proofs-core`, `-L proofs-mm` or `-L proofs-sched` for the selected family.
 - For a release, align Cargo and npm versions, `include/armuser/version.h`, example ranges and lockfiles.
   Open a pull request from a `release/*` branch of this repository against `main`. Keep it up to date
-  with `main` and wait for all of [CI](.github/workflows/ci.yml) to pass. The `release gate` requires
-  the proofs, the [full hardware comparison](CONTRIBUTING.md#release-comparison) and replay on native and wasm32.
-  Change the job and step list of `.github/release-ci.ts` together with `ci.yml`.
-  Squash merge and tag the resulting commit on `main` with an annotated tag. The [release workflow](.github/workflows/release.yml)
-  requires the tagged tree to match the tested tree. Push CI on `main` can run alongside the release.
+  with `main` and wait for all of [CI](.github/workflows/ci.yml) to pass.
+  Squash merge and tag the resulting commit on `main` with an annotated tag. Push CI on `main` can run alongside the release.
   GitHub must verify the tag signature for every release except `v1.0.0`, which may also use an unsigned tag.

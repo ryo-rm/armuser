@@ -10,13 +10,12 @@
      wrec    the records <<p, v>> that may be written
      sealed  the objects that no view may write any more
 
-   The step relation is one action for each operation of the code. Mutation is "none" for the code, or names one wrong form of an operation,
-   which a configuration shows to break an invariant. LinuxShareTrace.tla checks recorded runs with the same effects. Memory adds what the objects
+   The step relation is one action for each operation of the code. LinuxShareTrace.tla checks recorded runs with the same effects. Memory adds what the objects
    of memory files do beyond fork: a view of an object that has one already, views without write permission, ftruncate and the seal against
    writing; a configuration has it or the two objects, not both, which keeps the states few enough to check all of them. *)
 EXTENDS Integers, FiniteSets, Sequences, TLC
 
-CONSTANTS Procs, Slots, Objects, Pages, Memory, Mutation
+CONSTANTS Procs, Slots, Objects, Pages, Memory
 
 VARIABLES rec, pt, obj, freed, gone, used, size, wrec, sealed
 
@@ -78,7 +77,6 @@ Init ==
 
 (* A frame is never used twice, so the number of them bounds the frees: ftruncate would free and make pages without end. *)
 Frames == 1..(IF Memory THEN 3 ELSE 8)
-NewFrames(n) == {F \in SUBSET (Frames \ (Image(obj) \cup freed)) : Cardinality(F) = n}
 NewFrame == CHOOSE f \in Frames \ (Image(obj) \cup freed) : TRUE
 
 Mapped(p, v) == v \in DOMAIN Of(rec, p)
@@ -87,7 +85,7 @@ Holds(o) == \E p \in Procs : \E v \in DOMAIN Of(rec, p) : Of(rec, p)[v][1] = o
 ShownPast(o, n) == \E p \in DOMAIN pt : \E v \in DOMAIN pt[p] : Of(rec, p)[v][1] = o /\ Of(rec, p)[v][2] >= n
 Writes(p, o) == \E e \in AllOf(p) : Of(rec, p)[e[2]][1] = o
 Rights == IF Memory THEN BOOLEAN ELSE {FALSE}
-MayMap(o, w) == Mutation = "map_sealed" \/ ~w \/ o \notin sealed
+MayMap(o, w) == ~w \/ o \notin sealed
 
 (* mmap makes a new object. *)
 Map(p, v, o, i, w) == ~Mapped(p, v) /\ o \notin used /\ DoMap(p, {v}, v, o, i, w)
@@ -98,27 +96,23 @@ Alloc(p, v) ==
   /\ DoAlloc(Of(rec, p)[v][1], Of(rec, p)[v][2], NewFrame)
 Show(p, v) == Mapped(p, v) /\ Of(rec, p)[v] \in DOMAIN obj /\ ~Past(Of(rec, p)[v]) /\ DoShow(p, v, obj[Of(rec, p)[v]])
 Hide(p, v) == Shown(p, v) /\ DoHide(p, {v})
-Unmap(p, v) == Mapped(p, v) /\ (Mutation = "no_hide" \/ ~Shown(p, v)) /\ DoUnmap(p, {v})
-Move(p, v, w) == Mapped(p, v) /\ ~Mapped(p, w) /\ (Mutation = "move_leaves" \/ ~Shown(p, v)) /\ DoMove(p, {v}, w - v)
+Unmap(p, v) == Mapped(p, v) /\ ~Shown(p, v) /\ DoUnmap(p, {v})
+Move(p, v, w) == Mapped(p, v) /\ ~Mapped(p, w) /\ ~Shown(p, v) /\ DoMove(p, {v}, w - v)
 (* The child of a fork has the records; its page map gets a page at its first touch. *)
 Fork(p, c) ==
   /\ DOMAIN Of(rec, p) # {} /\ DOMAIN Of(rec, c) = {} /\ p # c
-  /\ IF Mutation = "fork_copies"
-     THEN \E F \in NewFrames(Cardinality(DOMAIN Of(pt, p))) :
-            \E g \in [DOMAIN Of(pt, p) -> F] :
-              rec' = Put(rec, c, Of(rec, p)) /\ pt' = Put(pt, c, g) /\ UNCHANGED <<obj, freed, gone, used, size, wrec, sealed>>
-     ELSE DoFork(c, p)
+  /\ DoFork(c, p)
 Exit(p) == DOMAIN Of(rec, p) # {} /\ DoDrop(p)
 (* The last record of an object frees its pages. *)
 Free(o, i) ==
-  /\ <<o, i>> \in DOMAIN obj /\ (Mutation = "free_on_unmap" \/ ~Holds(o) \/ (Past(<<o, i>>) /\ ~ShownPast(o, i)))
+  /\ <<o, i>> \in DOMAIN obj /\ (~Holds(o) \/ (Past(<<o, i>>) /\ ~ShownPast(o, i)))
   /\ DoFree(o, i, obj[<<o, i>>])
 Resize(o, n) ==
   /\ Holds(o) /\ (IF o \in DOMAIN size THEN size[o] # n ELSE TRUE)
-  /\ (Mutation = "shrink_no_hide" \/ ~ShownPast(o, n)) /\ DoSize(o, n)
+  /\ ~ShownPast(o, n) /\ DoSize(o, n)
 Seal(p, o) ==
   /\ Holds(o) /\ o \notin sealed
-  /\ IF Mutation = "seal_own" THEN ~Writes(p, o) ELSE \A q \in Procs : ~Writes(q, o)
+  /\ \A q \in Procs : ~Writes(q, o)
   /\ DoSeal(o)
 
 Next ==

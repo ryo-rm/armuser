@@ -92,10 +92,12 @@ pub(super) struct E<'b> {
     pub(super) lp: u32,                // open when the loop was opened
     pub(super) lvl: [u32; PAGE_WORDS], // depth of an open entry block or loop, 0 otherwise
     pub(super) acc: u32,
-    pub(super) g_ok: bool, // local G holds the FP guard on every path to here (vfp)
-    pub(super) base: u64,  // the guest address of the page when it was compiled, which only E::addr uses
+    pub(super) r_reg: Option<crate::bits::Reg>, // A64 register held in R on entry to this instruction
+    pub(super) g_ok: bool,                      // local G holds the FP guard on every path to here (vfp)
+    pub(super) base: u64,                       // the guest address of the page when it was compiled, which only E::addr uses
     pub(super) pieces: Option<PieceRegion>,
     pub(super) operand_site: u32,
+    pub(super) sites: u32,
     pub(super) span_local: u32,
     pub(super) portable: bool,
     pub(super) inline_access: bool,

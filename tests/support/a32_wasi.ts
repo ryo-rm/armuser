@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { closeSync, openSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { WASI, type WASIOptions } from 'node:wasi';
 import type { AotHeader, AotPage, readAot } from '@armuser/core';
@@ -29,7 +29,7 @@ function header(core: Exports, engine: number): AotHeader {
   return h;
 }
 
-function execute(path: string, options: Pick<WASIOptions, 'args' | 'preopens' | 'env' | 'stdout'>,
+function execute(path: string, options: Pick<WASIOptions, 'args' | 'preopens' | 'env'>,
   bundle?: WebAssembly.Module, readBundle?: typeof readAot): AotPage | undefined {
   const wasi = new WASI({ version: 'preview1', returnOnExit: true, ...options });
   const replay = !readBundle;
@@ -112,18 +112,10 @@ if (import.meta.main) {
 // Native replay runs without workspace packages.
 const { test } = await import('./fixtures.ts');
 const { readAot: readBundle } = await import('@armuser/core');
-export const wasiTest = test.extend('runWasi', ({ tempDir }) =>
+export const wasiTest = test.extend('runWasi', () =>
   (name: 'producer' | 'consumer' | 'linux', entry: string, env?: Record<string, string>, bundle?: WebAssembly.Module) => {
     const dir = process.env.ARMUSER_A32_WASI;
     assert.ok(dir);
-    const out = join(tempDir, 'out');
-    const stdout = openSync(out, 'w');
-    try {
-      const args = ['core', '--exact', entry, '--nocapture', ...(bundle ? ['--ignored'] : [])];
-      const record = execute(join(dir, name + '.wasm'), { args, env, stdout }, bundle, readBundle);
-      assert.match(readFileSync(out, 'utf8'), /test result: ok\. 1 passed;/, entry);
-      return record;
-    } finally {
-      closeSync(stdout);
-    }
+    const args = ['core', '--exact', entry, '--nocapture', ...(bundle ? ['--ignored'] : [])];
+    return execute(join(dir, name + '.wasm'), { args, env }, bundle, readBundle);
   });

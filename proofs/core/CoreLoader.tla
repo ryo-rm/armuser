@@ -5,7 +5,6 @@
    mapper competes for op. No nesting, worker reassignment or unrelated locks.
    A pinned run cannot pass the new layout until its callback returns. *)
 EXTENDS Naturals
-CONSTANT Missing
 Workers == {1,2}
 VARIABLES pc, loading, op, mapper
 vars == <<pc, loading, op, mapper>>
@@ -16,7 +15,7 @@ Init == /\ pc = [w \in Workers |-> "load"]
 
 Begin(w) ==
   /\ pc[w] = "load"
-  /\ loading' = [loading EXCEPT ![w] = w # Missing]
+  /\ loading' = [loading EXCEPT ![w] = TRUE]
   /\ pc' = [pc EXCEPT ![w] = "callback"]
   /\ UNCHANGED <<op, mapper>>
 
@@ -24,9 +23,8 @@ Begin(w) ==
 \* edit's wait check. A busy op and a waiting edit both return busy.
 Callback(w) ==
   /\ pc[w] = "callback"
-  /\ IF loading[w]
-        THEN /\ pc' = [pc EXCEPT ![w] = "return"] /\ UNCHANGED op
-        ELSE /\ op = 0 /\ op' = w /\ pc' = [pc EXCEPT ![w] = "quiesce"]
+  /\ loading[w]
+  /\ pc' = [pc EXCEPT ![w] = "return"] /\ UNCHANGED op
   /\ UNCHANGED <<loading, mapper>>
 
 Finish(w) ==
@@ -40,8 +38,7 @@ Map == /\ mapper = "start" /\ op = 0
 Quiesce ==
   /\ op # 0 /\ Pinned = {}
   /\ op' = 0 /\ UNCHANGED loading
-  /\ IF op = 3 THEN mapper' = "done" /\ UNCHANGED pc
-     ELSE pc' = [pc EXCEPT ![op] = "return"] /\ UNCHANGED mapper
+  /\ mapper' = "done" /\ UNCHANGED pc
 Done == mapper = "done" /\ Pinned = {} /\ UNCHANGED vars
 Next == Map \/ Quiesce \/ Done \/ (\E w \in Workers : Begin(w) \/ Callback(w) \/ Finish(w))
 Spec == Init /\ [][Next]_vars

@@ -12,7 +12,8 @@ type Written = Result<(), i32>;
 fn thread_wait(q: &Proc, t: &Thread) -> WaitNote {
     let carried = matches!(t.wait, Wait::None | Wait::Retry | Wait::Poll) || t.parked();
     let posted = matches!(t.worker, Worker::Posted { ended, .. } if ended.result != ARMU_OK || ended.kind != ARMU_EV_YIELD);
-    if !carried || posted || t.done.is_some() || t.wrote != 0 || t.partial_send.is_some() || t.batch_deadline.is_some() {
+    let pending = t.done.is_some() && t.completed_futex().is_none();
+    if !carried || posted || pending || t.wrote != 0 || t.partial_send.is_some() || t.batch_deadline.is_some() {
         return WaitNote::Uncarried;
     }
     if t.stream.as_ref().is_some_and(|w| !w.restartable()) {
@@ -103,7 +104,7 @@ impl Out {
     }
 
     fn execution(&mut self, k: &ArmuLinux, q: &Proc) -> Written {
-        self.pairs(T_SCHED, [(k.stretch, k.turn_ran), (k.stretch_left, wide(k.waiting)?), (u64::from(k.calls), wide(q.turn)?), (q.futex_seq, 0)])?;
+        self.pairs(T_SCHED, [(crate::SLICE, k.turn_ran), (0, wide(k.waiting)?), (u64::from(k.calls), wide(q.turn)?), (q.futex_seq, 0)])?;
         self.pairs(T_TASKS, [(k.tasks.created, k.tasks.last_pid.cast_unsigned())])?;
         let mono = q.h.clock(crate::host::ARMU_HOST_CLOCK_MONOTONIC);
         let sets = identity_state::caps(q);
@@ -144,11 +145,12 @@ impl Out {
             self.u64(v);
         }
         self.u32(thread_wait(q, t).word());
-        self.u32(0);
+        self.u32(u32::from(t.autodisarm) << 31);
         self.bytes(&t.comm);
         if let Some(i) = image {
             self.image(i);
         }
+        self.u64(t.cpu_ns);
         Ok(())
     }
 

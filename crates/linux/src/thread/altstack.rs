@@ -7,14 +7,7 @@ impl Proc {
         if self.th.on_alt(crate::abi!(self, self.stack_pointer(), self.core.x(31))) {
             return Err(Errno::EPERM);
         }
-        if flags & SS_AUTODISARM != 0 {
-            // A named stop still lets sigaltstack write the previous stack.
-            if let Err(stop) = Self::check_arg("sigaltstack", "ss_flags", u64::from(flags)) {
-                self.halt(stop);
-            }
-            return Ok(());
-        }
-        match flags {
+        match flags & !SS_AUTODISARM {
             SS_DISABLE => self.th.alt = (0, 0),
             0 | SS_ONSTACK => {
                 if size < crate::abi!(self, 2048, MINSIGSTKSZ) {
@@ -24,12 +17,15 @@ impl Proc {
             }
             _ => return Err(Errno::EINVAL),
         }
+        self.th.autodisarm = flags & SS_AUTODISARM != 0;
         Ok(())
     }
 
     // The stack_t of the current thread: ss_sp, ss_flags, ss_size.
     pub(crate) fn altstack(&self) -> [u8; 24] {
-        let flags = if self.th.alt.1 == 0 {
+        let flags = if self.th.autodisarm {
+            SS_AUTODISARM
+        } else if self.th.alt.1 == 0 {
             SS_DISABLE
         } else if self.th.on_alt(crate::abi!(self, self.stack_pointer(), self.core.x(31))) {
             SS_ONSTACK
@@ -75,11 +71,14 @@ mod tests {
         assert!(p.put(at, &at.to_le_bytes()).is_some());
         assert!(p.put(at + 16, &MINSIGSTKSZ.to_le_bytes()).is_some());
         assert!(matches!(p.sigaltstack(at, 1), Err(crate::answer::Halt::Errno(Errno::EFAULT))));
-        assert_eq!(p.th.alt, (at, MINSIGSTKSZ));
+        assert_eq!(p.sigaltstack(0, at).ok(), Some(0));
+        assert_eq!(p.mem.read_u64(at), Some(at));
+        assert_eq!(p.mem.read_u64(at + 16), Some(MINSIGSTKSZ));
         assert!(p.put(at + 8, &SS_AUTODISARM.to_le_bytes()).is_some());
         assert_eq!(p.sigaltstack(at, at).ok(), Some(0));
-        assert!(p.stopped.is_some());
         assert_eq!(p.mem.read_u32(at + 8), Some(0));
+        assert_eq!(p.sigaltstack(0, at).ok(), Some(0));
+        assert_eq!(p.mem.read_u32(at + 8), Some(SS_AUTODISARM));
         Ok(())
     }
 }

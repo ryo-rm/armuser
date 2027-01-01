@@ -57,7 +57,7 @@
    the process. The exit of a thread walks its robust list (set_robust_list), up to a lock word it cannot reach, then zeroes the word of set_tid_address or CLONE_CHILD_CLEARTID and
    wakes one waiter on it. When a process ends, or runs another program, the lists of all its threads are walked if it shows shared memory or is
    the child of a vfork on its parent's memory; the initial process, whose end ends the run, if it shows a shared file. sched_yield gives the turn away. membarrier and rseq answer ENOSYS, as a kernel built without them does.
-   Kernel release. uname reports Linux 5.10.0, with the machine aarch64, or armv8l to a 32-bit program. It is the baseline of the system-call table: a later call without a backport answers ENOSYS whatever its
+   Kernel release. uname reports Linux 5.10.0, with the machine aarch64 by default for both ABIs, or armv8l under PER_LINUX32. It is the baseline of the system-call table: a later call without a backport answers ENOSYS whatever its
    arguments, as a 5.10 kernel does, so that a program that probes for it goes on without it (fchmodat2, the Landlock calls). 5.10 is
    an LTS release in wide use and newer than what the supported C libraries need (glibc 3.2, musl and the runtimes of the tests 4.18 at most).
    The auxiliary vector likewise shows no AT_HWCAP or AT_HWCAP2 bit that Linux defined after 5.10 (crates/linux/src/table.rs lists each bit with its
@@ -73,8 +73,8 @@
    The wakes at the end of a thread (its robust list and its clear-child-tid word) are without the flag. Waiters wake in the order they began to wait. A timeout runs on the clock of
    the host: relative for FUTEX_WAIT, a point of the monotonic clock for FUTEX_WAIT_BITSET, or of the realtime clock with FUTEX_CLOCK_REALTIME.
    The priority-inheritance operations are ENOSYS.
-   Waiting. A thread waits for a futex, for a sleep (nanosleep, clock_nanosleep), for a pipe, for a child or for the host (a read or a write of a
-   standard stream or of a connection outside the run that the host answers with ARMU_ERRNO_EAGAIN, a connect it has not made yet, a wait for events on one), and the others run meanwhile. When every thread of every
+   Waiting. A thread waits for a futex, for a sleep (nanosleep, clock_nanosleep), for a pipe, for a child or for the host (a read or a write of an
+   inherited stream or of a connection outside the run that the host answers with ARMU_ERRNO_EAGAIN, a connect it has not made yet, a wait for events on one), and the others run meanwhile. When every thread of every
    process waits, armu_linux_step asks the host to sleep until the earliest deadline (armu_host.sleep), or returns ARMU_LINUX_WAIT: when the host
    does not sleep, and when no wait has a deadline and a thread waits for the host. When no wait has a deadline and none is for the host, the run
    stops as a deadlock unless signal waiting is enabled or an outside terminal master can wake a foreground job.
@@ -94,9 +94,11 @@
    ready already. Sets nest five deep at most (ELOOP), and a call looks at each set once however many sets watch it.
    Pipes. A pipe has sixteen 4096-byte slots. A write of at most 4096 bytes goes in whole and may fit at the end of the last page.
    vmsplice into a pipe copies each page fragment of each vector element into its own slot and returns when the slots fill.
+   splice between a pipe and a pseudoterminal uses the terminal line discipline in either direction. sendfile can
+   copy from a regular file or memfd to a pseudoterminal and from a pseudoterminal to a pipe. A terminal offset gives ESPIPE.
    A read frees a slot only when it drains that page. Poll reports room when a slot is free. O_NONBLOCK and O_CLOEXEC are honoured.
    An eventfd read needs at least eight bytes and consumes the counter before copying the result to the guest. ppoll answers for pipes,
-   reports a file of the host opened by its path as ready and a standard stream as the host says (armu_host.poll). It waits for the given timeout,
+   reports a file of the host opened by its path as ready and an inherited stream as the host says (armu_host.poll). It waits for the given timeout,
    indefinitely or not at all. A signal mask supplied to ppoll, pselect6, epoll_pwait or epoll_pwait2 replaces the calling thread's mask for the wait.
    SIGKILL and SIGSTOP remain unblockable. A handler that interrupts the wait runs under the temporary mask with the usual handler additions.
    Its frame saves the mask from before the call for rt_sigreturn, and a call that returns without a handler puts that mask back.
@@ -161,12 +163,16 @@
    outside stops the run by name. A stream that its first
    send opens (TCP_FASTOPEN_CONNECT, sendmsg with MSG_FASTOPEN, as a resolver sends a query whose answer did not fit a datagram) connects as
    a connect that does not wait: EINPROGRESS, and no byte goes with it.
+   Connecting a TCP socket to AF_UNSPEC disconnects it and leaves the descriptor available for another connect.
    A connection the embedder makes to a listening socket of an internet family is described at armu_linux_conn_open.
    Netlink. A socket of AF_NETLINK, type SOCK_RAW or SOCK_DGRAM, protocol NETLINK_ROUTE answers the dumps of RTM_GETLINK and RTM_GETADDR (every family, and
    the one of AF_INET or AF_INET6) with the one interface a guest has, the loopback interface "lo" with 127.0.0.1/8 and ::1/128, in the messages of the pinned
    kernel (RTM_NEWLINK or RTM_NEWADDR, each answer a datagram of its own, then NLMSG_DONE; a second request while a dump is not read is told EBUSY; the
    counters and the time stamps are zero): getifaddrs of the C libraries and the address sorting of getaddrinfo ask no more. Outside destinations are
-   reached through the host, which names no interface. bind keeps the port and the groups (no group ever sends), getsockname and getpeername tell them. Another
+   reached through the host, which names no interface. NETLINK_SOCK_DIAG answers SOCK_DIAG_BY_FAMILY dumps for AF_UNIX
+   from the sockets of the run and armu_host.sock_diag. It filters by state and supplies type, state, inode and the
+   requested UNIX_DIAG_NAME, then NLMSG_DONE. Other diagnostic requests receive NLMSG_ERROR.
+   bind keeps the port and the groups (no group ever sends), getsockname and getpeername tell them. Another
    netlink protocol is EPROTONOSUPPORT. Another request is answered with an error message, EOPNOTSUPP for a question and EPERM for a change; a
    message to another port of the run or to groups is EPERM, and an option of SOL_NETLINK ENOPROTOOPT.
    Files the layer answers. The layer owns /proc/self, /proc/thread-self and the directories of each process and thread of the run,
@@ -180,7 +186,7 @@
    A process of the run has exe, cwd, root, fd/, fdinfo/, cmdline and environ (as the program started with them), comm (a thread may write those of
    its process), stat, statm, status, maps, limits, auxv, cgroup ("0::/"), mounts, mountinfo, and task/TID/ with the files of a thread. The link of a descriptor
    whose file has no path reads pipe:[n], socket:[n], anon_inode:[eventfd] (eventpoll, timerfd, signalfd, pidfd, mqueue), "/memfd:NAME (deleted)", or /dev/null,
-   /dev/tty, a pipe or a socket for a standard stream; opening the link gives a new end of a pipe, a new open file of a memfd, the same open file for a standard
+   /dev/tty, a pipe or a socket for an inherited stream; opening the link gives a new end of a pipe, a new open file of a memfd, the same open file for an inherited
    stream, and ENXIO for the others. The first program is given as bytes: its exe is the file that argv[0] names (searched along PATH) when that file has the
    same size as the program starts, and is not there otherwise. environ, auxv, maps, smaps, fdinfo and the links are read by the process itself, by one whose
    filesystem ids are the ids of the process, and by a privileged one; after PR_SET_DUMPABLE 0, only by itself and by a privileged one. The files keep their owner,
@@ -221,6 +227,7 @@
    SIOCGIFCONF answer for that same interface, and on an AF_INET socket SIOCGIFADDR, SIOCGIFDSTADDR, SIOCGIFBRDADDR and SIOCGIFNETMASK do (ENOTTY on the other families);
    any other name or index is ENODEV. The requests that change an interface are EPERM.
    Signals. The handlers belong to the process; the mask, the alternate stack (sigaltstack) and the signals of tkill and tgkill belong to a thread.
+   SS_AUTODISARM disables the alternate stack on handler entry. rt_sigreturn restores it from the signal frame.
    For a positive id outside the run, kill and tkill ask armu_host.kill, as does tgkill when pid and tid are equal. Signal 0 checks
    existence and permission. An invalid signal reaches the host as signal 0. The guest gets EINVAL if the host answers 0 or EPERM,
    and ESRCH if the process is absent. A missing function gives ESRCH. Group signals and pidfds stay within the run.
@@ -232,7 +239,7 @@
    with whatever the handler changed in the frame; a blocked signal waits until it is unblocked. A system call that waits fails with EINTR when a
    handler interrupts it, or runs again with SA_RESTART (a sleep, a timed futex wait and a pseudoterminal read with an active deadline do not).
    SA_ONSTACK, SA_RESETHAND and SA_NODEFER are honoured. A handler without SA_RESTORER returns through two instructions (mov x8, #139; svc #0)
-   that the layer writes in the tail of the siginfo, where the kernel's vDSO has its trampoline. SS_AUTODISARM stops the run.
+   that the layer writes in the tail of the siginfo, where the kernel's vDSO has its trampoline.
    An orphaned process group discards SIGTSTP, SIGTTIN and SIGTTOU with the default action. In other groups their default action
    stops the process, as SIGSTOP does in every group. SIGCONT resumes it even when blocked or ignored. SIGKILL ends it even while stopped. The siginfo of a signal the kernel sends (an interval timer) has no sender (si_pid and si_uid 0), and that of a child has the child's pid and real user. A signal that ends the
    initial process stops the run, and the message names the signal. A signal below SIGRTMIN that is sent while one of its number waits is not
@@ -289,14 +296,14 @@
    MAP_FIXED_NOREPLACE maps at the address as MAP_FIXED does and answers EEXIST where a page of the range is mapped (Ruby's YJIT reserves its code region so,
    with PROT_NONE and mprotect later).
    MAP_HUGETLB answers as a kernel with no huge page reserved: ENOMEM, or EINVAL for a size, length or address no huge page could have (PHP's opcache then maps
-   ordinary pages), also with MAP_NORESERVE. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (CLOCK_PROCESS_CPUTIME_ID, on the
-   host's monotonic clock), both the same, and send SIGVTALRM and SIGPROF when it has passed; a process that waits is not signalled.
+   ordinary pages), also with MAP_NORESERVE. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (CLOCK_PROCESS_CPUTIME_ID, one
+   nanosecond for each instruction counted by armu_event.ran), both the same, and send SIGVTALRM and SIGPROF when it has passed; a process that waits is not signalled.
    Taken without effect, where the guest can tell only by what does not happen: O_SYNC, O_DSYNC and O_DIRECT on regular files (the layer has no cache of its own to bypass), the
    locks of mlock and MS_INVALIDATE (nothing is locked or swapped by the layer's choice),
    F_SETOWN, F_SETOWN_EX and F_SETSIG (kept and read back; no SIGIO is sent), and a
    resource limit the layer does not enforce (kept and read back). F_SETPIPE_SZ keeps the capacity at 65536 bytes for requests up to that size.
    It returns EPERM for larger requests through 2^31 and EINVAL above that, using the low 32 bits of the argument.
-   No SIGIO is sent, so F_SETFL or FIOASYNC that turns on O_ASYNC of a pipe, a socket, a character device or a standard stream stops the run; a file
+   No SIGIO is sent, so F_SETFL or FIOASYNC that turns on O_ASYNC of a pipe, a socket, a character device or an inherited stream stops the run; a file
    has nothing to signal and keeps the flag as its open gave it. F_SETFL that changes O_APPEND of a host file opens it again by its path, and stops
    the run for one that its path no longer reaches, one a shared mapping writes through, a directory or a device. A limit that would be passed without the layer noticing is not taken: lowering
    RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_NPROC or RLIMIT_SIGPENDING below its default stops the run.
@@ -418,7 +425,7 @@
    can acquire one. A process with a controlling pseudoterminal sees it at /dev/tty even when the host has that name. Otherwise the host's entry
    takes precedence. With neither, opening /dev/tty fails with ENXIO.
 
-   Devices of the host. With armu_linux_config.host_devices 1, a standard stream and a character device that the host opened by path, whose major
+   Devices of the host. With armu_linux_config.host_devices 1, an inherited stream and a character device that the host opened by path, whose major
    number is not 1, are devices of the host. The layer forwards their ioctl requests to armu_host.ioctl, except FIOCLEX,
    FIONCLEX and FIONBIO, which the layer keeps. The host reads and writes the guest memory of the call with armu_linux_ioctl_read and
    armu_linux_ioctl_write, from inside that function. The layer translates no structure: the call says the ELF class of the caller (armu_host_ioctl_call.bits),
@@ -490,9 +497,8 @@ typedef struct {
   uint32_t uid, gid;    /* reported by getuid, getgid, the auxiliary vector and stat */
   uint32_t first_touch_frames;  /* 0 = off, the default and the fast path. Otherwise the run records its first touches (see diagnostics.h, "First touch") with call chains
                            of at most this many frames, the program counter included: 1 to 128 (ARMU_ERR_ARG above). The run is slower. */
-  uint32_t exact_budget;  /* 0 = off, the default: the cost of nothing. 1 = the schedule of the threads is a function of the instructions executed alone,
-                           independent of the budgets the embedder passes to armu_linux_step (see "The turns" there for the guarantee and the cost). The
-                           setting is state of the run: a snapshot restores it with the run. Any other value is ARMU_ERR_ARG. */
+  uint32_t exact_budget;  /* 0 (default) lets attached workers run guest code. 1 keeps all turns on the stepping thread even with
+                           workers attached. A snapshot retains the setting. Any other value is ARMU_ERR_ARG. */
   uint64_t hostcall_region_size;  /* 0 = none, the default. Otherwise the bytes of the hostcall region of every process of the run, which begins at
                            ARMU_LINUX_HOSTCALL_REGION_LO for ELF64 (at most 2^47) or ARMU_LINUX_HOSTCALL_REGION_LO32 for ELF32 (at most 0xf000 at exec).
                            A larger region gives ARMU_ERR_ARG. See "Host calls" below. */
@@ -636,23 +642,13 @@ int32_t armu_linux_exec_path(armu_linux *p, const char *path, const char *const 
    ARMU_ERR_BUSY for a call from a function of the host table on the run that called it, and ARMU_ERR_STATE for a run that has no program yet (call
    armu_linux_exec first), with *out untouched. After an outcome of kind ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL or ARMU_LINUX_STOP every later call fills the
    same outcome.
-   The turns. A thread runs for a stretch of instructions, then the next thread does. By default the core stops a stretch at the first check point
-   past its budget (armu_cpu_run), so where a turn ends can depend on how the embedder splits a budget into steps: a guest run in steps of different
-   sizes makes the same system calls in the same results, but threads and processes may interleave differently, and so may what they write.
-   With armu_linux_config.exact_budget every stretch ends after exactly the instructions it was given, and a stretch that a step cut short goes on
-   in the next step, so the schedule is a function of the instructions the guest ran alone: the same system calls in the same order whatever the
-   steps are. It costs CPU time: the core runs with ARMU_RUN_EXACT, which counts every instruction and looks for a stop request at each. Measured on
-   the plain WebAssembly module under Node: +10 to +13 percent for a shell fork and exec loop and for SQLite inserts, +34 for dd of 1-byte blocks, +40 for
-   the boot of a Rails server, +46 for a pipe ping-pong between two processes and +51 for a compute loop of Ruby. Without it nothing is paid. What depends on the steps either way is the clock: the layer reads the host's monotonic
-   clock around each piece of a thread that runs (for the CPU-time clocks and timers), so a host whose clock moves at each reading (the memory host of @armuser/linux)
-   shows a different time for another split, and so does a timer that fires by that clock.
-   The budget. With budget > 0 the call returns ARMU_LINUX_YIELD, if nothing ends it sooner, once its charges reach budget, whatever the guest does:
-   a guest that makes a system call in every turn of a loop, one whose threads all sleep and one that computes are bounded alike. The charges are
-   the instructions each thread was given to run, and ARMU_LINUX_CALL_COST for each system call, fault, signal acted on and turn of a waiting
-   thread. The core does not count the instructions before an event, so a thread is charged what it was given: 128 instructions after a system
-   call, then twice as many each time it used them up; that is at most twice what it ran, plus 128. So one call runs at most budget instructions
-   (and up to 1024 on AArch64 or 2048 on AArch32 more for each entry into the core, unless exact_budget is set) and handles at most budget / ARMU_LINUX_CALL_COST + 1
-   system calls. It
+   The turns. On the stepping thread each turn ends at a guest event or an instruction count, independent of compiled code.
+   A budget or a profile sample can cut a turn. The next piece continues with the instructions left in that turn.
+   CLOCK_THREAD_CPUTIME_ID and CLOCK_PROCESS_CPUTIME_ID count one nanosecond per instruction (armu_event.ran), including
+   svc and excluding waits, faults and scheduler charges. Wall and monotonic time still come from the host.
+   The budget. With budget > 0 the call returns ARMU_LINUX_YIELD, if nothing ends it sooner, once its charges reach budget.
+   Charges are the instructions executed plus ARMU_LINUX_CALL_COST for each system call, fault, signal acted on and turn
+   of a waiting thread. A step handles at most budget / ARMU_LINUX_CALL_COST + 1 system calls. It
    returns as soon as the host functions it calls return: armu_host.sleep is the one that may take long, and a host that wants the call back
    answers it with ARMU_ERRNO_EAGAIN. budget = 0 is no limit: the call returns when the run ends, waits (ARMU_LINUX_WAIT) or needs contents (ARMU_LINUX_FETCH). */
 int32_t armu_linux_step(armu_linux *p, uint64_t budget, armu_linux_outcome *out);
@@ -694,7 +690,7 @@ void armu_linux_notify(armu_linux *p);
    steps: a step that ends at its budget waits for the slices it handed out, and any other end stops them. The budget holds as without workers: a
    slice is given at most what is left of the budget, held against it until it ends and then charged what it ran (armu_event.ran), past what it
    was given too: one call runs at most budget instructions on all its threads together, plus the core's slack (armu_cpu_run) on each worker,
-   and armu_linux_charged counts them. The CPU-time clocks count a slice on a worker by the host's monotonic clock, read by the stepping thread when it hands the slice out and when it takes its end back. A step with no worker
+   and armu_linux_charged counts them. The CPU-time clocks count the instructions of a worker when the stepping thread handles its post. A step with no worker
    attached runs as it would without this function. Runs that stay on the stepping thread whatever is attached: more than one process,
    exact_budget, first_touch_frames, a mapping that can write a file, a hostcall region, a page source, a resident limit (armu_linux_set_resident_limit). Workers come and go
    between steps or during one: a step hands threads to the workers attached at that moment, and with none it runs them itself. A worker that does
@@ -734,15 +730,15 @@ const char *armu_linux_message(const armu_linux *p);
    first call that follows, before armu_linux_step. The module cannot tell builds apart, so the embedder records the build with the snapshot: the JavaScript
    loader of @armuser/linux stores the SHA-256 of the module bytes in it and refuses, by name, a restore into a module with another one. Two builds of
    one source differ in code and layout, so the fingerprint is of bytes, not of a version.
-   What the snapshot does not hold is what the host holds. The layer keeps, for every open file that is not a standard stream, its absolute path (the
+   What the snapshot does not hold is what the host holds. The layer keeps, for every open file that is not an inherited stream, its absolute path (the
    one it has after the renames of the run), its
    open flags without O_CREAT, O_EXCL and O_TRUNC, and its position (for a directory, the number of host entries returned): the host handle is a cache.
-   The host that serves the restored run owns no handle but 0, 1 and 2, and the layer opens the file again at the first use of it, at the position it
-   kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. If the saved path cannot be
+   The restored host supplies the inherited streams still open, including those of armu_linux_install_fd. The layer opens
+   each other host file again at the first use of it, at the position it kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. If the saved path cannot be
    reopened or fstat reports a different inode, its first use stops the run by name (host.h, "File descriptors"). For a regular file or directory both hosts must
    also report the same nonzero file_identity on its open handle (host.h, armu_host_stat). An unknown identity stops the first operation that requires the host file, before the guest
-   reads or writes it or uses a restored directory as the base for a relative path. Hosts returning the same inode and identity for different files make them indistinguishable. Standard streams
-   use the new host's handles. A directory that was removed while a descriptor held it cannot be reopened: the first call that needs its handle
+   reads or writes it or uses a restored directory as the base for a relative path. Hosts returning the same inode and identity for different files make them indistinguishable.
+   A directory that was removed while a descriptor held it cannot be reopened: the first call that needs its handle
    stops the run by name. Reads and writes use the reopened handle. For a host operation by path, such as a lookup relative to a restored
    directory descriptor, the layer checks the saved name before using it. The embedder must prevent a concurrent change of that name between
    the check and the path operation. The contents of a file are the host's: a directory
@@ -750,9 +746,7 @@ const char *armu_linux_message(const armu_linux *p);
    armu_linux_step left it, whatever the clock of the new host reads, so the time the snapshot spent stored is not counted and no timeout fires early.
    The realtime clock is the host's, which to the guest is a set of that clock: a timerfd, a timer, a sleep or a futex wait for an absolute time of real time ends at that time on the new clock (an hour later if the snapshot was stored for an hour), and a timerfd set with TFD_TIMER_CANCEL_ON_SET fails its next read with ECANCELED. A thread that waits for the host waits inside the snapshot, at its system call: the restored run asks the
    new host again (host.h, "Not now").
-   A run keeps its armu_linux_config.exact_budget across a snapshot: the setting and the part of a stretch that a step cut short are in the memory, so a
-   restored run schedules as the snapshotted one did, whatever the instance was made with. The turns are a function of the instructions only with
-   exact_budget; without it a restored run may interleave differently from the run that went on without a snapshot, as one run does under other steps.
+   A snapshot keeps armu_linux_config.exact_budget and the progress of the current turn.
    Randomness is in the snapshot too: what the guest already drew from the host (AT_RANDOM, a hash seed or a stack canary a program made at start-up) is
    in its memory, so every restore of one snapshot has the same values there, and a program that must not share them across restores has to draw new ones
    after the restore (getrandom reads the host's random, which the restored run asks again). */
@@ -918,7 +912,7 @@ int32_t armu_linux_fetch_path(const armu_linux *p, size_t index, void *buf, size
    counts ARMU_LINUX_CALL_COST for it, as the layer charges a system call. The turn of a held thread is charged
    ARMU_LINUX_CALL_COST like that of any waiting thread, so a step with held threads returns within its budget too. A thread that calls the host
    in a loop loses its turn to the other threads after as many calls as one that makes system calls. A host call ends the stretch of its thread as a
-   system call does, so with exact_budget the schedule is a function of the instructions and of the answers of the embedder.
+   system call does, so the schedule is a function of the instructions and of the answers of the embedder.
    The end of the run. Once the run has ended (ARMU_LINUX_EXIT, ARMU_LINUX_STOP) no thread is parked.
    Snapshot. A snapshot may be taken while threads are parked, as at any time between two steps: which threads are parked, held or not, their
    registers and the last event are state of the layer and are restored exactly. What the embedder knows of the calls in progress (what an address
@@ -1101,11 +1095,36 @@ int32_t armu_linux_jit_stats(const armu_linux *p, armu_jit_counters *out);
 /* armu_jit_enable for the engine of every process, including armu_jit_group_config. ARMU_JIT_CONFIG_INIT uses the default of 30000 page entries.
    The same size and flag checks apply (ARMU_ERR_ARG for NULL, ARMU_ERR_SIZE).
    armu_jit_disable likewise disables every engine.
-   Grouped compilation is unsupported for ARM EABI (ARMU_ERR_UNIMPL), including on exec with those settings. */
+   Grouped compilation is unsupported for ARM EABI (ARMU_ERR_UNIMPL), including on exec with those settings.
+   With shared memory, ARMUSER_JIT_WORKERS limits JIT and AOT code to 8 host workers per module by default.
+   The limit is independent of the guest thread count. Other workers interpret guest code until a worker number becomes available.
+   armu_linux_jit_stats reports refused requests for a worker number in worker_refusals. */
 int32_t armu_linux_jit_enable(armu_linux *p, const armu_jit_config *cfg);
 int32_t armu_linux_jit_disable(armu_linux *p);
 /* armu_jit_record for the engine of every process: on = 1 hands the program each page they compile (armu_jit_recorded), 0 stops; another value is ARMU_ERR_ARG. */
 int32_t armu_linux_jit_record(armu_linux *p, uint32_t on);
+
+/* After a successful exec, exec_read or exec_path and before the first step, install host_fd at
+   guest descriptor fd without FD_CLOEXEC. Returns 0 or a negated ARMU_ERRNO_* value. A new host_fd
+   supplies a read/write stream through the standard stream callbacks. Success transfers ownership
+   to the run. An already bound host_fd shares its open file description, including access mode.
+   Fork and dup share that description too. The host receives close once at the last reference.
+   On snapshot restore supply the same host numbers for inherited streams still open.
+   NULL p gives EINVAL, reentry EIO, outside startup EPERM, a negative host_fd or an fd outside
+   the range 0 through 1023 EBADF, and an occupied fd EEXIST. Failure leaves ownership unchanged. */
+int32_t armu_linux_install_fd(armu_linux *p, int32_t fd, int32_t host_fd);
+
+/* Guest Linux termios2, including the input and output speeds in bits per second. */
+typedef struct armu_linux_termios2 {
+  uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+  uint8_t c_line, c_cc[19];
+  uint32_t c_ispeed, c_ospeed;
+} armu_linux_termios2;
+#ifdef __cplusplus
+static_assert(sizeof(armu_linux_termios2) == 44, "armu_linux_termios2 is 44 bytes");
+#else
+_Static_assert(sizeof(armu_linux_termios2) == 44, "armu_linux_termios2 is 44 bytes");
+#endif
 
 /* Pseudoterminal master. These nonblocking calls run between steps, outside callbacks, serialized with other calls on p.
    They return a nonnegative result or a negated ARMU_ERRNO_* value. NULL p gives EINVAL and reentry gives EIO.
@@ -1116,7 +1135,7 @@ int32_t armu_linux_jit_record(armu_linux *p, uint32_t on);
    and only while the group belongs to the attached session.
 
    open_stdio returns master 0. After a successful exec, exec_read or exec_path and before the first step, it replaces
-   descriptors 0, 1 and 2 together with references to one read/write slave, closes the old host streams and makes the
+   descriptors 0, 1 and 2 together with references to one read/write slave, releases the old stream references and makes the
    slave (/dev/pts/N) the initial session's controlling terminal (/dev/tty), with the initial group in front. It starts
    with default terminal settings, the given size and zero pixel dimensions, without SIGWINCH. Rows and columns must each
    be 1 through 65535 (EINVAL). Outside this startup interval, including a core start, it gives EPERM. A repeat during
@@ -1145,6 +1164,12 @@ int32_t armu_linux_pty_master_poll(armu_linux *p, int32_t master, uint32_t event
 /* resize returns 0, preserves pixel dimensions and posts SIGWINCH to the foreground group only on change.
    Rows and columns must each be 1 through 65535 (EINVAL). Run end gives EIO. */
 int32_t armu_linux_pty_master_resize(armu_linux *p, int32_t master, uint32_t rows, uint32_t columns);
+/* getattr returns 0 and writes the current slave settings (TCGETS2), available from open.
+   out must be writable and disjoint from the run. NULL gives EINVAL. Run end gives EIO. */
+int32_t armu_linux_pty_master_getattr(armu_linux *p, int32_t master, armu_linux_termios2 *out);
+/* setattr returns 0 and applies the settings immediately (TCSETS2), without flushing pending input.
+   in must be readable and disjoint from the run. NULL gives EINVAL. Run end gives EIO. Step again after a change. */
+int32_t armu_linux_pty_master_setattr(armu_linux *p, int32_t master, const armu_linux_termios2 *in);
 /* close returns 0 even after run end. It invalidates the handle, removes the slave name, discards queued bytes,
    wakes waiters and detaches the terminal. While the run is live it posts SIGHUP then SIGCONT to the foreground group
    only if the group still belongs to the session attached to the terminal at close. A waiting slave read can give EIO,

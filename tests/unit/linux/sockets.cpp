@@ -27,6 +27,28 @@ int64_t socket_answer(Guest &c) {
   return g.x(19);
 }
 
+TEST_CASE("tcp_disconnect_resets_the_peer_and_allows_reconnect") {
+  Proc g;
+  Guest c;
+  c.sys(kSocket, {kInet, kStream, 0}).sys(kBind, {3, kLoopback, 16}).sys(kListen, {3, 1})
+      .sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {4, kLoopback, 16}, 19).sys(kAccept, {3, 0, 0})
+      .sys(NR_write, {5, kLoopback, 1}).sys(kConnect, {4, kAny, 2}, 20)
+      .sys(kGetpeername, {4, kName, kLength}, 21).sys(NR_read, {5, kIn, 1}, 22)
+      .sys(kConnect, {4, kLoopback, 16}, 23).sys(kAccept, {3, 0, 0})
+      .sys(NR_write, {6, kLoopback + 4, 1}).sys(NR_read, {4, kIn, 1}, 24).finish();
+  g.start(c);
+  put_addresses(g);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(g.x(21), -107);  // ENOTCONN
+  CHECK_EQ(g.x(22), -kEconnreset);
+  CHECK_EQ(g.x(23), 0);
+  CHECK_EQ(g.x(24), 1);
+  CHECK_EQ(g.get(kIn, 1)[0], 127);
+}
+
 // A datagram socket of an internet family is in linux/datagrams.cpp.
 TEST_CASE("a_socket_of_a_kind_the_layer_does_not_have_is_refused") {
   const struct { uint64_t family, type; int64_t result; } cases[] = {
@@ -819,6 +841,30 @@ TEST_CASE("a_write_waits_for_room_of_the_host_or_says_EAGAIN") {
   CHECK_EQ(g.x(20), 1);
   CHECK_EQ(g.x(21), 4);
   CHECK_EQ(std::string(g.w.only().out.c_str()), "ping");
+}
+
+TEST_CASE("read_shutdown_preserves_unread_bytes_on_an_outside_stream") {
+  for (unsigned how : {0u, 2u}) {
+    Net g;
+    g.w.first_state = -ARMU_ERRNO_EAGAIN;
+    Guest c;
+    c.sys(kSocket, {kInet, kStream, 0}).sys(kConnect, {3, kOutside, 16})
+        .sys(kShutdown, {3, how}, 19)
+        .sys(kRecvfrom, {3, kIn, 2, 2, 0, 0}, 20)
+        .sys(NR_read, {3, kIn + 8, 8}, 21).sys(NR_read, {3, kIn + 16, 8}, 22).finish();
+    g.start(c);
+    put_addresses(g);
+    REQUIRE_EQ(g.step(), ARMU_LINUX_WAIT);
+    g.w.only().in = "abc";
+    g.w.only().state = 0;
+    REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+    CHECK_EQ(g.x(19), 0);
+    CHECK_EQ(g.x(20), 2);
+    CHECK_EQ(text(g, kIn, 2), "ab");
+    CHECK_EQ(g.x(21), 3);
+    CHECK_EQ(text(g, kIn + 8, 3), "abc");
+    CHECK_EQ(g.x(22), 0);
+  }
 }
 
 TEST_CASE("a_shutdown_of_the_writing_is_the_half_close_of_the_host_and_reads_go_on") {

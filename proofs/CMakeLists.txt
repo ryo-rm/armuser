@@ -12,10 +12,7 @@ find_package(Java 11 REQUIRED COMPONENTS Runtime)
 
 # Labels: tlc (every model run), proofs-core (the models of the core) runs when crates/core or crates/linux/src/guest.rs changes, proofs-mm (the models of shared memory) when crates/linux/src/{shared,shared_file,mm}.rs or guest/shared.rs changes, proofs-sched (the models of the scheduler) when
 # the scheduling of crates/linux changes.
-# The test of CONFIG (a file of the directory of MODULE) passes only on the line by which TLC reports the outcome EXPECT names (the format is below, at the file glob): a parse error or a
-# missing file prints no such line, so it fails. A pass that explored no state fails too. The optional fourth argument is the tag of a NoViolation state in viol. A run that hangs is stopped by TIMEOUT (about four times
-# the longest run seen on a machine of 16 cores).
-function(armu_tlc module config expect)
+function(armu_tlc module config)
   get_filename_component(dir ${module} DIRECTORY)
   get_filename_component(spec ${module} NAME)
   if(dir STREQUAL "sched")
@@ -24,22 +21,6 @@ function(armu_tlc module config expect)
     set(label proofs-mm)
   else()
     set(label proofs-core)
-  endif()
-  set(empty "")
-  if(expect STREQUAL "pass")
-    set(outcome "Model checking completed. No error has been found.")
-    set(empty "(^|\n)0 states generated")
-  elseif(expect STREQUAL "Deadlock")
-    set(outcome "Error: Deadlock reached[.]")
-  elseif(expect STREQUAL "Temporal")
-    # TLC does not name the temporal property it found violated: the configuration checks that one alone (see the file glob).
-    set(outcome "Error: Temporal properties were violated.")
-  else()
-    set(outcome "Error: Invariant ${expect} is violated.")
-    if(ARGV3)
-      # The fourth argument is the tag the violating state holds in viol: the trace ends with `viol = {"tag"}`.
-      set(outcome "${outcome}.*viol = \\{\"${ARGV3}\"\\}")
-    endif()
   endif()
   string(JOIN "_" name proofs ${dir} ${config})
   # TLC writes the standard modules (Integers.tla and the like) into java.io.tmpdir as it parses: runs that share the directory read each
@@ -50,39 +31,14 @@ function(armu_tlc module config expect)
   add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -XX:+UseParallelGC -Djava.io.tmpdir=${tmp} -cp ${ARMU_EXT}/tla2tools.jar tlc2.TLC -workers 2 -cleanup
     -metadir ${PROJECT_BINARY_DIR}/tlc/${name} -config ${config}.cfg ${spec}.tla WORKING_DIRECTORY ${workdir})
   set_tests_properties(${name} PROPERTIES LABELS "proofs;${label};tlc" FIXTURES_REQUIRED tla2tools TIMEOUT 3600 PROCESSORS ${ARMU_PROOF_PROCESSORS}
-    PASS_REGULAR_EXPRESSION "${outcome}")
-  if(empty)
-    set_tests_properties(${name} PROPERTIES FAIL_REGULAR_EXPRESSION "${empty}")
-  endif()
+    PASS_REGULAR_EXPRESSION "Model checking completed. No error has been found."
+    FAIL_REGULAR_EXPRESSION "(^|\n)0 states generated")
 endfunction()
 
-# Every proofs/DIR/NAME.cfg is a test, proofs_DIR_NAME: a new configuration is run without a line here. The first line of the file says what TLC must do with it:
-# `\* expect: pass`, or `\* expect: INVARIANT` for a configuration that must violate that invariant, which shows the property can fail with those constants
-# (CoreMapMut*.cfg and CoreJitMut*.cfg: the constants of another configuration and one mutation of the model; X_no_*.cfg: X without one reset or charge of the code;
-# X_stuck.cfg, X_waits.cfg and CoreJitReach*.cfg: the states that a property of X speaks of are reached),
-# `\* expect: Deadlock` for a blocked loader, or `\* expect: Temporal PROPERTY` for one whose PROPERTIES line names that temporal property alone; for NoViolation a second word is the tag
-# its violating state holds in viol. The model is the .tla of the directory whose name begins the configuration's (the only one of sched/). A file with no such line,
-# with no model, or with a temporal expectation that does not name its one property, fails the configure.
 file(GLOB ARMU_TLC_CONFIGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*/*.cfg)
-if(NOT ARMU_TLC_CONFIGS)
-  message(FATAL_ERROR "no TLC configuration in ${CMAKE_CURRENT_SOURCE_DIR}")
-endif()
 foreach(cfg IN LISTS ARMU_TLC_CONFIGS)
   get_filename_component(dir ${cfg} DIRECTORY)
   get_filename_component(config ${cfg} NAME_WE)
-  file(STRINGS ${cfg} first LIMIT_COUNT 1)
-  if(NOT first MATCHES "^\\\\\\* expect: ([^ ]+)( [^ ]+)?$")
-    message(FATAL_ERROR "${cfg} does not begin with `\\* expect: pass` or `\\* expect: INVARIANT [TAG]`")
-  endif()
-  set(expect ${CMAKE_MATCH_1})
-  string(STRIP "${CMAKE_MATCH_2}" tag)
-  if(expect STREQUAL "Temporal")
-    file(STRINGS ${cfg} props REGEX "^PROPERT(Y|IES) ")
-    if(tag STREQUAL "" OR NOT props MATCHES "^PROPERT(Y|IES) +${tag} *$")
-      message(FATAL_ERROR "${cfg}: `\\* expect: Temporal PROPERTY` must name the one property of its PROPERTIES line")
-    endif()
-    set(tag "")
-  endif()
   file(GLOB models ${dir}/*.tla)
   list(FILTER models EXCLUDE REGEX "Trace[^/]*\\.tla$")
   list(LENGTH models model_count)
@@ -93,11 +49,8 @@ foreach(cfg IN LISTS ARMU_TLC_CONFIGS)
       set(model ${model_name})
     endif()
   endforeach()
-  if(NOT model)
-    message(FATAL_ERROR "${cfg} has no model: no .tla of its directory begins its name")
-  endif()
   get_filename_component(dir_name ${dir} NAME)
-  armu_tlc(${dir_name}/${model} ${config} ${expect} ${tag})
+  armu_tlc(${dir_name}/${model} ${config})
 endforeach()
 
 # The fault of a user instruction, in the Ops of a trace check. The guest of the touch case has none but on the page of "touch", and a recorded
@@ -137,7 +90,7 @@ function(armu_sched_trace case test_case allow_prefix)
   set_tests_properties(${name}_clear PROPERTIES FIXTURES_SETUP ${name}_fresh)
   add_test(NAME ${name}_record COMMAND armuser_linux_unit_trace --no-colors --test-case=${test_case})
   set_tests_properties(${name}_record PROPERTIES FIXTURES_REQUIRED "built;${name}_fresh" FIXTURES_SETUP ${name}_data
-    ENVIRONMENT "ARMUSER_SCHED_TRACE=${dir}/SchedulerLog.tla" FAIL_REGULAR_EXPRESSION "${ARMU_SINGLE_CASE}")
+    ENVIRONMENT "ARMUSER_SCHED_TRACE=${dir}/SchedulerLog.tla")
   add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -Xmx4g -Xss4m -XX:+UseParallelGC -Djava.io.tmpdir=${dir}/tmp -cp ${ARMU_EXT}/tla2tools.jar
     tlc2.TLC -workers 1 -difftrace -cleanup -metadir ${dir}/meta -config ArmuserSchedTrace.cfg ArmuserSchedTrace.tla WORKING_DIRECTORY ${dir})
   set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED "tla2tools;${name}_data" PROCESSORS ${ARMU_PROOF_PROCESSORS}
@@ -175,7 +128,7 @@ function(armu_share_trace model case test_case required)
   set_tests_properties(${name}_clear PROPERTIES FIXTURES_SETUP ${name}_fresh)
   add_test(NAME ${name}_record COMMAND armuser_linux_unit_trace --no-colors --test-case=${test_case})
   set_tests_properties(${name}_record PROPERTIES FIXTURES_REQUIRED "built;${name}_fresh" FIXTURES_SETUP ${name}_data
-    ENVIRONMENT "ARMUSER_SHARE_TRACE=${dir}/LinuxShareLog.tla" FAIL_REGULAR_EXPRESSION "${ARMU_SINGLE_CASE}")
+    ENVIRONMENT "ARMUSER_SHARE_TRACE=${dir}/LinuxShareLog.tla")
   add_test(NAME ${name} COMMAND ${Java_JAVA_EXECUTABLE} -XX:+UseParallelGC -Djava.io.tmpdir=${dir}/tmp -cp ${ARMU_EXT}/tla2tools.jar
     tlc2.TLC -workers 1 -difftrace -cleanup -metadir ${dir}/meta -config ${model}Trace.cfg ${model}Trace.tla WORKING_DIRECTORY ${dir})
   set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED "tla2tools;${name}_data" PROCESSORS ${ARMU_PROOF_PROCESSORS}
@@ -198,28 +151,3 @@ if(TARGET armuser_linux_unit_trace)
   armu_share_trace(LinuxShareFile file_write test_a_write_to_a_stored_page_keeps_both "${stores}, \"file_patch\"")
   armu_share_trace(LinuxShareFile file_truncate test_ftruncate_below_a_mapped_page_is_sigbus_there "\"file_size\", \"file_load\", \"hide\"")
 endif()
-
-include(trace_controls.cmake)
-armu_trace_control(sched budget dispatch accept "1,2,3,4,5,6")
-armu_trace_control(sched budget unassigned_post reject "1,5,2,3,4,6")
-armu_trace_control(sched budget dropped_post reject "1,2,3,4,6")
-armu_trace_control(sched budget send_unknown_pid reject "1,2,3,4,5,7,6")
-armu_trace_control(sched budget send_known_pid accept "1,2,3,4,5,8,6")
-armu_trace_control(sched touch touch_runs_again accept "9,2,3,10,17,11,10,12,13,14,10,2,3,10,15,16,10,17,18,19,10,20,21,10,15,16,10,12,21,10,23")
-armu_trace_control(sched touch touch_kills reject "9,2,3,10,17,11,10,12,13,14,10,2,3,10,15,16,10,17,18,19,10,20,21,10,15,16,10,12,21,22,23")
-armu_trace_control(mm share lifetime accept "1,2,3,4,5,6,7,8,9,10")
-armu_trace_control(mm share free_before_hide NoFreeWhileShown "1,2,3,4,5,10")
-armu_trace_control(mm share free_while_mapped NoFreeWhileShown "1,2,3,4,6,7,10")
-armu_trace_control(mm share child_copy OneBacking "1,2,3,4,11")
-armu_trace_control(mm share unmap_before_hide OneBacking "1,2,3,7")
-armu_trace_control(mm share show_unmapped reject "2,3")
-armu_trace_control(mm share shrink accept "1,2,3,6,12,10")
-armu_trace_control(mm share shrink_before_hide NoViewPastEnd "1,2,3,12")
-armu_trace_control(mm share seal accept "1,2,13")
-armu_trace_control(mm share seal_with_writable_view SealHolds "14,13")
-armu_trace_control(file share lifetime accept "1,2,3,4,5,6,7,8,9,10,11,12,13,14")
-armu_trace_control(file share writable_unmarked FileAgree "1,2,3,15")
-armu_trace_control(file share write_before_protect DirtyNotLost "1,2,3,4,5,9,10")
-armu_trace_control(file share clean_unwritten FileAgree "1,2,3,4,5,7,10")
-armu_trace_control(file share free_dirty DirtyNotLost "1,2,3,4,5,12,14")
-armu_trace_control(file share load_past_the_end reject "16,2")

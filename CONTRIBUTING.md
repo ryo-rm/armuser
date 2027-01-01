@@ -40,7 +40,7 @@ The Debian example tests require bsdtar (libarchive-tools on Ubuntu). For the br
 
 [AGENTS.md](AGENTS.md#build-and-test) has the presets and commands: `native`, `wasm32`, `wasm64`, `wasi32` and `proofs`; `-DARMUSER_COMPILED_MODULES=ON` on `wasm32` or `wasm64` adds the modules with compiled code and their tests. The toolchain is pinned in `rust-toolchain.toml`. Except for the [native-only hardware comparison](#full-hardware-comparison), every preset needs CMake 3.25 or later, a C++20 compiler, `base64` (for the Arm files, which their repository serves encoded), Node and pnpm (the versions of `mise.toml`, which `mise install` installs); `native` also pkg-config (the consume tests) and Emscripten 7.0.3 on the PATH (its LLVM tools build the guest libraries of the shared-object tests and the `load_so` example); the `wasm` presets need Emscripten 7.0.3 and Node, and pkg-config with `-DARMUSER_COMPILED_MODULES=ON`; both also the nightly toolchain that `ARMU_NIGHTLY` of the `emscripten` preset in `CMakePresets.json` names, with `rust-src` (`wasm64` builds every module with it, `wasm32` the plain module over a shared memory); `wasi32` runs the single-threaded interpreter tests under Wasmtime with the stable Rust toolchain and the activated Emscripten SDK; `proofs` also Java. On x86-64 Linux the SDK's clang lacks the AArch64 target. With mise 2026.12.3 as in CI, trust the guest compiler configuration with `mise trust cmake/guest-clang/mise.toml` and install it with `mise -C cmake/guest-clang install --locked conda:clang-23`. The npm inputs are locked in `pnpm-lock.yaml` (`pnpm install --frozen-lockfile`); every other external input is named by URL and SHA-256 in CMake where it is used and downloaded into `build/ext/` by the test that needs it. The inputs of the hardware test are described under [How correctness is established](#how-correctness-is-established).
 
-Set `-DARMUSER_WASMTIME=/path/to/wasmtime` to use a local executable for the standalone module compilation check or the default WASI test runner. On hosts without a pinned Wasmtime archive, Emscripten builds still configure and the standalone check reports the missing executable when run.
+Set `-DARMUSER_WASMTIME=/path/to/wasmtime` to use a local executable for the standalone module compilation check or the default WASI test runner.
 
 ## How correctness is established
 
@@ -69,7 +69,7 @@ ctest --preset suites -R '^ltp:access01$' -V
 
 The first run selects the Linux Test Project (LTP) syscall suite. The second selects shard 3 of 8 for gVisor. The last runs one case. Omit the filters for both suites, use `-N` to list names or add `--output-junit results.xml` to save results. CTest starts each case in a private copy of its guest file system. Use a volume that supports file clones for `build/suites` when possible.
 
-Each suite's `kernel.txt` records the result of each case on the pinned Linux kernel. Tests with the `listing` label compare the recorded names with each gVisor program's enabled cases and the LTP syscall runtest file.
+Each suite's `kernel.txt` records the result of each case on the pinned Linux kernel.
 
 | Class | gVisor output and exit status | LTP output and exit status |
 | --- | --- | --- |
@@ -97,19 +97,18 @@ cmake --build --preset suites --target record_gvisor record_ltp
 cmake --preset suites -DBUILD_TESTING=ON
 ```
 
-The first configure lets the recording targets build with an outdated record. Review the generated `kernel.txt` changes, update the lists and rerun the suites. Only the recorder writes kernel verdicts.
+Review the generated `kernel.txt` changes and rerun the suites. Only the recorder writes kernel verdicts.
 
 ### Recording ARM and Thumb instructions
 
-Regenerate the encoding tables from the pinned instruction data with `pnpm encodings:a32`. Generate the inputs with `pnpm corpus:a32 build/a32-inputs --v16`. In a fresh directory on the Pi, place `corpus.bin` and `forms.txt` from that directory, `inputs-v16.sha256` as `corpus.inputs`, and `record.c`, `record.sh` and `stop-check.h` from `tests/difftest/a32`. Add `hello.S`, `thumb-hello.S` and `hello.ld` from `tests/e2e/a32`. Run `sh record.sh` and keep the directory intact for replay.
+Regenerate the encoding tables from the pinned instruction data with `pnpm encodings:a32`. Generate the inputs with `pnpm corpus:a32 build/a32-inputs --v16`. In a fresh directory on the Pi, place `corpus.bin` and `forms.txt` from that directory, and `record.c`, `record.sh` and `stop-check.h` from `tests/difftest/a32`. Add `hello.S`, `thumb-hello.S` and `hello.ld` from `tests/e2e/a32`. Run `sh record.sh` and keep the directory intact for replay.
 
 ### Recording ARM EABI guests
 
 With compiled modules enabled, the wasm32 and wasm64 JIT tests also replay the static and dynamic recordings configured with `ARMUSER_A32_GUESTS` and `ARMUSER_A32_DYN_GUESTS`.
 
 On a Debian arm64 Raspberry Pi 5, install the dependencies listed in each record script. Copy each of `tests/e2e/a32/dyn` and `tests/e2e/a32/syscalls` to a fresh directory and run `sh record.sh` there as an ordinary user.
-For outside signals, copy the `outside-arm` and `outside-thumb` binaries from the `arm_linux_guests` target beside the syscall recorder and run `sh record.sh outside`. The sender uses sudo to create a PID namespace. Review the results, copy `a32-outside-recording/recording.sha256` to `tests/unit/linux/arm-eabi-outside.sha256` and set `ARMUSER_A32_OUTSIDE_GUESTS` to the recording directory.
-Keep each output directory intact, including `recording.sha256`. Review all outputs and exit statuses before copying the syscall manifest to `tests/unit/linux/arm-eabi-syscalls.sha256` or writing the SHA-256 digest of the dynamic manifest to `tests/unit/linux/arm-eabi-dynamic.sha256`.
+For outside signals, copy the `outside-arm` and `outside-thumb` binaries from the `arm_linux_guests` target beside the syscall recorder and run `sh record.sh outside`. The sender uses sudo to create a PID namespace. Review the results and set `ARMUSER_A32_OUTSIDE_GUESTS` to the recording directory.
 When configuring the native preset, pass `-DARMUSER_A32_DYN_GUESTS=/absolute/path/to/a32-dyn-recording` and `-DARMUSER_A32_SYSCALL_GUESTS=/absolute/path/to/a32-syscall-recording`. Then run `ctest --preset native -R 'arm_eabi_(dynamic|syscall)'`.
 
 ## Full hardware comparison
@@ -119,42 +118,36 @@ When configuring the native preset, pass `-DARMUSER_A32_DYN_GUESTS=/absolute/pat
 Use native GCC or Clang with C++20, a clang with the ARM target and lld (the SDK's or on PATH; configuring stops with a named error without them), Make, CMake 3.25 or later, the Node version pinned in [mise.toml](mise.toml) and the Rust toolchain from [checkout setup](#set-up-a-checkout). The fixtures use sh, awk, base64 and HTTPS access to the pinned inputs. Native-only review skips workspace packages and Wasm32 replay, so it needs neither pnpm nor the Emscripten SDK.
 
 ```sh
-cmake --preset native -B build/hardware -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_REQUIRE_ALL=OFF -DARMUSER_DIFFTEST_NATIVE_ONLY=ON && cmake --build build/hardware -j 2 && ctest --test-dir build/hardware -L difftest-full --no-tests=error -j 2 -V
+cmake --preset native -B build/hardware -DARMUSER_DIFFTEST_FULL=ON -DARMUSER_DIFFTEST_NATIVE_ONLY=ON && cmake --build build/hardware -j 2 && ctest --test-dir build/hardware -L difftest-full --no-tests=error -j 2 -V
 ```
 
-This compares every form the host can run and replays the recorded vectors through the native core. The report prints the number of baseline forms not covered because the host lacks features. CTest fetches the inputs, generates seed 1 and runs the shards two at a time. The report and recordings are under `tests/difftest/full/` in the build directory.
+This compares every form the host can run and replays the recorded vectors through the native core. CTest fetches the inputs, generates seed 1 and runs the shards two at a time. The report and recordings are under `tests/difftest/full/` in the build directory.
 
 ### Release comparison
 
-Open the release pull request from a `release/*` branch of this repository against `main`. Keep it up to date with `main` so its head and the merge tested by [CI](.github/workflows/ci.yml) have the same tree. Wait for all jobs to pass. The last job, `release gate`, checks the jobs and steps against [release-ci.ts](.github/release-ci.ts). Change that list together with `ci.yml`.
+Open the release pull request from a `release/*` branch of this repository against `main`. Keep it up to date with `main`. Wait for all jobs to pass.
 
-CI runs the full push matrix, the complete `proofs` preset, the Rust proofs, syscall suites and the AArch64 hardware comparison. Four shards check the standalone TLC models. The debug assertions job runs the trace checks and their controls. A manual dispatch also runs the hardware comparison.
+CI runs the full push matrix, the complete `proofs` preset, the Rust proofs, syscall suites and the AArch64 hardware comparison. Four shards check the standalone TLC models. The debug assertions job runs the trace checks. A manual dispatch also runs the hardware comparison.
 
-The AArch64 jobs enable `ARMUSER_DIFFTEST_FULL` and `ARMUSER_DIFFTEST_REQUIRE_ALL`. CTest generates one seed-1 corpus from the revision and SHA-256 pins in [CMake](tests/difftest/CMakeLists.txt) and [the instruction data](cmake/generated.cmake). Each of the 16 shards checks the corpus against its manifest before comparing disjoint sets of forms. The report requires the `host.tsv` files of all shards to be identical, checks every baseline GREEN form and replays the merged vectors on native and wasm32.
+The AArch64 jobs enable `ARMUSER_DIFFTEST_FULL`. CTest generates one seed-1 corpus from the revision and SHA-256 pins in [CMake](tests/difftest/CMakeLists.txt) and [the instruction data](cmake/generated.cmake). The 16 shards compare disjoint sets of forms. CI replays the merged vectors on native and wasm32.
 
-The optional features come from the baseline. The harness treats CLRBHB as a comparable hint and probes LOR, and on macOS XS, where no OS flag exists. On Linux it always reports XS absent because runners may differ in it, so the recorded trials cover the XS form.
-
-```sh
-awk -F '\t' '$1 == "GREEN" && $9 != "-" { print $9 }' tests/difftest/gate_baseline.tsv | tr ' ' '\n' | LC_ALL=C sort -u
-```
+The harness treats CLRBHB as a comparable hint and probes LOR, and on macOS XS, where no OS flag exists. On Linux it always reports XS absent because runners may differ in it, so the recorded trials cover the XS form.
 
 ### Coverage and recordings
 
-The generator matches each word against the A64 encodings for the core's feature set in Arm's AARCHMRS JSON. It intersects fixed bits and conditions down the group tree, skips aliases and picks the matching cube with the most fixed bits, breaking ties by encoding name in ASCII order. It samples every in-scope leaf before applying the harness restrictions in `gen.ts`, including reserved harness registers, unsafe control flow and host-specific system state. The random sweep, library code, fixed examples and Remill test bodies add candidates. The C compiler assembles the bodies as AArch64 ELF. The generator emits scalar FMOV hexadecimal immediates as instruction words to preserve the Clang encodings across assemblers. Assembly failures stop generation and identify the body. The generation log lists forms unique to Remill. A baseline GREEN form missing from the corpus fails the gate even on a host without its feature.
+The generator matches each word against the A64 encodings for the core's feature set in Arm's AARCHMRS JSON. It intersects fixed bits and conditions down the group tree, skips aliases and picks the matching cube with the most fixed bits, breaking ties by encoding name in ASCII order. It samples every in-scope leaf before applying the harness restrictions in `gen.ts`, including reserved harness registers, unsafe control flow and host-specific system state. The random sweep, library code, fixed examples and Remill test bodies add candidates. The C compiler assembles the bodies as AArch64 ELF. The generator emits scalar FMOV hexadecimal immediates as instruction words to preserve the Clang encodings across assemblers. Assembly failures stop generation and identify the body. The generation log lists forms unique to Remill.
 
 Form names include variable fields for width and mode (`Q`, `size`, `sz`, `b5`, `sh`, `shift`, `option`, `S`, `hw`, `rot`, `cmode`, the highest set bit of `immh` and the lowest set bit of `imm5` for SIMD lane operands only), branch `cond`, control fields (`CRm`, `CRn`, `o0`, `op1`, `op2`) and register 31 in `Rn`, `Rd`, `Rt`, `Rs`, `Ra`, `Rm` or `Rt2` outside SIMD data processing. NaN and FPCR trials retain their suffixes. Multi-instruction tests retain their scenario names.
 
-A host SIGILL must occur at the first instruction word the decoder refuses. The generator also samples 256 unallocated words from a reserved major opcode, checking that no encoding matches even with all features enabled. Both sides must refuse those words. The shard results count matching SIGILL trials separately. Other native faults provide no comparison. Nor does a trial of a cache maintenance instruction by address (`ic ivau`, `dc cvac`, `dc cvau`, `dc cvap`, `dc cvadp`, `dc civac`) on an address the host cannot read when the only difference is that the core faults and the host does not: CPUs differ there. In the build directory, see `tests/difftest/full/gate_forms.tsv` for the results and `fail*.txt` for mismatches.
+A host SIGILL must occur at the first instruction word the decoder refuses. The generator also samples 256 unallocated words from a reserved major opcode. Both sides must refuse those words. The shard results count matching SIGILL trials separately. Other native faults provide no comparison. Nor does a trial of a cache maintenance instruction by address (`ic ivau`, `dc cvac`, `dc cvau`, `dc cvap`, `dc cvadp`, `dc civac`) on an address the host cannot read when the only difference is that the core faults and the host does not: CPUs differ there. In the build directory, see `tests/difftest/full/gate_forms.tsv` for the results and `fail*.txt` for mismatches.
 
-The gate uses one baseline on every host. The harness writes a separate `host.tsv` with one host property and a 0 or 1 per line. When the host stores FPSR[31:28] (`FPSR_NZCV_WRITABLE=1`), the harness clears just those four oracle bits before comparison and recording. The core and both replays must still read zero there. A baseline GREEN form is uncovered only if every sample in `corpus.tsv` requires at least one feature marked 0. The coverage line counts each such form once and once per applicable absent feature. See `gate_uncovered.tsv` for the names. Strict coverage fails if any form lacks a hardware comparison.
+When the host stores FPSR[31:28], the harness clears just those four oracle bits before comparison and recording. The core and both replays must still read zero there.
 
-For release CI, the printed live coverage gap and `gate_uncovered.tsv` must match [the recorded forms](tests/difftest/coverage/recorded.tsv) in count, name and absent feature. These are six DIT forms, two WFxT forms and one XS form. Any other NOTCOMPARABLE form fails the check, including a form outside the baseline. With `ARMUSER_DIFFTEST_RECORDED` enabled, CTest verifies the [SHA-256 pin](tests/difftest/recorded.cmake) before extraction. Native and wasm32 must each pass all 240 [recorded hardware trials](tests/difftest/coverage/recorded.tar.xz) per form.
+With `ARMUSER_DIFFTEST_RECORDED` enabled, CTest verifies the [SHA-256 pin](tests/difftest/recorded.cmake) before extraction. Native and wasm32 must each pass the [recorded hardware trials](tests/difftest/coverage/recorded.tar.xz) for six DIT forms, two WFxT forms and one XS form.
 
-To refresh these vectors on a macOS host with all the listed features, take the distinct words of each listed form from the full corpus in corpus order. Group forms by the number of distinct words (1, 4 or 12). For each group, run `armuser_difftest` with seed 1, 12 cases per form and 240 divided by the word count for both single trials and vectors per case. Merge the groups in that order with `merge_vectors.ts` and clear the unused thread pointer at bytes 32 through 39. Pack the result as `recorded.bin` in `recorded.tar.xz` and update the SHA-256 pin.
+To refresh these vectors on a macOS host with all the features, take the distinct words of each form from the full corpus in corpus order. Group forms by the number of distinct words (1, 4 or 12). For each group, run `armuser_difftest` with seed 1, 12 cases per form and 240 divided by the word count for both single trials and vectors per case. Merge the groups in that order with `merge_vectors.ts` and clear the unused thread pointer at bytes 32 through 39. Pack the result as `recorded.bin` in `recorded.tar.xz` and update the SHA-256 pin.
 
-Missing results still fail. If even one sample can run, the form must remain GREEN. A failed trial or a NOTCOMPARABLE result cannot establish feature absence.
-
-Once all checks pass, squash merge and put an annotated version tag on the resulting commit on `main`. GitHub must verify its signature except for `v1.0.0`, which may also be unsigned. The [release workflow](.github/workflows/release.yml) checks the tagged tree against the successful pull request run before building and before publishing. Push CI on `main` runs independently.
+Once all checks pass, squash merge and put an annotated version tag on the resulting commit on `main`. GitHub must verify its signature except for `v1.0.0`, which may also be unsigned. Push CI on `main` runs independently.
 
 ## Language
 
@@ -174,7 +167,7 @@ The title of an issue or a pull request is in English. Its body is in the natura
   The Rust feature `aarch32` is on by default in core, ELF and Linux. The same `jit` and `aot` features serve both architectures. AArch32 preserves the published C layouts, including `armu_cpu_state` and `armu_event`. The size of the opaque engine implementation can vary by build. Its A32 constructors and register access live under `armuser_core::__private`. The A64 feature query returns an empty set for an internal A32 handle. Linux HWCAP uses the separate A32 catalogue. On a fault, the bytes committed by a partial VSTn store follow Cortex-A76 behaviour.
 - Unimplemented behaviour that returns a guess. It stops by name, or returns the errno a kernel returns.
 - Expected output in `tests/e2e/linux/expected/` that was written by hand. It is recorded from a Linux kernel with `pnpm record:linux WORKDIR [PROGRAM...]`, on an AArch64 host under hvf or KVM (the script says why).
-- An instruction change that fails the [full hardware comparison](#full-hardware-comparison) on a form the host can run. Review permits uncovered forms due to absent host features. A [release](#release-comparison) requires every baseline form and both replays.
+- An instruction change that fails the [full hardware comparison](#full-hardware-comparison) on a form the host can run. A [release](#release-comparison) requires both replays.
 
 ## Reporting a wrong result
 

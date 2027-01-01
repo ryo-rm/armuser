@@ -249,10 +249,10 @@ TEST_CASE("pty_master_signals_only_the_foreground_group") {
   CHECK_EQ(g.x(24), -kEagain);
 }
 
-TEST_CASE("pty_master_background_read_resets_the_stretch_even_when_it_stops_the_job") {
+TEST_CASE("pty_master_background_read_retries_only_the_svc_after_the_job_continues") {
   Guest c;
   c.fork();
-  c.code.insert(c.code.end(), 128, 0xd503201f);  // nop, enough to earn a stretch of 256
+  c.code.insert(c.code.end(), 128, 0xd503201f);  // nop
   c.sys(NR_read, {0, kBuf, 1}).finish()
       .parent().sys(NR_setpgid, {101, 101}).sys(NR_wait4, {101, kIov, 0, 0}).finish();
   Terminal g;
@@ -264,14 +264,14 @@ TEST_CASE("pty_master_background_read_resets_the_stretch_even_when_it_stops_the_
     words.push_back(word);
   };
   g.load(c);
-  constexpr uint64_t first = ARMU_LINUX_CALL_COST + 128;
+  constexpr uint64_t first = ARMU_LINUX_CALL_COST;
   REQUIRE_EQ(g.step(3 * first), ARMU_LINUX_YIELD);  // fork, setpgid, wait4
-  REQUIRE_EQ(g.step(128 + 256 + ARMU_LINUX_CALL_COST), ARMU_LINUX_YIELD);
+  REQUIRE_EQ(g.step(ARMU_LINUX_CALL_COST), ARMU_LINUX_YIELD);
   REQUIRE(words == std::vector<uint32_t>{0x157f});  // SIGTTIN
   // Resume before the scheduler can rotate away from the child. Its retry stops again.
   REQUIRE_EQ(armu_linux_send_signal(g.p, 101, 0, 18), ARMU_OK);
   REQUIRE_EQ(g.step(first), ARMU_LINUX_YIELD);
-  CHECK_EQ(armu_linux_charged(g.p), first);
+  CHECK_EQ(armu_linux_charged(g.p), first + 1);
   CHECK(words == std::vector<uint32_t>{0x157f, 0xffff, 0x157f});
 }
 
@@ -466,6 +466,86 @@ TEST_CASE("pty_master_guards_host_callbacks_and_nonblocking_writes") {
   REQUIRE_EQ(g.step(100000), ARMU_LINUX_EXIT);
   CHECK_EQ(g.x(19), 8192);
   CHECK_EQ(g.x(20), -kEagain);
+}
+
+TEST_CASE("terminal_sendfile_accepts_memory_files_and_can_supply_a_pipe") {
+  Guest c;
+  c.sys(NR_memfd_create, {kPath, 0}).sys(NR_write, {3, kBuf, 3})
+      .sys(NR_sendfile, {1, 3, kSize, 3}, 19)
+      .sys(NR_pipe2, {kIov, 0}).sys(NR_sendfile, {5, 0, 0, 8}, 20)
+      .sys(NR_read, {4, kBuf, 8}, 21).finish();
+  Terminal g;
+  g.load(c);
+  g.put_str(kBuf, "ab\n");
+  REQUIRE_EQ(g.send("x\r"), 2);
+  CHECK_EQ(g.take(), "x\r\n");
+  REQUIRE_EQ(g.step(100000), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.get64(kSize), 3);
+  CHECK_EQ(g.x(20), 2);
+  CHECK_EQ(g.x(21), 2);
+  CHECK_EQ(text(g, kBuf, 2), "x\n");
+  CHECK_EQ(g.take(), "ab\r\n");
+}
+
+TEST_CASE("terminal_sendfile_and_splice_use_the_line_discipline") {
+  Guest c;
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0}).sys(NR_pipe2, {kIov, 0})
+      .sys(NR_sendfile, {1, 3, 0, 3}, 19)
+      .sys(NR_splice, {0, 0, 5, 0, 8, 0}, 20)
+      .sys(NR_splice, {4, 0, 1, 0, 8, 2}, 21)
+      .sys(NR_sendfile, {1, 0, 0, 3}, 22)
+      .sys(NR_sendfile, {1, 0, kSize, 3}, 23).finish();
+  Terminal g;
+  g.host.add("/data", false);
+  g.host.files["/data"].data = "ab\n";
+  g.load(c);
+  g.put_str(kPath, "/data");
+  REQUIRE_EQ(g.send("xy\r"), 3);
+  CHECK_EQ(g.take(), "xy\r\n");
+  REQUIRE_EQ(g.step(100000), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 3);
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(g.x(21), 3);
+  CHECK_EQ(g.x(22), -kEinval);
+  CHECK_EQ(g.x(23), -29);  // ESPIPE
+  CHECK_EQ(g.take(), "ab\r\nxy\r\n");
+}
+
+TEST_CASE("pty_master_attributes_match_guest_ioctls_and_release_pending_input") {
+  Guest c;
+  c.sys(NR_ioctl, {0, 0x802c542a, kTerm}, 19).sys(NR_read, {0, kBuf, 8}, 20).finish();
+  Terminal g;
+  g.load(c);
+  armu_linux_termios2 t{};
+  CHECK_EQ(armu_linux_pty_master_getattr(g.p, 1, nullptr), -kEbadf);
+  CHECK_EQ(armu_linux_pty_master_setattr(g.p, 0, nullptr), -kEinval);
+  REQUIRE_EQ(armu_linux_pty_master_getattr(g.p, 0, &t), 0);
+  CHECK_EQ(t.c_iflag, 0x500);
+  CHECK_EQ(t.c_lflag, 0x8a3b);
+  CHECK_EQ(t.c_ispeed, 38400);
+  CHECK_EQ(t.c_cc[6], 1);
+  t.c_lflag &= ~8u;
+  t.c_cflag = 0x10f;
+  t.c_ospeed = 123;
+  t.c_cc[18] = 99;
+  REQUIRE_EQ(armu_linux_pty_master_setattr(g.p, 0, &t), 0);
+  CHECK_EQ(g.send("abc"), 3);
+  CHECK_EQ(g.poll(), kOut);
+  g.wait();
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.get32(kTerm + 8), 0xbf);
+  CHECK_EQ(g.get32(kTerm + 12), 0x8a33);
+  CHECK_EQ(g.get32(kTerm + 32) >> 24, 99);
+  CHECK_EQ(g.get32(kTerm + 40), 38400);
+  t.c_lflag &= ~2u;
+  REQUIRE_EQ(armu_linux_pty_master_setattr(g.p, 0, &t), 0);
+  REQUIRE_EQ(g.step(100000), ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(20), 3);
+  CHECK_EQ(text(g, kBuf, 3), "abc");
+  CHECK_EQ(armu_linux_pty_master_setattr(g.p, 0, &t), -ARMU_ERRNO_EIO);
+  CHECK_EQ(g.close(), 0);
+  CHECK_EQ(armu_linux_pty_master_getattr(g.p, 0, &t), -kEbadf);
 }
 
 }  // namespace

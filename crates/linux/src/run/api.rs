@@ -53,7 +53,7 @@ pub unsafe extern "C" fn armu_linux_step(p: *mut ArmuLinux, budget: u64, out: *m
     if let Some(after) = (*p).step_after {
         (*p).inbound(Inbound::StepAgain { after, budget });
     }
-    shared.terminals.borrow_mut().stepping();
+    shared.startup.set(Startup::Unavailable);
     // The list of the last return is gone (linux.h, "Fetch").
     shared.source.fetch.begin_run();
     shared.source.begin_run();
@@ -116,6 +116,12 @@ pub unsafe extern "C" fn armu_linux_after_restore(p: *mut ArmuLinux) -> i32 {
         return ARMU_ERR_BUSY;
     }
     (*p).inbound(Inbound::AfterRestore);
+    #[cfg(target_family = "wasm")]
+    if shared.replay_restore.replace(false) {
+        let r = jit::restoring(p, jit::after_restore);
+        shared.running.set(false);
+        return r;
+    }
     let r = jit::restoring(p, after_restore_held);
     shared.running.set(false);
     if r == ARMU_OK {

@@ -183,8 +183,13 @@ int cores() {
   return v != nullptr && *v != '\0' ? std::atoi(v) : int(std::thread::hardware_concurrency());
 }
 
-// What "threads compute" prints: the sum of each thread, and the CPU time of the process by the clock of the test's host, which does not move.
-const char kComputed[] = "compute 30065456937504674 30063214671258683 30066306754395360 30066957148619156 cpu 0\n";
+// The arithmetic is fixed. The number of instructions waiting for peers depends on scheduling.
+void check_compute(const std::string &out) {
+  const std::string sums = "compute 30065456937504674 30063214671258683 30066306754395360 30066957148619156 cpu ";
+  REQUIRE_EQ(out.substr(0, sums.size()), sums);
+  CHECK_GE(std::stoll(out.substr(sums.size())), 4 * 28000000);
+  CHECK_EQ(out.back(), '\n');
+}
 
 std::vector<uint8_t> threads_guest() {
   std::ifstream in(ARMU_THREADS_GUEST, std::ios::binary);
@@ -224,12 +229,12 @@ TEST_CASE("test_four_threads_of_arithmetic_on_four_workers_compute_what_they_com
   Proc alone;
   CHECK_EQ(run_guest(alone, {"threads", "compute"}, 0, &alone_took).slices, 0u);
   CHECK_EQ(alone.result, ARMU_LINUX_EXIT);
-  CHECK_EQ(alone.host.out, kComputed);
+  check_compute(alone.host.out);
   Proc on_workers;
   const Counts c = run_guest(on_workers, {"threads", "compute"}, 4, &on_workers_took);
   CHECK_EQ(on_workers.result, ARMU_LINUX_EXIT);
   CHECK_EQ(on_workers.status, 0);
-  CHECK_EQ(on_workers.host.out, kComputed);
+  check_compute(on_workers.host.out);
   CHECK_GE(c.slices, 4u);
   MESSAGE("compute alone ", alone_took.count(), " s, on 4 workers ", on_workers_took.count(), " s: ", alone_took / on_workers_took, "x");
   if (5 <= cores()) {
@@ -258,7 +263,7 @@ TEST_CASE("test_a_run_whose_workers_leave_and_come_back_between_steps_computes_w
   while (g.step(uint64_t(1) << 20) == ARMU_LINUX_YIELD) {
   }
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
-  CHECK_EQ(g.host.out, kComputed);
+  check_compute(g.host.out);
   CHECK_GT(slices, 0u);
 }
 
@@ -279,7 +284,7 @@ TEST_CASE("test_a_step_with_workers_is_charged_at_most_its_budget") {
   }
   while (g.step(uint64_t(5) << 20) == ARMU_LINUX_YIELD) CHECK_LE(armu_linux_charged(g.p), (uint64_t(5) << 20) + over);
   CHECK_EQ(g.result, ARMU_LINUX_EXIT);
-  CHECK_EQ(g.host.out, kComputed);
+  check_compute(g.host.out);
   if (5 <= cores()) CHECK_GE(counts_of(g.p).most, 2u);
   else skipped_for_cores = true;
 }
@@ -295,19 +300,17 @@ TEST_CASE("test_the_parts_of_the_threads_guest_print_on_workers_what_they_print_
   CHECK_NE(alone.host.out.find("counter 80000 ids 1 2 3 4\n"), std::string::npos);
 }
 
-TEST_CASE("test_the_cpu_time_of_slices_on_workers_is_counted_by_the_host_clock") {
-  // Each read of the clock moves it 1 us. A slice counts from the read at its hand-out to a later read at the take of its end, so at least 1 us,
-  // and the run counts at most the time the clock moved on each of the 4 workers and the stepping thread.
+TEST_CASE("worker_cpu_time_counts_instructions_with_a_stationary_host_clock") {
   Proc g;
-  g.host.step_ns = 1000;
-  const int64_t begun = g.host.now_ns;
-  const Counts c = run_guest(g, {"threads", "compute"}, 4);
-  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
-  const size_t at = g.host.out.find(" cpu ");
-  REQUIRE_NE(at, std::string::npos);
-  const int64_t cpu = std::stoll(g.host.out.substr(at + 5));
-  CHECK_GE(cpu, int64_t(c.slices) * 1000);
-  CHECK_LE(cpu, 5 * (g.host.now_ns - begun));
+  Guest c;
+  c.sys(NR_clock_gettime, {3, kBuf});
+  const uint64_t ran = c.code.size();
+  c.finish();
+  g.start(c);
+  Workers workers(g.p, 1);
+  REQUIRE_EQ(g.step(), ARMU_LINUX_EXIT);
+  CHECK_GT(counts_of(g.p).slices, 0u);
+  CHECK_EQ(g.get64(kBuf + 8), ran);
 }
 
 TEST_CASE("test_calls_handled_beside_workers_run_while_other_slices_run") {
@@ -488,7 +491,7 @@ TEST_CASE("test_a_directed_stop_freezes_siblings_on_workers") {
       CHECK_EQ(g.out.signal, 9);
     } else {
       CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
-      CHECK_EQ(g.host.out, kComputed);
+      check_compute(g.host.out);
     }
   }
 }

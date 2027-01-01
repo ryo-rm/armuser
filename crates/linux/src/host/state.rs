@@ -52,7 +52,11 @@ pub(crate) struct HostState {
     pub mono_offset: Cell<i64>, // added to the host's monotonic clock to give the guest a clock that a restore does not set back
     pub mono_last: Cell<i64>,   // the last value the guest's monotonic clock gave (Host::clock)
     pub objects: Cell<u64>,     // the shared objects made since the run began (shared.rs)
-    pub ran_ns: Cell<u64>,      // the host time every thread of every process has run since the run began (the user time of /proc/stat)
+    pub ran_ns: Cell<u64>,      // the CPU time every thread of every process has run since the run began (the user time of /proc/stat)
+    #[cfg(target_family = "wasm")]
+    pub replay_limit: Cell<u64>,
+    #[cfg(target_family = "wasm")]
+    pub replay_restore: Cell<bool>,
     pub(crate) locks: RefCell<crate::lock::Locks>, // the record locks of every process
     pub(crate) ofd_holders: Cell<i64>,
     pub(crate) shared_maps: RefCell<crate::lock::SharedMaps>, // the files that processes map MAP_SHARED as copies (mm.rs)
@@ -69,6 +73,7 @@ pub(crate) struct HostState {
     pub(crate) flight: crate::syscall::calls::passing_state::Flight,
     // The names of the sockets (calls/sockets_state.rs).
     pub(crate) sockets: RefCell<crate::syscall::calls::sockets_state::Global>,
+    pub(crate) startup: Cell<crate::Startup>,
     pub(crate) terminals: RefCell<crate::syscall::calls::terminals_state::Global>,
     pub(crate) charged: Cell<u64>,         // the bytes charged to the budget of host memory (calls/hooks.rs)
     pub(crate) timerfds: Cell<u64>,        // the timerfds that are open, in all processes (calls/timers_state.rs, armed)

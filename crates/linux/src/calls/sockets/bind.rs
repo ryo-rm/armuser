@@ -40,6 +40,7 @@ impl Proc {
         } else {
             let mut global = self.h.state().sockets.try_borrow_mut().map_err(|_| Errno::EIO)?;
             global.bind_inet(s, at)?;
+            s.with(|st| st.bound = Addr::from(at));
         }
         Ok(())
     }

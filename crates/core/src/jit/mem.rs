@@ -10,7 +10,13 @@ use crate::classes::{lor_xs_clrbhb as lor, lse};
 use crate::decode::{Insn, Op};
 use crate::state::*;
 
-pub(super) const LEAF_PROBE: u32 = 1 << 26;
+const CHECK_READ: u32 = 6;
+const CHECK_WRITE: u32 = 7;
+pub(super) const LEAF_PROBE: u32 = 1 << 31;
+pub(super) const SITE_SHIFT: i64 = 10;
+pub(super) const SITE_MASK: u32 = 0x7ff << SITE_SHIFT;
+pub(super) const SIZE_SHIFT: i64 = 21;
+pub(super) const WRITE_SHIFT: i64 = 29;
 
 use super::container::{offset, Module};
 use super::simd::{vector_offset, Arrangement, Structure, Writeback};
@@ -50,6 +56,7 @@ enum Range {
     Single,
     Span,
 }
+struct Refill(bool);
 #[derive(Clone, Copy)]
 struct Access {
     n: u32,
@@ -93,7 +100,7 @@ fn store_op(size: Size) -> u8 {
     }
 }
 impl E<'_> {
-    // The body of READ and of WRITE (st, ctx, a, p), p = i | n << 16 | write << 24 | frames << 25, emitted once in every module
+    // The body of READ and of WRITE (st, ctx, a, p), p = i | site << 10 | n << 21 | write << 29 | frames << 30, emitted once in every module
     // (container.rs): the host address of the access of n bytes at a by the instruction at the word i of the running compiled page, in the
     // direct region or in the page of the page map that the run remembers for the access (vmem.rs, Near::at), which is 2 or more. Else, for
     // code compiled for an engine with a frame region (frames), what SLOW returns for it; without, armu_jit_step runs the instruction: 0 when
@@ -108,12 +115,16 @@ impl E<'_> {
         if self.pieces.is_none() {
             self.access_direct(direction);
         }
-        self.remembered(direction);
+        self.remembered(direction, Refill(false));
         if !cfg!(armuser_shared_memory) {
-            self.mapped_address(direction);
+            self.mapped_address(direction, module);
         }
         self.end();
         self.access_miss(module);
+    }
+    pub(super) fn access_param(&mut self, n: u32, direction: Direction, word: u32) {
+        let flags = n | (u32::from(direction == Direction::Store) << 8) | (u32::from(self.frames) << 9);
+        self.i32c(i64::from(word | flags << SIZE_SHIFT));
     }
     fn access_locals(&mut self) {
         const P: u32 = 3;
@@ -121,7 +132,7 @@ impl E<'_> {
         // The locals B and N (i64) and HA (a pointer).
         self.locals(if WIDE { &[(4, I64), (3, I32)] } else { &[(2, I64), (5, I32)] });
         self.get(P);
-        self.i32c(16);
+        self.i32c(SIZE_SHIFT);
         self.op(I32_SHR_U);
         self.i32c(255);
         self.op(I32_AND);
@@ -238,7 +249,7 @@ impl E<'_> {
         self.byte(RETURN);
         self.end();
     }
-    fn remembered(&mut self, direction: Direction) {
+    fn remembered(&mut self, direction: Direction, Refill(refill): Refill) {
         const A: u32 = 2;
         const B: u32 = 4;
         const N: u32 = 5;
@@ -259,7 +270,31 @@ impl E<'_> {
             self.code_count(B);
             self.op(I32_OR);
         }
-        self.remembered_result();
+        self.byte(BR_IF);
+        self.u(INNER);
+        self.get(HA);
+        self.mem(I64_LOAD, 0);
+        self.get(B);
+        self.op(I64_EQ);
+        self.block(IF);
+        self.get(HA);
+        self.pload(8);
+        if refill {
+            const HOST: u32 = 7;
+            self.tee(HOST);
+            self.remember_mapped();
+        }
+        self.return_mapped();
+        self.end();
+    }
+    fn return_mapped(&mut self) {
+        const ADDR: u32 = 2;
+        self.get(ADDR);
+        self.ptr_of_i64();
+        self.pconst(PAGE.cast_signed() - 1);
+        self.pand();
+        self.padd();
+        self.byte(RETURN);
     }
     fn near_entry(&mut self, addr: u32, page: u32, direction: Direction) {
         self.get(CTX);
@@ -287,30 +322,6 @@ impl E<'_> {
         self.padd();
         self.mem(I32_LOAD, 0);
     }
-    fn remembered_result(&mut self) {
-        const A: u32 = 2;
-        const B: u32 = 4;
-        const HA: u32 = 6;
-        self.byte(BR_IF);
-        self.u(INNER);
-        self.get(HA);
-        self.mem(I64_LOAD, 0);
-        self.get(B);
-        self.op(I64_EQ);
-        self.block(IF);
-        self.near_host(HA, A);
-        self.byte(RETURN);
-        self.end();
-    }
-    fn near_host(&mut self, entry: u32, addr: u32) {
-        self.get(entry);
-        self.pload(8);
-        self.get(addr);
-        self.ptr_of_i64();
-        self.pconst(PAGE.cast_signed() - 1);
-        self.pand();
-        self.padd();
-    }
     fn access_miss(&mut self, module: Module) {
         const S: u32 = 0;
         const C: u32 = 1;
@@ -330,14 +341,14 @@ impl E<'_> {
         }
         // A miss: SLOW without the bit frames, or armu_jit_step for the word i, at ctx.base + 4 i
         self.get(P);
-        self.i32c(1 << 25);
+        self.i32c(i64::from(super::PROBE));
         self.op(I32_AND);
         self.block(IF);
         self.get(S);
         self.get(C);
         self.get(A);
         self.get(P);
-        self.i32c((1 << 25) - 1);
+        self.i32c(i64::from(!super::PROBE));
         self.op(I32_AND);
         self.byte(RETURN_CALL); // return_call
         self.u(u64::from(SLOW));
@@ -351,11 +362,11 @@ impl E<'_> {
         }
         self.slow_step();
     }
-    fn mapped_address(&mut self, direction: Direction) {
+    fn mapped_address(&mut self, direction: Direction, module: Module) {
         let last = if direction == Direction::Store { ctx!(write_extent) } else { ctx!(read_extent) };
         self.cached_extent(last);
         self.find_extent();
-        self.extent_access(last, direction);
+        self.extent_access(last, direction, module);
     }
     fn cached_extent(&mut self, last: u32) {
         use crate::memory::Extent;
@@ -454,7 +465,7 @@ impl E<'_> {
         self.padd();
         self.tee(EXT);
     }
-    fn extent_access(&mut self, last: u32, direction: Direction) {
+    fn extent_access(&mut self, last: u32, direction: Direction, module: Module) {
         use crate::memory::Extent;
         const C: u32 = 1;
         const ADDR: u32 = 2;
@@ -486,13 +497,33 @@ impl E<'_> {
         self.padd();
         self.tee(EXT);
         self.pstore(8);
+        if matches!(module.target, super::container::Target::A64) {
+            self.remember_mapped();
+        }
         self.get(EXT);
-        self.get(ADDR);
+        self.return_mapped();
+        self.end();
+    }
+
+    // A Near hit and an extent lookup both cover the whole page and
+    // have passed the crossing and decoded-code checks.
+    fn remember_mapped(&mut self) {
+        const PAGE_NUM: u32 = 4;
+        const SLOT: u32 = 6;
+        const HOST: u32 = 7;
+        self.block(BLOCK);
+        self.operand_slot(SLOT);
+        self.get(SLOT);
+        self.get(PAGE_NUM);
+        self.mem(I64_STORE, 0);
+        self.get(SLOT);
+        self.get(HOST);
+        self.get(PAGE_NUM);
+        self.i64c(12);
+        self.op(I64_SHL);
         self.ptr_of_i64();
-        self.pconst(PAGE.cast_signed() - 1);
-        self.pand();
-        self.padd();
-        self.byte(RETURN);
+        self.op(if WIDE { I64_SUB } else { I32_SUB });
+        self.pstore(offset(core::mem::offset_of!(super::OperandSpan, bias)));
         self.end();
     }
 
@@ -686,38 +717,14 @@ impl E<'_> {
         self.byte(GLOBAL_SET);
         self.u(slot + 1);
     }
-    fn span_address(&mut self, address: Address, access: Access) {
-        let stack = address.stack();
-        let slot = if stack { 0 } else { 1 + self.operand_site % 63 };
-        let disp = slot * offset(core::mem::size_of::<super::OperandSpan>());
+    fn span_address(&mut self, access: Access) {
+        let disp = self.sites * offset(core::mem::size_of::<super::OperandSpan>());
         self.get(A);
+        self.i64c(12);
+        self.op(I64_SHR_U);
+        self.tee(B);
         self.get(self.span_local);
         self.mem(I64_LOAD, disp);
-        self.op(I64_SUB);
-        self.get(self.span_local);
-        self.mem(I64_LOAD32_U, disp + 8);
-        self.op(I64_LT_U);
-        self.block(IF);
-        self.get(self.span_local);
-        self.pload(disp + offset(core::mem::offset_of!(super::OperandSpan, bias)));
-        self.get(A);
-        self.ptr_of_i64();
-        self.padd();
-        self.set(HA);
-        self.byte(BR);
-        self.u(PARENT);
-        self.end();
-        self.inline_near(access);
-        self.probe_span(access, slot);
-        self.operand_site += u32::from(!stack);
-    }
-    // A frame region and mapped pages are disjoint. On a span miss, a hit in the
-    // direction's page table needs no helper. A store must still miss decoded code.
-    fn inline_near(&mut self, access: Access) {
-        self.near_entry(A, B, access.direction);
-        self.tee(HA);
-        self.mem(I64_LOAD, 0);
-        self.get(B);
         self.op(I64_EQ);
         if access.n > 1 {
             self.get(A);
@@ -734,21 +741,45 @@ impl E<'_> {
             self.op(I32_AND);
         }
         self.block(IF);
-        self.near_host(HA, A);
+        self.get(self.span_local);
+        self.pload(disp + offset(core::mem::offset_of!(super::OperandSpan, bias)));
+        self.get(A);
+        self.ptr_of_i64();
+        self.padd();
         self.set(HA);
         self.byte(BR);
         self.u(PARENT);
         self.end();
     }
-    // SLOW probes the frame table and tail-calls READ or WRITE on a miss.
-    fn probe_span(&mut self, access: Access, slot: u32) {
-        let (n, write, i) = (access.n, access.write(), access.i);
-        self.get(ST);
-        self.get(CTX);
-        self.get(A);
-        self.i32c(i64::from(super::PROBE | (slot << 26) | i | (n << 16) | (u32::from(write) << 24)));
-        self.byte(CALL);
-        self.u(u64::from(SLOW));
+    // On a site miss, try Near and the direct region before resolving the address.
+    pub(super) fn check_body(&mut self, direction: Direction, super::container::Recording(recording): super::container::Recording) {
+        self.access_locals();
+        // Bundles share the refill code. Standalone modules would pay for
+        // both copies on every page, even pages without memory instructions.
+        self.remembered(direction, Refill(recording));
+        self.end();
+        if self.pieces.is_none() {
+            self.access_direct(direction);
+        }
+        // Recorded page modules share these functions even when some pages
+        // have a frame region and others do not.
+        if recording {
+            self.get(3);
+            self.i32c(i64::from(super::PROBE));
+            self.op(I32_AND);
+            self.block(IF);
+            self.forward_access(SLOW);
+            self.end();
+        }
+        self.forward_access(if direction == Direction::Store { WRITE } else { READ });
+        self.byte(END);
+    }
+    fn forward_access(&mut self, callee: u32) {
+        for local in 0..4 {
+            self.get(local);
+        }
+        self.byte(RETURN_CALL);
+        self.u(u64::from(callee));
     }
     // A direct mapping is at least one page, so dsize - n cannot underflow
     // when the permission bit is set, even for a span of four pairs.
@@ -778,52 +809,65 @@ impl E<'_> {
         self.padd();
     }
     fn access(&mut self, address: Address, access: Access) {
+        let site = if self.inline_access && !cfg!(armuser_shared_memory) && access.i != LEAF_PROBE {
+            self.sites += 1;
+            self.sites << SITE_SHIFT
+        } else {
+            0
+        };
+        self.access_site(address, access, site);
+    }
+    fn access_site(&mut self, address: Address, access: Access, site: u32) {
         self.block(BLOCK);
         self.address(address);
-        let inline_frames = self.inline_access && self.frames && !cfg!(armuser_shared_memory);
-        if inline_frames {
-            self.inline_frames(address, access);
+        let inline = self.inline_access && !cfg!(armuser_shared_memory);
+        if inline {
+            self.set(A);
+            self.block(BLOCK);
+            if site != 0 {
+                self.span_address(access);
+            }
+            if self.frames && !self.portable {
+                self.inline_frames(address, access);
+            }
         } else if self.inline_access {
             self.direct(access.n, access.direction, Range::Single);
             self.byte(ELSE);
         } else {
             self.set(A);
         }
-        if !inline_frames || !self.portable {
-            self.flush_accumulators();
-            self.get(ST);
-            self.get(CTX);
-            self.get(A);
-            let flags = access.n | (u32::from(access.write()) << 8) | (u32::from(self.frames) << 9);
-            self.i32c(i64::from(access.i | flags << 16));
-            self.byte(CALL);
-            self.u(u64::from(if access.write() { WRITE } else { READ }));
-            if self.inline_access && !inline_frames {
-                self.end();
-            }
+        self.flush_accumulators();
+        self.get(ST);
+        self.get(CTX);
+        self.get(A);
+        self.access_param(access.n, access.direction, access.i | site);
+        self.byte(CALL);
+        let callee = match (inline, access.write()) {
+            (true, true) => CHECK_WRITE,
+            (true, false) => CHECK_READ,
+            (false, true) => WRITE,
+            (false, false) => READ,
+        };
+        self.u(u64::from(callee));
+        if self.inline_access && !inline {
+            self.end();
         }
         self.access_result(access.i);
     }
     fn inline_frames(&mut self, address: Address, access: Access) {
-        self.set(A);
         self.block(BLOCK);
-        if self.portable {
-            self.span_address(address, access);
+        if let Some(region) = self.pieces {
+            self.cached_piece(address, region, access.n);
         } else {
-            self.block(BLOCK);
-            if let Some(region) = self.pieces {
-                self.cached_piece(address, region, access.n);
-            } else {
-                self.frame_address(access);
-                self.set(HA);
-            }
-            self.byte(BR);
-            self.u(PARENT);
-            self.end();
+            self.frame_address(access);
+            self.set(HA);
         }
+        self.byte(BR);
+        self.u(PARENT);
+        self.end();
     }
     fn access_result(&mut self, i: u32) {
-        let inline_frames = self.inline_access && self.frames && !cfg!(armuser_shared_memory);
+        let inline = self.inline_access && !cfg!(armuser_shared_memory);
         self.tee(HA);
         self.pconst(2);
         self.op(if WIDE { I64_LT_U } else { I32_LT_U }); // lt_u: the instruction ran in armu_jit_step
@@ -831,15 +875,15 @@ impl E<'_> {
         self.get(HA);
         self.op(if WIDE { I64_EQZ } else { I32_EQZ }); // eqz
         self.byte(BR_IF);
-        self.u(if inline_frames { GRANDPARENT } else { PARENT });
+        self.u(if inline { GRANDPARENT } else { PARENT });
         if i == LEAF_PROBE {
             self.byte(BR);
-            self.u(if inline_frames { GREAT_GRANDPARENT } else { GRANDPARENT });
+            self.u(if inline { GREAT_GRANDPARENT } else { GRANDPARENT });
         } else {
             self.exit_to_interp(i);
         }
         self.end();
-        if inline_frames {
+        if inline {
             self.end();
         }
     }
@@ -986,7 +1030,8 @@ impl E<'_> {
     fn rmw(&mut self, x: lse::Atomic, i: u32) {
         let address = Address::Immediate(x.base, Index::Offset, 0);
         let n = x.size.bytes();
-        self.access(address, Access { n, direction: Direction::Load, i });
+        // A remembered write does not imply permission for the preceding read.
+        self.access_site(address, Access { n, direction: Direction::Load, i }, 0);
         self.checked_address(address, Access { n, direction: Direction::Store, i });
         let size = x.size;
         let mask = u64::MAX >> (64 - (8 << size.code()));

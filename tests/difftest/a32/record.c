@@ -148,21 +148,7 @@ static void install_code(const struct input *in) {
     if (!longer) trace(PTRACE_POKETEXT, PC + 32, (void *)(uintptr_t)in->mem[0]);
 }
 
-int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "--count") == 0) {
-        struct input row;
-        size_t steps = 0, n;
-        while ((n = fread(&row, 1, sizeof row, stdin)) == sizeof row)
-            steps += row.follow >= 6 ? 1 : 1 + (row.follow != 0) + row.successors;
-        if (n || ferror(stdin)) return 1;
-        printf("%zu\n", steps);
-        return 0;
-    }
-    if (argc == 2 && strcmp(argv[1], "--size") == 0) {
-        printf("%zu\n", sizeof(struct input));
-        return 0;
-    }
-    if (argc != 1) return 1;
+int main(void) {
     if (sysconf(_SC_PAGESIZE) != 4096) return 1;
     uint32_t *mapping = pages(DATA, 8192, PROT_READ | PROT_WRITE, MAP_SHARED);
     uint32_t *data = mapping + 992; // The observed window ends at the page boundary.

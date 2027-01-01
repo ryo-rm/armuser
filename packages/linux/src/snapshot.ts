@@ -1,5 +1,5 @@
 import type { CompactSnapshot, FetchPages, PageSource, Snapshot, SparseSnapshot } from './armuser.js';
-import { COMPACT_FORMAT, PAGE, checkPages, findGroup, groupSource, isZero, parseHead } from './compact.js';
+import { COMPACT_FORMAT, PAGE, checkPages, copyPages, findGroup, groupSource, isZero, parseHead, writePages } from './compact.js';
 import { ArmuserError } from './error.js';
 export type { ArrivingSnapshot, CompactOptions, CompactSnapshot, FetchPages, FetchRequest, PageSource, PageSourceTotals, Snapshot, SnapshotOptions, SparseSnapshot, SwapOut } from './armuser.js';
 export { SNAPSHOT_FORMAT, COMPACT_FORMAT } from './compact.js';
@@ -221,18 +221,13 @@ export async function readSnapshotParts(fetchFile: (name: string) => Promise<Uin
 // same memory, since the pages that are left out are zero.
 export function sparse(snapshot: Snapshot): SparseSnapshot {
   const { memory, ...state } = snapshot;
-  const page = 4096, pages: [number, Uint8Array][] = [];
-  for (let at = 0; at < memory.length; at += page) {
-    const bytes = memory.subarray(at, at + page);
-    // A copy, not the view: a view would keep the whole memory alive through the pages that are kept.
-    if (!isZero(memory, at, page)) pages.push([at / page, bytes.slice()]);
-  }
-  return { ...state, size: memory.length, pages, bytes: pages.length * page };
+  const pages = copyPages(memory, at => isZero(memory, at, PAGE));
+  return { ...state, size: memory.length, pages, bytes: pages.length * PAGE };
 }
 /** The inverse of `sparse`. */
 export function dense(sparse: SparseSnapshot): Snapshot {
   const { size, pages, bytes: _, ...state } = sparse;
   const memory = new Uint8Array(size);
-  for (const [n, bytes] of pages) memory.set(bytes, n * 4096);
+  writePages(memory, pages);
   return { ...state, memory };
 }

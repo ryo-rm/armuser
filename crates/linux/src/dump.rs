@@ -4,6 +4,7 @@
 use crate::guest::GuestMem;
 use crate::report::Mapping;
 use crate::syscall::calls::identity_state::creds;
+use crate::thread::{Thread, Wait};
 use crate::{shared_of, ArmuLinux, Proc, ARMU_LINUX_SIGNAL};
 use armuser_core::ffi::{ARMU_ERR_ARG, ARMU_ERR_BUSY, ARMU_ERR_FORMAT, ARMU_OK};
 use armuser_elf::{CoreMemory, CoreNote, CoreRange, CoreSink, CoreThread, ARMU_ELF_CORE_EMPTY};
@@ -88,6 +89,12 @@ impl SignalInfo {
     }
 }
 
+impl Thread {
+    pub(crate) fn completed_futex(&self) -> Option<i64> {
+        self.done.filter(|_| matches!(self.wait, Wait::Futex { .. }))
+    }
+}
+
 fn threads<'a>(q: &'a Proc, info: &SignalInfo) -> Vec<CoreThread<'a>> {
     q.each_thread()
         .enumerate()
@@ -121,7 +128,21 @@ fn ranges(q: &Proc, maps: &[Mapping]) -> Result<Vec<CoreRange>, i32> {
 
 fn write(run: &ArmuLinux, q: &Proc, sink: &mut dyn CoreSink) -> Result<u64, i32> {
     let signal = SignalInfo::of(run, q);
-    let threads = threads(q, &signal);
+    // A wake can arrive before the waiter's next turn. Repeating its svc would lose the wake.
+    let completed: Vec<_> = q
+        .each_thread()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let result = t.completed_futex()?;
+            let mut regs = armuser_core::CpuState { pc: t.core.pc().wrapping_add(4), ..*t.core.state() };
+            regs.x[0] = result.cast_unsigned();
+            Some((i, regs))
+        })
+        .collect();
+    let mut threads = threads(q, &signal);
+    for (i, regs) in &completed {
+        threads.get_mut(*i).ok_or(ARMU_ERR_FORMAT)?.regs = regs;
+    }
     let maps = q.mappings();
     let ranges = ranges(q, &maps)?;
     let info = prpsinfo(q);

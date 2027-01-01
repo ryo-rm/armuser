@@ -102,6 +102,7 @@ pub(crate) struct State {
     pub mode: u32,
     pub phase: Phase,
     pub local: Addr,
+    pub bound: Addr, // The address requested by bind, retained across a TCP disconnect.
     pub remote: Addr,
     pub(super) peer: Weak<Sock>,
     pub(super) rx: Queue,

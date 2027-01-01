@@ -76,6 +76,10 @@ export const linuxTest = base
     return (io) => ownHost(make(io));
   });
 
+export const replayTest = process.env.ARMUSER_MEMORY64 === '1'
+  ? linuxTest.override('modulePath', { scope: 'worker' }, () => path.join(repo, 'build/wasm64/armuser_linux.wasm'))
+  : linuxTest;
+
 export const ffiBase = linuxTest
   .extend('root', async ({ hostRoot, module, standIn, musl, ffiLibraries, ownHost, runChild }) => {
     const libDir = path.join(hostRoot, 'usr', 'lib');

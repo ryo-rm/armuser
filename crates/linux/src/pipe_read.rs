@@ -77,7 +77,9 @@ impl Proc {
         }
         // Even a read that waits grows the stack. Only a copy needs the mapped extent.
         self.grow_down(addr);
-        let plan = pipe.plan_read(file.mode(), dst, &self.mem)?;
+        // F_SETFL affects the next read, not a reader already asleep on an empty pipe.
+        let mode = if self.th.resumed() { Mode::Blocking } else { file.mode() };
+        let plan = pipe.plan_read(mode, dst, &self.mem)?;
         self.apply_pipe_read(pipe, dst, plan)
     }
 

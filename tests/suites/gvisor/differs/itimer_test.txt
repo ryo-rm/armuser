@@ -1,2 +1,0 @@
-itimer_test:ItimerTest.DeliversSIGPROFToThreadsRoughlyFairlyActive  # assertion failed at itimer.cc:302
-itimer_test:ItimerTest.DeliversSIGPROFToThreadsRoughlyFairlyIdle  # assertion failed at itimer.cc:328

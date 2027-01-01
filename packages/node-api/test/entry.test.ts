@@ -3,9 +3,24 @@
 import { describe, expect, vi } from 'vitest';
 import { loadAddon, NodeApiUnimplemented, restore, start, unloadAddon, type NodeApiGuest } from '@armuser/node-api';
 import { restore as restoreSession } from '@armuser/linux';
+import { nodeHost } from '@armuser/linux/host-node';
 import * as ffi from '@armuser/linux/ffi';
 import { HOST_KINDS } from '../../../tests/support/hosts.ts';
 import { entryTest as test } from './fixtures.ts';
+
+test('starting descriptors reject occupied guest slots', async ({ module, elf, root }) => {
+  using host = nodeHost({ root });
+  await expect(start({ module, elf, host, fds: [[1, 7]] })).rejects.toMatchObject({ code: 'EEXIST' });
+});
+
+test('the guest exposes its controlling terminal', async ({ module, elf, root }) => {
+  using host = nodeHost({ root });
+  using node = await start({ module, elf, host, stdioPty: { rows: 24, columns: 80 } });
+  const master = node.guest.ptyMaster!, t = master.getattr();
+  expect(t.c_ospeed).toBe(38400);
+  master.setattr({ ...t, c_lflag: 0 });
+  expect(master.getattr().c_lflag).toBe(0);
+});
 
 /* oxlint-disable unicorn/no-thenable -- these add-ons exercise the promise resolution boundary of loadAddon */
 describe('top-level add-on exports', () => {

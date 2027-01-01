@@ -225,7 +225,7 @@ impl Proc {
     }
     // process_vm_readv and process_vm_writev import only the vector descriptors before checking access to the process.
     pub(crate) fn name_vm_vectors(&self, &[_, local, nlocal, remote, nremote, _]: &Args) {
-        for (at, count) in [(local, nlocal), (remote, nremote)] {
+        for (at, count) in [(local, u64::from(armuser_linux_logic::args::uint(nlocal))), (remote, nremote)] {
             self.mem.prefetch(GuestAddr::new(at), count.min(IOV_MAX).saturating_mul(crate::abi!(self, 8, 16)));
         }
     }

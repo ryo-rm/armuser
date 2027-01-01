@@ -31,12 +31,17 @@ impl Proc {
     }
 
     pub(super) fn resize_path(&mut self, path_addr: u64, length: i64) -> Answer {
+        use armuser_linux_logic::descriptors::procfs::{PROC_SUPER_MAGIC, REG};
         let path = self.resolve_following(i64::from(AT_FDCWD), path_addr, true).map_err(Halt::from_error)?;
-        if self.object_link(&path) || self.node_at(&path).is_some_and(|node| node.kind() == S_IFCHR) {
+        let node = self.node_at(&path);
+        if self.object_link(&path) || node.is_some_and(|node| node.kind() == S_IFCHR) {
             return Err(Errno::EINVAL.into());
         }
         if let Some(s) = self.stat_of(&path, true) {
             self.may_open(&s, OpenFlags::WRONLY)?;
+            if node.is_some_and(|node| node.magic() == PROC_SUPER_MAGIC && node.kind() == REG) {
+                return Ok(0);
+            }
         }
         if self.runs(&path, true) {
             return Err(Errno::ETXTBSY.into());

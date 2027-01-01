@@ -48,6 +48,7 @@ impl Proc {
         let f = self.file(fd).cloned().ok_or(Errno::EBADF)?;
         match cmd {
             F_DUPFD | F_DUPFD_CLOEXEC => {
+                let arg = u64::from(uint(arg));
                 if arg >= byte_count(self.max_fds()) {
                     return Err(Errno::EINVAL.into());
                 }

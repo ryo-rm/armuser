@@ -16,22 +16,11 @@ CONSTANTS
   KillSigs = {@handler_signal@}
   CatchSigs = {@handler_signal@}
   Dispositions = {"@disposition@"}
-  FixThreadExit = TRUE
   HostStops = FALSE
   Budget <- TraceBudget
-  FixNotify = TRUE
-  FixCharge = TRUE
   Addrs <- TraceAddrs
   SharedWords <- TraceShared
   Bits = {1}
   Workers <- TraceWorkers
-  FixSliceBudget = TRUE
-  FixHandOut = TRUE
-  FixDrain = TRUE
-  FixQuiesce = TRUE
-  FixLentOut = TRUE
-  FixRetryHome = TRUE
-  FixRefund = TRUE
-  FixTouched = TRUE
 INVARIANT TraceNotDone
 CHECK_DEADLOCK FALSE

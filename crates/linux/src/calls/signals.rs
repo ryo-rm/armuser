@@ -26,7 +26,7 @@ pub(crate) const ROWS: &[Call] = &[
     typed(
         "sigaltstack",
         "",
-        &[bits("ss_flags", 16, &[("SS_ONSTACK", 1), ("SS_DISABLE", 2)], &[("SS_AUTODISARM", 0x8000_0000)])],
+        &[bits("ss_flags", 16, &[("SS_ONSTACK", 1), ("SS_DISABLE", 2), ("SS_AUTODISARM", 0x8000_0000)], &[])],
         &[],
         &[Bytes(0, 24), Bytes(1, 24)],
         |p, [new, old, ..]| p.sigaltstack(new, old),

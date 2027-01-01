@@ -241,7 +241,10 @@ TEST_CASE("a_held_thread_goes_away_with_its_process_when_another_thread_exits_th
 }
 
 TEST_CASE("process_exit_reports_the_sender_when_a_child_is_held_in_a_host_call") {
-  for (uint64_t sig : {9, 15}) {
+  const struct { uint64_t sig; bool thread; } cases[] = {{9, false}, {15, false}, {9, true}, {15, true}};
+  for (auto [sig, thread] : cases) {
+    CAPTURE(sig);
+    CAPTURE(thread);
     HostcallProc g;
     g.uid = 1234;
     static armu_host_process_exit child;
@@ -255,7 +258,8 @@ TEST_CASE("process_exit_reports_the_sender_when_a_child_is_held_in_a_host_call")
     c.spin();
     c.parent();
     c.sys(NR_sched_yield, {});               // the child runs first, as far as its call
-    c.sys(NR_kill, {101, sig});
+    if (thread) c.sys(NR_tgkill, {101, 101, sig});
+    else c.sys(NR_kill, {101, sig});
     c.sys(NR_wait4, {101, kBuf + 0x100, 0, 0}, 20).finish();
     g.start(c);
     CHECK_EQ(g.step(), ARMU_LINUX_HOSTCALL);
@@ -266,8 +270,8 @@ TEST_CASE("process_exit_reports_the_sender_when_a_child_is_held_in_a_host_call")
     CHECK_EQ(g.get32(kBuf + 0x100), sig);
     CHECK_EQ(g.state(101) == nullptr, 1);
     CHECK_EQ(child.wstatus, sig);
-    CHECK_EQ(child.tid, sig == 9 ? 0 : 101);
-    CHECK_EQ(child.signal_code, 0);
+    CHECK_EQ(child.tid, sig == 9 && !thread ? 0 : 101);
+    CHECK_EQ(child.signal_code, thread ? -6 : 0);
     CHECK_EQ(child.sender_pid, 100);
     CHECK_EQ(child.sender_uid, 1234);
     CHECK_EQ(child.fault_address, 0);

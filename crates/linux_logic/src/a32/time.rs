@@ -1,4 +1,3 @@
-use super::layout::narrow;
 use super::wire::Field;
 use crate::errno::Errno;
 
@@ -29,7 +28,6 @@ pub fn time64(raw: [u8; 16]) -> [i64; 2] {
 }
 
 pub fn time32(k: &[u8; 16]) -> Result<[u8; 8], Errno> {
-    narrow(Field::<0, 8>::read(k))?;
     Ok(fields!(k, 8, (0, 0, 4), (4, 8, 4)))
 }
 

@@ -7,13 +7,15 @@ import { nonIsolatedAttach } from './test/browser/non_isolated.ts';
 import { browser, integration, jit, jitBuild, unit, workerd, workerdWorker } from '../../tests/support/projects.ts';
 
 const build = jitBuild(process.env);
+const execArgv = process.arch === 'arm64' && Number.parseInt(process.versions.node, 10) < 27
+  ? ['--wasm-wrapper-tiering-budget=1000000000'] : [];
 const native = fileURLToPath(new URL('../../build/native/', import.meta.url));
 const width = process.env.ARMUSER_MEMORY64 === '1' ? 'wasm64' : 'wasm32';
 const buildDir = process.env.ARMUSER_BROWSER_DIR || fileURLToPath(new URL(`../../build/${width}`, import.meta.url));
 export default defineConfig({
   test: {
     projects: [
-      { test: { ...unit, provide: {
+      { test: { ...unit, execArgv, provide: {
         compiled: process.env.ARMUSER_COMPILED_MODULES !== 'OFF',
         threadsCores: Number(process.env.ARMUSER_THREADS_CORES || os.availableParallelism()),
       } } },
@@ -37,7 +39,7 @@ export default defineConfig({
         test: workerd,
       },
       { test: { ...jit, provide: { jit: build } } },
-      { test: { ...integration, provide: {
+      { test: { ...integration, execArgv, provide: {
         modulePath: fileURLToPath(import.meta.resolve('@armuser/linux/armuser_linux.wasm')),
         across: {
           run: process.env.ARMUSER_RUN_LINUX || `${native}run_linux`,

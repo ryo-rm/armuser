@@ -190,6 +190,9 @@ macro_rules! jit_caller {
 }
 #[cfg(feature = "aot")]
 jit_caller!(jit_call, CpuState);
+// An A64 page queried for its site count reads neither state nor context.
+#[cfg(all(feature = "aot", not(armuser_shared_memory)))]
+jit_caller!(jit_sites, ());
 #[cfg(all(feature = "aot", feature = "aarch32"))]
 jit_caller!(jit_call_arm, crate::a32::State);
 

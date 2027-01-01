@@ -204,7 +204,7 @@ fn a_thread_timer_holds_its_tid_until_deleted() {
 fn a_terminal_holds_the_foreground_group_after_its_last_member_is_reaped() {
     let mut run = Run::new();
     let k = run.get();
-    k.state.terminals.borrow_mut().program_loaded();
+    k.state.startup.set(crate::Startup::Ready);
     assert_eq!(k.open_stdio(24, 80), Ok(0));
     assert!(k.procs[0].mem.take_open(GUEST_LO, 4096));
     k.next_pid = 300;

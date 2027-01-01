@@ -46,7 +46,6 @@ pub(crate) struct Global {
     pairs: BTreeMap<u32, Rc<RefCell<Pair>>>,
     devices: BTreeMap<What, ArmuHostStat>,
     hangups: bool,
-    startup: master::Startup,
     stdio: Option<u32>,
 }
 

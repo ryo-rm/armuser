@@ -163,10 +163,12 @@ impl WaitNote {
 }
 
 pub struct ThreadNote {
+    pub cpu_ns: u64,
     pub tid: i64,
     pub sigmask: u64,
     pub pending: u64,
     pub alt: (u64, u64),
+    pub autodisarm: bool,
     pub clear_tid: u64,
     pub robust: u64,
     pub wait: WaitNote,
@@ -183,8 +185,8 @@ impl ThreadNote {
         let robust = r.u64()?;
         // Unknown wait kinds must reach validation for the same named refusal.
         let wait = if r.u32()? == 0 { WaitNote::Replay } else { WaitNote::Uncarried };
-        r.u32()?;
-        Some(Self { tid, sigmask, pending, alt, clear_tid, robust, wait, comm: r.array()? })
+        let autodisarm = r.u32()? & (1 << 31) != 0;
+        Some(Self { cpu_ns: 0, tid, sigmask, pending, alt, autodisarm, clear_tid, robust, wait, comm: r.array()? })
     }
 }
 

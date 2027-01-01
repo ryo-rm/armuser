@@ -103,8 +103,17 @@ impl GuestMem {
                 return Some((frame.wrapping_add(within_page(addr)), None));
             }
         }
-        let copy = self.read_vec(addr, n)?;
+        let copy = self.span_copy(addr, n)?;
         Some((core::ptr::null_mut(), Some(copy)))
+    }
+    // The span has already checked the requested access. Staging a write needs no guest read permission.
+    pub(super) fn span_copy(&self, addr: u64, n: u64) -> Option<Vec<u8>> {
+        if n > self.size {
+            return None;
+        }
+        let mut copy = vec![0; usize::try_from(n).ok()?];
+        self.read_backing(addr, &mut copy)?;
+        Some(copy)
     }
     // Throws the bytes of a page of the block away: its frame goes back to the pool, with the decoded code of a taken page, and it is
     // not in the source any more. The frame of a lent page must have left the page map (hide) before.

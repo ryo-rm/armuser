@@ -111,6 +111,29 @@ test('compiled stack accesses stay inline after the first touch', async ({ compi
   expect(s.jitStats().insns).toBeGreaterThan(400000);
 });
 
+test('a remembered stack load still resolves every crossing of a page boundary', async ({ compiledLinux }) => {
+  // Alternate the last aligned doubleword with one straddling the next page, at the same ldr.
+  const elf = tinyElf([movz(2, 128), 0x910003e3, 0x9274cc63, 0xd1002063, // mov x3, sp; and x3, x3, #-4096; sub x3, x3, #8
+    0xf9400061, 0xd27e0063, 0xf1000442, 0x54ffffa1, // ldr x1, [x3]; eor x3, x3, #4; subs x2, x2, #1; b.ne
+    movz(0, 37), movz(8, 93), SVC]);
+  const options = { ...compiledLinux.jit, elf, argv: ['/g'], memoryBytes: MEMORY };
+  const pages: AotPage[] = [];
+  using seed = await start({ ...options, host: memoryHost(), jit: { threshold: 0 }, aotRecord: (pg) => void pages.push(pg) });
+  expect(await drive(seed)).toEqual({ kind: 'exit', code: 37 });
+  using s = await start({ ...options, host: memoryHost() });
+  const { m, p } = s as Inside;
+  const counter = m._malloc(4);
+  try {
+    new DataView(m.HEAPU8.buffer).setUint32(counter, 0, true);
+    m.compiled.apply(p, { aot: packAot(pages).map((bytes) => new WebAssembly.Module(countAccessHelpers(bytes, counter, typeof p === 'bigint', true))) });
+    expect(await drive(s)).toEqual({ kind: 'exit', code: 37 });
+    expect(s.jitStats().aotMatches).toBeGreaterThan(0);
+    expect(new DataView(m.HEAPU8.buffer).getUint32(counter, true)).toBeGreaterThanOrEqual(64);
+  } finally {
+    m._free(counter);
+  }
+});
+
 test.for(['installed', 'restored'] as const)('%s code bounds general helper calls per million compiled instructions', async (mode, { compiledLinux }) => {
   const elf = tinyElf([movz(1, 37), movz(2, 60000), 0xd10043ff, 0x910003e3, 0xf9000061,
     0xf9400060, 0xf1000442, 0x54ffffa1, movz(8, 93), SVC]);
@@ -209,8 +232,9 @@ describe('the processes of a run', () => {
   test('the pages of a process that has gone are not live', async ({ begin }) => {
     using s = await begin('fork', { jit: CHILD_ONLY });
     let r, seen = 1;
-    // Until the child has gone and the parent, which compiled nothing, is the only process again.
-    do { r = s.step(1000); seen = Math.max(seen, s.memoryReport().processes.length); } while (r.kind === 'yield' && !(seen > 1 && s.memoryReport().processes.length === 1));
+    // Leave room for compiled blocks before the exact finish. Stop when the child has gone.
+    do { r = s.step(8192); seen = Math.max(seen, s.memoryReport().processes.length); } while (r.kind === 'yield' && !(seen > 1 && s.memoryReport().processes.length === 1));
+    expect(seen).toBeGreaterThan(1);
     const stats = s.jitStats();
     expect(stats.pagesCompiled, 'the child compiled').toBeGreaterThan(0);
     expect({ livePages: stats.livePages, codeBytes: stats.codeBytes }).toEqual({ livePages: 0, codeBytes: 0 });

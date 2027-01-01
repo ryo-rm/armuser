@@ -141,7 +141,7 @@ export function vector(emit: Emit): void {
   const pairs: Regs[] = [[2, 0, 4], [2, 0, 2], [4, 0, 2], [0, 0, 0], [16, 0, 18], [30, 0, 30], [30, 0, 16], [14, 0, 2], [3, 0, 4], [2, 0, 5]];
   for (const [group, op] of misc) {
     const base = 0xf3b40000 | group << 16 | op << 7;
-    both('misc-' + group + '-' + op, pairs.filter(r => !((r[0] | r[2]) & 1) || true).map(r => base | fields(r)));
+    both('misc-' + group + '-' + op, pairs.map(r => base | fields(r)));
     both('misc-q-' + group + '-' + op, even(pairs).map(r => base | 1 << 6 | fields(r)));
   }
   both('undefined-misc', [[1, 13], [3, 8], [3, 9]].map(([g, o]) => 0xf3b40000 | g << 16 | o << 7 | fields([2, 0, 4])), 6, false);

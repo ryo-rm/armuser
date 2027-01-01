@@ -103,7 +103,7 @@ impl Kind for MqFd {
             return Err(Errno::EBADF.into());
         }
         let text = self.q.borrow().the_text();
-        let pos = status_offset(f.pos.get(), byte_count(usize::MAX));
+        let pos = usize::try_from(f.pos.get()).unwrap_or(usize::MAX);
         let take = text.len().saturating_sub(pos).min(usize::try_from(n).unwrap_or(usize::MAX));
         if take == 0 {
             return Ok(0);
@@ -196,11 +196,6 @@ fn forget(p: &mut Proc, scope: Scope) {
             q.notify = None;
         }
     }
-}
-
-// The synthetic status file indexes its text with a host-sized offset, including on wasm32.
-fn status_offset(pos: i64, mask: u64) -> usize {
-    usize::try_from(pos.max(0).cast_unsigned() & mask).unwrap_or(usize::MAX)
 }
 
 fn queue_of(p: &Proc, fd: i32) -> Result<(Rc<File>, Shared), Errno> {

@@ -300,7 +300,7 @@ static int run(u64 argc, char **argv) {
     for (int i = 0; i < THREADS; i++) join(i);
     text("compute");
     for (int i = 0; i < THREADS; i++) text(" "), number((i64) threads[i].seen_id);
-    // The CPU time of the process (CLOCK_PROCESS_CPUTIME_ID), which the layer counts by the host's clock.
+    // The CPU time of the process (CLOCK_PROCESS_CPUTIME_ID), one nanosecond per instruction.
     i64 cpu[2] = {0, 0};
     sys(NR_clock_gettime, 2, (u64) cpu, 0, 0, 0, 0);
     text(" cpu ");

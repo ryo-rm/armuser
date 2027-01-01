@@ -3,6 +3,14 @@ use crate::event::{CallEnd, Delivery, Entry, Faulted, Handled};
 use crate::inbound::{DuringCall, Inbound, StepEnd};
 use crate::workers::{Company, Origin, Quiet};
 
+#[derive(Default, Clone, Copy)]
+pub(crate) enum Startup {
+    #[default]
+    Unavailable,
+    Ready,
+    PtyOpened,
+}
+
 mod api;
 mod call;
 mod fault;
@@ -206,6 +214,7 @@ impl Default for ArmuLinuxConfig {
 
 // A pipe: the bytes written and not yet read, and how many open files hold each end.
 pub(crate) struct Pipe {
+    pub created_ns: i64,
     pub ino: u64, // what stat and the links of /proc/PID/fd report for both ends
     pub buf: RefCell<VecDeque<u8>>,
     // Unread bytes of each occupied page and the unused end of the last mergeable page.
@@ -304,11 +313,9 @@ pub struct ArmuLinux {
     pub(crate) waiting: usize, // turns in a row that ended with the thread waiting
     pub(crate) ran_pid: i64,   // the process whose thread ran last
     pub(crate) calls: u32,     // system calls the current thread made in this turn
-    pub(crate) stretch: u64, // instructions the current thread is given next: few after a system call, twice as many after each stretch it ran to the end
-    pub(crate) turn_ran: u64, // instructions the current thread has run in this turn without a system call, to know when its slice is over
-    pub(crate) charged: u64, // what the last armu_linux_step was charged (armu_linux_charged)
-    pub(crate) stretch_left: u64,
-    pub(crate) exact: bool, // armu_linux_config.exact_budget: the core runs every stretch with ARMU_RUN_EXACT
+    pub(crate) turn_ran: u64,  // instructions the current thread has run in this turn without a system call, to know when its slice is over
+    pub(crate) charged: u64,   // what the last armu_linux_step was charged (armu_linux_charged)
+    pub(crate) exact: bool,    // armu_linux_config.exact_budget: keep the run on the stepping thread
     pub(crate) wait_for_signal: bool,
     pub(crate) profile: bool,
     continuation: Continuation,
@@ -341,6 +348,26 @@ struct Handle {
 }
 
 impl ArmuLinux {
+    /// Between steps, give the Wasm loader the instruction limit it can also lower from a host import.
+    #[cfg(target_family = "wasm")]
+    #[doc(hidden)]
+    pub fn replay_limit(&self) -> *mut u64 {
+        self.state.replay_limit.as_ptr()
+    }
+
+    /// Restoring a replay keeps the same host, including its clock and open connections.
+    #[cfg(target_family = "wasm")]
+    #[doc(hidden)]
+    pub fn replay_restore(&self) {
+        self.state.replay_restore.set(true);
+    }
+
+    /// Instruction count and selected PC between steps of a single-threaded run.
+    #[doc(hidden)]
+    pub fn position(&self) -> (u64, u64) {
+        (self.state.ran_ns.get(), self.procs.get(self.cur).map_or(0, |p| p.core.pc()))
+    }
+
     // Stops the run and records the reason, cut to fit msg with a NUL.
     pub(crate) fn stop(&mut self, reason: u32, why: &str) {
         self.set_message(why);
@@ -364,10 +391,6 @@ pub(crate) const SLICE: u64 = 1 << 20;
 type RunBoard = board::Board<guest::Lent>;
 // armu_linux_config.processors above this is refused: sched_getaffinity answers one word of mask.
 const MAX_PROCESSORS: u32 = 64;
-// Instructions a thread is given after a system call. The core does not say how many instructions it ran before an event, so a step charges what
-// it gave: a thread that makes a call after a few instructions is charged this, one that computes gets twice as much each time and is charged at
-// most twice what it ran.
-pub(crate) const FIRST_STRETCH: u64 = 128;
 pub(crate) const CALLS_PER_TURN: u32 = 256;
 // Signals and si_code values of a fault (include/uapi/asm-generic/siginfo.h).
 const SIGILL: u64 = 4;

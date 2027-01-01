@@ -5,7 +5,7 @@ members = ["crates/core", "crates/elf", "crates/linux", "crates/linux_logic", "c
 exclude = ["build"]
 
 [workspace.package]
-version = "2.4.0"
+version = "2.5.0"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"

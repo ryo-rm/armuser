@@ -300,13 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn alternate_stack_stop_keeps_registers_and_restores_mask() {
+    fn autodisarm_return_restores_stack_registers_and_mask() {
         process(|p| {
             let uc = interrupt(p);
+            p.put(uc.checked_add(8).unwrap(), &0x10000u32.to_le_bytes()).unwrap();
             p.put(uc.checked_add(12).unwrap(), &0x8000_0000u32.to_le_bytes()).unwrap();
+            p.put(uc.checked_add(16).unwrap(), &8192u32.to_le_bytes()).unwrap();
             p.th.sigmask = 0;
             p.rt_sigreturn();
-            assert!(matches!(p.stopped, Some((crate::ARMU_STOP_UNIMPLEMENTED, _))));
+            assert!(p.stopped.is_none());
+            assert_eq!(p.altstack()[8..12], 0x8000_0000u32.to_le_bytes());
             assert!(matches!(p.after, After::Resume));
             assert_eq!(p.th.sigmask, 1 << 59);
             assert_eq!(p.stack_pointer(), TOP);

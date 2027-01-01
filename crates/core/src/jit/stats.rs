@@ -11,7 +11,6 @@ use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::Relaxed;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
-#[cfg(all(feature = "jit", any(feature = "wasm-float", feature = "aarch32")))]
 pub(crate) const COUNT: bool = option_env!("ARMU_JIT_COUNT").is_some();
 
 pub(super) const COMPILED: usize = 0;
@@ -49,6 +48,8 @@ pub struct EngineJit {
     pub(super) spans: AtomicUsize,
     #[cfg(not(armuser_shared_memory))]
     pub(super) span_mask: AtomicUsize,
+    #[cfg(not(armuser_shared_memory))]
+    pub(crate) operand_epoch: AtomicU64,
     pub(crate) on: AtomicBool,
     #[cfg(feature = "jit")]
     pub(super) compile: AtomicBool,
@@ -98,6 +99,8 @@ impl EngineJit {
             spans: AtomicUsize::new(0),
             #[cfg(not(armuser_shared_memory))]
             span_mask: AtomicUsize::new(0),
+            #[cfg(not(armuser_shared_memory))]
+            operand_epoch: AtomicU64::new(0),
             #[cfg(feature = "jit")]
             compile: AtomicBool::new(false),
             #[cfg(feature = "jit")]
