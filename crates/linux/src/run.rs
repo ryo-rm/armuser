@@ -313,11 +313,9 @@ pub struct ArmuLinux {
     pub(crate) waiting: usize, // turns in a row that ended with the thread waiting
     pub(crate) ran_pid: i64,   // the process whose thread ran last
     pub(crate) calls: u32,     // system calls the current thread made in this turn
-    pub(crate) stretch: u64, // instructions the current thread is given next: few after a system call, twice as many after each stretch it ran to the end
-    pub(crate) turn_ran: u64, // instructions the current thread has run in this turn without a system call, to know when its slice is over
-    pub(crate) charged: u64, // what the last armu_linux_step was charged (armu_linux_charged)
-    pub(crate) stretch_left: u64,
-    pub(crate) exact: bool, // armu_linux_config.exact_budget: the core runs every stretch with ARMU_RUN_EXACT
+    pub(crate) turn_ran: u64,  // instructions the current thread has run in this turn without a system call, to know when its slice is over
+    pub(crate) charged: u64,   // what the last armu_linux_step was charged (armu_linux_charged)
+    pub(crate) exact: bool,    // armu_linux_config.exact_budget: keep the run on the stepping thread
     pub(crate) wait_for_signal: bool,
     pub(crate) profile: bool,
     continuation: Continuation,
@@ -350,6 +348,12 @@ struct Handle {
 }
 
 impl ArmuLinux {
+    /// Instruction count and selected PC between steps of a single-threaded run.
+    #[doc(hidden)]
+    pub fn position(&self) -> (u64, u64) {
+        (self.state.ran_ns.get(), self.procs.get(self.cur).map_or(0, |p| p.core.pc()))
+    }
+
     // Stops the run and records the reason, cut to fit msg with a NUL.
     pub(crate) fn stop(&mut self, reason: u32, why: &str) {
         self.set_message(why);
@@ -373,10 +377,6 @@ pub(crate) const SLICE: u64 = 1 << 20;
 type RunBoard = board::Board<guest::Lent>;
 // armu_linux_config.processors above this is refused: sched_getaffinity answers one word of mask.
 const MAX_PROCESSORS: u32 = 64;
-// Instructions a thread is given after a system call. The core does not say how many instructions it ran before an event, so a step charges what
-// it gave: a thread that makes a call after a few instructions is charged this, one that computes gets twice as much each time and is charged at
-// most twice what it ran.
-pub(crate) const FIRST_STRETCH: u64 = 128;
 pub(crate) const CALLS_PER_TURN: u32 = 256;
 // Signals and si_code values of a fault (include/uapi/asm-generic/siginfo.h).
 const SIGILL: u64 = 4;

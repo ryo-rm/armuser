@@ -98,9 +98,7 @@ impl ArmuLinux {
 
     fn reset_turn(&mut self) {
         self.calls = 0;
-        self.stretch = FIRST_STRETCH;
         self.turn_ran = 0;
-        self.stretch_left = 0;
         if let Some(p) = self.procs.get_mut(self.cur) {
             p.th.slice_rest = 0;
         }
@@ -138,8 +136,8 @@ impl ArmuLinux {
     // The scheduler: the threads of all processes take turns on the one host thread. A thread runs until it waits (a futex, a sleep, an empty or a full
     // pipe, a child that has not exited, the host), until its slice ends, or until it exits. A thread in a call that runs again (Wait::Retry, Wait::Poll)
     // runs it at its next turn; a parked thread (a futex, a sleep) runs when its wait has ended.
-    // A step with a budget returns within it whatever the guest does, because no iteration of this loop is free: it is charged the instructions it
-    // gave a thread, and ARMU_LINUX_CALL_COST for a system call, a fault, a signal acted on and the turn of a parked or held thread; a host call
+    // A step with a budget returns within it whatever the guest does, because no iteration of this loop is free: it is charged the instructions the
+    // thread ran, and ARMU_LINUX_CALL_COST for a system call, a fault, a signal acted on and the turn of a parked or held thread; a host call
     // ends the step (StepBound of proofs/sched). With workers, the turn of a thread that a worker runs is not charged: it passes, and the stepping
     // thread blocks for a post when every thread runs or waits, and each slice out holds what it was given until it ends (workers.rs).
     pub(super) fn run(&mut self, budget: u64) -> u32 {

@@ -103,7 +103,7 @@ impl Out {
     }
 
     fn execution(&mut self, k: &ArmuLinux, q: &Proc) -> Written {
-        self.pairs(T_SCHED, [(k.stretch, k.turn_ran), (k.stretch_left, wide(k.waiting)?), (u64::from(k.calls), wide(q.turn)?), (q.futex_seq, 0)])?;
+        self.pairs(T_SCHED, [(crate::SLICE, k.turn_ran), (0, wide(k.waiting)?), (u64::from(k.calls), wide(q.turn)?), (q.futex_seq, 0)])?;
         self.pairs(T_TASKS, [(k.tasks.created, k.tasks.last_pid.cast_unsigned())])?;
         let mono = q.h.clock(crate::host::ARMU_HOST_CLOCK_MONOTONIC);
         let sets = identity_state::caps(q);

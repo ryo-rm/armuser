@@ -249,10 +249,10 @@ TEST_CASE("pty_master_signals_only_the_foreground_group") {
   CHECK_EQ(g.x(24), -kEagain);
 }
 
-TEST_CASE("pty_master_background_read_resets_the_stretch_even_when_it_stops_the_job") {
+TEST_CASE("pty_master_background_read_retries_only_the_svc_after_the_job_continues") {
   Guest c;
   c.fork();
-  c.code.insert(c.code.end(), 128, 0xd503201f);  // nop, enough to earn a stretch of 256
+  c.code.insert(c.code.end(), 128, 0xd503201f);  // nop
   c.sys(NR_read, {0, kBuf, 1}).finish()
       .parent().sys(NR_setpgid, {101, 101}).sys(NR_wait4, {101, kIov, 0, 0}).finish();
   Terminal g;
@@ -264,14 +264,14 @@ TEST_CASE("pty_master_background_read_resets_the_stretch_even_when_it_stops_the_
     words.push_back(word);
   };
   g.load(c);
-  constexpr uint64_t first = ARMU_LINUX_CALL_COST + 128;
+  constexpr uint64_t first = ARMU_LINUX_CALL_COST;
   REQUIRE_EQ(g.step(3 * first), ARMU_LINUX_YIELD);  // fork, setpgid, wait4
-  REQUIRE_EQ(g.step(128 + 256 + ARMU_LINUX_CALL_COST), ARMU_LINUX_YIELD);
+  REQUIRE_EQ(g.step(ARMU_LINUX_CALL_COST), ARMU_LINUX_YIELD);
   REQUIRE(words == std::vector<uint32_t>{0x157f});  // SIGTTIN
   // Resume before the scheduler can rotate away from the child. Its retry stops again.
   REQUIRE_EQ(armu_linux_send_signal(g.p, 101, 0, 18), ARMU_OK);
   REQUIRE_EQ(g.step(first), ARMU_LINUX_YIELD);
-  CHECK_EQ(armu_linux_charged(g.p), first);
+  CHECK_EQ(armu_linux_charged(g.p), first + 1);
   CHECK(words == std::vector<uint32_t>{0x157f, 0xffff, 0x157f});
 }
 

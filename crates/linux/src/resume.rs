@@ -205,10 +205,8 @@ impl Restored {
         (k.eng, k.cpu, k.st) = old.machine.handles();
         k.next_pid = pid_cursor(self.cursor);
         if let Some(n) = note {
-            let [stretch, ran, left, _, calls, turn] = n.sched;
-            k.stretch = stretch.clamp(crate::FIRST_STRETCH, crate::SLICE);
-            k.turn_ran = ran.min(crate::SLICE);
-            k.stretch_left = left.min(crate::SLICE);
+            let [_, ran, _, _, calls, turn] = n.sched;
+            k.turn_ran = ran.min(crate::SLICE - 1);
             // Carried waits restart at their calls. No waiting turn has run yet.
             k.waiting = 0;
             k.calls = u32::try_from(calls).unwrap_or(u32::MAX).min(crate::CALLS_PER_TURN);

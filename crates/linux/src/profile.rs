@@ -62,23 +62,16 @@ impl Proc {
         }
     }
 
-    pub(crate) fn profile_ran(&mut self, ran: u64, ns: u64) {
-        let tid = self.th.tid;
-        self.profile_ran_of(tid, ran, ns);
-    }
-
-    pub(crate) fn profile_ran_of(&mut self, tid: i64, ran: u64, ns: u64) {
+    pub(crate) fn profile_ran_of(&mut self, tid: i64, ran: u64) {
         let Some(period) = NonZeroU64::new(self.h.state().profile_period.get()) else { return };
         let Some(th) = self.each_thread_mut().find(|t| t.tid == tid) else { return };
         let left = if th.prof_left == 0 { period.get() } else { th.prof_left };
-        th.prof_ns = th.prof_ns.saturating_add(ns);
         let (next, weight) = advance(period, left, ran);
         th.prof_left = next;
         let Some(weight) = weight else { return };
-        let ns = core::mem::take(&mut th.prof_ns);
         let (core, comm) = (th.core, th.comm);
         let chain = self.call_chain_of(core, PROFILE_FRAMES);
-        self.add_sample(&Trace { chain, space: self.space, tid, comm }, [weight, ns, 0, 0], None);
+        self.add_sample(&Trace { chain, space: self.space, tid, comm }, [weight, weight, 0, 0], None);
     }
 
     pub(crate) fn flush_threads(&mut self, count: usize) {
@@ -91,15 +84,14 @@ impl Proc {
             .take(count)
             .filter_map(|t| {
                 let ran = if t.prof_left == 0 { 0 } else { period.saturating_sub(t.prof_left) };
-                let ns = t.prof_ns;
-                (ran != 0 || ns != 0).then(|| {
+                (ran != 0).then(|| {
                     let trace = Trace { chain: self.call_chain_of(t.core, PROFILE_FRAMES), space: self.space, tid: t.tid, comm: t.comm };
-                    (trace, [ran, ns, 0, 0])
+                    (trace, [ran, ran, 0, 0])
                 })
             })
             .collect();
         for t in self.each_thread_mut().take(count) {
-            (t.prof_left, t.prof_ns) = (0, 0);
+            t.prof_left = 0;
         }
         for (trace, values) in &pending {
             self.add_sample(trace, *values, None);

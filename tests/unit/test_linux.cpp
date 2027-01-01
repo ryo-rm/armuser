@@ -1469,10 +1469,9 @@ TEST_CASE("test_fork_copies_the_memory_and_shares_the_position_of_an_open_file")
 // A child's time goes to the parent once, when the parent waits for it.
 TEST_CASE("test_the_time_of_a_child_is_added_to_the_children_of_its_parent_once_when_it_is_waited_for") {
   Proc g;
-  g.host.step_ns = 1000000;
   Guest c;
   c.sys(NR_getrusage, {~0ull, kBuf}, 19)                // no child has been waited for
-      .fork()
+      .fork().compute(500000)
       .sys(NR_exit_group, {0})
       .parent()
       .sys(NR_getrusage, {~0ull, kBuf + 0x100}, 20)      // a child that has not been waited for adds nothing
@@ -1489,7 +1488,7 @@ TEST_CASE("test_the_time_of_a_child_is_added_to_the_children_of_its_parent_once_
   const auto micro = [&](uint64_t at) { return g.get64(at) * 1000000 + g.get64(at + 8); };
   CHECK_EQ(micro(kBuf), 0);
   CHECK_EQ(micro(kBuf + 0x100), 0);
-  CHECK_LE(1000, micro(kBuf + 0x200));                    // the child ran for at least one step of the clock
+  CHECK_EQ(micro(kBuf + 0x200), 1000);   // one million instructions
   CHECK_EQ(micro(kBuf + 0x300), micro(kBuf + 0x200));
 }
 

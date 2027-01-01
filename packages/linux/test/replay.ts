@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Profile } from 'pprof-format';
 import { expect } from 'vitest';
-import { decodeTape, encodeTape, fingerprint, record, replay, start, type Session } from '@armuser/linux';
+import { decodeTape, encodeTape, record, replay, start, type CompiledCodeOptions, type Session } from '@armuser/linux';
 import { terminal, withDevices } from '@armuser/linux/devices';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { REPLAY } from './step_guests.ts';
@@ -20,8 +20,15 @@ function state(session: Session) {
   return { instructions, core: hash.digest('hex') };
 }
 
-export async function roundTrip(source: Uint8Array, target: Uint8Array): Promise<void> {
-  const fs = new MemoryFs(), out: Buffer[] = [], played: Buffer[] = [];
+type Engine = { module: Uint8Array } & CompiledCodeOptions;
+
+function compiled(s: Session, engine: Engine): void {
+  if (engine.jit || engine.aot) expect(s.jitStats().insns).toBeGreaterThan(0);
+  if (engine.aot) expect(s.jitStats().aotMatches).toBeGreaterThan(0);
+}
+
+export async function roundTrip(source: Engine, targets: Engine[]): Promise<void> {
+  const fs = new MemoryFs(), out: Buffer[] = [];
   fs.add('/file', 'file', { bytes: Buffer.from('disk') });
   let changed = false;
   const device = terminal({ output() {}, signal() {}, changed() {} });
@@ -33,10 +40,12 @@ export async function roundTrip(source: Uint8Array, target: Uint8Array): Promise
   live.clock = (id) => id === 0 ? 12_000_000_034n : clock(id);
   const write = live.write;
   live.write = (fd, bytes) => { out.push(Buffer.from(bytes)); return write(fd, bytes); };
-  const options = { elf: REPLAY, argv: ['guest'], env: ['A=B'], profilePeriod: 1_000_000, exactBudget: true };
-  const host = record(live, { otherWidthFingerprint: await fingerprint(target) });
+  const options = { elf: REPLAY, argv: ['guest'], env: ['A=B'], profilePeriod: 1_000_000 };
+  const host = record(live);
   const tty = host.terminal(device);
-  using session = await start({ ...options, module: source, host });
+  using session = await start({ ...options, ...source, host });
+  expect(session.step(4097)).toEqual({ kind: 'yield' });
+  session.notify();
   expect(session.step()).toMatchObject({ kind: 'wait' });
   tty.input(Buffer.from('red\n'));
   session.notify();
@@ -46,6 +55,7 @@ export async function roundTrip(source: Uint8Array, target: Uint8Array): Promise
   expect(session.sendSignal('SIGWINCH')).toBe(true);
   tty.input(Buffer.from('blue\n'));
   expect(session.step()).toEqual({ kind: 'exit', code: 0 });
+  compiled(session, source);
   const first = state(session);
   expect(first.instructions).toBeGreaterThan(0);
   const time = Buffer.alloc(16);
@@ -55,18 +65,24 @@ export async function roundTrip(source: Uint8Array, target: Uint8Array): Promise
   expect(Buffer.concat(out)).toEqual(expected);
 
   const tape = decodeTape(encodeTape(structuredClone(host.tape())));
+  expect(tape.entries.at(-1)).toMatchObject({ kind: 'end', instructions: BigInt(first.instructions) });
+  expect(tape.entries.find((e) => e.kind === 'notify')).toMatchObject({ step: 1, instructions: 4097n, pc: 0x40007cn });
   changed = true;
   live.read = () => -5;
   live.open = () => -2;
   live.clock = () => 0n;
   tty.resize(1, 1);
   tty.input(Buffer.from('other\n'));
-  const reader = replay(tape);
-  const drop = reader.write;
-  reader.write = (fd, bytes) => { played.push(Buffer.from(bytes)); return drop(fd, bytes); };
-  using again = await start({ ...options, module: target, host: reader });
-  expect(reader.play(again)).toEqual({ kind: 'exit', code: 0 });
-  expect(Buffer.concat(played)).toEqual(expected);
-  expect(Buffer.concat(out)).toEqual(expected);
-  expect(state(again)).toEqual(first);
+  for (const target of targets) {
+    const played: Buffer[] = [];
+    const reader = replay(tape);
+    const drop = reader.write;
+    reader.write = (fd, bytes) => { played.push(Buffer.from(bytes)); return drop(fd, bytes); };
+    using again = await start({ ...options, ...target, host: reader });
+    expect(reader.play(again)).toEqual({ kind: 'exit', code: 0 });
+    expect(Buffer.concat(played)).toEqual(expected);
+    expect(Buffer.concat(out)).toEqual(expected);
+    expect(state(again)).toEqual(first);
+    compiled(again, target);
+  }
 }

@@ -2,9 +2,12 @@ import type { HostcallState, Outcome, RunOutcome, Session, StartOptions, Termios
 import type { Terminal } from './devices/terminal.js';
 import type { Host, DriveHooks, IoctlCall, KillCall, ProcessExit } from './host.js';
 import { ArmuserError, HostError } from './error.js';
+import { fingerprint } from './digest.js';
 import { deviceChoices } from './stdio.js';
 
-export const TAPE_FORMAT = 1;
+export const TAPE_FORMAT = 2;
+/** Bump when a guest instruction or step boundary counts differently. */
+export const TAPE_COUNTING = 1;
 
 type Table = Host & DriveHooks;
 type Hook = keyof Table;
@@ -41,12 +44,16 @@ export type StreamAction =
   | { kind: 'connClose'; handle: number };
 
 type Step = { kind: 'step'; budget: number; holdsConnection: boolean; outcome: Outcome | null; charged: number };
-type Entry = (Call | Step | { kind: 'drive'; outcome: RunOutcome } | (Action & { result: number | boolean | null; output?: Uint8Array })) & { step: number };
+type Position = { instructions: bigint; pc: bigint };
+type End = { kind: 'end'; step: number } & Position;
+type Entry = (Call | Step | { kind: 'drive'; outcome: RunOutcome } | (Action & Position & { result: number | boolean | null; output?: Uint8Array })) & { step: number };
 type Config = Omit<StartOptions, 'module' | 'host' | 'fingerprint' | 'elf' | 'path' | 'compile' | 'aotRecord' | 'jit' | 'aot'>;
 
 /** Module and program identities, options with defaults applied, and the host functions present at start. */
 export interface TapeHeader {
-  engine: 'interpreter';
+  counting: typeof TAPE_COUNTING;
+  version: number;
+  /** The recording module, for provenance. Different engines and widths have different fingerprints. */
   fingerprint: string;
   width: 32 | 64;
   budget?: number;
@@ -60,7 +67,7 @@ export interface TapeHeader {
 export interface Tape {
   format: typeof TAPE_FORMAT;
   header: TapeHeader;
-  entries: Entry[];
+  entries: (Entry | End)[];
   steps: number;
 }
 
@@ -90,10 +97,13 @@ function hook(key: string): key is Hook {
   return key !== 'core' && Object.hasOwn(outputs, key);
 }
 
-function json(value: unknown): string {
+function json(value: unknown, references?: Map<Uint8Array, string>): string {
   return JSON.stringify(value, (_, v: unknown) => {
     if (typeof v === 'bigint') return { $bigint: String(v) };
-    if (v instanceof Uint8Array) return { $bytes: Array.from(v) };
+    if (v instanceof Uint8Array) {
+      const hash = references?.get(v);
+      return hash ? { $sha256: hash } : { $bytes: Array.from(v) };
+    }
     return v;
   });
 }
@@ -109,11 +119,15 @@ function malformed(): never {
 
 function check(tape: Tape): Tape {
   if (tape?.format !== TAPE_FORMAT || !Number.isSafeInteger(tape.steps) || tape.steps < 0 || !Array.isArray(tape.entries) ||
-      !Array.isArray(tape.header?.hooks) || !tape.header.hooks.every(hook) || tape.header.engine !== 'interpreter' ||
+      !Array.isArray(tape.header?.hooks) || !tape.header.hooks.every(hook) || tape.header.counting !== TAPE_COUNTING || !Number.isInteger(tape.header.version) ||
       ![32, 64].includes(tape.header.width) || !/^[0-9a-f]{64}$/.test(tape.header.fingerprint) ||
       !tape.header.program || !Array.isArray(tape.header.config?.argv)) malformed();
-  for (const e of tape.entries) {
+  const end = tape.entries.at(-1);
+  if (end?.kind !== 'end' || end.step !== tape.steps) malformed();
+  for (const [i, e] of tape.entries.entries()) {
     if (!Number.isSafeInteger(e?.step) || e.step < 0 || typeof e.kind !== 'string') malformed();
+    if (e.kind === 'end' && i !== tape.entries.length - 1) malformed();
+    if (e.kind !== 'host' && e.kind !== 'step' && e.kind !== 'drive' && (typeof e.instructions !== 'bigint' || typeof e.pc !== 'bigint')) malformed();
     if (e.kind === 'step' && (!Number.isInteger(e.budget) || e.budget < 0 || e.budget > 0xffffffff || typeof e.holdsConnection !== 'boolean')) malformed();
     if (e.kind === 'host') {
       if (!Object.hasOwn(outputs, e.name) || !Array.isArray(e.args) || !Array.isArray(e.buffers) || !e.buffers.every((b) => b instanceof Uint8Array)) malformed();
@@ -136,9 +150,14 @@ function check(tape: Tape): Tape {
 
 /** Read a tape made by encodeTape. */
 export function decodeTape(bytes: Uint8Array): Tape {
+  return parse(bytes);
+}
+
+function parse(bytes: Uint8Array, resolve?: (hash: string) => Uint8Array): Tape {
   try {
     return check(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes), (_, value) => {
       if (value && typeof value === 'object') {
+        if ('$sha256' in value) return resolve?.(value.$sha256) ?? malformed();
         if ('$bigint' in value) return BigInt(value.$bigint);
         if ('$bytes' in value) {
           if (!Array.isArray(value.$bytes) || !value.$bytes.every((n: number) => Number.isInteger(n) && n >= 0 && n <= 255)) malformed();
@@ -148,6 +167,50 @@ export function decodeTape(bytes: Uint8Array): Tape {
       return value;
     }));
   } catch { return malformed(); }
+}
+
+/** Independent gzip chunks in order. An optional store receives each nonempty file or core read by SHA-256. */
+export async function packTape(tape: Tape, inputs?: Map<string, Uint8Array>): Promise<Uint8Array[]> {
+  if (typeof CompressionStream === 'undefined') unsupported('gzip compression in this runtime');
+  const references = new Map<Uint8Array, string>();
+  if (inputs) {
+    for (const e of tape.entries) {
+      if (e.kind !== 'host' || (e.name !== 'read' && e.name !== 'core')) continue;
+      const bytes = e.buffers[0];
+      if (!bytes?.length) continue;
+      const hash = await fingerprint(bytes);
+      inputs.set(hash, bytes.slice());
+      references.set(bytes, hash);
+    }
+  }
+  const bytes = new TextEncoder().encode(json(tape, references));
+  const chunks: Uint8Array[] = [];
+  const size = 64 * 1024;
+  for (let at = 0; at < bytes.length; at += size) {
+    const stream = new Blob([bytes.subarray(at, at + size)]).stream().pipeThrough(new CompressionStream('gzip'));
+    chunks.push(new Uint8Array(await new Response(stream).arrayBuffer()));
+  }
+  return chunks;
+}
+
+/** Verify and restore any external input ranges before making a tape available for replay. */
+export async function unpackTape(chunks: readonly Uint8Array[], inputs?: ReadonlyMap<string, Uint8Array>): Promise<Tape> {
+  if (typeof DecompressionStream === 'undefined') unsupported('gzip decompression in this runtime');
+  const parts: ArrayBuffer[] = [];
+  try {
+    for (const chunk of chunks) {
+      const stream = new Blob([chunk.slice()]).stream().pipeThrough(new DecompressionStream('gzip'));
+      parts.push(await new Response(stream).arrayBuffer());
+    }
+  } catch { return malformed(); }
+  const used = new Map<string, Uint8Array>();
+  const tape = parse(new Uint8Array(await new Blob(parts).arrayBuffer()), (hash) => {
+    const bytes = used.get(hash) ?? inputs?.get(hash)?.slice() ?? malformed();
+    used.set(hash, bytes);
+    return bytes;
+  });
+  for (const [hash, bytes] of used) if (await fingerprint(bytes) !== hash) malformed();
+  return tape;
 }
 
 export function unsupported(what: string): never {
@@ -177,8 +240,9 @@ export class Log {
   stream?: Stream;
   private index = 0;
   private step = 0;
-  private count = 0;
-  private phase: 'ready' | 'playing' | 'played' | 'closed' | 'failed' = 'ready';
+  private end?: End;
+  private position?: Position;
+  private phase: 'ready' | 'stepping' | 'playing' | 'played' | 'closed' | 'failed' = 'ready';
   held = false;
   private readonly states = new Map<number, { state: HostcallState; before: Uint8Array }>();
 
@@ -186,15 +250,17 @@ export class Log {
     if ('host' in source) {
       this.live = source.host;
       this.other = source.other;
-      if (this.other !== undefined && !/^[0-9a-f]{64}$/.test(this.other)) throw new TypeError('otherWidthFingerprint is the SHA-256 of the other interpreter');
+      if (this.other !== undefined && !/^[0-9a-f]{64}$/.test(this.other)) throw new TypeError('otherWidthFingerprint is the SHA-256 of the other module');
       this.hooks = Object.keys(outputs).filter(hook).filter((k) => typeof source.host[k] === 'function');
       this.entries = [];
     } else {
-      const { entries, steps, header } = check(structuredClone(source.tape));
+      const { entries, header } = check(structuredClone(source.tape));
+      const end = entries.pop();
+      if (end?.kind !== 'end') malformed();
+      this.end = end;
       this.header = header;
-      this.entries = entries;
+      this.entries = entries as Entry[];
       this.hooks = header.hooks;
-      this.count = steps;
     }
   }
 
@@ -215,17 +281,26 @@ export class Log {
     } else if (json(expected) !== json(actual)) this.diverged(expected, actual);
   }
 
-  begin(header: Omit<TapeHeader, 'hooks'>): void {
+  begin(header: Omit<TapeHeader, 'hooks' | 'counting'>): void {
     if (this.phase !== 'ready' || this.session) throw new ArmuserError('ERR_ARMUSER_STATE', 'a tape host belongs to one run');
     if (this.live) {
-      this.header = structuredClone({ ...header, hooks: this.hooks, otherWidthFingerprint: this.other });
+      this.header = structuredClone({ ...header, counting: TAPE_COUNTING, hooks: this.hooks, otherWidthFingerprint: this.other });
     } else {
       const saved = this.header!;
-      const print = saved.width === header.width ? saved.fingerprint : saved.otherWidthFingerprint;
-      if (print !== header.fingerprint) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', `step 0: tape expects ${print ?? 'no module'} for wasm${header.width}, got ${header.fingerprint}`);
+      this.match(saved.version, header.version);
+      const print = saved.otherWidthFingerprint;
+      if (saved.width !== header.width && print !== undefined && print !== header.fingerprint) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', `step 0: tape expects ${print} for wasm${header.width}, got ${header.fingerprint}`);
       this.match(saved.program, header.program);
       this.match(saved.config, header.config);
     }
+  }
+
+  boundary(instructions: bigint, pc: bigint): void {
+    this.position = { instructions: BigInt.asUintN(64, instructions), pc: BigInt.asUintN(64, pc) };
+  }
+
+  private checkPosition({ instructions, pc }: Position): void {
+    this.match({ instructions, pc }, this.position);
   }
 
   run(s: Session, budget: number | undefined): RunOutcome | undefined {
@@ -286,7 +361,10 @@ export class Log {
         args[1] = { ...ioctl, read: (addr, b) => copy('read', addr, b), write: (addr, b) => copy('write', addr, b) } as IoctlCall;
       }
       const failure = (error: unknown): never => {
-        if (error instanceof Error && error.name === 'HostError') Object.assign(call, { error: error.message });
+        if (error instanceof Error && error.name === 'HostError') {
+          Object.assign(call, { error: error.message });
+          if (this.phase === 'stepping') this.phase = 'ready';
+        }
         else this.phase = 'failed';
         throw error;
       };
@@ -337,7 +415,8 @@ export class Log {
   // Some actions read the clock. Place the action before any host calls it made.
   action(action: Action, result: number | boolean | null = null, output?: Uint8Array, at: number = this.entries.length): void {
     if (!this.live || this.phase !== 'ready') return;
-    const entry = { ...action, step: this.step, result, output };
+    if (!this.position) unsupported('actions outside a step boundary');
+    const entry = { ...action, ...this.position, step: this.step, result, output };
     // A view can cover a small part of a large backing store, including the module's memory.
     if ('bytes' in entry) entry.bytes = new Uint8Array(entry.bytes);
     if (entry.kind === 'memWrite') entry.args[2] = new Uint8Array(entry.args[2]);
@@ -348,6 +427,7 @@ export class Log {
     this.registers();
     this.states.clear();
     if (this.live) {
+      this.phase = 'stepping';
       this.index = this.entries.length;
       this.entries.push({ kind: 'step', step: this.step, budget, holdsConnection: held, charged: 0, outcome: null });
     } else if (this.phase !== 'playing') this.diverged('play(session)', 'step');
@@ -361,6 +441,7 @@ export class Log {
     if (this.live) {
       const entry = this.entries[this.index];
       if (entry.kind !== 'step') malformed();
+      this.phase = 'ready';
       entry.outcome = structuredClone(outcome);
       entry.charged = charged;
     }
@@ -409,7 +490,7 @@ export class Log {
         if (e.kind === 'host') {
           // Completions between steps change only the answers of the next step. Final diagnostics are called by the reader.
           if (e.name !== 'wait' && e.name !== 'supplyFile') {
-            if (this.step === this.count) break;
+            if (this.step === this.end!.step) break;
             this.diverged(e.name, 'step');
           }
           this.index++;
@@ -426,6 +507,7 @@ export class Log {
           this.match(e.outcome, last);
           this.match(e.charged, s.charged());
         } else {
+          this.checkPosition(e);
           this.index++;
           try {
             this.match(e.result, this.inject(s, e) ?? null);
@@ -435,7 +517,8 @@ export class Log {
           }
         }
       }
-      this.match(this.count, this.step);
+      this.match(this.end!.step, this.step);
+      this.checkPosition(this.end!);
       this.phase = 'played';
       return last;
     } catch (error) {
@@ -449,21 +532,22 @@ export class Log {
     this.session = undefined;
     this.stream = undefined;
     this.states.clear();
-    if (this.phase === 'failed') return;
+    if (this.phase === 'failed' || this.phase === 'stepping') return;
     this.phase = 'closed';
     if (!this.live && this.index !== this.entries.length) this.diverged(this.entries[this.index], 'end of run');
   }
 
   tape(): Tape {
-    if ((!this.session && this.phase !== 'closed') || !this.header || this.phase === 'failed') throw new ArmuserError('ERR_ARMUSER_STATE', 'no reproducible run on this host');
+    if (!this.position || !this.header || (this.phase !== 'ready' && this.phase !== 'closed')) throw new ArmuserError('ERR_ARMUSER_STATE', 'no reproducible run on this host');
     this.registers();
-    return structuredClone({ format: TAPE_FORMAT, header: this.header, entries: this.entries, steps: this.step });
+    const end: End = { kind: 'end', step: this.step, ...this.position };
+    return structuredClone({ format: TAPE_FORMAT, header: this.header, entries: [...this.entries, end], steps: this.step });
   }
 }
 
 export const logs: WeakMap<Host, Log> = new WeakMap();
 
-/** Wrap a host for one start. Pin the companion interpreter build to allow replay on the other pointer width. */
+/** Wrap a host for one start. Optionally pin a specific module for replay on the other pointer width. */
 export function record(host: Host & DriveHooks, options: { otherWidthFingerprint?: string } = {}): Recording {
   const log = new Log({ host, other: options.otherWidthFingerprint });
   return Object.assign(log.table(), deviceChoices(host, {}), {

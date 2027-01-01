@@ -864,15 +864,15 @@ TEST_CASE("test_the_files_of_a_zombie_say_what_the_child_was") {
 
 TEST_CASE("test_the_stat_of_a_zombie_keeps_the_time_it_ran") {
   Proc g;
-  g.host.step_ns = 1000000000;
   Guest c;
-  c.fork().finish().parent();
-  await_zombie(c).sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 20).sys(NR_read, {3, kOut, 512}, 21).finish();
+  c.fork().compute(5000000).finish().parent();
+  c.sys(NR_waitid, {0, 0, 0, 0x01000004, 0});   // WEXITED | WNOWAIT
+  c.sys(NR_openat, {kAtFdcwd, kPath, 0, 0}, 20).sys(NR_read, {3, kOut, 512}, 21).finish();
   g.start(c, kSmallMem, 0x600000);
   g.put_str(kPath, "/proc/101/stat");
   g.run();
   const std::string stat = bytes(g, kOut, g.x(21));
-  CHECK_NE(field(stat, 14), "0");   // utime
+  CHECK_EQ(field(stat, 14), "1");   // utime
   CHECK_EQ(field(stat, 16), "0");   // cutime
 }
 

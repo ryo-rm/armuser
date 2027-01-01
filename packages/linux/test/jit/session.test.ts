@@ -209,8 +209,9 @@ describe('the processes of a run', () => {
   test('the pages of a process that has gone are not live', async ({ begin }) => {
     using s = await begin('fork', { jit: CHILD_ONLY });
     let r, seen = 1;
-    // Until the child has gone and the parent, which compiled nothing, is the only process again.
-    do { r = s.step(1000); seen = Math.max(seen, s.memoryReport().processes.length); } while (r.kind === 'yield' && !(seen > 1 && s.memoryReport().processes.length === 1));
+    // Leave room for compiled blocks before the exact finish. Stop when the child has gone.
+    do { r = s.step(8192); seen = Math.max(seen, s.memoryReport().processes.length); } while (r.kind === 'yield' && !(seen > 1 && s.memoryReport().processes.length === 1));
+    expect(seen).toBeGreaterThan(1);
     const stats = s.jitStats();
     expect(stats.pagesCompiled, 'the child compiled').toBeGreaterThan(0);
     expect({ livePages: stats.livePages, codeBytes: stats.codeBytes }).toEqual({ livePages: 0, codeBytes: 0 });

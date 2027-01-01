@@ -3,7 +3,9 @@
 // ReadableStream and WritableStream of a connection from outside and, to fingerprint a build, crypto.subtle. The contract of the snapshot is in include/armuser/linux.h.
 
 import { logs, unsupported, type Log, type StreamAction } from './tape.js';
-export { record, replay, encodeTape, decodeTape, TAPE_FORMAT, type Tape, type TapeHeader, type Recording, type Replay } from './tape.js';
+import { fingerprint } from './digest.js';
+export { fingerprint } from './digest.js';
+export { record, replay, encodeTape, decodeTape, packTape, unpackTape, TAPE_FORMAT, TAPE_COUNTING, type Tape, type TapeHeader, type Recording, type Replay } from './tape.js';
 import { configured } from './stdio.js';
 import type { CpuState, JitStats } from '@armuser/core';
 import { Compiled, checkCompiledOptions, compiledFeatures, type CompiledCodeOptions } from './compiled.js';
@@ -87,11 +89,8 @@ export interface StartOptions extends LoadOptions, CompiledCodeOptions {
    */
   profileLimitBytes?: number;
   /**
-   * armu_linux_config.exact_budget (linux.h, "The turns"). Default false: a step may run up to 1024 instructions more than its budget, and where a thread's
-   * turn ends, so how threads and processes interleave, may depend on how the steps split the run (every process still computes the same result). With true
-   * the schedule is a function of the instructions the guest ran alone: the same system calls in the same order whatever the steps are. It costs CPU
-   * time, since every instruction is counted: +10 to +13 percent for a shell fork and exec loop, +40 for a Rails boot, +51 for a compute loop of Ruby (linux.h); without it nothing is paid. A snapshot keeps the setting of the run it
-   * was taken from.
+   * Keep turns on the stepping thread even with workers attached. Default false. Steps on that thread count
+   * instructions exactly in every engine. A snapshot retains this option.
    */
   exactBudget?: boolean;
   /** Prefer the direct region for eligible private anonymous read/write mappings of at least 1 MiB (linux.h, armu_linux_set_direct_mmap).
@@ -163,7 +162,7 @@ export interface HostcallEvent {
 
 export interface DriveOptions {
   /**
-   * Stop the run once the charges of its steps reach this many. A step charges the instructions the guest was given and 1024 for each system call and
+   * Stop the run once the charges of its steps reach this many. A step charges the instructions the guest ran and 1024 for each system call and
    * each turn of a waiting thread (armu_linux_step in linux.h), so the limit ends a guest that computes, one that makes a system call in every turn of a
    * loop, and one that sleeps on a host with a virtual clock. Default: no limit.
    */
@@ -727,6 +726,8 @@ interface Exports {
   armu_wasm_linux_exec_path(p: Pointer, path: Pointer, strings: Pointer, argc: number, envc: number): number;
   armu_wasm_linux_step(p: Pointer, budget: number, out: Pointer): number;
   armu_wasm_linux_charged(p: Pointer): bigint;
+  armu_wasm_linux_instructions(p: Pointer): bigint;
+  armu_wasm_linux_pc(p: Pointer): bigint;
   armu_wasm_linux_host_failed?(p: Pointer): void;
   armu_wasm_linux_notify(p: Pointer): void;
   armu_wasm_linux_send_signal?(p: Pointer, pid: number, tid: number, sig: number): number;
@@ -885,15 +886,6 @@ import { buildId, SYMBOL_FILE_BYTES_MAX as MAPPED_FILE_MAX } from './elf_symbols
 export { ArmuserError, HostError };
 export type { ArmuserErrorCode } from './error.js';
 const isHostError = (e: unknown): e is Error => e instanceof HostError || (e as { name?: unknown } | null | undefined)?.name === 'HostError';
-
-/** The hex SHA-256 of the bytes of a module: the build fingerprint a snapshot of it carries. */
-// The hex SHA-256 of the bytes of a module: the build fingerprint of a snapshot. Two builds of the source, with another toolchain or another width of
-// memory, are two fingerprints, which is the point: a restore writes memory back at the same addresses, so only the same bytes of code may read it.
-export async function fingerprint(bytes: ArrayBuffer | ArrayBufferView): Promise<string> {
-  if (!globalThis.crypto?.subtle) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', 'this runtime has no crypto.subtle: pass the fingerprint option with the hex SHA-256 of the module');
-  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes as BufferSource));
-  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
-}
 
 // The module as a compiled WebAssembly.Module and, when the bytes were available, their fingerprint.
 async function compile(module: ModuleSource, given: string | undefined): Promise<{ compiled: WebAssembly.Module; fingerprint: string | null; why?: string }> {
@@ -1122,7 +1114,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       return decodeText(heap, ptr, end);
     },
   } as PlainMod;
-  for (const name of ['new', 'new_with_reported_memory', 'new_with_options', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of ['new', 'new_with_reported_memory', 'new_with_options', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'instructions', 'pc', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of [...INBOUND, ...PTY, 'install_fd', 'pty_master_getattr', 'pty_master_setattr', 'pty_master_ended', ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of PAGE_SOURCE) (m as PlainMod & Dyn)[`_armu_wasm_${name}`] = x[`armu_wasm_${name}`];
   for (const name of FETCH) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
@@ -1797,6 +1789,10 @@ class SessionImpl implements Session {
   get driverStop(): Extract<Outcome, { kind: 'stop' }> | undefined {
     return this.ended && this.ended !== 'module' ? stopOutcome('host', this.ended.message, this.ended.pid) : undefined;
   }
+  boundary(): void {
+    this.log?.boundary(this.m._armu_wasm_linux_instructions(this.p), this.m._armu_wasm_linux_pc(this.p));
+  }
+
   step(budget = 0): Outcome {
     // The module takes a u32: a larger number would wrap, and 2^32 would become 0, which is no limit.
     if (!Number.isInteger(budget) || budget < 0 || budget > 0xffffffff) throw new RangeError('a budget is a whole number from 0 to 4294967295');
@@ -1832,6 +1828,7 @@ class SessionImpl implements Session {
       if (m.shared) checkStacks(this);
       const outcome = this.outcomeAt(ptr);
       this.log?.endStep(outcome, this.charged());
+      this.boundary();
       if (outcome.kind === 'exit' || outcome.kind === 'signal' || outcome.kind === 'stop') this.ended = 'module';
       this.pump();
       return outcome;
@@ -2520,7 +2517,6 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   const log = logs.get(host);
   if (log) {
     if (glue) unsupported('Emscripten glue without a module fingerprint');
-    if (jit || aot || compile || aotRecord) unsupported('compiled code with different clock reads and step boundaries');
     if ('timeoutMs' in options || 'workers' in options || ('signal' in options && options.signal)) unsupported('workers or event-loop deadlines');
   }
   const core = 'core' in options ? options.core : undefined;
@@ -2560,7 +2556,9 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (log) {
     if (!print) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', 'a tape needs the module fingerprint');
     const program = core ? { core: BigInt(core.size) } : path !== undefined ? { path } : { elf: await fingerprint(elf) };
-    log.begin({ engine: 'interpreter', fingerprint: print, width: m.wide ? 64 : 32, program, config: {
+    if (!m.instance || !m._armu_wasm_linux_instructions || !m._armu_wasm_linux_pc) unsupported('a module without instruction positions');
+    const version = (m.instance.exports as unknown as Exports).armu_version() >>> 0;
+    log.begin({ version, fingerprint: print, width: m.wide ? 64 : 32, program, config: {
       argv, env, cwd: cwd ?? '/', uid, gid, groups, memoryBytes, reportedMemoryBytes, monotonicPassthrough, codeChunkInsns,
       firstTouchFrames, profilePeriod, profileLimitBytes, exactBudget, compactReserveBytes, hostcallRegionSize, processors,
       directMmap: options.directMmap ?? false, waitForSignal: options.waitForSignal ?? false, stdioPty: size && { rows: size.rows, columns: size.columns },
@@ -2682,6 +2680,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
     s.ptyMaster = new Master(s, handle);
   }
   s.log = log;
+  s.boundary();
   return s;
 }
 
@@ -2703,6 +2702,7 @@ function startCore(s: SessionImpl, core: CoreFile, refuse: (code: ArmuserErrorCo
   const r = m._armu_wasm_linux_exec_core(s.p, BigInt(core.size));
   if (r === 6) throw new TypeError(messageOf(s));
   if (r !== 0) throw refuse(EXEC_CODES[r] ?? 'ERR_ARMUSER_HOST', messageOf(s));
+  s.boundary();
   return s;
 }
 

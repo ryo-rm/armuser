@@ -502,6 +502,17 @@ pub unsafe extern "C" fn armu_wasm_linux_host_failed(p: *mut ArmuLinux) {
     armuser_linux::host_failed(p)
 }
 
+// Called only between steps, before any embedder actions at this boundary.
+#[no_mangle]
+pub extern "C" fn armu_wasm_linux_instructions(p: &ArmuLinux) -> u64 {
+    p.position().0
+}
+
+#[no_mangle]
+pub extern "C" fn armu_wasm_linux_pc(p: &ArmuLinux) -> u64 {
+    p.position().1
+}
+
 // What the last step was charged (armu_linux_charged).
 #[no_mangle]
 pub unsafe extern "C" fn armu_wasm_linux_charged(p: *mut ArmuLinux) -> u64 {

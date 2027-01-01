@@ -13,6 +13,8 @@ _armu_wasm_linux_message
 _armu_wasm_linux_after_restore
 _armu_wasm_linux_drop_code_cache
 _armu_wasm_linux_charged
+_armu_wasm_linux_instructions
+_armu_wasm_linux_pc
 _armu_wasm_linux_notify
 _armu_wasm_linux_send_signal
 _armu_wasm_linux_set_wait_for_signal

@@ -296,8 +296,8 @@
    MAP_FIXED_NOREPLACE maps at the address as MAP_FIXED does and answers EEXIST where a page of the range is mapped (Ruby's YJIT reserves its code region so,
    with PROT_NONE and mprotect later).
    MAP_HUGETLB answers as a kernel with no huge page reserved: ENOMEM, or EINVAL for a size, length or address no huge page could have (PHP's opcache then maps
-   ordinary pages), also with MAP_NORESERVE. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (CLOCK_PROCESS_CPUTIME_ID, on the
-   host's monotonic clock), both the same, and send SIGVTALRM and SIGPROF when it has passed; a process that waits is not signalled.
+   ordinary pages), also with MAP_NORESERVE. ITIMER_VIRTUAL and ITIMER_PROF count the time the process has run (CLOCK_PROCESS_CPUTIME_ID, one
+   nanosecond for each instruction counted by armu_event.ran), both the same, and send SIGVTALRM and SIGPROF when it has passed; a process that waits is not signalled.
    Taken without effect, where the guest can tell only by what does not happen: O_SYNC, O_DSYNC and O_DIRECT on regular files (the layer has no cache of its own to bypass), the
    locks of mlock and MS_INVALIDATE (nothing is locked or swapped by the layer's choice),
    F_SETOWN, F_SETOWN_EX and F_SETSIG (kept and read back; no SIGIO is sent), and a
@@ -497,9 +497,8 @@ typedef struct {
   uint32_t uid, gid;    /* reported by getuid, getgid, the auxiliary vector and stat */
   uint32_t first_touch_frames;  /* 0 = off, the default and the fast path. Otherwise the run records its first touches (see diagnostics.h, "First touch") with call chains
                            of at most this many frames, the program counter included: 1 to 128 (ARMU_ERR_ARG above). The run is slower. */
-  uint32_t exact_budget;  /* 0 = off, the default: the cost of nothing. 1 = the schedule of the threads is a function of the instructions executed alone,
-                           independent of the budgets the embedder passes to armu_linux_step (see "The turns" there for the guarantee and the cost). The
-                           setting is state of the run: a snapshot restores it with the run. Any other value is ARMU_ERR_ARG. */
+  uint32_t exact_budget;  /* 0 (default) lets attached workers run guest code. 1 keeps all turns on the stepping thread even with
+                           workers attached. A snapshot retains the setting. Any other value is ARMU_ERR_ARG. */
   uint64_t hostcall_region_size;  /* 0 = none, the default. Otherwise the bytes of the hostcall region of every process of the run, which begins at
                            ARMU_LINUX_HOSTCALL_REGION_LO for ELF64 (at most 2^47) or ARMU_LINUX_HOSTCALL_REGION_LO32 for ELF32 (at most 0xf000 at exec).
                            A larger region gives ARMU_ERR_ARG. See "Host calls" below. */
@@ -643,23 +642,13 @@ int32_t armu_linux_exec_path(armu_linux *p, const char *path, const char *const 
    ARMU_ERR_BUSY for a call from a function of the host table on the run that called it, and ARMU_ERR_STATE for a run that has no program yet (call
    armu_linux_exec first), with *out untouched. After an outcome of kind ARMU_LINUX_EXIT, ARMU_LINUX_SIGNAL or ARMU_LINUX_STOP every later call fills the
    same outcome.
-   The turns. A thread runs for a stretch of instructions, then the next thread does. By default the core stops a stretch at the first check point
-   past its budget (armu_cpu_run), so where a turn ends can depend on how the embedder splits a budget into steps: a guest run in steps of different
-   sizes makes the same system calls in the same results, but threads and processes may interleave differently, and so may what they write.
-   With armu_linux_config.exact_budget every stretch ends after exactly the instructions it was given, and a stretch that a step cut short goes on
-   in the next step, so the schedule is a function of the instructions the guest ran alone: the same system calls in the same order whatever the
-   steps are. It costs CPU time: the core runs with ARMU_RUN_EXACT, which counts every instruction and looks for a stop request at each. Measured on
-   the plain WebAssembly module under Node: +10 to +13 percent for a shell fork and exec loop and for SQLite inserts, +34 for dd of 1-byte blocks, +40 for
-   the boot of a Rails server, +46 for a pipe ping-pong between two processes and +51 for a compute loop of Ruby. Without it nothing is paid. What depends on the steps either way is the clock: the layer reads the host's monotonic
-   clock around each piece of a thread that runs (for the CPU-time clocks and timers), so a host whose clock moves at each reading (the memory host of @armuser/linux)
-   shows a different time for another split, and so does a timer that fires by that clock.
-   The budget. With budget > 0 the call returns ARMU_LINUX_YIELD, if nothing ends it sooner, once its charges reach budget, whatever the guest does:
-   a guest that makes a system call in every turn of a loop, one whose threads all sleep and one that computes are bounded alike. The charges are
-   the instructions each thread was given to run, and ARMU_LINUX_CALL_COST for each system call, fault, signal acted on and turn of a waiting
-   thread. The core does not count the instructions before an event, so a thread is charged what it was given: 128 instructions after a system
-   call, then twice as many each time it used them up; that is at most twice what it ran, plus 128. So one call runs at most budget instructions
-   (and up to 1024 on AArch64 or 2048 on AArch32 more for each entry into the core, unless exact_budget is set) and handles at most budget / ARMU_LINUX_CALL_COST + 1
-   system calls. It
+   The turns. On the stepping thread each turn ends at a guest event or an instruction count, independent of compiled code.
+   A budget or a profile sample can cut a turn. The next piece continues with the instructions left in that turn.
+   CLOCK_THREAD_CPUTIME_ID and CLOCK_PROCESS_CPUTIME_ID count one nanosecond per instruction (armu_event.ran), including
+   svc and excluding waits, faults and scheduler charges. Wall and monotonic time still come from the host.
+   The budget. With budget > 0 the call returns ARMU_LINUX_YIELD, if nothing ends it sooner, once its charges reach budget.
+   Charges are the instructions executed plus ARMU_LINUX_CALL_COST for each system call, fault, signal acted on and turn
+   of a waiting thread. A step handles at most budget / ARMU_LINUX_CALL_COST + 1 system calls. It
    returns as soon as the host functions it calls return: armu_host.sleep is the one that may take long, and a host that wants the call back
    answers it with ARMU_ERRNO_EAGAIN. budget = 0 is no limit: the call returns when the run ends, waits (ARMU_LINUX_WAIT) or needs contents (ARMU_LINUX_FETCH). */
 int32_t armu_linux_step(armu_linux *p, uint64_t budget, armu_linux_outcome *out);
@@ -701,7 +690,7 @@ void armu_linux_notify(armu_linux *p);
    steps: a step that ends at its budget waits for the slices it handed out, and any other end stops them. The budget holds as without workers: a
    slice is given at most what is left of the budget, held against it until it ends and then charged what it ran (armu_event.ran), past what it
    was given too: one call runs at most budget instructions on all its threads together, plus the core's slack (armu_cpu_run) on each worker,
-   and armu_linux_charged counts them. The CPU-time clocks count a slice on a worker by the host's monotonic clock, read by the stepping thread when it hands the slice out and when it takes its end back. A step with no worker
+   and armu_linux_charged counts them. The CPU-time clocks count the instructions of a worker when the stepping thread handles its post. A step with no worker
    attached runs as it would without this function. Runs that stay on the stepping thread whatever is attached: more than one process,
    exact_budget, first_touch_frames, a mapping that can write a file, a hostcall region, a page source, a resident limit (armu_linux_set_resident_limit). Workers come and go
    between steps or during one: a step hands threads to the workers attached at that moment, and with none it runs them itself. A worker that does
@@ -757,9 +746,7 @@ const char *armu_linux_message(const armu_linux *p);
    armu_linux_step left it, whatever the clock of the new host reads, so the time the snapshot spent stored is not counted and no timeout fires early.
    The realtime clock is the host's, which to the guest is a set of that clock: a timerfd, a timer, a sleep or a futex wait for an absolute time of real time ends at that time on the new clock (an hour later if the snapshot was stored for an hour), and a timerfd set with TFD_TIMER_CANCEL_ON_SET fails its next read with ECANCELED. A thread that waits for the host waits inside the snapshot, at its system call: the restored run asks the
    new host again (host.h, "Not now").
-   A run keeps its armu_linux_config.exact_budget across a snapshot: the setting and the part of a stretch that a step cut short are in the memory, so a
-   restored run schedules as the snapshotted one did, whatever the instance was made with. The turns are a function of the instructions only with
-   exact_budget; without it a restored run may interleave differently from the run that went on without a snapshot, as one run does under other steps.
+   A snapshot keeps armu_linux_config.exact_budget and the progress of the current turn.
    Randomness is in the snapshot too: what the guest already drew from the host (AT_RANDOM, a hash seed or a stack canary a program made at start-up) is
    in its memory, so every restore of one snapshot has the same values there, and a program that must not share them across restores has to draw new ones
    after the restore (getrandom reads the host's random, which the restored run asks again). */

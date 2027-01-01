@@ -138,11 +138,11 @@ int32_t armu_linux_first_touch_chain(const armu_linux *p, size_t index, armu_fir
 
 /* Profile. With armu_linux_config.profile_period set, the run samples every thread as profile.h describes: each time a thread has run that many
    instructions, on the stepping thread and on workers alike, one sample at the program counter where its run returned, with the chain of
-   armu_cpu_call_chain (at most 128 addresses). A run that passed more than one period is one sample of as many periods. Without exact_budget the
+   armu_cpu_call_chain (at most 128 addresses). A run that passed more than one period is one sample of as many periods. On a worker the
    sample is at the end of the block that crossed the count (profile.h, "The usual sampler"). When a thread exits, and when its process ends or
    calls execve, what it ran since its last sample is one more sample, of what it ran: the instructions of a thread's samples add up to every
    instruction it ran (armu_event.ran). The sample types, in this order: "instructions" ("count"; the period is of this type), "cpu"
-   ("nanoseconds": the host time of the thread's runs since its last sample, measured as for CLOCK_THREAD_CPUTIME_ID), "syscalls" ("count") and
+   ("nanoseconds": one per instruction, as for CLOCK_THREAD_CPUTIME_ID), "syscalls" ("count") and
    "syscall" ("nanoseconds"). Every system call adds a sample at its svc with the label "syscall" (its name), 1 in "syscalls" (0 when a call that
    waited runs again) and the host time the layer took to handle it in "syscall"; the time it waited between two attempts is not in it. Each sample
    has the labels "tid" and, for a thread with a name (PR_SET_NAME), "thread".
@@ -158,13 +158,7 @@ int32_t armu_linux_first_touch_chain(const armu_linux *p, size_t index, armu_fir
    symbol tables, which Session.profile and the command `armuser --profile` do by default.
    Scheduling. The stretch or slice a thread is given ends where its count does, and the sample is taken on the stepping thread; the thread then
    runs the rest of the stretch, counted from what the core ran, and the rest of a worker's slice goes out again at once, to the first free
-   worker, before any other thread can take one: a hand-over per period. An interpreted run checks a budget at the same instructions whether a
-   stretch was cut or not (armu_cpu_run, cpu.h), so where the core runs no compiled code (a core without jit or aot, or exact_budget), the turns,
-   and the order the threads of a run take them in, are those of a run without a profile, on the stepping thread and on workers alike, as far as
-   the host's timing leaves them the same without a profile. One exception, without exact_budget only: where a step's budget cuts a stretch that
-   the profile cut before, the stretch ends up to the slack of armu_cpu_run (cpu.h) from where it ends without a profile. Compiled code stops at
-   its own places (jit.h), and the cut runs begin where runs without a profile do not, which changes when pages are compiled: with compiled code
-   the turns may differ from those of a run without a profile.
+   worker, before any other thread can take one. A sample on the stepping thread leaves the turn length unchanged.
    Memory. The profile holds at most armu_linux_config.profile_limit bytes of tables (profile.h, "Memory"). armu_linux_profile_write writes it as
    armu_profile_write does, between two steps and after the run ended, as often as the embedder likes, and armu_linux_profile_clear empties it
    (armu_profile_clear), so that a long run is taken in windows: write, then clear. Each process gives its mappings again before its next sample,

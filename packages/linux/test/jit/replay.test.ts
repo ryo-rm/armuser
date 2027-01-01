@@ -1,25 +1,26 @@
 import fs from 'node:fs';
-import { expect } from 'vitest';
-import { record, replay, start } from '@armuser/linux';
+import { packAot, type AotPage } from '@armuser/core';
+import { start } from '@armuser/linux';
 import { memoryHost } from '@armuser/linux/host-memory';
-import { jitBuilt, jitKind } from '../../../../tests/support/jit.ts';
 import { jitTest as test } from './fixtures.ts';
 import { roundTrip } from '../replay.ts';
-import { EXIT_ZERO } from '../step_guests.ts';
+import { REPLAY } from '../step_guests.ts';
 
-test('the installed interpreter replays the build interpreter and vice versa', async ({ moduleBytes, plainJitBytes }) => {
-  await roundTrip(moduleBytes, plainJitBytes);
-  await roundTrip(plainJitBytes, moduleBytes);
-});
+// The package supplies wasm32. A wasm64 preset also supplies the other three engines.
+async function engines(plain: Uint8Array, jit: Uint8Array, aot: Uint8Array) {
+  const pages: AotPage[] = [];
+  const compiler = { module: jit, jit: { threshold: 0 } };
+  using seed = await start({ ...compiler, elf: REPLAY, argv: ['guest'], host: memoryHost(), aotRecord: page => void pages.push(page) });
+  seed.step(4097);
+  const bundle = packAot(pages).map(b => new WebAssembly.Module(b as Uint8Array<ArrayBuffer>));
+  return [{ module: plain }, compiler, { module: aot, aot: bundle }];
+}
 
-test('refuses compiled replay before loading the guest', async ({ loaded }) => {
-  const host = record(memoryHost());
-  const options = { elf: EXIT_ZERO, argv: [] };
-  using s = await start({ ...loaded, ...options, host });
-  s.step();
-  for (const kind of ['jit', 'aot']) {
-    const module = fs.readFileSync(jitBuilt(jitKind(`armuser_linux_${kind}.wasm`)));
-    const code = kind === 'jit' ? { jit: { threshold: 0 } } : { aot: [] };
-    await expect(start({ ...options, module, ...code, host: replay(host.tape()) })).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
+test('each engine replays every recording across the available widths', async ({ moduleBytes, plainJitBytes, jitModules }) => {
+  const all = await engines(plainJitBytes, jitModules.jit, jitModules.aot);
+  if (!Buffer.from(plainJitBytes).equals(moduleBytes)) {
+    const installed = (name: string) => fs.readFileSync(new URL(import.meta.resolve(`@armuser/linux/armuser_linux_${name}.wasm`)));
+    all.push(...await engines(moduleBytes, installed('jit'), installed('aot')));
   }
+  for (const source of all) await roundTrip(source, all);
 });

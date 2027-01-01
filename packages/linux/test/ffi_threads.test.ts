@@ -40,7 +40,7 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
 
     test('are seen by an ordinary call at the count step() reached', ({ guest, lib, counter }) => {
       fn(lib, 'start_counter', [], 'i32')();
-      guest.step(1 << 20);
+      guest.step(1);
       const stepped = counter();
       expect(fn(lib, 'read_counter', [], 'i64')()).toBe(counter());
       expect(counter()).toBe(stepped + 1n);
@@ -58,10 +58,10 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
     test('get no turn in a call that never gives its own up', ({ guest, lib, counter }) => {
       const neg = fn(lib, 'i64_neg', ['i64'], 'i64');
       fn(lib, 'start_counter', [], 'i32')();
-      guest.step(1 << 20);
+      guest.step(1);
       const stepped = counter();
       neg(1n);
-      expect(counter()).toBe(stepped + 1n);   // the budget of 2^20 cut a turn short: the first call runs it to its end
+      expect(counter()).toBe(stepped + 1n);   // one instruction cut a turn short: the first call runs it to its end
       neg(2n);
       neg(3n);
       expect(counter()).toBe(stepped + 1n);
@@ -70,7 +70,7 @@ describe.each(HOST_KINDS)('on the %s host', (kind) => {
     // The call that joins the thread runs it to its end: the result is the last value it counted, and nothing of it is left to run.
     test('run in the steps of a call that waits for them', ({ guest, lib, counter }) => {
       fn(lib, 'start_counter', [], 'i32')();
-      guest.step(1 << 20);
+      guest.step(1);
       const stepped = counter();
       const result = fn(lib, 'stop_counter', [], 'i64')();
       expect(result).toBe(counter());

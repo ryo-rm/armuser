@@ -235,6 +235,7 @@ export const FIRST_LOAD_BY_TWO = tinyElf(assemble([
 
 /** Prints realtime, random bytes and /file. Waits for its child to echo two terminal reads, then prints the window size. */
 export const REPLAY = tinyElf(assemble([
+  movz(9, 60000), 'loop:', 0xf1000529, ['b.ne', 'loop'],   // subs x9, x9, #1
   SUB_SP_16, movz(0, 0), movSp(1), ...sys(113), movz(0, 1), movSp(1), movz(2, 16), ...sys(64),
   movSp(0), movz(1, 4), movz(2, 0), ...sys(278), movz(0, 1), movSp(1), movz(2, 4), ...sys(64),
   movn(0, 99), ['adr', 1, 0], movz(2, 0), movz(3, 0), ...sys(56), movSp(1), movz(2, 16), ...sys(63),

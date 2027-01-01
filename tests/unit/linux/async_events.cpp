@@ -7,22 +7,38 @@ namespace {
 
 constexpr int64_t kItimerVirtual = 1, kItimerProf = 2;
 constexpr uint64_t kSigvtalrm = 26, kSigprof = 27;
-// Guest code: n iterations of a loop that makes no system call, which is the time ITIMER_VIRTUAL and ITIMER_PROF count.
-void compute(Guest &c, uint64_t n) {
-  c.mov(9, n);
-  c.raw({0xf1000529u, 0x54ffffe1u});   // subs x9, x9, #1; b.ne .-4
-}
-
 }  // namespace
 
-// The tests of ITIMER_VIRTUAL and ITIMER_PROF: the host clock moves 1 ms at each reading, so that a guest that runs uses time and one that sleeps does not
-// (the layer counts the time a guest runs between its entry into the core and its return). What the kernel answers is in tests/e2e/linux/async_events.c.
+TEST_CASE("cpu_clocks_count_executed_instructions_across_budget_boundaries") {
+  for (uint64_t budget : {0ull, 1ull, 4097ull}) {
+    Proc g;
+    g.host.step_ns = 1000000;
+    Guest c;
+    c.compute(4096);
+    c.sys(NR_clock_gettime, {2, kBuf});
+    const uint64_t process = c.code.size() + 4096 * 2 - 2;   // the two loop instructions execute 4096 times
+    c.sys(NR_clock_gettime, {3, kBuf + 16});
+    const uint64_t thread = c.code.size() + 4096 * 2 - 2;
+    c.finish();
+    g.start(c);
+    uint64_t charged = 0;
+    do {
+      g.step(budget);
+      charged += armu_linux_charged(g.p);
+    } while (g.result == ARMU_LINUX_YIELD);
+    REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+    CHECK_EQ(g.get64(kBuf), 0);
+    CHECK_EQ(g.get64(kBuf + 8), process);
+    CHECK_EQ(g.get64(kBuf + 16), 0);
+    CHECK_EQ(g.get64(kBuf + 24), thread);
+    CHECK_EQ(charged, c.code.size() + 4096 * 2 - 2 + 3 * ARMU_LINUX_CALL_COST);
+  }
+}
 
 // A guest that computes is signalled when the time it asked for has passed, by the signal of the timer, and dies of it when it takes no handler.
 TEST_CASE("test_a_spin_is_killed_by_the_signal_of_each_timer_that_counts_the_time_it_runs") {
   for (int64_t which : {kItimerVirtual, kItimerProf}) {
     Proc g;
-    g.host.step_ns = 1000000;
     Guest c;
     c.sys(NR_setitimer, {(uint64_t) which, kBuf, 0}, 19).spin();
     g.start(c);
@@ -62,11 +78,10 @@ TEST_CASE("test_a_sleep_does_not_use_the_time_of_a_timer_that_counts_the_time_a_
 // A timer that is blocked while it expires leaves the signal pending, with the siginfo of the kernel: SI_KERNEL, from no process.
 TEST_CASE("test_the_signal_of_a_cpu_timer_has_the_siginfo_of_the_kernel") {
   Proc g;
-  g.host.step_ns = 1000000;
   Guest c;
   c.sys(NR_rt_sigprocmask, {0, kBuf + 0x100, 0, 8})              // block SIGVTALRM and SIGPROF
       .sys(NR_setitimer, {kItimerProf, kBuf, 0}, 19);
-  compute(c, 5000000);
+  c.compute(5000000);
   c.sys(NR_getitimer, {kItimerProf, kBuf + 0x80}, 20)
       .sys(NR_rt_sigtimedwait, {kBuf + 0x100, kBuf + 0x200, 0, 8}, 21)
       .finish();
@@ -87,12 +102,11 @@ TEST_CASE("test_the_signal_of_a_cpu_timer_has_the_siginfo_of_the_kernel") {
 // getitimer reports the time left, which falls as the guest runs, and the interval, which starts the timer again; setitimer reports the old setting.
 TEST_CASE("test_getitimer_reports_the_time_left_and_the_interval_of_each_cpu_timer") {
   Proc g;
-  g.host.step_ns = 1000000;
   Guest c;
   c.sys(NR_getitimer, {kItimerProf, kBuf + 0x100}, 18)
       .sys(NR_setitimer, {kItimerProf, kBuf, kBuf + 0x120}, 19)    // 2 s, then every 1.5 s
       .sys(NR_getitimer, {kItimerProf, kBuf + 0x140}, 20);
-  compute(c, 3000000);
+  c.compute(3000000);
   c.sys(NR_getitimer, {kItimerProf, kBuf + 0x160}, 21)
       .sys(NR_getitimer, {kItimerVirtual, kBuf + 0x180}, 22)       // the other timer is its own
       .sys(NR_setitimer, {kItimerProf, kBuf + 0x1c0, kBuf + 0x1a0}, 23)
@@ -114,7 +128,7 @@ TEST_CASE("test_getitimer_reports_the_time_left_and_the_interval_of_each_cpu_tim
   CHECK_EQ(word(0x140, 0) * 1000000 + word(0x140, 1), 1500000);
   CHECK_LE(left(0x140), 2000000);
   CHECK_LE(1900000, left(0x140));
-  CHECK_LE(left(0x160) + 1000, left(0x140));            // it fell by at least one step of the clock
+  CHECK_LE(left(0x160) + 1000, left(0x140));            // the loop ran for at least one million instructions
   CHECK_EQ(word(0x160, 0) * 1000000 + word(0x160, 1), 1500000);
   CHECK_EQ(word(0x1a0, 0) * 1000000 + word(0x1a0, 1), 1500000);   // the old setting
   CHECK_LE(1, left(0x1a0));
@@ -124,13 +138,12 @@ TEST_CASE("test_getitimer_reports_the_time_left_and_the_interval_of_each_cpu_tim
 // An interval starts the timer again each time it expires.
 TEST_CASE("test_a_cpu_timer_with_an_interval_signals_again") {
   Proc g;
-  g.host.step_ns = 1000000;
   Guest c;
   c.sys(NR_rt_sigprocmask, {0, kBuf + 0x100, 0, 8})
       .sys(NR_setitimer, {kItimerVirtual, kBuf, 0});          // 5 ms, every 5 ms
-  compute(c, 5000000);
+  c.compute(5000000);
   c.sys(NR_rt_sigtimedwait, {kBuf + 0x100, kBuf + 0x200, 0, 8}, 19);
-  compute(c, 5000000);
+  c.compute(5000000);
   c.sys(NR_rt_sigtimedwait, {kBuf + 0x100, kBuf + 0x200, 0, 8}, 20)   // a second expiry, after the first signal was taken
       .finish();
   g.start(c);

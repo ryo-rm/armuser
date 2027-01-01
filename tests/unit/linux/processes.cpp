@@ -322,8 +322,8 @@ TEST_CASE("test_proc_self_status_reports_the_ids_the_name_and_the_threads_of_the
 
 TEST_CASE("test_proc_stat_has_one_cpu_whose_times_follow_the_clock_of_the_run") {
   Proc g;
-  g.host.step_ns = 20000000;   // every read of the clock moves it 20 ms: a slice of the guest takes time
   Guest c;
+  c.compute(5000000);
   c.sys(NR_openat, {uint64_t(-100), kPath, 0, 0}, 19).sys(NR_read, {3, kBuf, 1024}, 20).finish();
   g.start(c);
   g.put_str(kPath, "/proc/stat");
@@ -352,7 +352,7 @@ TEST_CASE("test_proc_stat_has_one_cpu_whose_times_follow_the_clock_of_the_run") 
   const unsigned long long user = sum[0], user0 = one[0], idle = sum[3], idle0 = one[3];
   CHECK_EQ(user, user0);
   CHECK_EQ(idle, idle0);
-  CHECK_EQ(user >= 1, true);   // the guest ran, and the ticks are 10 ms
+  CHECK_EQ(user, 1);   // ten million instructions are one tick
   CHECK_EQ(stat.back(), '\n');
 }
 

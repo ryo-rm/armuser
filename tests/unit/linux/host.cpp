@@ -446,7 +446,7 @@ TEST_CASE("test_after_restore_asks_the_host_of_the_restored_run_again") {
   g.start(c, kMemSize, kWords);
   g.host.in_open = true;
   // The budget ends the step after the reader has waited and before the other thread has had its turn: half a round of waiting turns is counted.
-  CHECK_EQ(g.step(2 * (ARMU_LINUX_CALL_COST + 128)), ARMU_LINUX_YIELD);   // two system calls, each after a first stretch of 128
+  CHECK_EQ(g.step(2 * ARMU_LINUX_CALL_COST), ARMU_LINUX_YIELD);
   CHECK_EQ(armu_linux_after_restore(g.p), ARMU_OK);
   g.host.in = "new";                                                   // the host of the restored run has the bytes
   CHECK_EQ(g.step(0), ARMU_LINUX_EXIT);
@@ -522,8 +522,7 @@ void rounds_of_computing(Guest &c, uint64_t seed, uint64_t letter) {
   for (int i = 0; i < 9; i++) {
     seed = seed * 6364136223846793005ull + 1442695040888963407ull;
     const uint64_t iterations = 400000 + (seed >> 33) % 1600000;   // 0.8 to 4 million instructions
-    // Faults the thread goes on after come in the middle of stretches, where a step's budget may have cut them: each is charged to the turn as
-    // the whole stretch, or the turn would end at another instruction for another step. Many of them, so that a drift shows in the order of the letters.
+    // A fault can split a turn that a step already cut. Repeat it so drift shows in the order of the letters.
     for (int k = 0; k < 40; k++) {
       c.mov(9, iterations / 40);
       c.raw({0xf1000529u, 0x54ffffe1u});   // subs x9, x9, #1; b.ne .-4
@@ -586,10 +585,7 @@ TEST_CASE("test_exact_budget_other_than_0_and_1_is_refused") {
   CHECK_EQ(p == nullptr, true);
 }
 
-// The layer reads the clock of the host twice around each piece of a thread that runs (the time it ran) and for nothing else when no timer is armed:
-// the end of a step does not read it again to remember where it stood, since the guest's clock remembers the last value it gave out. A host whose clock
-// moves at each reading (the memory host of @armuser/linux) would show the number of steps in the times a guest sees.
-TEST_CASE("test_a_step_reads_the_clock_around_what_it_ran_and_not_once_more_when_it_ends") {
+TEST_CASE("test_a_step_that_only_computes_does_not_read_the_host_clock") {
   Proc g;
   g.host.step_ns = 1000;
   Guest c;
@@ -597,7 +593,7 @@ TEST_CASE("test_a_step_reads_the_clock_around_what_it_ran_and_not_once_more_when
   g.start(c);
   const int64_t start = g.host.now_ns;
   CHECK_EQ(g.step(100), ARMU_LINUX_YIELD);
-  CHECK_EQ(g.host.now_ns - start, 2 * 1000);
+  CHECK_EQ(g.host.now_ns, start);
 }
 
 // A timerfd that is open and not armed gives the scheduler nothing to look at: it does not read the clock between two stretches either.
@@ -612,7 +608,7 @@ TEST_CASE("test_a_disarmed_timerfd_does_not_make_the_scheduler_read_the_clock") 
   g.host.step_ns = 1000;
   const int64_t start = g.host.now_ns;
   CHECK_EQ(g.step(100), ARMU_LINUX_YIELD);
-  CHECK_EQ(g.host.now_ns - start, 2 * 1000);
+  CHECK_EQ(g.host.now_ns, start);
 }
 
 // A host that answers ARMU_HOST_FETCH_FIRST (host.h, "Fetch first") for a file opened by its path ends the step with ARMU_LINUX_FETCH; the list

@@ -25,15 +25,15 @@ fn inbound_borrows_the_parked_registers_until_resume() {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[test]
-fn a_job_stop_between_stretches_preserves_the_unfinished_stretch() {
+fn a_job_stop_preserves_the_unfinished_turn() {
     let state = Shared::new(Default::default());
     let p = Proc::bare(state.host(), ARMU_LINUX_MEMORY_BYTES_MIN, 0, 0, 32).unwrap();
     let mut run = initial_run(p, state, &ArmuLinuxConfig::default());
-    (run.stretch, run.turn_ran, run.stretch_left) = (256, 192, 192);
+    run.turn_ran = 192;
     let stop = proc::StopSignal::checked(19).unwrap();
     run.handle_signal(Delivery::Stop(stop));
     assert!(run.procs[0].job == proc::Job::Stopped(stop));
-    assert_eq!((run.stretch, run.turn_ran, run.stretch_left), (256, 192, 192));
+    assert_eq!(run.turn_ran, 192);
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -44,7 +44,7 @@ fn passing_the_turn_is_independent_of_returning_from_the_step() {
     let mut run = initial_run(p, state, &ArmuLinuxConfig::default());
     assert!(run.kernel("clone", [0x10f00, 0, 0, 0, 0, 0]).0 > 0);
     let tid = run.procs[0].th.tid;
-    let here = || Piece::Here { given: Given { stretch: 128, slice: 1, exact: true, cut_by_profile: false }, ran: 1 };
+    let here = || Piece::Here { ran: 1 };
     run.waiting = 1;
     let keep = run.settle(Handled::HostCall, here());
     assert_eq!(keep, Decision { pass: false, step: Some(ARMU_LINUX_HOSTCALL), update: Update::Call, stop: None });

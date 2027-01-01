@@ -1,5 +1,5 @@
 import { expect } from 'vitest';
-import { HostError, decodeTape, encodeTape, record, replay, run, start, type Tape } from '@armuser/linux';
+import { HostError, decodeTape, encodeTape, packTape, unpackTape, record, replay, run, start, type Tape } from '@armuser/linux';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { replayTest as test } from './fixtures.ts';
@@ -7,9 +7,10 @@ import { CAT, EXIT_ZERO, GROUP_OF_TWO, SERVER_AND_STDIN, WRITE_LOOP } from './st
 import { roundTrip } from './replay.ts';
 
 test('replays time, random bytes, a file, terminal input and resize across fork and wait', async ({ moduleBytes }) => {
-  await roundTrip(moduleBytes, moduleBytes);
+  await roundTrip({ module: moduleBytes }, [{ module: moduleBytes }]);
 });
 
+const format = expect.objectContaining({ code: 'ERR_ARMUSER_FORMAT' });
 const divergence = expect.objectContaining({ code: 'ERR_ARMUSER_DIVERGENCE' });
 
 test('checks writes including the bytes, their order and the end of the tape', async ({ loaded }) => {
@@ -34,13 +35,55 @@ test('checks writes including the bytes, their order and the end of the tape', a
   await expect(read(different)).rejects.toThrow(divergence);
   const short = host.tape();
   short.entries.pop();
-  await expect(read(short)).rejects.toThrow(divergence);
+  expect(() => replay(short)).toThrow(format);
+  expect(() => decodeTape(encodeTape(short))).toThrow(format);
+  expect(() => decodeTape(encodeTape(host.tape()).slice(0, -1))).toThrow(format);
+  const moved = host.tape();
+  const end = moved.entries.at(-1);
+  if (end?.kind !== 'end') throw new Error('missing end');
+  end.instructions++;
+  await expect(read(moved)).rejects.toThrow(divergence);
   const extra = host.tape();
-  extra.entries.push({ ...extra.entries.at(-1)!, step: 1 });
+  extra.entries.splice(-1, 0, { ...extra.entries.at(-2)!, step: 1 });
   await expect(read(extra)).rejects.toThrow(divergence);
 });
 
-test('refuses a different program, configuration, module, compiled engine or unknown format', async ({ loaded }) => {
+test('cannot seal a step that is still running or failed unexpectedly', async ({ loaded }) => {
+  const state = expect.objectContaining({ code: 'ERR_ARMUSER_STATE' });
+  const host = record({
+    ...memoryHost({ stdin: Buffer.from('one') }),
+    write() {
+      expect(() => host.tape()).toThrow(state);
+      throw new Error('interrupted');
+    },
+  });
+  using s = await start({ ...loaded, host, argv: ['cat'], elf: CAT });
+  expect(() => s.step()).toThrow('interrupted');
+  expect(() => host.tape()).toThrow(state);
+});
+
+test('reads independent gzip chunks and verifies separately supplied input bytes', async ({ loaded }) => {
+  const stdin = new Uint8Array(8192).fill(71);
+  const options = { ...loaded, argv: ['cat'], elf: CAT };
+  const host = record(memoryHost({ stdin }));
+  using session = await start({ ...options, host });
+  expect(session.step()).toEqual({ kind: 'exit', code: 0 });
+  const tape = host.tape();
+  expect(encodeTape(await unpackTape(await packTape(tape)))).toEqual(encodeTape(tape));
+  const inputs = new Map<string, Uint8Array>();
+  const chunks = await packTape(tape, inputs);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(inputs.size).toBe(1);
+  await expect(unpackTape(chunks.slice(0, -1), inputs)).rejects.toThrow(format);
+  await expect(unpackTape(chunks)).rejects.toThrow(format);
+  const reader = replay(await unpackTape(chunks, inputs));
+  using again = await start({ ...options, host: reader });
+  expect(reader.play(again)).toEqual({ kind: 'exit', code: 0 });
+  for (const bytes of inputs.values()) bytes[0]++;
+  await expect(unpackTape(chunks, inputs)).rejects.toThrow(format);
+});
+
+test('refuses a different program, configuration, module fingerprint or counting version', async ({ loaded, moduleBytes }) => {
   const options = { ...loaded, argv: ['guest'], elf: EXIT_ZERO };
   const host = record(memoryHost());
   using s = await start({ ...options, host });
@@ -49,11 +92,10 @@ test('refuses a different program, configuration, module, compiled engine or unk
   for (const change of [{ argv: ['changed'] }, { env: ['LANG=C'] }, { elf: CAT }, { exactBudget: true }, { uid: 9 }]) {
     await expect(start({ ...options, ...change, host: replay(tape) })).rejects.toThrow(divergence);
   }
-  await expect(start({ ...options, fingerprint: '0'.repeat(64), host: replay(tape) })).rejects.toMatchObject({ code: 'ERR_ARMUSER_FINGERPRINT' });
-  for (const change of [{ jit: {} }, { aot: [] }]) {
-    await expect(start({ ...options, ...change, host: replay(tape) })).rejects.toMatchObject({ code: 'ERR_ARMUSER_UNIMPL' });
-  }
-  expect(() => decodeTape(new TextEncoder().encode('{"format":2}'))).toThrow(expect.objectContaining({ code: 'ERR_ARMUSER_FORMAT' }));
+  await expect(start({ ...options, module: moduleBytes, fingerprint: '0'.repeat(64), host: replay(tape) })).rejects.toMatchObject({ code: 'ERR_ARMUSER_FINGERPRINT' });
+  Object.assign(tape.header, { counting: 0 });
+  expect(() => replay(tape)).toThrow(format);
+  expect(() => decodeTape(new TextEncoder().encode('{"format":1}'))).toThrow(format);
 });
 
 test('refuses workers and deadlines on a recording', async ({ sharedLinux }) => {
@@ -69,6 +111,15 @@ test('delivers a signal at the wait of the parent', async ({ loaded }) => {
   expect(s.step()).toMatchObject({ kind: 'wait' });
   s.sendSignal(10, { pgid: 101 });
   expect(s.step()).toEqual({ kind: 'exit', code: 20 });
+  for (const key of ['pc', 'instructions'] as const) {
+    const tape = host.tape();
+    const action = tape.entries.find((e) => e.kind === 'sendSignal')!;
+    expect(action[key]).toBeGreaterThan(0n);
+    action[key]++;
+    const wrong = replay(tape);
+    using other = await start({ ...options, host: wrong });
+    expect(() => wrong.play(other)).toThrow(divergence);
+  }
   const reader = replay(host.tape());
   using again = await start({ ...options, host: reader });
   expect(reader.play(again)).toEqual({ kind: 'exit', code: 20 });
