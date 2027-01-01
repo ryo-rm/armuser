@@ -628,14 +628,6 @@ pub(crate) fn enter(
     let run_limit = cache.run_limit;
     let (ctx, view_gen) = prepare(m, site, cache);
     ctx.begin(site, *used, limit);
-    #[cfg(all(feature = "aot", feature = "aarch32"))]
-    {
-        ctx.arm_event = None;
-        ctx.arm_rights = m.engine().arm_rights_addr();
-        ctx.arm_window = *used;
-        ctx.arm_helpers = 0;
-        ctx.slack = usize::try_from(run_limit.saturating_sub(limit)).unwrap_or(usize::MAX);
-    }
     let j = &m.engine().jit;
     j.bump_by(w, ENTRIES, 1);
     #[cfg(not(all(feature = "aot", feature = "aarch32")))]
@@ -645,7 +637,14 @@ pub(crate) fn enter(
     #[cfg(all(feature = "aot", feature = "aarch32"))]
     let r = match &mut st {
         Bank::A64(st) => crate::api::jit_call(idx, st, ctx, entry),
-        Bank::Arm(st) => crate::api::jit_call_arm(idx, st, ctx, st.entry()),
+        Bank::Arm(st) => {
+            ctx.arm_event = None;
+            ctx.arm_rights = m.engine().arm_rights_addr();
+            ctx.arm_window = *used;
+            ctx.arm_helpers = 0;
+            ctx.slack = usize::try_from(run_limit.saturating_sub(limit)).unwrap_or(usize::MAX);
+            crate::api::jit_call_arm(idx, st, ctx, st.entry())
+        }
     };
     *view_gen = m.view_gen();
     j.bump_by(w, INSNS, ctx.used.wrapping_sub(*used));
@@ -824,34 +823,37 @@ fn prepare<'a>(m: &mut Mem, Site { page, base, w }: Site, cache: &'a mut Context
     let ctx = cache.ctx.get_or_insert_with(JitCtx::default);
     if refresh {
         set_view(ctx, m);
+        // The context belongs to one CPU and the filter lives with its engine.
+        ctx.attn = m.attn_addr();
+        ctx.code_map = m.engine().jit.filter.load(Relaxed);
+        (ctx.near_rd, ctx.near_wr, ctx.nlive, ctx.code) = m.near_addrs();
         cache.layout_gen = m.layout().gen();
     }
     addresses(ctx, m, w);
-    (ctx.near_rd, ctx.near_wr, ctx.nlive, ctx.code) = m.near_addrs();
     ctx.read_extent = 0;
     ctx.write_extent = 0;
-    ctx.fp_tests = 0;
-    ctx.fp_fails = 0;
-    ctx.fp_inline = 0;
-    ctx.fp_fallback = 0;
-    ctx.fp_mid = 0;
-    ctx.fp_zero = 0;
+    if stats::COUNT {
+        ctx.fp_tests = 0;
+        ctx.fp_fails = 0;
+        ctx.fp_inline = 0;
+        ctx.fp_fallback = 0;
+        ctx.fp_mid = 0;
+        ctx.fp_zero = 0;
+    }
     ctx.mem = core::ptr::from_mut(m).expose_provenance();
     (ctx, &mut cache.view_gen)
 }
 #[inline(always)]
 fn addresses(ctx: &mut JitCtx, m: &mut Mem, w: Worker) {
-    let j = &m.engine().jit;
     ctx.trap = u32::from(m.cx.flags & ARMU_RUN_TRAP_SYSREG != 0);
     ctx.jit_off = jit_off(w);
-    ctx.code_map = j.filter.load(Relaxed);
-    ctx.attn = m.attn_addr();
     (ctx.extents, ctx.nextents) = m.jit_extents();
     ctx.mon_addr = (&raw mut m.cx.mon_addr).expose_provenance();
     ctx.mon_val = (&raw mut m.cx.mon_val).expose_provenance();
     ctx.mon_ok = (&raw mut m.cx.mon_ok).expose_provenance();
     #[cfg(not(armuser_shared_memory))]
     {
+        let j = &m.engine().jit;
         let bound = if m.cx.hook.is_some() { 0 } else { j.spans.load(Relaxed) };
         ctx.spans = if bound == 0 { core::ptr::from_ref(&EMPTY_SPAN).expose_provenance() } else { bound };
         ctx.span_mask = if bound == 0 { 0 } else { j.span_mask.load(Relaxed) };

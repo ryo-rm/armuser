@@ -11,7 +11,6 @@ use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::Relaxed;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
-#[cfg(all(feature = "jit", any(feature = "wasm-float", feature = "aarch32")))]
 pub(crate) const COUNT: bool = option_env!("ARMU_JIT_COUNT").is_some();
 
 pub(super) const COMPILED: usize = 0;

@@ -111,6 +111,40 @@ test('an aliased extract uses a shorter rotate', async ({ ways }) => {
   expect(sizes[0]).toBeLessThan(sizes[1]);
 });
 
+test('adjacent integer operations forward the result at the consumer width', async ({ ways }) => {
+  const nop = 0xd503201f;
+  for (const [first, second] of [
+    [0x31000465, 0xca050085], // adds w5, w3, #1 followed by eor x5, x4, x5
+    [0xca040065, 0x2b050ca5], // eor x5, x3, x4 followed by adds w5, w5, w5, lsl #3
+    [0x91000467, 0x910004e5], // add x7, x3, #1 followed by add x5, x7, #1
+  ]) {
+    const sizes = [];
+    for (const seq of [[nop, first, second], [first, nop, second]]) {
+      const r = await ways.run(core => runLoop(core, program([seq]), input, pairs, 16 * pairs));
+      for (const way of WAYS) {
+        expect(r[way].result.out.equals(r.interp.result.out)).toBe(true);
+        expect(r[way].result.state.equals(r.interp.result.state)).toBe(true);
+      }
+      sizes.push(ways.recorded[0].code.length);
+    }
+    expect(sizes[0]).toBeLessThan(sizes[1]);
+  }
+});
+
+test('an overwritten result can stay local while its flags remain visible', async ({ ways }) => {
+  const sizes = [];
+  for (const rd of [5, 7]) {
+    const seq = [0xab040060 | rd, 0x91000465]; // adds xd, x3, x4 followed by add x5, x3, #1
+    const r = await ways.run(core => runLoop(core, program([seq]), input, pairs, 16 * pairs));
+    for (const way of WAYS) {
+      expect(r[way].result.out.equals(r.interp.result.out)).toBe(true);
+      expect(r[way].result.state.equals(r.interp.result.state)).toBe(true);
+    }
+    sizes.push(ways.recorded[0].code.length);
+  }
+  expect(sizes[0]).toBeLessThan(sizes[1]);
+});
+
 test('a compare forwards its unsigned predicate to the next select', async ({ ways }) => {
   const nop = 0xd503201f, cmp = 0x6b04007f, sel = 0x9a848065; // cmp w3, w4; csel x5, x3, x4, hi
   const sizes = [];
@@ -226,6 +260,39 @@ test('a stop between a setter and branch, a taken budget stop and a fault preser
       }
     }
     expect(budgetStops).toBeGreaterThan(0);
+    return results;
+  });
+  expect(r.jit0.stats.compiled).toBeGreaterThan(0);
+  expect(r.aot.stats.aotMatched).toBeGreaterThan(0);
+  for (const way of WAYS) expect(r[way].result).toEqual(r.interp.result);
+});
+
+test('a select sees the forwarded sum and its flags with and without an exact budget stop', async ({ ways }) => {
+  const r = await ways.run(core => {
+    using e = core.newEngine();
+    using cpu = e.newCpu();
+    e.map(0x10000, 4096, { read: true, write: true, execute: true });
+    // The first sum can stay local. The select needs both the second sum and the flag setter's result.
+    e.write(0x10000, bytes([
+      0x91000467, 0x910004e7, 0xb10004e5, // add x7, x3, #1; add x7, x7, #1; adds x5, x7, #1
+      0x9a8700a6, 0xf10000df, 0xd4200000, // csel x6, x5, x7, eq; cmp x6, #0; brk
+    ]));
+    const results = [];
+    for (const a of [0n, 0xfffffffffffffffdn, 0x7ffffffffffffffdn]) {
+      for (const stop of [false, true]) {
+        cpu.state.pc = 0x10000n;
+        cpu.state.pstate = 0x41000000;
+        cpu.state.setX(3, a);
+        cpu.state.setX(5, 42n);
+        if (stop) {
+          const event = cpu.run({ budget: 3, exact: true });
+          expect(event.kind).toBe('yield');
+          expect(cpu.state.pc).toBe(0x1000cn);
+          results.push([event, cpu.state.pstate, cpu.state.x(5), cpu.state.x(7)]);
+        }
+        results.push([cpu.run(), cpu.state.pc, cpu.state.pstate, cpu.state.x(5), cpu.state.x(6), cpu.state.x(7)]);
+      }
+    }
     return results;
   });
   expect(r.jit0.stats.compiled).toBeGreaterThan(0);
