@@ -126,3 +126,18 @@ export function isZero(memory: Uint8Array, at: number, size: number): boolean {
   }
   return !memory.subarray(at, at + size).some((b) => b !== 0);
 }
+
+// Each kept page owns its bytes. A view would keep the entire instance alive.
+export function copyPages(memory: Uint8Array, unchanged: (at: number) => boolean): [number, Uint8Array][] {
+  const pages: [number, Uint8Array][] = [];
+  for (let at = 0; at < memory.length; at += PAGE) {
+    if (!unchanged(at)) pages.push([at / PAGE, new Uint8Array(memory.subarray(at, at + PAGE))]);
+  }
+  return pages;
+}
+
+// Missing pages keep their bytes in the base snapshot, or zero in a fresh memory.
+export function writePages(memory: Uint8Array, pages: [number, Uint8Array][], base?: Uint8Array): void {
+  if (base) memory.set(base.subarray(0, memory.length));
+  for (const [n, bytes] of pages) memory.set(bytes, n * PAGE);
+}

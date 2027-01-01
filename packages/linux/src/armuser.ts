@@ -34,7 +34,7 @@ export interface LoadOptions {
 
 /** A host for one start and independent seeks, with no live inputs or external effects. */
 export function replay(tape: Tape): Replay {
-  return reader(tape, start);
+  return reader(tape, start, session => (session as SessionImpl).snapshotView());
 }
 
 // An Emscripten ES module can start a run. Only the plain module can restore one.
@@ -880,7 +880,7 @@ const PROCESSORS_MAX = 64;   // armu_linux_config.processors: above 64 is ARMU_E
 // arrives negative: it is the unsigned value that indexes the memory. A memory64 module hands over a BigInt.
 const address = (v: Pointer): number => (typeof v === 'bigint' ? Number(v) : v >>> 0);
 import type { Head } from './compact.js';
-import { COMPACT_FORMAT, GROUP_PAGES, PAGE, SNAPSHOT_FORMAT, groupSource, isZero, parseHead } from './compact.js';
+import { COMPACT_FORMAT, GROUP_PAGES, PAGE, SNAPSHOT_FORMAT, groupSource, isZero, parseHead, writePages } from './compact.js';
 import { CpuStateImpl, STATE_SIZE } from '@armuser/core/cpu_state';
 import { ArmuserError, HostError } from './error.js';
 import { moduleRefusal } from '@armuser/core/module_version';
@@ -2209,7 +2209,14 @@ class SessionImpl implements Session {
   // A copy of the linear memory, the mutable globals the module exports (a module that exports none has an empty list), the handle of the run and the
   // fingerprint of the build. Only the plain module has one: the Emscripten module keeps state in JavaScript. With dropCodeCache the decoded code is dropped
   // first (linux.h, armu_linux_drop_code_cache): the snapshot has fewer non-zero bytes, and the code is decoded again where the run, or its restore, executes it.
-  snapshot({ dropCodeCache = false }: SnapshotOptions = {}): Snapshot {
+  snapshot(options?: SnapshotOptions): Snapshot {
+    const snapshot = this.snapshotView(options);
+    snapshot.memory = snapshot.memory.slice();
+    return snapshot;
+  }
+
+  // Borrow the memory only until the next call into the module.
+  snapshotView({ dropCodeCache = false }: SnapshotOptions = {}): Snapshot {
     this.idle('snapshot');
     if (!this.m.instance) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only the plain module has a snapshot: the Emscripten module keeps state in JavaScript');
     if (this.state !== 'running') throw new ArmuserError('ERR_ARMUSER_STATE', `the session is ${this.state}: take the snapshot before save() or after it failed`);
@@ -2224,7 +2231,7 @@ class SessionImpl implements Session {
       try { value.value = value.value; } catch { continue; }   // an immutable global throws on a write
       globals.push([name, value.value]);
     }
-    const snapshot: Snapshot = { format: SNAPSHOT_FORMAT, fingerprint: this.fingerprint, memory: new Uint8Array(this.m.memory.buffer).slice(), globals, handle: this.p };
+    const snapshot: Snapshot = { format: SNAPSHOT_FORMAT, fingerprint: this.fingerprint, memory: new Uint8Array(this.m.memory.buffer), globals, handle: this.p };
     if (this.ended && this.ended !== 'module') snapshot.driverStop = { ...this.ended };
     return snapshot;
   }
@@ -2604,7 +2611,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
     if (log.snapshot) {
       const snapshot = log.snapshot;
       log.snapshot = undefined;
-      await writeSnapshot(m, print, snapshot);
+      await writeSnapshot(m, print, snapshot, 'base' in snapshot ? snapshot.base : undefined);
       if (!m._armu_wasm_linux_replay_restore) unsupported('replay checkpoints with this module');
       if (m._armu_wasm_linux_replay_restore(snapshot.handle) !== 0) throw new ArmuserError('ERR_ARMUSER_FORMAT', 'invalid replay checkpoint');
       m.compiled?.giveSlots();
@@ -2823,7 +2830,7 @@ export async function restore(options: {
   return finishRestore(session, residentLimitBytes, swapOut, waitForSignal, code);
 }
 
-async function writeSnapshot(m: PlainMod, print: string, snapshot: Snapshot | SparseSnapshot | ArrivingSnapshot): Promise<void> {
+async function writeSnapshot(m: PlainMod, print: string, snapshot: Snapshot | SparseSnapshot | ArrivingSnapshot, base?: Uint8Array): Promise<void> {
   if (snapshot?.format !== SNAPSHOT_FORMAT || typeof snapshot.fingerprint !== 'string') throw new ArmuserError('ERR_ARMUSER_FORMAT', 'the snapshot has no build fingerprint of this format');
   if (snapshot.fingerprint !== print) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', `the snapshot is of another build of the module (snapshot ${snapshot.fingerprint}, module ${print})`);
   const sparse = (snapshot as SparseSnapshot | ArrivingSnapshot).pages !== undefined, arriving = sparse && typeof (snapshot as ArrivingSnapshot).pages?.[Symbol.asyncIterator] === 'function';
@@ -2872,7 +2879,7 @@ async function writeSnapshot(m: PlainMod, print: string, snapshot: Snapshot | Sp
     if (said !== undefined && count * 4096 !== said) throw wrongCount();
   } else if (sparse) {
     heap.fill(0, 0, have);
-    for (const page of (snapshot as SparseSnapshot).pages) heap.set(page[1], page[0] * 4096);
+    writePages(heap, (snapshot as SparseSnapshot).pages, base);
   } else heap.set((snapshot as Snapshot).memory);
   try {
     for (const [name, value] of snapshot.globals) (m.instance.exports[name] as WebAssembly.Global).value = value;

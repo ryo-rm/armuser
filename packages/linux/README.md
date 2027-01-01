@@ -131,10 +131,15 @@ For example, on a tape with at least two steps, keep the first boundary for late
 using early = await reader.seekTo(options, { step: 1 });
 const saved = reader.checkpoint(early);
 using later = await reader.seekTo(options, { step: 2 }, [saved]);
-using back = await reader.seekTo(options, { step: 1 }, [saved]);
+const next = reader.checkpoint(later, { previous: saved });
+using back = await reader.seekTo(options, { step: 1 }, [saved, next]);
 ```
 
-A checkpoint belongs to this reader and module build. It holds a session snapshot and the tape cursor, including any unfinished step or checksum. Keep it unchanged and outside the tape. The reader uses the closest preceding checkpoint you supply and otherwise starts at the beginning. Space checkpoints by the amount of forward execution you can afford per seek and discard them to reclaim memory. A checkpoint keeps the recorded host's clock, descriptors and connections. A regular snapshot restore assumes a new host.
+A checkpoint belongs to this reader and module build. It holds a session snapshot and the tape cursor, including any unfinished step or checksum. Keep it unchanged and outside the tape. The reader uses the closest preceding checkpoint you supply and otherwise starts at the beginning. Space checkpoints by the amount of forward execution you can afford per seek. A checkpoint keeps the recorded host's clock, descriptors and connections. A regular snapshot restore assumes a new host.
+
+`reader.checkpoint(session)` starts a chain with a full copy. With `{ previous }`, capture compares linear memory in 4096-byte pages and saves only pages that differ. `checkpoint.bytes` counts the memory bytes saved at this link. Reading `checkpoint.snapshot` assembles a full snapshot on demand.
+
+You can pass just `next` to seek from it. It retains the earlier pages it needs even if you discard `saved`. Drop checkpoints from the tail to release their pages, or start a new chain and discard the old one.
 
 ### Tape representation
 

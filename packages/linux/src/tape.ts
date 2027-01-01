@@ -1,7 +1,8 @@
-import type { CoreStartOptions, HostcallState, Outcome, RunOutcome, Session, Snapshot, StartOptions, Termios2 } from './armuser.js';
+import type { CoreStartOptions, HostcallState, Outcome, RunOutcome, Session, Snapshot, SparseSnapshot, StartOptions, Termios2 } from './armuser.js';
 import type { Terminal } from './devices/terminal.js';
 import type { Host, DriveHooks, IoctlCall, KillCall, ProcessExit } from './host.js';
 import { ArmuserError, HostError } from './error.js';
+import { PAGE, copyPages, isZero, writePages } from './compact.js';
 import { fingerprint } from './digest.js';
 import { deviceChoices } from './stdio.js';
 
@@ -86,7 +87,10 @@ export type ReplayOptions = Omit<StartOptions, 'host'> | Omit<CoreStartOptions, 
 
 /** A cache for this replay and module. Entry is the next tape entry. Keep the snapshot private and unchanged. */
 export interface ReplayCheckpoint {
+  /** Reading this assembles a full snapshot for an incremental checkpoint. */
   readonly snapshot: Snapshot;
+  /** Linear memory bytes saved here, excluding earlier checkpoints. */
+  readonly bytes: number;
   readonly step: number;
   readonly entry: number;
   readonly instructions: bigint;
@@ -96,8 +100,10 @@ export interface ReplayCheckpoint {
 export interface Replay extends Host, DriveHooks {
   /** Open an independent session at the target, using the nearest preceding checkpoint supplied. */
   seekTo(options: ReplayOptions, target: ReplayTarget, checkpoints?: readonly ReplayCheckpoint[]): Promise<Session>;
-  /** Save a stopped replay session, including its progress through a partially executed step. */
-  checkpoint(session: Session): ReplayCheckpoint;
+  /** Save a stopped replay session, including its progress through a partially executed step.
+   * With previous, keep only pages that differ from that checkpoint of this replay and build.
+   * Drop checkpoints from the tail to free their pages. */
+  checkpoint(session: Session, options?: { previous?: ReplayCheckpoint }): ReplayCheckpoint;
   /** Run the recorded steps once with the session started on this host. Return the last step or drive outcome, or null for neither.
    * Repeat any final inspections that call the host, such as writeCore, before freeing the session. A mismatch or an
    * unconsumed tail at free throws an ArmuserError with code ERR_ARMUSER_DIVERGENCE. */
@@ -418,7 +424,7 @@ export class Log {
   private budget = 0;
   private connection = false;
   limit?: (instructions: bigint) => void;
-  snapshot?: Snapshot;
+  snapshot?: Snapshot | Overlay;
   private readonly states = new Map<number, Parked>();
 
   constructor(source: { host: Table; other?: string } | { tape: Tape } | { parent: Log }) {
@@ -780,8 +786,8 @@ export class Log {
     };
   }
 
-  resume(c: Cursor, snapshot: Snapshot): void {
-    this.snapshot = snapshot;
+  resume(c: Saved): void {
+    this.snapshot = 'memory' in c.image ? c.image : overlay(c.image);
     this.step = c.step;
     this.index = c.entry;
     this.partial = c.partial;
@@ -950,19 +956,74 @@ function precedes(c: Cursor, target: ReplayTarget): boolean {
   return c.instructions < target.instructions || (c.instructions === target.instructions && !!c.target && 'instructions' in c.target && c.target.pc === target.pc);
 }
 
-export function reader(tape: Tape, start: (options: ReplayOptions & { host: Host }) => Promise<Session>): Replay {
+type Delta = SparseSnapshot & { previous: Snapshot | Delta };
+type Saved = Cursor & { image: Snapshot | Delta };
+type Overlay = SparseSnapshot & { base: Uint8Array };
+
+// Only the last copy of a page matters, even when the same page changed at every checkpoint.
+function changes(image: Snapshot | Delta) {
+  const pages = new Map<number, Uint8Array>();
+  while ('previous' in image) {
+    for (const [n, page] of image.pages) if (!pages.has(n)) pages.set(n, page);
+    image = image.previous;
+  }
+  return { base: image.memory, pages };
+}
+
+function overlay(image: Delta): Overlay {
+  const { previous: _, ...state } = image;
+  const { base, pages } = changes(image);
+  const kept = [...pages].filter(([n]) => n * PAGE < image.size);
+  return { ...state, base, pages: kept, bytes: kept.length * PAGE };
+}
+
+function full(image: Snapshot | Delta): Snapshot {
+  if ('memory' in image) return image;
+  const { base, pages, size, bytes: _, ...state } = overlay(image);
+  const memory = new Uint8Array(size);
+  writePages(memory, pages, base);
+  return { ...state, memory };
+}
+
+function samePage(a: Uint32Array, at: number, b: Uint32Array, from: number): boolean {
+  for (let i = 0; i < PAGE / 4; i++) if (a[at + i] !== b[from + i]) return false;
+  return true;
+}
+
+function incremental({ memory, ...state }: Snapshot, previous: Snapshot | Delta): Delta {
+  if (previous.fingerprint !== state.fingerprint) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', 'checkpoint belongs to another module build');
+  const { base, pages: changed } = changes(previous);
+  const words = new Uint32Array(memory.buffer), original = new Uint32Array(base.buffer);
+  const pages = copyPages(memory, at => {
+    const old = changed.get(at / PAGE);
+    if (old) return samePage(words, at / 4, new Uint32Array(old.buffer), 0);
+    return at < base.length ? samePage(words, at / 4, original, at / 4) : isZero(memory, at, PAGE);
+  });
+  return { ...state, previous, size: memory.length, pages, bytes: pages.length * PAGE };
+}
+
+export function reader(tape: Tape, start: (options: ReplayOptions & { host: Host }) => Promise<Session>, view: (session: Session) => Snapshot): Replay {
   const log = new Log({ tape });
   const steps = tape.steps, length = tape.entries.length;
   const sessions = new WeakMap<Session, Log>();
-  const cursors = new WeakMap<ReplayCheckpoint, Cursor>();
+  const saved = new WeakMap<ReplayCheckpoint, Saved>();
+  const lookup = (checkpoint: ReplayCheckpoint) => {
+    const item = saved.get(checkpoint);
+    if (!item) throw new ArmuserError('ERR_ARMUSER_STATE', 'checkpoint belongs to another replay');
+    return item;
+  };
   const owner = (s: Session): Log => sessions.get(s) ?? log;
   return Object.assign(log.table(), {
     play: (session: Session) => owner(session).play(session),
-    checkpoint(session: Session): ReplayCheckpoint {
+    checkpoint(session: Session, { previous }: { previous?: ReplayCheckpoint } = {}): ReplayCheckpoint {
       const cursor = owner(session).cursor(session);
       const { step, entry, instructions, pc } = cursor;
-      const checkpoint = { snapshot: session.snapshot(), step, entry, instructions, pc };
-      cursors.set(checkpoint, cursor);
+      const image = previous ? incremental(view(session), lookup(previous).image) : session.snapshot();
+      const checkpoint = {
+        step, entry, instructions, pc, bytes: 'memory' in image ? image.memory.length : image.bytes,
+        get snapshot(): Snapshot { return full(image); },
+      };
+      saved.set(checkpoint, { ...cursor, image });
       return checkpoint;
     },
     async seekTo(options: ReplayOptions, target: ReplayTarget, checkpoints: readonly ReplayCheckpoint[] = []): Promise<Session> {
@@ -970,16 +1031,15 @@ export function reader(tape: Tape, start: (options: ReplayOptions & { host: Host
           'step' in target ? !Number.isSafeInteger(target.step) || target.step < 0 || target.step > steps :
           !Number.isSafeInteger(target.entry) || target.entry < 0 || target.entry >= length) throw new RangeError('invalid replay target');
       const next = new Log({ parent: log });
-      let best: Cursor | undefined;
+      let best: Saved | undefined;
       for (const checkpoint of checkpoints) {
-        const c = cursors.get(checkpoint);
-        if (!c) throw new ArmuserError('ERR_ARMUSER_STATE', 'checkpoint belongs to another replay');
+        const c = lookup(checkpoint);
         if (!precedes(c, target)) continue;
         if (!best || c.instructions > best.instructions || (c.instructions === best.instructions && (c.step > best.step || c.entry > best.entry))) {
           best = c;
-          next.resume(c, checkpoint.snapshot);
         }
       }
+      if (best) next.resume(best);
       const session = await start({ ...options, host: next.table() });
       try {
         if (best) next.checkPosition(best);

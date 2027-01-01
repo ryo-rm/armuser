@@ -127,12 +127,22 @@ export async function seekReplay(engine: Engine): Promise<void> {
     for (const checkpoints of [[], saved]) {
       using s = await reader.seekTo(options, target, checkpoints);
       expect(await inspect(s)).toEqual(expected[i]);
-      const checkpoint = reader.checkpoint(s);
+      const checkpoint = reader.checkpoint(s, { previous: checkpoints[0] });
       expect(checkpoint.instructions).toBe(count);
-      if (checkpoints === saved && saved.length === i) saved.unshift(checkpoint);
+      if (checkpoints === saved && saved.length === i) {
+        if (saved.length) expect(checkpoint.bytes).toBeLessThan(saved.at(-1)!.bytes);
+        saved.unshift(checkpoint);
+      }
       expect(reader.play(s)).toEqual({ kind: 'yield' });
       expect(await inspect(s)).toEqual(expected[4]);
     }
   }
+  saved.splice(1, 2);
+  for (const i of [4, 1, 3, 4]) {
+    using s = await reader.seekTo(options, cases[i][0], saved);
+    expect(await inspect(s)).toEqual(expected[i]);
+  }
+  using copy = await restore({ ...engine, host: memoryHost(), snapshot: saved[0].snapshot });
+  expect(state(copy)).toEqual(expected[4]);
   await expect(reader.seekTo(options, { instructions: 8193n, pc: 0n })).rejects.toMatchObject({ code: 'ERR_ARMUSER_DIVERGENCE' });
 }

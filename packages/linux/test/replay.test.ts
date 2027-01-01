@@ -156,6 +156,10 @@ test('replays a held host call, a register change and a memory write', async ({ 
   data.fill(0);
   expect(written.memRead(pid, addr, data)).toBe(1);
   expect(data[0]).toBe(37);
+  const saved = reader.checkpoint(written, { previous: checkpoint });
+  expect(reader.checkpoint(written, { previous: saved }).bytes).toBe(0);
+  using resumed = await reader.seekTo(options, { entry: tape.entries.findIndex(e => e.kind === 'hostcallResume') }, [saved]);
+  expect(reader.play(resumed)).toEqual({ kind: 'exit', code: 37 });
   expect(reader.play(written)).toEqual({ kind: 'exit', code: 37 });
 });
 
