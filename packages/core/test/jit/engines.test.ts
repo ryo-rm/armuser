@@ -271,7 +271,9 @@ function fillRange(e: Engine, pages = 64, rewrites = 0, dense = false): number[]
   using cpu = e.newCpu();
   const counts = [];
   e.map(0x40000, pages * 4096, RWX);
-  const words = new Uint32Array(dense ? 1024 : 1).fill(0x9100098c);
+  const words = new Uint32Array(dense ? 1024 : 1);
+  // Alternate x12 and x13 so adjacent writes cannot shrink the oversized group.
+  for (let i = 0; i < words.length - 1; i++) words[i] = i % 2 ? 0x910009ad : 0x9100098c;
   words[words.length - 1] = 0xd4200000;
   let total = 0;
   for (let i = 0; i < pages + rewrites; i++) {

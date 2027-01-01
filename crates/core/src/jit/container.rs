@@ -966,6 +966,7 @@ fn encoder(b: &mut [u8], Frames(frames): Frames, pieces: Option<PieceRegion>) ->
         lvl: [0; PAGE_WORDS],
         g_ok: false,
         acc: 0,
+        r_reg: None,
         base: 0,
         frames,
         pieces,
@@ -1459,9 +1460,10 @@ impl<'p> BlockState<'p> {
                 self.live = false;
                 continue;
             };
+            e.r_reg = self.previous.and_then(int::result_reg);
             if let Some(n) = self.span(e, (page, ent), (k, x)) {
                 indices.nth(n - 2);
-                self.previous = None;
+                self.previous = page.load(k + n - 1).insn();
                 continue;
             }
             let pc = e.base + 4 * length(k);
@@ -1511,7 +1513,7 @@ impl<'p> BlockState<'p> {
         if let Some(n) = mem::span(e, page, (k, x), is) {
             return Some(n);
         }
-        if e.acc == 0 && self.loop_head.is_some_and(|head| int::loop_branch(e, page, (head, k), x)) {
+        if e.acc == 0 && (self.loop_head.is_some_and(|head| int::loop_branch(e, page, (head, k), x)) || int::flag_pair(e, page, k, x)) {
             return Some(2);
         }
         #[cfg(feature = "wasm-float")]

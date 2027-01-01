@@ -628,14 +628,6 @@ pub(crate) fn enter(
     let run_limit = cache.run_limit;
     let (ctx, view_gen) = prepare(m, site, cache);
     ctx.begin(site, *used, limit);
-    #[cfg(all(feature = "aot", feature = "aarch32"))]
-    {
-        ctx.arm_event = None;
-        ctx.arm_rights = m.engine().arm_rights_addr();
-        ctx.arm_window = *used;
-        ctx.arm_helpers = 0;
-        ctx.slack = usize::try_from(run_limit.saturating_sub(limit)).unwrap_or(usize::MAX);
-    }
     let j = &m.engine().jit;
     j.bump_by(w, ENTRIES, 1);
     #[cfg(not(all(feature = "aot", feature = "aarch32")))]
@@ -645,7 +637,14 @@ pub(crate) fn enter(
     #[cfg(all(feature = "aot", feature = "aarch32"))]
     let r = match &mut st {
         Bank::A64(st) => crate::api::jit_call(idx, st, ctx, entry),
-        Bank::Arm(st) => crate::api::jit_call_arm(idx, st, ctx, st.entry()),
+        Bank::Arm(st) => {
+            ctx.arm_event = None;
+            ctx.arm_rights = m.engine().arm_rights_addr();
+            ctx.arm_window = *used;
+            ctx.arm_helpers = 0;
+            ctx.slack = usize::try_from(run_limit.saturating_sub(limit)).unwrap_or(usize::MAX);
+            crate::api::jit_call_arm(idx, st, ctx, st.entry())
+        }
     };
     *view_gen = m.view_gen();
     j.bump_by(w, INSNS, ctx.used.wrapping_sub(*used));
