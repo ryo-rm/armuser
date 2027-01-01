@@ -232,3 +232,16 @@ export const FIRST_LOAD_BY_TWO = tinyElf(assemble([
   movz(0, 1), ['adr', 1, 0], movz(2, 1), ...sys(64), ...sys(124), LOAD_X20, movz(2, 1), STORE_DONE, movz(0, 0), ...sys(93),
   'parent:', ...sys(124), movz(0, 1), ['adr', 1, 1], movz(2, 1), ...sys(64), LOAD_X20, 'wait:', LOAD_DONE, ['cbz', 2, 'wait'], ...EXIT,
 ]), 'cp');
+
+/** Prints realtime, random bytes and /file. Waits for its child to echo two terminal reads, then prints the window size. */
+export const REPLAY = tinyElf(assemble([
+  SUB_SP_16, movz(0, 0), movSp(1), ...sys(113), movz(0, 1), movSp(1), movz(2, 16), ...sys(64),
+  movSp(0), movz(1, 4), movz(2, 0), ...sys(278), movz(0, 1), movSp(1), movz(2, 4), ...sys(64),
+  movn(0, 99), ['adr', 1, 0], movz(2, 0), movz(3, 0), ...sys(56), movSp(1), movz(2, 16), ...sys(63),
+  mov(2, 0), movz(0, 1), movSp(1), ...sys(64),
+  ...FORK, ['cbnz', 0, 'parent'],
+  ...[0, 1].flatMap(() => [movz(0, 0), movSp(1), movz(2, 16), ...sys(63), mov(2, 0), movz(0, 1), movSp(1), ...sys(64)]),
+  ...EXIT,
+  'parent:', ...WAIT_CHILD, movz(0, 0), movz(1, 0x5413), movSp(2), ...sys(29),
+  movz(0, 1), movSp(1), movz(2, 8), ...sys(64), ...EXIT,
+]), '/file\0');

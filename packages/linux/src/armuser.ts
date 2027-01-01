@@ -2,6 +2,8 @@
 // (include/armuser/host.h). It uses no Node API and no DOM API: only WebAssembly, TextEncoder, TextDecoder, setTimeout, setImmediate or MessageChannel where there is one, performance.now, AbortController, the
 // ReadableStream and WritableStream of a connection from outside and, to fingerprint a build, crypto.subtle. The contract of the snapshot is in include/armuser/linux.h.
 
+import { logs, unsupported, type Log, type StreamAction } from './tape.js';
+export { record, replay, encodeTape, decodeTape, TAPE_FORMAT, type Tape, type TapeHeader, type Recording, type Replay } from './tape.js';
 import { configured } from './stdio.js';
 import type { CpuState, JitStats } from '@armuser/core';
 import { Compiled, checkCompiledOptions, compiledFeatures, type CompiledCodeOptions } from './compiled.js';
@@ -1252,6 +1254,7 @@ class Master implements PtyMaster {
     if (!n) return 0;
     this.checkLive();
     const s = this.session, { m, p } = s, big = m.wide ? BigInt : Number;
+    const mark = s.log?.entries.length;
     const at = allocate(m, n);
     let r: number;
     try {
@@ -1260,8 +1263,9 @@ class Master implements PtyMaster {
     } finally {
       if (!s.hostFailed) m._free(at);
     }
+    if (r < 0 && r !== -EAGAIN) throw failure(r, 'ptyMaster write');
+    s.log?.action({ kind: 'ptyWrite', bytes: bytes.subarray(0, n) }, r === -EAGAIN ? 0 : r, undefined, mark);
     if (r === -EAGAIN) return 0;
-    if (r < 0) throw failure(r, 'ptyMaster write');
     if (r) s.wake();
     return r;
   }
@@ -1281,6 +1285,7 @@ class Master implements PtyMaster {
     const { m, p } = this.session;
     const r = m._armu_wasm_linux_pty_master_resize(p, this.handle, rows, columns);
     if (r < 0) throw failure(r, 'ptyMaster resize');
+    this.session.log?.action({ kind: 'ptyResize', rows, columns });
     this.session.wake();
   }
 
@@ -1325,6 +1330,7 @@ class Master implements PtyMaster {
       v.setUint32(40, c_ospeed, true);
       const r = m._armu_wasm_linux_pty_master_setattr(p, this.handle, m.wide ? BigInt(at) : at);
       if (r < 0) throw failure(r, 'ptyMaster setattr');
+      this.session.log?.action({ kind: 'ptySetattr', attributes });
     } finally { m._free(at); }
     this.session.wake();
   }
@@ -1334,6 +1340,7 @@ class Master implements PtyMaster {
     const { m, p } = this.session;
     const r = m._armu_wasm_linux_pty_master_close(p, this.handle);
     if (r < 0) throw failure(r, 'ptyMaster close');
+    this.session.log?.action({ kind: 'ptyClose' });
     this.closed = true;
     this.waiting?.reject(failure(-EBADF, 'ptyMaster is closed'));
     this.waiting = null;
@@ -1377,6 +1384,7 @@ class Master implements PtyMaster {
     try {
       const r = s.guarded(() => m._armu_wasm_linux_pty_master_read(p, this.handle, big(at), big(PTY_BYTES)));
       if (r < 0) throw failure(r, 'ptyMaster read');
+      s.log?.action({ kind: 'ptyRead', handle: this.handle, length: PTY_BYTES }, r, m.HEAPU8.slice(at, at + r));
       this.requested = false;
       this.controller.enqueue(m.HEAPU8.slice(at, at + r));
     } finally {
@@ -1480,6 +1488,7 @@ class HostcallStateImpl extends CpuStateImpl implements HostcallState {
 // alone answers FETCH_FIRST there, and the fork would stop the run.
 const SWAP_NEEDS_SOURCE = 'swapOut needs pageSource: a fork reads the written pages back at once, which fetchPages alone cannot answer';
 class SessionImpl implements Session {
+  log?: Log;
   m: Mod;
   p: Pointer;
   host: Host & DriveHooks;
@@ -1597,22 +1606,31 @@ class SessionImpl implements Session {
     this.views();
     const v = this.words!, tid = Number(v.getBigInt64(out + 8, true));
     if (tid === 0) return null;
-    return { pid: Number(v.getBigInt64(out, true)), tid, addr: v.getUint32(out + 20, true) * 4294967296 + v.getUint32(out + 16, true), state: this.stateAt(at) };
+    const state = this.stateAt(at);
+    this.log?.remember(tid, state);
+    return { pid: Number(v.getBigInt64(out, true)), tid, addr: v.getUint32(out + 20, true) * 4294967296 + v.getUint32(out + 16, true), state };
   }
   // armu_linux_hostcall_state_ptr: the registers of the thread tid, which is parked in a host call, or null for any other thread.
   hostcallState(tid: number): HostcallState | null {
     this.idle('hostcallState');
     if (this.state !== 'running') return null;
-    return this.stateAt(address(this.m._armu_wasm_linux_hostcall_state_ptr(this.p, tid)));
+    const state = this.stateAt(address(this.m._armu_wasm_linux_hostcall_state_ptr(this.p, tid)));
+    this.log?.remember(tid, state);
+    return state;
   }
   // armu_linux_hostcall_hold and armu_linux_hostcall_resume: false for a thread that is not parked in a host call (it went away with its process).
   hostcallHold(tid: number): boolean {
     this.idle('hostcallHold');
-    return this.state === 'running' && this.m._armu_wasm_linux_hostcall_hold(this.p, tid) === 0;
+    const ok = this.state === 'running' && this.m._armu_wasm_linux_hostcall_hold(this.p, tid) === 0;
+    this.log?.action({ kind: 'hostcallHold', tid }, ok);
+    return ok;
   }
   hostcallResume(tid: number): boolean {
     this.idle('hostcallResume');
-    return this.state === 'running' && this.m._armu_wasm_linux_hostcall_resume(this.p, tid) === 0;
+    this.log?.registers(tid);
+    const ok = this.state === 'running' && this.m._armu_wasm_linux_hostcall_resume(this.p, tid) === 0;
+    this.log?.action({ kind: 'hostcallResume', tid }, ok);
+    return ok;
   }
   // armu_linux_mem_read and armu_linux_mem_write: copies guest memory of the process pid into bytes, or bytes into it, and returns the bytes copied;
   // fewer than bytes.length where the memory of the process ends (linux.h says what counts). A pid that names no live process throws, and so does a page
@@ -1621,7 +1639,10 @@ class SessionImpl implements Session {
     return this.memCopy(pid, addr, bytes, false);
   }
   memWrite(pid: number, addr: number | bigint, bytes: Uint8Array): number {
-    return this.memCopy(pid, addr, bytes, true);
+    const mark = this.log?.entries.length;
+    const count = this.memCopy(pid, addr, bytes, true);
+    this.log?.action({ kind: 'memWrite', args: [pid, addr, bytes] }, count, undefined, mark);
+    return count;
   }
   memCopy(pid: number, addr: number | bigint, bytes: Uint8Array, write: boolean): number {
     this.idle(write ? 'memWrite' : 'memRead');
@@ -1784,6 +1805,7 @@ class SessionImpl implements Session {
     const stopped = this.driverStop;
     if (stopped) return stopped;
     this.pump();
+    this.log?.startStep(budget, this.holdsConnection());
     if (this.host.ioctl) this.scratch();
     const m = this.m, big = typeof this.p === 'bigint' ? BigInt : Number, ptr = allocate(m, OUTCOME_BYTES);
     this.pokedSinceStep = false;
@@ -1809,6 +1831,7 @@ class SessionImpl implements Session {
       if (r !== 0) throw new ArmuserError(r === 1 ? 'ERR_ARMUSER_STATE' : 'ERR_ARMUSER_BUSY', 'the module did not step the run');
       if (m.shared) checkStacks(this);
       const outcome = this.outcomeAt(ptr);
+      this.log?.endStep(outcome, this.charged());
       if (outcome.kind === 'exit' || outcome.kind === 'signal' || outcome.kind === 'stop') this.ended = 'module';
       this.pump();
       return outcome;
@@ -1847,6 +1870,7 @@ class SessionImpl implements Session {
   // After a step that returned a wait: waits as the host of the session waits (host.ts, wait), until the time of the outcome has passed or the host or a
   // connection from outside has something new. Rejects with the reason of the signal when it aborts.
   async wait(signal?: AbortSignal): Promise<void> {
+    if (this.log && signal) unsupported('event-loop deadlines');
     this.idle('wait');
     if (this.ended) return;
     if (typeof this.host?.wait !== 'function') throw new ArmuserError('ERR_ARMUSER_HOST', 'the host has no wait()');
@@ -1859,6 +1883,7 @@ class SessionImpl implements Session {
   // DriveHooks.supplyFile. The step that asked is then made again from its start. Rejects when nobody can bring a request, with the reason of the signal when it
   // aborts, and with the first failure of a function that fetches.
   async supply(signal?: AbortSignal): Promise<void> {
+    if (this.log && signal) unsupported('event-loop deadlines');
     this.idle('supply');
     const why = await fetchRound(this, this.fetchRequests(), signal);
     if (why !== null) throw new ArmuserError('ERR_ARMUSER_HOST', why);
@@ -1900,6 +1925,26 @@ class SessionImpl implements Session {
       this.pumping = false;
     }
   }
+  // Replay the transfers at the module boundary, where stream backpressure has already selected the bytes.
+  replayStream(a: StreamAction): { result: number; output?: Uint8Array } {
+    const { m, p } = this, big = m.wide ? BigInt : Number;
+    switch (a.kind) {
+      case 'connect': return { result: m._armu_wasm_linux_conn_open(p, a.port) };
+      case 'shutdown': return { result: m._armu_wasm_linux_conn_shutdown(p, a.handle, a.how) };
+      case 'connClose': return { result: m._armu_wasm_linux_conn_close(p, a.handle) };
+    }
+    const n = a.kind === 'connWrite' ? a.bytes.length : a.length;
+    const at = allocate(m, n);
+    try {
+      if (a.kind === 'connWrite') {
+        m.HEAPU8.set(a.bytes, at);
+        return { result: m._armu_wasm_linux_conn_write(p, a.handle, big(at), big(n)) };
+      }
+      const read = a.kind === 'connRead' ? m._armu_wasm_linux_conn_read : m._armu_wasm_linux_pty_master_read;
+      const result = read(p, a.handle, big(at), big(n));
+      return { result, output: result > 0 ? m.HEAPU8.slice(at, at + result) : undefined };
+    } finally { m._free(at); }
+  }
   pumpOnce(): void {
     const m = this.m, p = this.p, big = typeof p === 'bigint' ? BigInt : Number;
     let buf = 0;
@@ -1907,6 +1952,7 @@ class SessionImpl implements Session {
       for (const c of [...this.inbound]) {
         if (c.conn < 0) {
           const r = m._armu_wasm_linux_conn_open(p, c.port);
+          this.log?.action({ kind: 'connect', port: c.port }, r);
           if (r === -EAGAIN) continue;   // the queue of the listener is full: again after the next step
           if (r < 0) {
             this.inbound.delete(c);
@@ -1917,11 +1963,13 @@ class SessionImpl implements Session {
           c.resolve({ readable: c.readable, writable: c.writable });
         }
         if (c.aborted) {
-          m._armu_wasm_linux_conn_shutdown(p, c.conn, SHUT_RESET);
+          const result = m._armu_wasm_linux_conn_shutdown(p, c.conn, SHUT_RESET);
+          this.log?.action({ kind: 'shutdown', handle: c.conn, how: SHUT_RESET }, result);
           c.fail(c.aborted);
         }
         if (c.cancelled && !c.readOver) {
-          m._armu_wasm_linux_conn_shutdown(p, c.conn, SHUT_RD);
+          const result = m._armu_wasm_linux_conn_shutdown(p, c.conn, SHUT_RD);
+          this.log?.action({ kind: 'shutdown', handle: c.conn, how: SHUT_RD }, result);
           c.readOver = true;
         }
         while (c.out.length !== 0) {
@@ -1929,6 +1977,7 @@ class SessionImpl implements Session {
           buf ||= allocate(m, CHUNK);
           m.HEAPU8.set(w.bytes.subarray(w.at, w.at + n), buf);
           const r = n === 0 ? 0 : m._armu_wasm_linux_conn_write(p, c.conn, big(buf), big(n));
+          if (n) this.log?.action({ kind: 'connWrite', handle: c.conn, bytes: w.bytes.subarray(w.at, w.at + n) }, r);
           if (r === -EAGAIN) break;
           if (r < 0) {
             // The guest reads no more: the writes fail, and what it wrote before is still there to read.
@@ -1941,7 +1990,8 @@ class SessionImpl implements Session {
           w.done();
         }
         if (c.closing && c.out.length === 0) {
-          m._armu_wasm_linux_conn_shutdown(p, c.conn, SHUT_WR);
+          const result = m._armu_wasm_linux_conn_shutdown(p, c.conn, SHUT_WR);
+          this.log?.action({ kind: 'shutdown', handle: c.conn, how: SHUT_WR }, result);
           c.closing.done();
           c.closing = null;
           c.writeOver = true;
@@ -1950,6 +2000,7 @@ class SessionImpl implements Session {
         while (!c.readOver && c.controller.desiredSize! > 0) {
           buf ||= allocate(m, CHUNK);
           const r = m._armu_wasm_linux_conn_read(p, c.conn, big(buf), big(CHUNK));
+          this.log?.action({ kind: 'connRead', handle: c.conn, length: CHUNK }, r, r > 0 ? m.HEAPU8.slice(buf, buf + r) : undefined);
           if (r === -EAGAIN) break;
           if (r < 0) {
             c.fail(failure(r, 'read of a connection of the guest'));
@@ -1961,7 +2012,8 @@ class SessionImpl implements Session {
           }
         }
         if (c.readOver && c.writeOver) {
-          m._armu_wasm_linux_conn_close(p, c.conn);
+          const result = m._armu_wasm_linux_conn_close(p, c.conn);
+          this.log?.action({ kind: 'connClose', handle: c.conn }, result);
           this.inbound.delete(c);
         }
       }
@@ -1988,6 +2040,8 @@ class SessionImpl implements Session {
   // waits for that step has to be woken.
   notify(): void {
     if (this.state !== 'running') return;
+    if (this.log && this.stepping) unsupported('notify inside a host call');
+    this.log?.action({ kind: 'notify' });
     this.m._armu_wasm_linux_notify(this.p);
     if (!this.stepping) this.wake();
   }
@@ -2005,6 +2059,7 @@ class SessionImpl implements Session {
     }
     const r = this.m._armu_wasm_linux_install_fd(this.p, fd, hostFd);
     if (r < 0) throw failure(r, 'installFd');
+    this.log?.action({ kind: 'installFd', args: [fd, hostFd] });
   }
 
   sendSignal(signal: number | SignalName, target?: { pid?: number; tid?: number; pgid?: number }): boolean {
@@ -2016,6 +2071,7 @@ class SessionImpl implements Session {
     if (this.ended) return false;
     if (!this.m._armu_wasm_linux_send_signal) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module cannot send a signal from outside');
     const r = this.m._armu_wasm_linux_send_signal(this.p, pid, tid, sig);
+    if (r === 0 || r === ARMU_ERR_ARG || r === ARMU_ERR_STATE) this.log?.action({ kind: 'sendSignal', args: target ? [signal, target] : [signal] }, r === 0);
     if (r === 0) {
       this.wake();
       return true;
@@ -2110,7 +2166,11 @@ class SessionImpl implements Session {
     releaseWorkers(this);   // armu_linux_free ignores a call while workers are attached (linux.h)
     this.dropInbound('the session was freed');
     this.state = 'freed';   // a save still pending must not bring the session back to running
-    if (!this.hostFailed) this.m._armu_wasm_linux_free(this.p);   // after a host failure the module's frames are half-run: the instance is dropped as it is
+    try {
+      this.log?.close();
+    } finally {
+      if (!this.hostFailed) this.m._armu_wasm_linux_free(this.p);   // after a host failure the module's frames are half-run: the instance is dropped as it is
+    }
   }
   // A copy of the linear memory, the mutable globals the module exports (a module that exports none has an empty list), the handle of the run and the
   // fingerprint of the build. Only the plain module has one: the Emscripten module keeps state in JavaScript. With dropCodeCache the decoded code is dropped
@@ -2179,6 +2239,7 @@ class SessionImpl implements Session {
   // coding or another layout is another name in the first 16 bytes, which a reader that knows only this one refuses by name.
   compactSnapshot({ groupPages = 4, deflate, inflate }: CompactOptions = {}): CompactSnapshot {
     const m = this.m, p = this.p, big = typeof p === 'bigint' ? BigInt : Number;
+    if (this.log) unsupported('a change to a snapshot page source');
     this.idle('compactSnapshot');
     if (!m.instance) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'only the plain module has a compact snapshot: the Emscripten module keeps state in JavaScript');
     if (!m._armu_wasm_linux_set_page_source) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this build of the module has no compact snapshot');
@@ -2285,10 +2346,12 @@ class SessionImpl implements Session {
   }
   // Workers of the run (workers.ts). Between two steps; drive may be stepping the session meanwhile.
   async attachWorkers(workers: readonly WorkerLike[], options?: AttachWorkersOptions): Promise<void> {
+    if (this.log) unsupported('worker scheduling');
     this.idle('attachWorkers');
     return attachWorkers(this, workers, options);
   }
   async detachWorkers(options?: AttachWorkersOptions): Promise<void> {
+    if (this.log) unsupported('worker scheduling');
     this.idle('detachWorkers');
     return detachWorkers(this, options);
   }
@@ -2454,6 +2517,12 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (typeof monotonicPassthrough !== 'boolean') throw new TypeError('monotonicPassthrough is a boolean');
   if (options.directMmap !== undefined && typeof options.directMmap !== 'boolean') throw new TypeError('directMmap is a boolean');
   if (options.waitForSignal !== undefined && typeof options.waitForSignal !== 'boolean') throw new TypeError('waitForSignal is a boolean');
+  const log = logs.get(host);
+  if (log) {
+    if (glue) unsupported('Emscripten glue without a module fingerprint');
+    if (jit || aot || compile || aotRecord) unsupported('compiled code with different clock reads and step boundaries');
+    if ('timeoutMs' in options || 'workers' in options || ('signal' in options && options.signal)) unsupported('workers or event-loop deadlines');
+  }
   const core = 'core' in options ? options.core : undefined;
   if ('core' in options && 'fds' in options && options.fds !== undefined) throw new TypeError('fds cannot be used with core');
   const size = 'stdioPty' in options ? options.stdioPty : undefined;
@@ -2488,6 +2557,16 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   const code = { jit, aot, aotRecord, compile };
   checkCompiledOptions(code);
   const { m, fingerprint: print, why } = await load({ module, glue, fingerprint: given }, host, compactReserveMiB);
+  if (log) {
+    if (!print) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', 'a tape needs the module fingerprint');
+    const program = core ? { core: BigInt(core.size) } : path !== undefined ? { path } : { elf: await fingerprint(elf) };
+    log.begin({ engine: 'interpreter', fingerprint: print, width: m.wide ? 64 : 32, program, config: {
+      argv, env, cwd: cwd ?? '/', uid, gid, groups, memoryBytes, reportedMemoryBytes, monotonicPassthrough, codeChunkInsns,
+      firstTouchFrames, profilePeriod, profileLimitBytes, exactBudget, compactReserveBytes, hostcallRegionSize, processors,
+      directMmap: options.directMmap ?? false, waitForSignal: options.waitForSignal ?? false, stdioPty: size && { rows: size.rows, columns: size.columns },
+      fds: 'fds' in options ? options.fds : undefined,
+    } });
+  }
   if (size !== undefined) checkPtyExports(m);
   if (monotonicPassthrough && !m._armu_wasm_linux_new_with_options) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this module cannot set monotonicPassthrough');
   if (reportedMemoryBytes && !m._armu_wasm_linux_new_with_reported_memory) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this module cannot set reportedMemoryBytes');
@@ -2512,6 +2591,11 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (cwdPtr) m._free(cwdPtr);
   if (groupsPtr) m._free(groupsPtr);
   const s = new SessionImpl(m, p, print, why, host);
+  if (log) {
+    log.session = s;
+    log.stream = (a) => s.replayStream(a);
+    if (!log.live) m.holdsConnection = () => log.held;
+  }
   if (core === undefined && path === undefined) s.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };
   // A program that cannot be loaded is no run: the session is freed and start rejects, with the code of the refusal.
   const refuse = (code: ArmuserErrorCode | (string & {}), message: string): ArmuserError => {
@@ -2535,6 +2619,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   }
   if (core !== undefined) {
     applyCompiled(s, code);
+    s.log = log;
     return startCore(s, core, refuse);
   }
   applyCompiled(s, code, true);
@@ -2596,6 +2681,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
     }
     s.ptyMaster = new Master(s, handle);
   }
+  s.log = log;
   return s;
 }
 
@@ -2613,6 +2699,7 @@ function startCore(s: SessionImpl, core: CoreFile, refuse: (code: ArmuserErrorCo
       return ARMU_ERR_HOST;
     }
   };
+  if (s.log) m.coreSource = s.log.core(m.coreSource);
   const r = m._armu_wasm_linux_exec_core(s.p, BigInt(core.size));
   if (r === 6) throw new TypeError(messageOf(s));
   if (r !== 0) throw refuse(EXEC_CODES[r] ?? 'ERR_ARMUSER_HOST', messageOf(s));
@@ -2658,6 +2745,7 @@ export async function restore(options: {
   /** `StartOptions.waitForSignal` of the restored run. Default: the setting of the snapshot. */
   waitForSignal?: boolean;
 } & CompiledCodeOptions): Promise<Session> {
+  if (logs.has(options.host)) unsupported('a snapshot with a separate page source and host state');
   const { module, fingerprint: given, host, snapshot, pageSource, fetchPages, residentLimitBytes, swapOut, waitForSignal, jit, aot, aotRecord, compile } = options;
   if (waitForSignal !== undefined && typeof waitForSignal !== 'boolean') throw new TypeError('waitForSignal is a boolean');
   // A snapshot holds no settings of compiled code: the restored run has those given here (linux.h, "Compiled code").
@@ -2828,9 +2916,10 @@ function restoreCompact({ m, print, why, host, parsed, head, pageSource, residen
 export async function run(options: Starting<RunOptions> | Starting<CoreStartOptions & DriveOptions & Pick<RunOptions, 'ended'>>): Promise<RunOutcome> {
   if ('stdioPty' in options && options.stdioPty !== undefined) throw new TypeError('stdioPty requires start and cannot be used with run');
   const { budget, signal, hostcall, ended, ...rest } = options;
+  if (logs.has(options.host) && (signal || ended)) unsupported('event-loop deadlines or ended callbacks');
   const session = (await start(rest)) as SessionImpl;
   try {
-    const result = await drive(session, { budget, signal, hostcall });
+    const result = session.log?.run(session, budget) ?? await drive(session, { budget, signal, hostcall });
     // The run is over and the session is still there: the initial process stays in it with the memory it had, which is what a report of the run reads.
     if (ended) await ended(session, result);
     return result;
@@ -2857,6 +2946,7 @@ async function waitForHost(session: SessionImpl, ns: number | null, signal: Abor
     // A deadline is virtual time that passes when nothing outside can end the wait first. An embedder that has not read what the guest wrote can (a full
     // socket waits for it): the clock waits for a read, which ends the wait, for at most READ_GRACE_MS of real time without one, and then moves as before.
     if (ns !== null && (session.pump(), session.holdsReader())) {
+      if (session.log) unsupported('the reader grace timer');
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const grace = new Promise<boolean>((resolve) => { timer = setTimeout(resolve, READ_GRACE_MS, false); });
@@ -2923,13 +3013,16 @@ const clock = (): number => (typeof performance === 'object' && typeof performan
 export async function drive(session: Session, options: DriveOptions = {}): Promise<RunOutcome> {
   const { budget, signal, hostcall } = options;
   const run = session as SessionImpl;
+  if (run.log && signal) unsupported('event-loop deadlines');
   if (run.driving) throw new ArmuserError('ERR_ARMUSER_BUSY', 'the session is being driven: a second drive would take outcomes of the first');
   const stopped = run.driverStop;
   if (stopped && run.state === 'running') return stopped;
   run.driving = true;
   const turn = turns();
   try {
-    return await driveSteps(run, { budget, signal, hostcall }, turn);
+    const outcome = await driveSteps(run, { budget, signal, hostcall }, turn);
+    run.log?.drove(outcome);
+    return outcome;
   } finally {
     run.driving = false;
     turn.close();

@@ -94,6 +94,37 @@ Sessions, Node hosts and the process, libraries and callbacks from `@armuser/lin
 
 In a worker, import `@armuser/linux/armuser_linux.wasm` and pass it as `module`, with `fingerprint` set to `moduleFingerprint` of `@armuser/linux/fingerprint` when the run takes snapshots (the fingerprint names the build in a snapshot, and with a `WebAssembly.Module` nothing else is checked against it, so `spawn` needs none); the repository's `examples/worker-server` and `examples/worker-command` are projects to copy.
 
+## Record and replay
+
+Wrap the host once for each run. Pass that object directly to `start`. Here `module` is the interpreter's bytes, `elf` is the guest executable and `host` supplies the live files, streams, clock and random bytes.
+
+```js
+import { start, drive, record, replay, encodeTape, decodeTape } from '@armuser/linux';
+
+const options = { module, elf, argv: ['/app'] };
+const writer = record(host);
+using first = await start({ ...options, host: writer });
+const result = await drive(first);
+const bytes = encodeTape(writer.tape());
+
+// In another runtime with the same module, program and options
+const reader = replay(decodeTape(bytes));
+using second = await start({ ...options, host: reader });
+const repeated = reader.play(second);
+```
+
+You can also call `first.step(budget)` yourself. For a whole run, use `await run({ ...options, host: writer })` and later `await run({ ...options, host: replay(writer.tape()) })` with the same total budget. A tape includes the steps through the call of `tape()`, including waits and fetch retries. `play` runs those steps once, returns the last step or drive outcome (null for neither), and leaves the session available for inspection. It supplies every answer from the tape, checks the guest's writes byte for byte and drops them. It never opens files or sockets, sleeps, or calls a live host. Repeat final inspections that reach the host in the same order before freeing the replay session. For example, `writeCore` reads the clock. Use `profile({ raw: true })` to read a profile without opening symbol files.
+
+Send signals, notify the session, write memory, change parked registers, hold and resume host calls, use a connection or operate `ptyMaster` between the recording's steps. Replay does this for you. For a device from `@armuser/linux/devices`, put the terminal on the live host with `withDevices` before calling `record`. Use `writer.terminal(device)` for `input`, `resize` and `advance`. The tape records these actions and supplies their effects through the recorded device answers and signals. Connection transfers are recorded when they reach the guest, after stream backpressure.
+
+**Tape format 1** is a structured-cloneable object with `format`, `header`, `entries` and `steps`. The header pins the interpreter build by SHA-256, its pointer width, the program (ELF SHA-256, path or core size), arguments, environment, session settings, the total budget of `run` and host hook names. Executable files opened by path and ranges read from a core are on the tape. With a compiled `WebAssembly.Module`, give `start` its `fingerprint` as for snapshots. To allow the companion interpreter on the other pointer width, pass `{ otherWidthFingerprint: await fingerprint(otherModuleBytes) }` to `record`. The target must match its pinned fingerprint.
+
+Entries are in call order. Each `step` number counts completed calls of `Session.step`, beginning at zero. Each step entry holds the budget, connection state affecting sleep, outcome and charge. A drive entry gives the result returned by the driver, which can end a wait with a stop. Host entries hold the function name, arguments (lengths for output buffers), result or error, returned bytes and any ioctl memory transfers. Action entries hold the arguments and result at that boundary. `encodeTape` writes UTF-8 JSON with a decimal string under `$bigint` for a bigint and an array of octets under `$bytes` for a Uint8Array. Keep tapes private and use trusted inputs. They can contain file contents, terminal input, environment strings and random bytes.
+
+An unexpected request, argument, result or unconsumed tail at `free` raises `ArmuserError` with code `ERR_ARMUSER_DIVERGENCE`, the step, entry and both values. An unknown tape format raises `ERR_ARMUSER_FORMAT` and a missing or mismatched module fingerprint raises `ERR_ARMUSER_FINGERPRINT`.
+
+Format 1 starts from a program or core in the interpreter with one stepping thread. Guest threads and forked processes can run on that thread. Compiled execution can change the clock reads and step boundaries. Worker scheduling, abort deadlines, the reader grace timer and allocation failures cannot be reproduced. These cases, glue without a fingerprint, `ended` callbacks, and snapshot restore or switching to a compact snapshot's page source are unsupported (`ERR_ARMUSER_UNIMPL`). A module allocation can also fail directly with `ERR_ARMUSER_NOMEM`. Keep embedder actions between steps. JavaScript callbacks and event-loop timing are outside the tape.
+
 ## Small memory
 
 Lazy restore: a compact snapshot (`session.compactSnapshot()` of a run started with `compactReserveBytes`) keeps the state of the layer apart from the guest pages, and `restore` begins with that kept memory alone. Demand paging: a page comes from the page source when the guest first touches it. In a worker the pages are fetched in parts (`readSnapshotParts` of `@armuser/linux/snapshot`), and `writeSnapshotParts` stores first the parts that one request touched first.

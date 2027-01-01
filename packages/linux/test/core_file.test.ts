@@ -2,8 +2,8 @@
 // registers of the thread at its fault, a process the call does not know is refused, and what the sink throws is what the call throws.
 // tests/unit/linux/core_file.cpp has the rules of the format.
 import { describe, expect } from 'vitest';
-import { linuxTest as test } from './fixtures.ts';
-import { drive, restore, run, start, type CoreFile, type RunOptions, type Session } from '@armuser/linux';
+import { linuxTest as test, replayTest } from './fixtures.ts';
+import { drive, record, replay, restore, run, start, type CoreFile, type RunOptions, type Session } from '@armuser/linux';
 import { moduleFingerprint } from '@armuser/linux/fingerprint';
 import { memoryHost } from '@armuser/linux/host-memory';
 import { BOOTTIME, WAITING_FAMILY } from './step_guests.ts';
@@ -93,6 +93,21 @@ test.for([false, true])('monotonicPassthrough = %s across a snapshot and a core 
 });
 
 describe('start with core', () => {
+  replayTest('replays the original core reads even after the backing bytes change', async ({ loaded }) => {
+    using source = await start({ ...loaded, elf: COUNT_DOWN, argv: ['guest'], host: memoryHost() });
+    expect(source.step(10000)).toEqual({ kind: 'yield' });
+    const { file } = collect(source, 100);
+    const core = inMemory(file), host = record(memoryHost());
+    using session = await start({ ...loaded, host, core });
+    expect(session.step()).toEqual({ kind: 'exit', code: 42 });
+    const asked = core.asked;
+    file.fill(0);
+    const reader = replay(host.tape());
+    using again = await start({ ...loaded, host: reader, core });
+    expect(reader.play(again)).toEqual({ kind: 'exit', code: 42 });
+    expect(core.asked).toBe(asked);
+  });
+
   test('starts the last child of a run with 65 live processes', async ({ loaded }) => {
     const memoryBytes = 6 << 20;
     using session = await start({ ...loaded, host: memoryHost(), elf: WAITING_FAMILY, argv: ['guest'], memoryBytes, waitForSignal: true });
