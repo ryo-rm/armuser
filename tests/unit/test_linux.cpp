@@ -901,6 +901,26 @@ TEST_CASE("test_uname_reports_the_baseline_release") {
   CHECK_EQ(std::string((const char *) release.data()), "5.10.0");
 }
 
+TEST_CASE("uname_machine_follows_personality") {
+  Proc g;
+  Guest c;
+  constexpr uint64_t machine = kBuf + 4 * 65;
+  c.sys(NR_personality, {8}, 19)  // PER_LINUX32
+      .sys(NR_uname, {kBuf}, 20)
+      .sys(NR_personality, {0}, 21)
+      .sys(NR_uname, {kBuf + 512}, 22)
+      .finish();
+  g.start(c);
+  g.run();
+  REQUIRE_EQ(g.result, ARMU_LINUX_EXIT);
+  CHECK_EQ(g.x(19), 0);
+  CHECK_EQ(g.x(20), 0);
+  CHECK_EQ(text(g, machine, 65), "armv8l");
+  CHECK_EQ(g.x(21), 8);
+  CHECK_EQ(g.x(22), 0);
+  CHECK_EQ(text(g, machine + 512, 65), "aarch64");
+}
+
 // Loads a one-segment file after patching it, in a process of its own. Returns the result of armu_linux_exec.
 int32_t exec_patched(std::string *message, uint64_t at, uint64_t value, size_t width, uint64_t at2 = 0, uint64_t value2 = 0, size_t width2 = 0) {
   Fake host;

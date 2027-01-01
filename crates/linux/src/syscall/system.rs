@@ -8,8 +8,7 @@ use armuser_linux_logic::io::{byte_count, Buffer};
 impl Proc {
     pub(super) fn uname(&mut self, addr: u64) -> Answer {
         // struct utsname: sysname, nodename, release, version, machine, domainname
-        // A 32-bit program is named the machine a kernel names under the personality of a 32-bit system (PER_LINUX32), as AT_PLATFORM is "v8l".
-        let machine: &[u8] = crate::abi!(self, b"armv8l", b"aarch64");
+        let machine: &[u8] = if self.identity.persona & PER_MASK == PER_LINUX32 { b"armv8l" } else { b"aarch64" };
         let fields: [&[u8]; 6] = [b"Linux", b"armuser", table::BASELINE_RELEASE, UNAME_VERSION, machine, b"(none)"];
         let mut u = [0u8; 6 * 65];
         for (field, f) in u.as_chunks_mut::<65>().0.iter_mut().zip(fields) {

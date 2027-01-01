@@ -57,7 +57,7 @@
    the process. The exit of a thread walks its robust list (set_robust_list), up to a lock word it cannot reach, then zeroes the word of set_tid_address or CLONE_CHILD_CLEARTID and
    wakes one waiter on it. When a process ends, or runs another program, the lists of all its threads are walked if it shows shared memory or is
    the child of a vfork on its parent's memory; the initial process, whose end ends the run, if it shows a shared file. sched_yield gives the turn away. membarrier and rseq answer ENOSYS, as a kernel built without them does.
-   Kernel release. uname reports Linux 5.10.0, with the machine aarch64, or armv8l to a 32-bit program. It is the baseline of the system-call table: a later call without a backport answers ENOSYS whatever its
+   Kernel release. uname reports Linux 5.10.0, with the machine aarch64 by default for both ABIs, or armv8l under PER_LINUX32. It is the baseline of the system-call table: a later call without a backport answers ENOSYS whatever its
    arguments, as a 5.10 kernel does, so that a program that probes for it goes on without it (fchmodat2, the Landlock calls). 5.10 is
    an LTS release in wide use and newer than what the supported C libraries need (glibc 3.2, musl and the runtimes of the tests 4.18 at most).
    The auxiliary vector likewise shows no AT_HWCAP or AT_HWCAP2 bit that Linux defined after 5.10 (crates/linux/src/table.rs lists each bit with its

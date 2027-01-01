@@ -146,11 +146,11 @@ end_auxv:
     cmp r0, #0
     bne fail
     ldr r0, [sp, #260]
-    ldr r1, =0x766d7261             @ "armv"
+    ldr r1, =0x63726161             @ "aarc"
     cmp r0, r1
     bne fail
     ldr r0, [sp, #264]
-    ldr r1, =0x00006c38             @ "8l"
+    ldr r1, =0x00343668             @ "h64"
     cmp r0, r1
     bne fail
 

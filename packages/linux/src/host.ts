@@ -145,8 +145,9 @@ export interface ProcessExit {
   readonly signalCode: number;
   /** The fault's si_addr, or 0n otherwise. */
   readonly faultAddress: bigint;
-  /** The sender's si_pid and si_uid are zero without a sending process. */
+  /** The sender's si_pid for SI_USER, SI_TKILL and SI_QUEUE, zero for Session.sendSignal and other signal codes. */
   readonly senderPid: number;
+  /** The sender's si_uid for SI_USER, SI_TKILL and SI_QUEUE, zero for Session.sendSignal and other signal codes. */
   readonly senderUid: number;
   /** Leader name, even after its exit, decoded as UTF-8. */
   readonly comm: string;

@@ -234,7 +234,9 @@ typedef struct {
 } armu_host_kill_call;
 
 /* One process exit (armu_host.process_exit). The host reads only members covered by size. New members go at the end.
-   The signal fields are those a handler would see in siginfo, all zero on a normal exit. */
+   The signal fields are those a handler would see in siginfo, all zero on a normal exit.
+   SI_USER, SI_TKILL and SI_QUEUE carry the sender's si_pid and si_uid. Both are zero for signals
+   from armu_linux_send_signal and for all other signal codes. */
 typedef struct {
   uint32_t size;           /* sizeof(armu_host_process_exit) in the layer */
   int32_t pid;             /* process that ended */
@@ -242,8 +244,8 @@ typedef struct {
   uint32_t wstatus;        /* complete wait4 word, including the core bit */
   int32_t signal_code;     /* si_code, SI_KERNEL (0x80) for an out-of-memory kill or an invalid or unwritable signal frame */
   uint64_t fault_address;  /* si_addr for a fault, 0 otherwise */
-  int32_t sender_pid;      /* si_pid for a signal sent by a process, 0 otherwise */
-  uint32_t sender_uid;     /* si_uid for a signal sent by a process, 0 otherwise */
+  int32_t sender_pid;      /* si_pid */
+  uint32_t sender_uid;     /* si_uid */
   char comm[16];           /* NUL-terminated name of the leader, even after its exit */
   char thread_comm[16];    /* NUL-terminated name of the receiving thread, empty for tid 0 */
 } armu_host_process_exit;

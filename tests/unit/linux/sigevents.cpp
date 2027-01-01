@@ -18,6 +18,7 @@ struct SigInfo {
 TEST_CASE("process_exit_reports_the_first_queued_siginfo") {
   Proc g;
   static armu_host_process_exit event;
+  event = {};
   g.table.process_exit = [](void *, const armu_host_process_exit *e) { event = *e; };
   Guest c;
   c.sys(NR_rt_sigprocmask, {0, kBuf, 0, 8})
@@ -29,13 +30,15 @@ TEST_CASE("process_exit_reports_the_first_queued_siginfo") {
   SigInfo info;
   info.pid = 345;
   info.uid = 789;
+  SUBCASE("SI_QUEUE carries the supplied sender") { info.code = -1; }
+  SUBCASE("SI_SIGIO carries I/O data in place of a sender") { info.code = -5; }
   g.put(kBuf, &mask, sizeof mask);
   g.put(kBuf + 0x100, &info, sizeof info);
   REQUIRE_EQ(g.step(), ARMU_LINUX_SIGNAL);
   CHECK_EQ(event.wstatus, 40);
-  CHECK_EQ(event.signal_code, -1);
-  CHECK_EQ(event.sender_pid, info.pid);
-  CHECK_EQ(event.sender_uid, info.uid);
+  CHECK_EQ(event.signal_code, info.code);
+  CHECK_EQ(event.sender_pid, info.code == -1 ? info.pid : 0);
+  CHECK_EQ(event.sender_uid, info.code == -1 ? info.uid : 0);
   CHECK_EQ(event.fault_address, 0);
 }
 
