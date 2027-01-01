@@ -67,6 +67,9 @@ for (const sf of [0, 0x80000000]) for (const producer of [0x2b040065, 0x6b040065
     const flags = sf | producer;
     conditions.push([flags, 0x54000040 | cond, 0x910004a5]); // b.cond skips add x5, x5, #1
     for (const op of [0x1a840065, 0x1a840465, 0x5a840065, 0x5a840465]) conditions.push([flags, sf | op | (cond << 12)]);
+    conditions.push([flags, 0x54000040 | cond, 0xf10000bf]); // b.cond skips cmp x5, #0
+    conditions.push([flags, sf | 0x1a840065 | (cond << 12), 0xf10000bf]);
+    conditions.push([0x1e270062, 0x1e270083, flags, 0x1e230c41 | (cond << 12), 0xf10000bf, 0x1e260025]); // fcsel s1, s2, s3; cmp; fmov w5, s1
     for (const op of [0x3a44006a, 0x7a44006a, 0x3a44086a, 0x7a44086a]) conditions.push([flags, sf | op | (cond << 12)]);
   }
 }
@@ -152,4 +155,91 @@ test('only a straight-line overwrite makes the earlier flags dead', async ({ way
     if (entry) expect(sizes[1]).toBeGreaterThan(sizes[0]);
     else expect(sizes[1]).toBe(sizes[0]);
   }
+});
+
+const setters = [
+  0x31000465, 0x71000465, 0x2b040065, 0x6b040065, 0x2b244465, 0x6b244465, // adds and subs, immediate, shifted and extended
+  0x72001c65, 0x6a040065, 0x6a240065, // ands and bics
+  0x3a040065, 0x7a040065, // adcs and sbcs
+  0x3a44006a, 0x7a44006a, 0x3a44086a, 0x7a44086a, // ccmn and ccmp
+].flatMap(op => [op, op | 0x80000000]);
+for (const size of [0, 0x400000, 0xc00000]) {
+  for (const op of [0x1e232040, 0x1e202048, 0x1e230445]) setters.push(size | op, size | op | 16); // fcmp, fccmp and signalling forms
+}
+
+test('a page exit and an instruction fetch fault expose the flags of the last instruction', async ({ ways }) => {
+  const r = await ways.run(core => {
+    using e = core.newEngine();
+    using cpu = e.newCpu();
+    return setters.map((op, i) => {
+      const base = 0x10000 + 8192 * i;
+      e.map(base, 4096, { read: true, write: true, execute: true });
+      e.write(base + 4092, bytes([op]));
+      cpu.state.pc = BigInt(base + 4092);
+      cpu.state.pstate = 0x41000000;
+      cpu.state.setX(3, 0x7fffffff7fffffffn);
+      cpu.state.setX(4, 1n);
+      const event = cpu.run();
+      expect(event.kind).toBe('fault');
+      expect(cpu.state.pc).toBe(BigInt(base + 4096));
+      return [event, cpu.state.pstate, cpu.state.x(5)];
+    });
+  });
+  expect(r.aot.stats.aotMatched).toBeGreaterThan(0);
+  for (const way of WAYS) expect(r[way].result).toEqual(r.interp.result);
+});
+
+test('a stop between a setter and branch, a taken budget stop and a fault preserve NZCV', async ({ ways }) => {
+  const r = await ways.run(core => {
+    using e = core.newEngine();
+    using cpu = e.newCpu();
+    e.map(0x10000, 4096, { read: true, write: true, execute: true });
+    const results = [];
+    let budgetStops = 0;
+    for (const [i, op] of setters.entries()) {
+      const pc = 0x10000 + i * 16;
+      e.write(pc, bytes([op, 0x54000040, 0xeb04007f, 0xf94000e6])); // b.eq load; cmp x3, x4; ldr x6, [x7]
+    }
+    for (let i = 0; i < setters.length; i++) {
+      const pc = BigInt(0x10000 + i * 16);
+      for (const a of [0n, 1n, 0xffffffffffffffffn]) {
+        for (const stop of ['fault', 'budget', 'step', 'breakpoint']) {
+          cpu.state.pc = pc;
+          cpu.state.pstate = 0x41000000;
+          cpu.state.setX(3, a);
+          cpu.state.setX(4, 1n);
+          if (stop === 'breakpoint') e.setBreakpoints([pc + 4n]);
+          const event = cpu.run({ budget: stop === 'budget' ? 2 : stop === 'step' ? 1 : 0, exact: stop === 'step' });
+          if (stop === 'fault') expect(event.kind).toBe('fault');
+          if (stop === 'budget' && event.kind === 'yield') {
+            expect(event.reason).toBe('budget');
+            expect(cpu.state.pc).toBe(pc + 12n);
+            budgetStops++;
+          }
+          results.push([event, cpu.state.pc, cpu.state.pstate, cpu.state.x(5)]);
+          if (stop === 'breakpoint') e.setBreakpoints([]);
+          if (stop === 'step' || stop === 'breakpoint') {
+            expect(cpu.state.pc).toBe(pc + 4n);
+            results.push([cpu.run(), cpu.state.pc, cpu.state.pstate]);
+          }
+        }
+      }
+    }
+    expect(budgetStops).toBeGreaterThan(0);
+    return results;
+  });
+  expect(r.jit0.stats.compiled).toBeGreaterThan(0);
+  expect(r.aot.stats.aotMatched).toBeGreaterThan(0);
+  for (const way of WAYS) expect(r[way].result).toEqual(r.interp.result);
+});
+
+test('a select with a single use of NZCV records less code than a select reading saved flags', async ({ ways }) => {
+  const sizes = [];
+  for (const op of [0xea040065, 0x8a040065]) { // ands or and x5, x3, x4
+    const seq = [op, 0x9a840065, 0xf10000bf]; // csel x5, x3, x4, eq; cmp x5, #0
+    const r = await ways.run(core => runLoop(core, program([seq]), input, pairs, 16 * pairs));
+    for (const way of WAYS) expect(r[way].result.out.equals(r.interp.result.out)).toBe(true);
+    sizes.push(ways.recorded[0].code.length);
+  }
+  expect(sizes[0]).toBeLessThan(sizes[1]);
 });

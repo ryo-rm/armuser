@@ -1461,7 +1461,7 @@ impl<'p> BlockState<'p> {
             };
             if let Some(n) = self.span(e, (page, ent), (k, x)) {
                 indices.nth(n - 2);
-                self.previous = None;
+                self.previous = page.load(k + n - 1).insn();
                 continue;
             }
             let pc = e.base + 4 * length(k);
@@ -1511,7 +1511,7 @@ impl<'p> BlockState<'p> {
         if let Some(n) = mem::span(e, page, (k, x), is) {
             return Some(n);
         }
-        if e.acc == 0 && self.loop_head.is_some_and(|head| int::loop_branch(e, page, (head, k), x)) {
+        if e.acc == 0 && (self.loop_head.is_some_and(|head| int::loop_branch(e, page, (head, k), x)) || int::flag_pair(e, page, k, x)) {
             return Some(2);
         }
         #[cfg(feature = "wasm-float")]

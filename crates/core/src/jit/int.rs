@@ -368,13 +368,17 @@ fn sets_flags(x: &Insn) -> bool {
         || (matches!(x.op, logical_immediate_ops!() | Op::LOGR) && Logical::of(x).flags() == Flags::Set)
 }
 
+fn unconditional_compare(x: &Insn) -> bool {
+    x.op == Op::CCMP && matches!(CondCompare::of(x).cond, Cond::Al | Cond::Nv)
+}
+
 fn flags_overwritten(e: &E, page: Page<'_, Insn>, start: usize) -> bool {
     for k in start..PAGE_WORDS {
         if k != start && e.lvl.get(k) != Some(&0) {
             break;
         }
         let Some(next) = page.load(k).insn() else { break };
-        if sets_flags(next) || (next.op == Op::CCMP && matches!(CondCompare::of(next).cond, Cond::Al | Cond::Nv)) {
+        if sets_flags(next) || unconditional_compare(next) {
             return true;
         }
         if !matches!(
@@ -402,6 +406,56 @@ fn flags_overwritten(e: &E, page: Page<'_, Insn>, start: usize) -> bool {
     false
 }
 
+fn addsub_for_condition(e: &mut E, x: &Insn) -> AddSub {
+    let (op, form) = addsub_inputs(e, x);
+    e.addsub_result(op.arith, op.width);
+    e.put_result(op.rd, op.destination(form));
+    op
+}
+
+// The adjacent reader uses the operands and result in A, B and R.
+// A taken branch still needs architectural NZCV at its stop check or page exit.
+pub(super) fn flag_pair(e: &mut E, page: Page<'_, Insn>, k: usize, x: &Insn) -> bool {
+    if !sets_flags(x) || e.lvl.get(k + 1) != Some(&0) {
+        return false;
+    }
+    let Some(reader) = page.load(k + 1).insn() else { return false };
+    let last_use = if reader.op == Op::CCMP {
+        !unconditional_compare(reader)
+    } else {
+        matches!(reader.op, Op::CSEL | Op::FCSEL | Op::BCOND) && e.lvl.get(k + 2) == Some(&0) && flags_overwritten(e, page, k + 2)
+    };
+    if !last_use {
+        return false;
+    }
+    let logic = matches!(x.op, logical_immediate_ops!() | Op::LOGR);
+    if logic {
+        let (op, form) = logical_inputs(e, x);
+        e.put_result(op.rd, op.destination(form));
+    } else {
+        addsub_for_condition(e, x);
+    }
+    let i = u32::try_from(k + 1).unwrap_or_default();
+    if reader.op != Op::BCOND {
+        return insn(e, reader, (i, e.base + 4 * u64::from(i)), (page, Some(x)));
+    }
+    let branch = Relative::of(reader, Form::Flags);
+    let crate::branch::Predicate::Flags(cond) = branch.predicate else { return false };
+    e.cond(cond.code(), Some(x));
+    e.block(IF);
+    if logic {
+        e.nz(Logical::of(x).width);
+        e.set(F);
+    } else {
+        let op = AddSub::of(x);
+        e.addsub_flags(op.arith, op.width);
+    }
+    e.put_flags();
+    e.taken_const(i, branch.target);
+    e.end();
+    true
+}
+
 // A taken back edge can discard NZCV only if the next iteration overwrites it before
 // any flag read, helper or exit. Both fall-through and a stop at the target need the flags.
 pub(super) fn loop_branch(e: &mut E, page: Page<'_, Insn>, (head, i): (usize, usize), x: &Insn) -> bool {
@@ -413,9 +467,7 @@ pub(super) fn loop_branch(e: &mut E, page: Page<'_, Insn>, (head, i): (usize, us
     if branch.op != Op::BCOND || branch.imm.cast_unsigned() != target || !flags_overwritten(e, page, head) {
         return false;
     }
-    let (op, reg31) = addsub_inputs(e, x);
-    e.addsub_result(op.arith, op.width);
-    e.put_result(op.rd, op.destination(reg31));
+    let op = addsub_for_condition(e, x);
     let crate::branch::Predicate::Flags(cond) = Relative::of(branch, Form::Flags).predicate else { return false };
     e.cond(cond.code(), Some(x));
     e.tee(K);
