@@ -1096,6 +1096,9 @@ test('a compiled branch to a hostcall checks budget, attention and the restored 
   const host = { kind: 'hostcall', addr: BigInt(P1) };
   expect(cpu.run()).toEqual(host);
   expect(e.jitStats().insns).toBe(1);
+  core.memory.grow(raw(core).big(1) as number);
+  expect(cpu.run()).toEqual(host);
+  expect(cpu.state.pc).toBe(BigInt(CODE));
   const state = Number(raw(core).x.armu_cpu_state_ptr(ptr(cpu)));
   const bytes = new DataView(raw(core).memory.buffer);
   for (const offset of [280, 284, 288, 292, 816, 1020]) {
@@ -1324,6 +1327,28 @@ test.for([0x80000000, 0xffffffff])('warm-up compiles on the entry after threshol
   expect(e.jitStats().pagesCompiled).toBe(1);
   run();
   expect(e.jitStats().pagesCompiled).toBe(2);
+});
+
+test('installed pages resume at the branch target after a budget stop', ({ core }) => {
+  const pages: AotPage[] = [];
+  using rec = core.newEngine({ jit: { threshold: 0 }, aotRecord: p => pages.push(p) });
+  load(rec);
+  expect(loop(rec)).toBe(WANT);
+  using e = core.newEngine({ jit: { threshold: 0 }, aot: install(pages) }), cpu = e.newCpu();
+  load(e);
+  cpu.state.pc = BigInt(CODE);
+  cpu.state.setX(21, 2n);
+  expect(cpu.run({ budget: 3 })).toEqual({ kind: 'yield', reason: 'budget' });
+  expect(cpu.state.pc).toBe(BigInt(P1));
+  expect(e.jitStats().insns).toBe(3);
+  cpu.requestStop();
+  expect(cpu.run()).toEqual({ kind: 'yield', reason: 'stop-request' });
+  expect(cpu.state.pc).toBe(BigInt(P1));
+  expect(cpu.run({ budget: 1, exact: true })).toEqual({ kind: 'yield', reason: 'budget' });
+  expect(cpu.state.pc).toBe(BigInt(P1 + 4));
+  expect(cpu.state.x(12)).toBe(1n);
+  expect(cpu.run()).toMatchObject({ kind: 'fault', fault: 'brk', addr: BigInt(CODE + 12) });
+  expect(cpu.state.x(12)).toBe(1n);
 });
 
 test.for(['jit', 'disabled', 'aot'])('installed entries are published once when extension is enabled (%s)', async (mode, { module, aotModule }) => {

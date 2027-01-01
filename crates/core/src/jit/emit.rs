@@ -96,6 +96,7 @@ pub(super) struct E<'b> {
     pub(super) base: u64,  // the guest address of the page when it was compiled, which only E::addr uses
     pub(super) pieces: Option<PieceRegion>,
     pub(super) operand_site: u32,
+    pub(super) sites: u32,
     pub(super) span_local: u32,
     pub(super) portable: bool,
     pub(super) inline_access: bool,

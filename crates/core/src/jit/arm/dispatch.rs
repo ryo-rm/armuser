@@ -573,6 +573,7 @@ fn encoder(buf: &mut [u8], n: usize, base: u64, frames: crate::jit::key::Frames)
         open: 0,
         lp: 0,
         operand_site: 0,
+        sites: 0,
         span_local: 0,
         portable: false,
         lvl: [0; PAGE_WORDS],

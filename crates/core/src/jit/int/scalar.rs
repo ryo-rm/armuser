@@ -18,6 +18,7 @@ pub(super) fn emit(e: &mut E, x: &Insn, site: Site, live: Flags) -> bool {
         (Op::CACHE_WAIT, _) if cache_wait::CacheWait::of(x).kind == cache_wait::Kind::Wait => {}
         (Op::MOVI | Op::MOVK, _) => move_value(e, moves::Move::of(x, x.op)),
         (add_immediate_ops!() | Op::ADDR | Op::ADDX, _) => arithmetic(e, x, live),
+        (Op::ADC, _) => return adc(e, arith::Carry::of(x), previous),
         (logical_immediate_ops!() | Op::LOGR, _) => logic(e, x, live),
         (Op::BFM, _) => bitfield(e, bitfield::Move::of(x)),
         (Op::EXTR, _) => extract(e, bitfield::Extract::of(x)),
@@ -27,6 +28,13 @@ pub(super) fn emit(e: &mut E, x: &Insn, site: Site, live: Flags) -> bool {
         (Op::CSEL, _) => select(e, Select::of(x), previous),
         (Op::DIV | Op::SHV, _) => binary(e, Binary::of(x, x.op)),
         (Op::MADD, _) => multiply(e, Product::of(x, x.op)),
+        (Op::MULH, _) => {
+            let x = Product::of(x, x.op);
+            if x.operation != product::Operation::High(Sign::Unsigned) {
+                return false;
+            }
+            umulh(e, x);
+        }
         (Op::B | Op::BL, _) => branch(e, Relative::of(x, Form::Direct), site),
         (Op::BCOND, _) => branch(e, Relative::of(x, Form::Flags), site),
         (Op::CBZ, _) => branch(e, Relative::of(x, Form::Compare), site),
@@ -72,6 +80,21 @@ fn arithmetic(e: &mut E, x: &Insn, live: Flags) {
         e.put_flags();
     }
     e.put_result(op.rd, op.destination(form));
+}
+fn adc(e: &mut E, arith::Carry { op, rm }: arith::Carry, previous: Option<&Insn>) -> bool {
+    if op.arith != Arith::Add || op.flags != Flags::Keep {
+        return false;
+    }
+    e.xz(op.rn.number());
+    e.xz(rm.number());
+    e.op(I64_ADD);
+    e.cond(Cond::Cs.code(), previous);
+    e.op(I64_EXTEND_I32_U);
+    e.op(I64_ADD);
+    e.mask32(op.width);
+    e.set(R);
+    e.put_xz(op.rd.number(), R);
+    true
 }
 fn logic(e: &mut E, x: &Insn, live: Flags) {
     let (op, form) = logical_inputs(e, x);
@@ -274,6 +297,36 @@ fn divide(e: &mut E, x: Binary, sign: Sign) {
     e.mask32(x.width);
     e.set(R);
     e.end();
+    e.put_xz(x.rd.number(), R);
+}
+fn umulh(e: &mut E, x: Product) {
+    // Adding the cross products separately keeps each carry in 64 bits.
+    let product = |e: &mut E, a, b| {
+        for (reg, offset) in [(x.rn, a), (x.rm, b)] {
+            if reg.number() == 31 {
+                e.i64c(0);
+            } else {
+                e.get(ST);
+                e.mem(I64_LOAD32_U, 8 * u32::from(reg.number()) + offset);
+            }
+        }
+        e.op(I64_MUL);
+    };
+    product(e, 0, 0);
+    Width::X64.shift(e, Shift::Lsr, 32);
+    product(e, 4, 0);
+    e.op(I64_ADD);
+    e.tee(V);
+    Width::X64.shift(e, Shift::Lsr, 32);
+    e.get(V);
+    e.mask32(Width::W32);
+    product(e, 0, 4);
+    e.op(I64_ADD);
+    Width::X64.shift(e, Shift::Lsr, 32);
+    e.op(I64_ADD);
+    product(e, 4, 4);
+    e.op(I64_ADD);
+    e.set(R);
     e.put_xz(x.rd.number(), R);
 }
 fn multiply(e: &mut E, x: Product) {

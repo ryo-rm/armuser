@@ -63,7 +63,7 @@ impl<'a> PageHead<'a> {
         let empty = crate::jit::EMPTY_OPERANDS.as_ptr().cast_mut();
         let p = self.operands().swap(empty, Relaxed);
         if p != empty {
-            // SAFETY: A quiet sweep stopped every CPU using this page-owned bank.
+            // SAFETY: Only the single-worker build has banks. A sweep or replacement retires the old code with its bank.
             unsafe { free(p.cast()) };
         }
     }
@@ -73,17 +73,17 @@ impl<'a> PageHead<'a> {
         unsafe { &(*self.0.as_ptr()).operands }
     }
     #[cfg(all(feature = "aot", not(armuser_shared_memory)))]
-    pub fn bind_operands(self) -> usize {
-        let cell = self.operands();
-        let p = cell.load(Relaxed);
-        if p != crate::jit::EMPTY_OPERANDS.as_ptr().cast_mut() {
-            return p.expose_provenance();
+    pub fn bind_operands(self, slot: u32) {
+        // Recompiling with new entries can change both the number and order of sites.
+        self.clear_operands();
+        let count = index(crate::api::jit_sites(slot, &mut (), &mut crate::jit::JitCtx::default(), u32::MAX));
+        if count != 0 && count <= PAGE_WORDS {
+            // The first entry holds the generation for the whole bank.
+            let p = allocate::<crate::jit::OperandSpan>(count + 1);
+            if !p.is_null() {
+                self.operands().store(p, Relaxed);
+            }
         }
-        let p = allocate::<crate::jit::OperandSpan>(64);
-        if !p.is_null() {
-            cell.store(p, Relaxed);
-        }
-        p.expose_provenance()
     }
     #[cfg(feature = "aot")]
     pub fn jit_looked(self) -> &'a AtomicU64 {

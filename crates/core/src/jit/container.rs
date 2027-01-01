@@ -22,7 +22,7 @@ const HEAD: [u8; 8] = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
 // type 0 (i32 i32 i32) -> i32, type 1 (i32 i32 i32 i64) -> i32, type 2 (i32 i32 i64 i32) -> i32, type 3 (i32 i32 i32 i32) -> i32;
 // imports env.step (type 1), env.mem and env.tab, the function table of the instance; LINK (type 2), STOP (type 3), SLOW, READ and
 // WRITE (type 2), then the page's function (type 0), exported as "f". A bundle of code compiled ahead of time keeps LINK, STOP, SLOW, READ
-// and WRITE once.
+// and WRITE once. For single-worker A64, CHECK_READ and CHECK_WRITE precede the page functions too.
 #[cfg(not(armuser_shared_memory))]
 const SECTIONS32: [u8; 71] = [
     1, 32, 4, FUNC, 3, I32, I32, I32, 1, I32, FUNC, 4, I32, I32, I32, I64, 1, I32, FUNC, 4, I32, I32, I64, I32, 1, I32, //
@@ -76,6 +76,12 @@ pub(super) struct Module {
     pub pieces: Option<PieceRegion>,
     pub recording: Recording,
     pub target: Target,
+}
+
+impl Module {
+    fn checks(self) -> bool {
+        !cfg!(armuser_shared_memory) && matches!(self.target, Target::A64)
+    }
 }
 
 pub(super) fn offset(n: usize) -> u32 {
@@ -282,7 +288,7 @@ impl E<'_> {
         self.i32c(INTERP);
         self.byte(END);
     }
-    // The body of SLOW (st, ctx, a, i | nw << 16), nw = n | 256 for a store: the access of n bytes at a, which missed the direct region
+    // SLOW takes the same arguments as READ and WRITE. An access that missed the direct region
     // and the remembered pages, by the instruction at the word i of the running compiled page. Where the engine has a frame region
     // and a has a frame for the access (vmem.rs, FrameView::at), the host address of the bytes, 2 or more (a frame is not 0 and is
     // aligned past the clean bit); else armu_jit_step runs the instruction: 0 when it went on, 1 when the run loop goes on. For a store
@@ -325,16 +331,13 @@ impl E<'_> {
         self.op(I64_GE_U);
         self.byte(BR_IF);
         self.u(INNER);
-        if !cfg!(armuser_shared_memory) && recording {
-            self.remember_operand();
-        }
         self.get(A);
         self.op(I32_WRAP_I64);
         self.i32c(PAGE.cast_signed() - 1);
         self.op(I32_AND);
         self.i32c(PAGE.cast_signed());
         self.get(P);
-        self.i32c(16);
+        self.i32c(mem::SIZE_SHIFT);
         self.op(I32_SHR_U);
         self.i32c(255);
         self.op(I32_AND);
@@ -342,6 +345,9 @@ impl E<'_> {
         self.op(I32_GT_U);
         self.byte(BR_IF);
         self.u(INNER);
+        if !cfg!(armuser_shared_memory) && recording {
+            self.remember_operand();
+        }
     }
     fn frame_lookup(&mut self) {
         const C: u32 = 1;
@@ -366,7 +372,7 @@ impl E<'_> {
         self.i32c(0);
         self.op(I32_NE);
         self.get(P);
-        self.i32c(24);
+        self.i32c(mem::WRITE_SHIFT);
         self.op(I32_SHR_U);
         self.op(I32_AND);
         self.byte(BR_IF); // br_if out: no frame for the access
@@ -407,11 +413,11 @@ impl E<'_> {
         self.op(I32_AND);
         self.block(IF);
         self.get(P);
-        self.i32c((1 << 25) - 1);
+        self.i32c(i64::from(!super::PROBE));
         self.op(I32_AND);
         self.set(P);
         self.get(P);
-        self.i32c(1 << 24);
+        self.i32c(1 << mem::WRITE_SHIFT);
         self.op(I32_AND);
         self.block(IF);
         for local in [S, C, A, P] {
@@ -435,12 +441,12 @@ impl E<'_> {
         self.get(S);
         self.get(C);
         self.get(P);
-        self.i32c(0xffff);
+        self.i32c(length(PAGE_WORDS).cast_signed() - 1);
         self.op(I32_AND);
         self.get(C);
         self.mem(I64_LOAD, ctx!(base));
         self.get(P);
-        self.i32c(0xffff);
+        self.i32c(length(PAGE_WORDS).cast_signed() - 1);
         self.op(I32_AND);
         self.op(I64_EXTEND_I32_U);
         self.i64c(2);
@@ -485,48 +491,49 @@ impl E<'_> {
         self.op(I64_GE_U);
         self.byte(BR_IF);
         self.u(INNER);
-        self.cache_operand(limit);
+        self.operand_slot(6);
+        self.save_span(offset(core::mem::offset_of!(super::BoundSpan, bias)));
         self.end();
     }
-    fn cache_operand(&mut self, limit: u32) {
+    // A zero ordinal means the caller has no slot.
+    pub(super) fn operand_slot(&mut self, site: u32) {
         const PARAM: u32 = 3;
-        const SITE: u32 = 6;
-        let bias = offset(core::mem::offset_of!(super::BoundSpan, bias));
+        self.get(PARAM);
+        self.i32c(i64::from(mem::SITE_MASK));
+        self.op(I32_AND);
+        self.op(I32_EQZ);
+        self.byte(BR_IF);
+        self.u(INNER);
         self.get(CTX);
         self.pload(ctx!(page));
         self.pload(crate::engine::OPERAND_OFF);
-        self.tee(SITE);
+        self.tee(site);
         self.get(CTX);
         self.pload(ctx!(empty_operands));
         self.op(if WIDE { I64_EQ } else { I32_EQ });
         self.byte(BR_IF);
         self.u(INNER);
         self.get(PARAM);
-        self.i32c(26);
+        self.i32c(i64::from(mem::SITE_MASK));
+        self.op(I32_AND);
+        self.i32c(mem::SITE_SHIFT);
         self.op(I32_SHR_U);
         self.ptr_of_i32();
         self.pconst(length(core::mem::size_of::<super::OperandSpan>()).cast_signed());
         self.op(if WIDE { I64_MUL } else { I32_MUL });
-        self.get(SITE);
+        self.get(site);
         self.padd();
-        self.set(SITE);
-        self.save_span(limit, bias);
+        self.set(site);
     }
-    fn save_span(&mut self, limit: u32, bias: u32) {
+    fn save_span(&mut self, bias: u32) {
         const ENTRY: u32 = 5;
         const SITE: u32 = 6;
         const ADDR: u32 = 2;
         self.get(SITE);
-        self.get(ENTRY);
-        self.mem(I64_LOAD32_U, 0);
+        self.get(ADDR);
+        self.i64c(12);
+        self.op(I64_SHR_U);
         self.mem(I64_STORE, 0);
-        self.get(SITE);
-        self.get(ENTRY);
-        self.mem(I32_LOAD, limit);
-        self.get(ENTRY);
-        self.mem(I32_LOAD, 0);
-        self.op(I32_SUB);
-        self.mem(I32_STORE, 8);
         self.get(SITE);
         self.get(ENTRY);
         self.pload(bias);
@@ -664,9 +671,7 @@ pub(super) fn compile_page(m: &mut Mem, (page, base, w): (PageHead<'_>, u64, Wor
     let _loading = Loading::begin(e, w);
     let recording = j.record.load(Relaxed);
     #[cfg(not(armuser_shared_memory))]
-    if recording && m.layout().dframes.fixed {
-        bind_operands(e, page);
-    }
+    super::bind_frames(m);
     let pieces = piece_region(m, st, base, Recording(recording));
     if j.groups.load(Relaxed) && replacing.is_none() && !recording {
         if let Some(group) = compile_group(m, (page, base, w), pieces) {
@@ -700,17 +705,6 @@ pub(super) fn compile_page(m: &mut Mem, (page, base, w): (PageHead<'_>, u64, Wor
         return None;
     };
     install_page(e, (page, base, w), made, Budget { extending, credit, signature: signature(0), frames: module.frames })
-}
-
-#[cfg(not(armuser_shared_memory))]
-fn bind_operands(e: &RawEngine, page: PageHead<'_>) {
-    let j = &e.jit;
-    if j.spans.load(Relaxed) == 0 {
-        super::control::bind(&mut e.lock(), e);
-    }
-    if j.spans.load(Relaxed) != 0 {
-        page.bind_operands();
-    }
 }
 
 fn piece_region(m: &Mem, st: &CpuState, base: u64, Recording(recording): Recording) -> Option<PieceRegion> {
@@ -770,6 +764,8 @@ fn install_page(e: &RawEngine, (page, base, w): (PageHead<'_>, u64, Worker), mad
             return None;
         }
     };
+    #[cfg(not(armuser_shared_memory))]
+    page.bind_operands(slot);
     j.hold(length(n));
     j.bump(COMPILED, 1);
     if extending {
@@ -929,6 +925,8 @@ fn publish_group(e: &RawEngine, (members, w): (&[(PageHead<'_>, u64)], Worker), 
 fn publish_slots(e: &RawEngine, (members, w): (&[(PageHead<'_>, u64)], Worker), (first, charge): (u32, u32), n: usize) {
     let j = &e.jit;
     for (i, &(pg, _)) in members.iter().enumerate() {
+        #[cfg(not(armuser_shared_memory))]
+        pg.bind_operands(first + offset(i));
         j.hold(if i == 0 { length(n) } else { 0 });
         if i != 0 {
             #[cfg(armuser_jit_trace)]
@@ -962,6 +960,7 @@ fn encoder(b: &mut [u8], Frames(frames): Frames, pieces: Option<PieceRegion>) ->
         open: 0,
         lp: 0,
         operand_site: 0,
+        sites: 0,
         span_local: 0,
         portable: false,
         lvl: [0; PAGE_WORDS],
@@ -977,10 +976,11 @@ fn encoder(b: &mut [u8], Frames(frames): Frames, pieces: Option<PieceRegion>) ->
 pub(super) fn prefix(b: &mut [u8], count: u8, module: Module) -> Option<(usize, usize)> {
     let pieces = module.pieces;
     let mut e = encoder(b, module.frames, pieces);
-    function_section(&mut e, count);
+    let shared = if module.checks() { 7 } else { 5 };
+    function_section(&mut e, count, shared);
     global_section(&mut e, pieces)?;
-    export_section(&mut e, count);
-    let sec = start_code(&mut e, count, module)?;
+    export_section(&mut e, count, shared);
+    let sec = start_code(&mut e, count, module, shared)?;
     helpers(&mut e, module)?;
     e.ok.then_some((sec, e.n))
 }
@@ -990,21 +990,21 @@ const EXPORT_SECTION: u8 = 7;
 const CODE_SECTION: u8 = 10;
 const MUTABLE: u8 = 1;
 const FUNCTION_EXPORT: u8 = 0;
-const HELPERS: u8 = 5;
-const FIRST_PAGE: u8 = 6;
-fn function_section(e: &mut E, count: u8) {
+fn function_section(e: &mut E, count: u8, shared: u8) {
     for &x in HEAD.iter().chain(SECTIONS.iter()) {
         e.byte(x);
     }
     e.byte(FUNCTION_SECTION);
-    e.u(6 + u64::from(count));
-    e.byte(HELPERS + count);
+    e.u(1 + u64::from(shared + count));
+    e.byte(shared + count);
     const LINK_TYPE: u8 = 2;
     const STOP_TYPE: u8 = 3;
     const ACCESS64_TYPE: u8 = 4;
     let access = if WIDE { ACCESS64_TYPE } else { LINK_TYPE };
-    for t in [LINK_TYPE, STOP_TYPE, access, access, access] {
-        e.byte(t);
+    e.byte(LINK_TYPE);
+    e.byte(STOP_TYPE);
+    for _ in 2..shared {
+        e.byte(access);
     }
     for _ in 0..count {
         e.byte(u8::try_from(PAGE_TYPE).unwrap_or_default());
@@ -1030,7 +1030,7 @@ fn global_section(e: &mut E, pieces: Option<PieceRegion>) -> Option<()> {
     }
     Some(())
 }
-fn export_section(e: &mut E, count: u8) {
+fn export_section(e: &mut E, count: u8, shared: u8) {
     e.byte(EXPORT_SECTION);
     let name_len = if count == 1 { 1 } else { 3 };
     e.u(1 + u64::from(count) * (3 + u64::from(name_len)));
@@ -1044,14 +1044,14 @@ fn export_section(e: &mut E, count: u8) {
             e.byte(digit(i & 15));
         }
         e.byte(FUNCTION_EXPORT);
-        e.byte(FIRST_PAGE + i);
+        e.byte(1 + shared + i);
     }
 }
-fn start_code(e: &mut E, count: u8, module: Module) -> Option<usize> {
+fn start_code(e: &mut E, count: u8, module: Module, shared: u8) -> Option<usize> {
     e.byte(CODE_SECTION);
     let sec = e.n;
     e.n += 5;
-    e.byte(HELPERS + count);
+    e.byte(shared + count);
     let link = e.n;
     e.n += 5;
     match module.target {
@@ -1097,6 +1097,14 @@ fn helpers(e: &mut E, module: Module) -> Option<()> {
         e.n += 5;
         e.access_body(direction, module);
         patch_size(e.b, at, e.n)?;
+    }
+    if module.checks() {
+        for direction in [crate::mem_ops::Direction::Load, crate::mem_ops::Direction::Store] {
+            let at = e.n;
+            e.n += 5;
+            e.check_body(direction, module.recording);
+            patch_size(e.b, at, e.n)?;
+        }
     }
     Some(())
 }
@@ -1201,7 +1209,7 @@ fn emit_body(
     e.inline_access = inline_access;
     let body = e.n;
     e.n += 5;
-    let locals = page_locals(&mut e, ent);
+    let (locals, count) = page_locals(&mut e, ent);
     publish(&mut e, ent);
     dispatch_entries(&mut e, ent);
     let mut block = BlockState::new(locals, access);
@@ -1221,16 +1229,28 @@ fn emit_body(
         return None;
     }
     let n = e.n;
+    if !cfg!(armuser_shared_memory) {
+        let [lo, hi] = e.b.get_mut(count..count + 2)? else { return None };
+        *lo = crate::bits::low8(u64::from(e.sites & 127)) | 128;
+        *hi = u8::try_from(e.sites >> 7).ok()?;
+    }
     patch_size(e.b, body, e.n)?;
     Some(n)
 }
 
-fn page_locals(e: &mut E, ent: &Entries) -> usize {
+fn page_locals(e: &mut E, ent: &Entries) -> (usize, usize) {
     // The locals of vfp, farith and vldst_il only where they are used: every local is zeroed at each call.
     let fp = ent.fp_locals;
     e.portable = ent.recording && !cfg!(armuser_shared_memory);
-    let bank = e.portable && e.frames && e.inline_access;
-    let last = if ent.rows { VL + 11 } else { VL };
+    let bank = !cfg!(armuser_shared_memory) && e.inline_access;
+    // Keep the bank pointer past the vector locals that a loop can add in BlockState::entry.
+    let last = if ent.rows {
+        VL + 11
+    } else if bank && !e.frames {
+        VL + 4
+    } else {
+        VL
+    };
     e.span_local = if fp { last + 1 } else { BS + 1 };
     // START, HA (a pointer) and F, then six i64.
     let groups = if WIDE { 4 } else { 2 };
@@ -1252,10 +1272,13 @@ fn page_locals(e: &mut E, ent: &Entries) -> usize {
     }
     if bank {
         e.local_group(1, PTR);
-        e.get(CTX);
-        e.pload(ctx!(page));
-        e.pload(crate::engine::OPERAND_OFF);
-        e.set(e.span_local);
+    }
+    (vector_count, page_entry(e))
+}
+fn page_entry(e: &mut E) -> usize {
+    let count = site_count(e);
+    if !cfg!(armuser_shared_memory) && e.inline_access {
+        operand_bank(e);
     }
     if e.pieces.is_some() {
         e.i64c(e.base.cast_signed());
@@ -1264,8 +1287,64 @@ fn page_locals(e: &mut E, ent: &Entries) -> usize {
         e.mem(I64_LOAD, ctx!(base));
     }
     e.set(BS);
-    vector_count
+    count
 }
+fn site_count(e: &mut E) -> usize {
+    // The installer queries this function once, before publication. The count
+    // is known only after emission, including any retry without inline accesses.
+    let mut count = 0;
+    if !cfg!(armuser_shared_memory) {
+        e.byte(I32_CONST);
+        count = e.n;
+        e.n += 2;
+        e.set(super::emit::F);
+        e.get(K);
+        e.i32c(-1);
+        e.op(I32_EQ);
+        e.block(IF);
+        e.get(super::emit::F);
+        e.op(RETURN);
+        e.end();
+    }
+    count
+}
+
+fn operand_bank(e: &mut E) {
+    e.get(CTX);
+    e.pload(ctx!(page));
+    e.pload(crate::engine::OPERAND_OFF);
+    e.tee(e.span_local);
+    e.mem(I64_LOAD, 0);
+    e.get(CTX);
+    e.mem(I64_LOAD, ctx!(operand_gen));
+    e.op(I64_NE);
+    e.block(IF);
+    e.get(e.span_local);
+    e.get(CTX);
+    e.pload(ctx!(empty_operands));
+    e.op(if WIDE { I64_NE } else { I32_NE });
+    e.block(IF);
+    // All ones denotes an empty slot as in Near. Linked entries must refresh the bank too.
+    let stride = length(core::mem::size_of::<super::OperandSpan>()).cast_signed();
+    e.get(e.span_local);
+    e.pconst(stride);
+    e.padd();
+    e.i32c(-1);
+    e.get(super::emit::F);
+    e.ptr_of_i32();
+    e.pconst(stride);
+    e.op(if WIDE { I64_MUL } else { I32_MUL });
+    e.byte(MISC_PREFIX);
+    e.byte(MEMORY_FILL);
+    e.byte(MEMORY_ZERO);
+    e.get(e.span_local);
+    e.get(CTX);
+    e.mem(I64_LOAD, ctx!(operand_gen));
+    e.mem(I64_STORE, 0);
+    e.end();
+    e.end();
+}
+
 fn publish(e: &mut E, ent: &Entries) {
     if ent.recording {
         e.get(K);

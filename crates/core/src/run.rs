@@ -362,7 +362,8 @@ impl Arch for A64 {
     }
     #[cfg(feature = "aot")]
     // Inlining the entry conversion here slows the wasm64 interpreter loop.
-    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(never))]
     fn compiled(
         &mut self,
         Machine { st, m }: Machine<Self::State>,
