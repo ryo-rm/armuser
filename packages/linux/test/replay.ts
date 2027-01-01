@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Profile } from 'pprof-format';
 import { expect } from 'vitest';
-import { decodeTape, encodeTape, record, replay, start, type CompiledCodeOptions, type Session } from '@armuser/linux';
+import { decodeTape, encodeTape, record, replay, restore, start, type ReplayCheckpoint, type ReplayTarget, type CompiledCodeOptions, type Session } from '@armuser/linux';
 import { terminal, withDevices } from '@armuser/linux/devices';
 import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { REPLAY } from './step_guests.ts';
@@ -85,4 +85,54 @@ export async function roundTrip(source: Engine, targets: Engine[]): Promise<void
     expect(state(again)).toEqual(first);
     compiled(again, target);
   }
+}
+
+export async function seekReplay(engine: Engine): Promise<void> {
+  const options = { ...engine, elf: REPLAY, argv: ['guest'], profilePeriod: 1_000_000 };
+  const recordTo = async (budget: number) => {
+    const writer = record(memoryHost({ random: b => b.fill(37) }));
+    using session = await start({ ...options, host: writer });
+    expect(session.step(4097)).toEqual({ kind: 'yield' });
+    if (budget) expect(session.step(budget)).toEqual({ kind: 'yield' });
+    return writer.tape();
+  };
+  // A core dump reads the clock. Inspect a separate copy so that the inspection consumes no tape entries.
+  const inspect = async (session: Session) => {
+    using copy = await restore({ ...engine, host: memoryHost(), snapshot: session.snapshot() });
+    return state(copy);
+  };
+  const straight = async (budget: number) => {
+    const reader = replay(await recordTo(budget));
+    using session = await start({ ...options, host: reader });
+    expect(reader.play(session)).toEqual({ kind: 'yield' });
+    compiled(session, engine);
+    return inspect(session);
+  };
+  const tape = await recordTo(120000);
+  const reader = replay(decodeTape(encodeTape(tape)));
+  const entry = tape.entries.findIndex(e => e.kind === 'host' && e.name === 'write');
+  // The first write follows clock_gettime. Each syscall adds 1024 to the step charge.
+  const cases: [ReplayTarget, number, bigint][] = [
+    [{ step: 1 }, 0, 4097n],
+    [{ instructions: 8193n, pc: 0x40007cn }, 8193 - 4097, 8193n],
+    [{ entry }, 120011 - 4097 + 1024, 120011n],
+    [{ instructions: 120013n, pc: 0x4000b4n }, 120013 - 4097 + 2048, 120013n],
+    [{ step: 2 }, 120000, 120021n],
+  ];
+  const expected = [];
+  for (const [, budget] of cases) expected.push(await straight(budget));
+  const saved: ReplayCheckpoint[] = [];
+  for (const i of [0, 1, 2, 3, 4, 2, 1, 0, 3, 4]) {
+    const [target, , count] = cases[i];
+    for (const checkpoints of [[], saved]) {
+      using s = await reader.seekTo(options, target, checkpoints);
+      expect(await inspect(s)).toEqual(expected[i]);
+      const checkpoint = reader.checkpoint(s);
+      expect(checkpoint.instructions).toBe(count);
+      if (checkpoints === saved && saved.length === i) saved.unshift(checkpoint);
+      expect(reader.play(s)).toEqual({ kind: 'yield' });
+      expect(await inspect(s)).toEqual(expected[4]);
+    }
+  }
+  await expect(reader.seekTo(options, { instructions: 8193n, pc: 0n })).rejects.toMatchObject({ code: 'ERR_ARMUSER_DIVERGENCE' });
 }

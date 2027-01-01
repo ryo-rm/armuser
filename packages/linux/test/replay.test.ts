@@ -4,7 +4,7 @@ import { MemoryFs, memoryHost } from '@armuser/linux/host-memory';
 import { SVC, movz, tinyElf } from '../../../tests/support/guest.ts';
 import { replayTest as test } from './fixtures.ts';
 import { CAT, EXIT_ZERO, GROUP_OF_TWO, SERVER_AND_STDIN, WRITE_LOOP } from './step_guests.ts';
-import { roundTrip } from './replay.ts';
+import { roundTrip, seekReplay } from './replay.ts';
 
 test('replays time, random bytes, a file, terminal input and resize across fork and wait', async ({ moduleBytes }) => {
   await roundTrip({ module: moduleBytes }, [{ module: moduleBytes }]);
@@ -139,12 +139,24 @@ test('replays a held host call, a register change and a memory write', async ({ 
   expect(prefix.play(parked)).toMatchObject({ kind: 'hostcall', tid });
   expect(parked.hostcallState(tid)!.x(0)).toBe(25n);
   state!.setX(0, state!.sp - 8n);
-  s.memWrite(pid, state!.x(0), Uint8Array.of(37));
+  const addr = state!.x(0);
+  s.memWrite(pid, addr, Uint8Array.of(37));
+  const data = new Uint8Array(1);
+  expect(s.memRead(pid, addr, data)).toBe(1);
+  expect(data[0]).toBe(37);
   expect(s.hostcallResume(tid)).toBe(true);
   expect(s.step()).toEqual({ kind: 'exit', code: 37 });
-  const reader = replay(host.tape());
+  const tape = host.tape();
+  const reader = replay(tape);
   using again = await start({ ...options, host: reader });
   expect(reader.play(again)).toEqual({ kind: 'exit', code: 37 });
+  using held = await reader.seekTo(options, { entry: tape.entries.findIndex(e => e.kind === 'hostcallHold') });
+  const checkpoint = reader.checkpoint(held);
+  using written = await reader.seekTo(options, { entry: tape.entries.findIndex(e => e.kind === 'memWrite') }, [checkpoint]);
+  data.fill(0);
+  expect(written.memRead(pid, addr, data)).toBe(1);
+  expect(data[0]).toBe(37);
+  expect(reader.play(written)).toEqual({ kind: 'exit', code: 37 });
 });
 
 test('replays a connection through its last read without opening a live stream', async ({ loaded }) => {
@@ -219,4 +231,61 @@ test('run checks the total budget and drops repeated output', async ({ loaded })
   await expect(run({ ...options, host: replay(host.tape()) })).resolves.toEqual({ kind: 'yield' });
   expect(written).toBe(count);
   await expect(run({ ...options, budget: 8192, host: replay(host.tape()) })).rejects.toThrow(divergence);
+});
+
+test('seeks through steps, host entries and instructions on the interpreter', async ({ moduleBytes }) => {
+  await seekReplay({ module: moduleBytes });
+});
+
+test('checks successful device calls before replaying the next device result', async ({ loaded }) => {
+  const elf = tinyElf([
+    movz(0, 1), movz(1, 0x7654), movz(2, 21), movz(8, 29), SVC,
+    movz(0, 1), movz(2, 22), SVC,
+    movz(0, 1), movz(2, 23), SVC, movz(8, 94), SVC,
+  ]);
+  const options = { ...loaded, elf, argv: [] };
+  const seen: bigint[] = [];
+  const host = record({ ...memoryHost(), ioctl(_fd, call) { seen.push(call.arg); return call.arg === 23n ? 11 : 0; } });
+  using s = await start({ ...options, host });
+  expect(s.step()).toEqual({ kind: 'exit', code: 11 });
+  const tape = host.tape();
+  const reader = replay(tape);
+  using again = await start({ ...options, host: reader });
+  expect(reader.play(again)).toEqual({ kind: 'exit', code: 11 });
+  expect(seen).toEqual([21n, 22n, 23n]);
+  const range = tape.entries.find(e => e.kind === 'check');
+  if (!range) throw new Error('missing device checks');
+  range.hash ^= 1;
+  const bad = replay(tape);
+  using other = await start({ ...options, host: bad });
+  expect(() => bad.play(other)).toThrow(divergence);
+});
+
+test('checks a folded range even when resuming from inside it', async ({ loaded }) => {
+  const elf = tinyElf([movz(16, 16), 0xf2d00010, movz(0, 5), 0xd63f0200, 0xf1000400, 0x54ffffc1, movz(8, 94), SVC]);
+  const options = { ...loaded, elf, argv: [], hostcallRegionSize: 4096 };
+  const host = record(memoryHost());
+  using s = await start({ ...options, host });
+  for (let i = 5; i; i--) {
+    expect(s.step().kind).toBe('hostcall');
+    expect(s.hostcall()!.state!.x(0)).toBe(BigInt(i));
+  }
+  expect(s.step()).toEqual({ kind: 'exit', code: 0 });
+  const tape = host.tape();
+  const reader = replay(tape);
+  using middle = await reader.seekTo(options, { step: 3 });
+  expect(middle.hostcall()!.state!.x(0)).toBe(3n);
+  const checkpoint = reader.checkpoint(middle);
+  const { instructions, pc } = checkpoint;
+  using parked = await reader.seekTo(options, { instructions, pc });
+  expect(parked.hostcall()!.state!.x(0)).toBe(3n);
+  using later = await reader.seekTo(options, { step: 5 }, [checkpoint]);
+  expect(later.hostcall()!.state!.x(0)).toBe(1n);
+  expect(reader.play(later)).toEqual({ kind: 'exit', code: 0 });
+  const range = tape.entries.find(e => e.kind === 'step' && e.count === 5);
+  if (range?.kind !== 'step' || range.hash === undefined) throw new Error('missing hostcall range');
+  range.hash ^= 1;
+  const bad = replay(tape);
+  using before = await bad.seekTo(options, { step: 2 });
+  await expect(bad.seekTo(options, { step: 5 }, [bad.checkpoint(before)])).rejects.toThrow(divergence);
 });

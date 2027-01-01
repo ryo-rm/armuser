@@ -78,6 +78,22 @@ impl ArmuLinux {
         }
     }
 
+    #[inline(always)]
+    fn stretch_limit(&self, p: &Proc, budget: u64, used: u64) -> u64 {
+        let mut limit = SLICE.saturating_sub(self.turn_ran);
+        if budget != 0 {
+            limit = limit.min(budget.saturating_sub(used));
+        }
+        if self.profile {
+            limit = limit.min(p.profile_left());
+        }
+        // CPU timers expire at the same instruction even if a step or sample splits the turn.
+        for (at, _) in p.cpu_itimer.iter().flatten() {
+            limit = limit.min(at.saturating_sub(p.cpu_ns).max(1));
+        }
+        limit
+    }
+
     // Run one stretch of the current thread and handle its end. Some means the step returns.
     // Inlining turn, handle, finish_piece, settle and apply together avoids event copies (compiled getppid time ratio 0.961).
     #[inline(always)]
@@ -87,19 +103,19 @@ impl ArmuLinux {
             return None;
         }
         self.drop_stale_code();
+        let limit = self.stretch_limit(self.procs.get(self.cur)?, budget, *used);
         let p = self.procs.get_mut(self.cur)?;
         p.th.slice_rest = 0;
-        let mut limit = SLICE.saturating_sub(self.turn_ran);
-        if budget != 0 {
-            limit = limit.min(budget.saturating_sub(*used));
-        }
-        if self.profile {
-            limit = limit.min(p.profile_left());
-        }
-        // CPU timers expire at the same instruction even if a step or sample splits the turn.
-        for (at, _) in p.cpu_itimer.iter().flatten() {
-            limit = limit.min(at.saturating_sub(p.cpu_ns).max(1));
-        }
+        // A replay stop inside a stretch must resume it without a second timer poll.
+        #[cfg(target_family = "wasm")]
+        let (limit, split) = {
+            let left = self.state.replay_limit.get().saturating_sub(self.state.ran_ns.get());
+            if left == 0 {
+                self.continuation = Continuation::Refetch;
+                return Some(ARMU_LINUX_YIELD);
+            }
+            (limit.min(left), left < limit)
+        };
         // A refetch resumes before the budget check. Zero would tell the core to run without a limit.
         let ran = run_to(p.core, limit.max(1));
         let count = ran.as_ref().map_or(0, |ev| ev.ran);
@@ -109,6 +125,12 @@ impl ArmuLinux {
             p.profile_ran_of(p.th.tid, count);
         }
         let handled = self.handle(ran, Origin::Here);
+        #[cfg(target_family = "wasm")]
+        if split && matches!(handled, Handled::SliceEnd) {
+            self.continuation = Continuation::Refetch;
+            self.turn_ran = self.turn_ran.saturating_add(count);
+            return Some(ARMU_LINUX_YIELD);
+        }
         self.finish_piece(handled, Piece::Here { ran: count }, used)
     }
 

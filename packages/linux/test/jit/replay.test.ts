@@ -3,7 +3,7 @@ import { packAot, type AotPage } from '@armuser/core';
 import { start } from '@armuser/linux';
 import { memoryHost } from '@armuser/linux/host-memory';
 import { jitTest as test } from './fixtures.ts';
-import { roundTrip } from '../replay.ts';
+import { roundTrip, seekReplay } from '../replay.ts';
 import { REPLAY } from '../step_guests.ts';
 
 // The package supplies wasm32. A wasm64 preset also supplies the other three engines.
@@ -23,4 +23,11 @@ test('each engine replays every recording across the available widths', async ({
     all.push(...await engines(moduleBytes, installed('jit'), installed('aot')));
   }
   for (const source of all) await roundTrip(source, all);
+});
+
+test('seeks through steps, host entries and instructions on the preset engines', async ({ moduleBytes, plainJitBytes, jitModules }) => {
+  const [plain, jit, aot] = await engines(plainJitBytes, jitModules.jit, jitModules.aot);
+  if (!Buffer.from(plainJitBytes).equals(moduleBytes)) await seekReplay(plain);
+  await seekReplay(jit);
+  await seekReplay(aot);
 });

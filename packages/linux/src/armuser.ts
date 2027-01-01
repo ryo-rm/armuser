@@ -2,10 +2,10 @@
 // (include/armuser/host.h). It uses no Node API and no DOM API: only WebAssembly, TextEncoder, TextDecoder, setTimeout, setImmediate or MessageChannel where there is one, performance.now, AbortController, the
 // ReadableStream and WritableStream of a connection from outside and, to fingerprint a build, crypto.subtle. The contract of the snapshot is in include/armuser/linux.h.
 
-import { logs, unsupported, type Log, type StreamAction } from './tape.js';
+import { logs, reader, unsupported, type Log, type StreamAction, type Tape, type Replay } from './tape.js';
 import { fingerprint } from './digest.js';
 export { fingerprint } from './digest.js';
-export { record, replay, encodeTape, decodeTape, packTape, unpackTape, TAPE_FORMAT, TAPE_COUNTING, type Tape, type TapeHeader, type Recording, type Replay } from './tape.js';
+export { record, type ReplayCheckpoint, type ReplayOptions, type ReplayTarget, encodeTape, decodeTape, packTape, unpackTape, TAPE_FORMAT, TAPE_COUNTING, type Tape, type TapeHeader, type Recording, type Replay } from './tape.js';
 import { configured } from './stdio.js';
 import type { CpuState, JitStats } from '@armuser/core';
 import { Compiled, checkCompiledOptions, compiledFeatures, type CompiledCodeOptions } from './compiled.js';
@@ -30,6 +30,11 @@ export interface LoadOptions {
    * crypto.subtle is absent, if the session is to be snapshotted or restored. Use `fingerprint(bytes)` to get it: any other spelling than 64 lowercase hex digits is a TypeError.
    */
   fingerprint?: string;
+}
+
+/** A host for one start and independent seeks, with no live inputs or external effects. */
+export function replay(tape: Tape): Replay {
+  return reader(tape, start);
 }
 
 // An Emscripten ES module can start a run. Only the plain module can restore one.
@@ -727,6 +732,8 @@ interface Exports {
   armu_wasm_linux_step(p: Pointer, budget: number, out: Pointer): number;
   armu_wasm_linux_charged(p: Pointer): bigint;
   armu_wasm_linux_instructions(p: Pointer): bigint;
+  armu_wasm_linux_replay_limit?(p: Pointer): Pointer;
+  armu_wasm_linux_replay_restore?(p: Pointer): number;
   armu_wasm_linux_pc(p: Pointer): bigint;
   armu_wasm_linux_host_failed?(p: Pointer): void;
   armu_wasm_linux_notify(p: Pointer): void;
@@ -1114,7 +1121,7 @@ async function instantiatePlain(compiled: WebAssembly.Module, host: Host & Drive
       return decodeText(heap, ptr, end);
     },
   } as PlainMod;
-  for (const name of ['new', 'new_with_reported_memory', 'new_with_options', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'instructions', 'pc', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
+  for (const name of ['new', 'new_with_reported_memory', 'new_with_options', 'exec', 'exec_source', 'exec_path', 'step', 'free', 'message', 'after_restore', 'charged', 'instructions', 'pc', 'replay_limit', 'replay_restore', 'notify', 'send_signal', 'set_wait_for_signal', 'host_failed', 'drop_code_cache', 'set_direct_mmap', ...REPORT]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of [...INBOUND, ...PTY, 'install_fd', 'pty_master_getattr', 'pty_master_setattr', 'pty_master_ended', ...HOSTCALL]) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
   for (const name of PAGE_SOURCE) (m as PlainMod & Dyn)[`_armu_wasm_${name}`] = x[`armu_wasm_${name}`];
   for (const name of FETCH) (m as PlainMod & Dyn)[`_armu_wasm_linux_${name}`] = x[`armu_wasm_linux_${name}`];
@@ -1470,6 +1477,12 @@ class HostcallStateImpl extends CpuStateImpl implements HostcallState {
     this.#session = session;
   }
   get bytes(): DataView { return new DataView(this.#session.buffer(), this.at, STATE_SIZE); }
+  #words?: Uint32Array;
+  registerWords(): Uint32Array {
+    const buffer = this.#session.buffer();
+    if (this.#words?.buffer !== buffer) this.#words = new Uint32Array(buffer, this.at, STATE_SIZE / 4);
+    return this.#words;
+  }
 }
 
 // A run in progress. state is "running", "saving" while the function of save() has not settled, "saved" (stopped, only free() is left), "failed" (an
@@ -1628,7 +1641,10 @@ class SessionImpl implements Session {
   // fewer than bytes.length where the memory of the process ends (linux.h says what counts). A pid that names no live process throws, and so does a page
   // that a fetching page source does not give at once (ARMU_ERR_UNIMPL: a write then writes nothing of that chunk). Between two steps.
   memRead(pid: number, addr: number | bigint, bytes: Uint8Array): number {
-    return this.memCopy(pid, addr, bytes, false);
+    const mark = this.log?.entries.length;
+    const count = this.memCopy(pid, addr, bytes, false);
+    if (this.log?.live) this.log.read(pid, BigInt(addr), bytes, count, mark!);
+    return count;
   }
   memWrite(pid: number, addr: number | bigint, bytes: Uint8Array): number {
     const mark = this.log?.entries.length;
@@ -1789,6 +1805,20 @@ class SessionImpl implements Session {
   get driverStop(): Extract<Outcome, { kind: 'stop' }> | undefined {
     return this.ended && this.ended !== 'module' ? stopOutcome('host', this.ended.message, this.ended.pid) : undefined;
   }
+  attachLog(log: Log): void {
+    log.session = this;
+    log.stream = a => this.replayStream(a);
+    if (!log.live) {
+      this.m.holdsConnection = () => log.held;
+      const limit = this.m._armu_wasm_linux_replay_limit?.(this.p);
+      log.limit = instructions => {
+        if (!limit) unsupported('seeking inside a step with this module');
+        this.views();
+        this.words!.setBigUint64(address(limit), instructions, true);
+      };
+    }
+  }
+
   boundary(): void {
     this.log?.boundary(this.m._armu_wasm_linux_instructions(this.p), this.m._armu_wasm_linux_pc(this.p));
   }
@@ -1827,7 +1857,7 @@ class SessionImpl implements Session {
       if (r !== 0) throw new ArmuserError(r === 1 ? 'ERR_ARMUSER_STATE' : 'ERR_ARMUSER_BUSY', 'the module did not step the run');
       if (m.shared) checkStacks(this);
       const outcome = this.outcomeAt(ptr);
-      this.log?.endStep(outcome, this.charged());
+      if (this.log?.live) this.log.endStep(outcome, this.charged());
       this.boundary();
       if (outcome.kind === 'exit' || outcome.kind === 'signal' || outcome.kind === 'stop') this.ended = 'module';
       this.pump();
@@ -2564,6 +2594,21 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
       directMmap: options.directMmap ?? false, waitForSignal: options.waitForSignal ?? false, stdioPty: size && { rows: size.rows, columns: size.columns },
       fds: 'fds' in options ? options.fds : undefined,
     } });
+    if (log.snapshot) {
+      const snapshot = log.snapshot;
+      log.snapshot = undefined;
+      await writeSnapshot(m, print, snapshot);
+      if (!m._armu_wasm_linux_replay_restore) unsupported('replay checkpoints with this module');
+      if (m._armu_wasm_linux_replay_restore(snapshot.handle) !== 0) throw new ArmuserError('ERR_ARMUSER_FORMAT', 'invalid replay checkpoint');
+      m.compiled?.giveSlots();
+      const session = new SessionImpl(m, snapshot.handle, print, why, host);
+      session.attachLog(log);
+      if (core) m.coreSource = log.core(() => ARMU_ERR_HOST);
+      else if (!path) session.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };
+      session.log = log;
+      session.boundary();
+      return finishRestore(session, undefined, undefined, undefined, code);
+    }
   }
   if (size !== undefined) checkPtyExports(m);
   if (monotonicPassthrough && !m._armu_wasm_linux_new_with_options) throw new ArmuserError('ERR_ARMUSER_UNIMPL', 'this module cannot set monotonicPassthrough');
@@ -2589,11 +2634,7 @@ export async function start(options: Starting<StartOptions> | Starting<CoreStart
   if (cwdPtr) m._free(cwdPtr);
   if (groupsPtr) m._free(groupsPtr);
   const s = new SessionImpl(m, p, print, why, host);
-  if (log) {
-    log.session = s;
-    log.stream = (a) => s.replayStream(a);
-    if (!log.live) m.holdsConnection = () => log.held;
-  }
+  if (log && p) s.attachLog(log);
   if (core === undefined && path === undefined) s.program = { name: String(argv[0] ?? ''), bytes: elf, buildId: buildId(elf) };
   // A program that cannot be loaded is no run: the session is freed and start rejects, with the code of the refusal.
   const refuse = (code: ArmuserErrorCode | (string & {}), message: string): ArmuserError => {
@@ -2764,6 +2805,18 @@ export async function restore(options: {
   m.fetchPages = fetchPages ?? null;
   if (print === null) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', why ?? 'the build of this module is not known: give the fingerprint option with the module');
   if (compact) return restoreCompact({ m, print, why, host, parsed, head: (snapshot as Pick<CompactSnapshot, 'format' | 'head'>).head, pageSource, residentLimitBytes, swapOut, waitForSignal, code });
+  await writeSnapshot(m, print, snapshot);
+  const stop = snapshot.driverStop;
+  m.pageSource = pageSource ?? null;
+  afterRestore(m, snapshot.handle);
+  // The memory holds the range of slots of compiled code of the instance that wrote it: the core gets this instance's (compiled.ts).
+  m.compiled?.giveSlots();
+  const session = new SessionImpl(m, snapshot.handle, print, why, host);
+  if (stop) session.ended = { message: stop.message, pid: stop.pid };
+  return finishRestore(session, residentLimitBytes, swapOut, waitForSignal, code);
+}
+
+async function writeSnapshot(m: PlainMod, print: string, snapshot: Snapshot | SparseSnapshot | ArrivingSnapshot): Promise<void> {
   if (snapshot?.format !== SNAPSHOT_FORMAT || typeof snapshot.fingerprint !== 'string') throw new ArmuserError('ERR_ARMUSER_FORMAT', 'the snapshot has no build fingerprint of this format');
   if (snapshot.fingerprint !== print) throw new ArmuserError('ERR_ARMUSER_FINGERPRINT', `the snapshot is of another build of the module (snapshot ${snapshot.fingerprint}, module ${print})`);
   const sparse = (snapshot as SparseSnapshot | ArrivingSnapshot).pages !== undefined, arriving = sparse && typeof (snapshot as ArrivingSnapshot).pages?.[Symbol.asyncIterator] === 'function';
@@ -2819,13 +2872,6 @@ export async function restore(options: {
   } catch {
     throw malformed('a global does not take its value');
   }
-  m.pageSource = pageSource ?? null;
-  afterRestore(m, snapshot.handle);
-  // The memory holds the range of slots of compiled code of the instance that wrote it: the core gets this instance's (compiled.ts).
-  m.compiled?.giveSlots();
-  const session = new SessionImpl(m, snapshot.handle, print, why, host);
-  if (stop) session.ended = { message: stop.message, pid: stop.pid };
-  return finishRestore(session, residentLimitBytes, swapOut, waitForSignal, code);
 }
 
 // The options of compiled code given to a run before it runs (compiled.ts). A module without compiled code takes none: the Emscripten module has none.

@@ -53,6 +53,10 @@ pub(crate) struct HostState {
     pub mono_last: Cell<i64>,   // the last value the guest's monotonic clock gave (Host::clock)
     pub objects: Cell<u64>,     // the shared objects made since the run began (shared.rs)
     pub ran_ns: Cell<u64>,      // the CPU time every thread of every process has run since the run began (the user time of /proc/stat)
+    #[cfg(target_family = "wasm")]
+    pub replay_limit: Cell<u64>,
+    #[cfg(target_family = "wasm")]
+    pub replay_restore: Cell<bool>,
     pub(crate) locks: RefCell<crate::lock::Locks>, // the record locks of every process
     pub(crate) ofd_holders: Cell<i64>,
     pub(crate) shared_maps: RefCell<crate::lock::SharedMaps>, // the files that processes map MAP_SHARED as copies (mm.rs)

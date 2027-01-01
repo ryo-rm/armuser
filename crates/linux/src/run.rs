@@ -348,6 +348,20 @@ struct Handle {
 }
 
 impl ArmuLinux {
+    /// Between steps, give the Wasm loader the instruction limit it can also lower from a host import.
+    #[cfg(target_family = "wasm")]
+    #[doc(hidden)]
+    pub fn replay_limit(&self) -> *mut u64 {
+        self.state.replay_limit.as_ptr()
+    }
+
+    /// Restoring a replay keeps the same host, including its clock and open connections.
+    #[cfg(target_family = "wasm")]
+    #[doc(hidden)]
+    pub fn replay_restore(&self) {
+        self.state.replay_restore.set(true);
+    }
+
     /// Instruction count and selected PC between steps of a single-threaded run.
     #[doc(hidden)]
     pub fn position(&self) -> (u64, u64) {

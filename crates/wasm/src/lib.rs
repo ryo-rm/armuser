@@ -502,6 +502,19 @@ pub unsafe extern "C" fn armu_wasm_linux_host_failed(p: *mut ArmuLinux) {
     armuser_linux::host_failed(p)
 }
 
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub extern "C" fn armu_wasm_linux_replay_limit(p: &ArmuLinux) -> *mut u64 {
+    p.replay_limit()
+}
+
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub unsafe extern "C" fn armu_wasm_linux_replay_restore(p: *mut ArmuLinux) -> i32 {
+    (*p).replay_restore();
+    armu_wasm_linux_after_restore(p)
+}
+
 // Called only between steps, before any embedder actions at this boundary.
 #[no_mangle]
 pub extern "C" fn armu_wasm_linux_instructions(p: &ArmuLinux) -> u64 {

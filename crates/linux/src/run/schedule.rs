@@ -250,6 +250,10 @@ impl ArmuLinux {
         if budget != 0 && *used >= budget {
             return Turn::Step(ARMU_LINUX_YIELD);
         }
+        #[cfg(target_family = "wasm")]
+        if self.state.ran_ns.get() >= self.state.replay_limit.get() {
+            return Turn::Step(ARMU_LINUX_YIELD);
+        }
         self.check();
         if rotation.is_none() {
             if let Some(at) = self.procs.iter().position(|p| p.mem.is_short()) {

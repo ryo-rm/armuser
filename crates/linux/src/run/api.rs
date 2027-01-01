@@ -116,6 +116,12 @@ pub unsafe extern "C" fn armu_linux_after_restore(p: *mut ArmuLinux) -> i32 {
         return ARMU_ERR_BUSY;
     }
     (*p).inbound(Inbound::AfterRestore);
+    #[cfg(target_family = "wasm")]
+    if shared.replay_restore.replace(false) {
+        let r = jit::restoring(p, jit::after_restore);
+        shared.running.set(false);
+        return r;
+    }
     let r = jit::restoring(p, after_restore_held);
     shared.running.set(false);
     if r == ARMU_OK {
