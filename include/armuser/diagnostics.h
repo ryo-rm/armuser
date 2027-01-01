@@ -219,7 +219,8 @@ int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn 
    (linux.h, "Snapshot and restore"), a pipe with its bytes. The monotonic clock continues from the core unless the new configuration
    enables monotonic_passthrough. For a core without elapsed time the saved monotonic reading is the guest time. Changing this setting
    preserves the remaining time of interval timers. Only when both runs enable it does ITIMER_REAL keep its absolute host deadline.
-   A core without the setting counts as having it off. A thread that waited in a system call runs the call again at its svc.
+   A core without the setting counts as having it off. A thread still waiting in a system call runs the call again at its svc.
+   For a completed futex wait the core holds the return value in x0 and the address after the svc in pc, even before the thread runs again.
    A core holds one process. The writer keeps the original parent in the standard notes and uses 1 for a parent left behind in the
    ARMUSER note. Version 1 cores without task counters can name that original parent in all notes. Restart uses 1 for it too.
    Without an ARMUSER note, restart uses 1 for a valid parent outside the core, whether given by NT_PRPSINFO or the first NT_PRSTATUS.
@@ -231,7 +232,7 @@ int32_t armu_linux_core_write(armu_linux *p, int64_t pid, armu_elf_core_sink_fn 
    exited and not waited for), a working directory or an open file whose name was removed, POSIX timers, a shared mapping, a vfork in progress, queued real-time signals, an eventfd, epoll set,
    socket or other file of a kind of its own, a descriptor of a symbolic link itself, and a thread waiting in a host call, a vfork,
    a pseudoterminal read, a socket transfer with saved state, a partial write, a call whose descriptor no longer names the same open file,
-   or with the result of a wait to return. The user and group of the note must be those of the configuration, the access mode of a stream
+   or with the result of another kind of wait to return. The user and group of the note must be those of the configuration, the access mode of a stream
    the one the run gave it, and the status flags of each file those its open or pipe2 gave as F_SETFL changes them, else ARMU_ERR_FORMAT: a core gives the run nothing that a guest could not have reached by running. Credentials beyond the effective user and group, the
    supplementary groups, resource limits, what prctl and personality keep, F_SETOWN and F_SETSIG, and which programs and written files
    ETXTBSY protects start anew.

@@ -73,8 +73,8 @@
    The wakes at the end of a thread (its robust list and its clear-child-tid word) are without the flag. Waiters wake in the order they began to wait. A timeout runs on the clock of
    the host: relative for FUTEX_WAIT, a point of the monotonic clock for FUTEX_WAIT_BITSET, or of the realtime clock with FUTEX_CLOCK_REALTIME.
    The priority-inheritance operations are ENOSYS.
-   Waiting. A thread waits for a futex, for a sleep (nanosleep, clock_nanosleep), for a pipe, for a child or for the host (a read or a write of a
-   standard stream or of a connection outside the run that the host answers with ARMU_ERRNO_EAGAIN, a connect it has not made yet, a wait for events on one), and the others run meanwhile. When every thread of every
+   Waiting. A thread waits for a futex, for a sleep (nanosleep, clock_nanosleep), for a pipe, for a child or for the host (a read or a write of an
+   inherited stream or of a connection outside the run that the host answers with ARMU_ERRNO_EAGAIN, a connect it has not made yet, a wait for events on one), and the others run meanwhile. When every thread of every
    process waits, armu_linux_step asks the host to sleep until the earliest deadline (armu_host.sleep), or returns ARMU_LINUX_WAIT: when the host
    does not sleep, and when no wait has a deadline and a thread waits for the host. When no wait has a deadline and none is for the host, the run
    stops as a deadlock unless signal waiting is enabled or an outside terminal master can wake a foreground job.
@@ -186,7 +186,7 @@
    A process of the run has exe, cwd, root, fd/, fdinfo/, cmdline and environ (as the program started with them), comm (a thread may write those of
    its process), stat, statm, status, maps, limits, auxv, cgroup ("0::/"), mounts, mountinfo, and task/TID/ with the files of a thread. The link of a descriptor
    whose file has no path reads pipe:[n], socket:[n], anon_inode:[eventfd] (eventpoll, timerfd, signalfd, pidfd, mqueue), "/memfd:NAME (deleted)", or /dev/null,
-   /dev/tty, a pipe or a socket for a standard stream; opening the link gives a new end of a pipe, a new open file of a memfd, the same open file for a standard
+   /dev/tty, a pipe or a socket for an inherited stream; opening the link gives a new end of a pipe, a new open file of a memfd, the same open file for an inherited
    stream, and ENXIO for the others. The first program is given as bytes: its exe is the file that argv[0] names (searched along PATH) when that file has the
    same size as the program starts, and is not there otherwise. environ, auxv, maps, smaps, fdinfo and the links are read by the process itself, by one whose
    filesystem ids are the ids of the process, and by a privileged one; after PR_SET_DUMPABLE 0, only by itself and by a privileged one. The files keep their owner,
@@ -303,7 +303,7 @@
    F_SETOWN, F_SETOWN_EX and F_SETSIG (kept and read back; no SIGIO is sent), and a
    resource limit the layer does not enforce (kept and read back). F_SETPIPE_SZ keeps the capacity at 65536 bytes for requests up to that size.
    It returns EPERM for larger requests through 2^31 and EINVAL above that, using the low 32 bits of the argument.
-   No SIGIO is sent, so F_SETFL or FIOASYNC that turns on O_ASYNC of a pipe, a socket, a character device or a standard stream stops the run; a file
+   No SIGIO is sent, so F_SETFL or FIOASYNC that turns on O_ASYNC of a pipe, a socket, a character device or an inherited stream stops the run; a file
    has nothing to signal and keeps the flag as its open gave it. F_SETFL that changes O_APPEND of a host file opens it again by its path, and stops
    the run for one that its path no longer reaches, one a shared mapping writes through, a directory or a device. A limit that would be passed without the layer noticing is not taken: lowering
    RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_NPROC or RLIMIT_SIGPENDING below its default stops the run.
@@ -425,7 +425,7 @@
    can acquire one. A process with a controlling pseudoterminal sees it at /dev/tty even when the host has that name. Otherwise the host's entry
    takes precedence. With neither, opening /dev/tty fails with ENXIO.
 
-   Devices of the host. With armu_linux_config.host_devices 1, a standard stream and a character device that the host opened by path, whose major
+   Devices of the host. With armu_linux_config.host_devices 1, an inherited stream and a character device that the host opened by path, whose major
    number is not 1, are devices of the host. The layer forwards their ioctl requests to armu_host.ioctl, except FIOCLEX,
    FIONCLEX and FIONBIO, which the layer keeps. The host reads and writes the guest memory of the call with armu_linux_ioctl_read and
    armu_linux_ioctl_write, from inside that function. The layer translates no structure: the call says the ELF class of the caller (armu_host_ioctl_call.bits),
@@ -737,8 +737,8 @@ const char *armu_linux_message(const armu_linux *p);
    each other host file again at the first use of it, at the position it kept. The layer does not close a handle of the run that was snapshotted, so a host that outlives it drops them itself. If the saved path cannot be
    reopened or fstat reports a different inode, its first use stops the run by name (host.h, "File descriptors"). For a regular file or directory both hosts must
    also report the same nonzero file_identity on its open handle (host.h, armu_host_stat). An unknown identity stops the first operation that requires the host file, before the guest
-   reads or writes it or uses a restored directory as the base for a relative path. Hosts returning the same inode and identity for different files make them indistinguishable. Standard streams
-   use the new host's handles. A directory that was removed while a descriptor held it cannot be reopened: the first call that needs its handle
+   reads or writes it or uses a restored directory as the base for a relative path. Hosts returning the same inode and identity for different files make them indistinguishable.
+   A directory that was removed while a descriptor held it cannot be reopened: the first call that needs its handle
    stops the run by name. Reads and writes use the reopened handle. For a host operation by path, such as a lookup relative to a restored
    directory descriptor, the layer checks the saved name before using it. The embedder must prevent a concurrent change of that name between
    the check and the path operation. The contents of a file are the host's: a directory
@@ -912,7 +912,7 @@ int32_t armu_linux_fetch_path(const armu_linux *p, size_t index, void *buf, size
    counts ARMU_LINUX_CALL_COST for it, as the layer charges a system call. The turn of a held thread is charged
    ARMU_LINUX_CALL_COST like that of any waiting thread, so a step with held threads returns within its budget too. A thread that calls the host
    in a loop loses its turn to the other threads after as many calls as one that makes system calls. A host call ends the stretch of its thread as a
-   system call does, so with exact_budget the schedule is a function of the instructions and of the answers of the embedder.
+   system call does, so the schedule is a function of the instructions and of the answers of the embedder.
    The end of the run. Once the run has ended (ARMU_LINUX_EXIT, ARMU_LINUX_STOP) no thread is parked.
    Snapshot. A snapshot may be taken while threads are parked, as at any time between two steps: which threads are parked, held or not, their
    registers and the last event are state of the layer and are restored exactly. What the embedder knows of the calls in progress (what an address

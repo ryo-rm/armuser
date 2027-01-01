@@ -80,7 +80,7 @@
    Threads. One set is used by one thread at a time.
    Strings. The names the set returns (armu_so_message_symbol, armu_so_needed, armu_so_name, armu_so_soname, armu_so_addr, armu_so_unresolved) are NUL-terminated and owned by
    the set: the caller copies one that it keeps beyond the lifetime each declaration states.
-   Versions. As cpu.h says: a release may add and removes or changes nothing. armu_so_config is read by its size and grows only at its end; the other structures here are the records of one item and keep their layout. */
+   Versions. armu_so_config is read by its size and grows only at its end. The other structures here are the records of one item and keep their layout. */
 #ifndef ARMUSER_SO_H
 #define ARMUSER_SO_H
 #include <stddef.h>
@@ -97,9 +97,11 @@ enum { ARMU_SO_NONE = 1 };      /* nothing there: no such symbol, no object at t
 enum { ARMU_SO_GLOBAL = 0 };    /* the scope whose definitions every object of the set sees */
 #define ARMU_SO_ANY UINT32_MAX  /* armu_so_sym: the objects of the global scope; armu_so_fini_list: every object */
 
-/* Called for a symbol that no object searched for the reference defines (see Symbols). referrer is the index armu_so_add or armu_so_add_scope
-   returned for the object that makes the reference. name is NUL-terminated and valid during the call; info is the
-   st_info byte of the reference (binding << 4 | type; type 2 is a function, 1 an object, 0 unknown). Return 1 with *addr set, or 0 to decline. It is
+/* Called for a symbol that no object searched for the reference defines (see Symbols).
+   For a four-argument resolver, insert uint32_t referrer between user and name and recompile, even if the callback ignores it.
+   referrer is the index armu_so_add or armu_so_add_scope returned for the object that makes the reference.
+   name is NUL-terminated and valid during the call. info is the st_info byte of the reference (binding << 4 | type, where type 2 is a function,
+   1 an object and 0 unknown). Return 1 with *addr set, or 0 to decline. It is
    called once per reference, so the same name may come again. It must not call an armu_so_* function on the set being relocated. On WebAssembly it
    must be a C function linked into the module. */
 typedef int32_t (*armu_so_resolve_fn)(void *user, uint32_t referrer, const char *name, uint32_t info, uint64_t *addr);

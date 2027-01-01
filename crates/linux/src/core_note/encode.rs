@@ -12,7 +12,8 @@ type Written = Result<(), i32>;
 fn thread_wait(q: &Proc, t: &Thread) -> WaitNote {
     let carried = matches!(t.wait, Wait::None | Wait::Retry | Wait::Poll) || t.parked();
     let posted = matches!(t.worker, Worker::Posted { ended, .. } if ended.result != ARMU_OK || ended.kind != ARMU_EV_YIELD);
-    if !carried || posted || t.done.is_some() || t.wrote != 0 || t.partial_send.is_some() || t.batch_deadline.is_some() {
+    let pending = t.done.is_some() && t.completed_futex().is_none();
+    if !carried || posted || pending || t.wrote != 0 || t.partial_send.is_some() || t.batch_deadline.is_some() {
         return WaitNote::Uncarried;
     }
     if t.stream.as_ref().is_some_and(|w| !w.restartable()) {

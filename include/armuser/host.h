@@ -77,7 +77,7 @@
    that cannot take bytes into a file before it holds what the file has) and ftruncate (likewise, for a size above 0). The function has then done
    nothing: no byte moved, the position and the file are as they were. Everything else about the file is at hand from the start: open, stat,
    fstat, seek, readdir and the other functions answer from what the host knows of the file without its contents (its size among it), and never
-   with this value; a standard stream, a stream of connect and an endpoint of datagrams say "not now" (ARMU_ERRNO_EAGAIN), never this.
+   with this value; an inherited stream, a stream of connect and an endpoint of datagrams say "not now" (ARMU_ERRNO_EAGAIN), never this.
    The guest never sees it. The layer ends the step: armu_linux_step returns ARMU_LINUX_FETCH, the embedder learns what is wanted from
    armu_linux_fetch_requests (linux.h, "Fetch": the host fd, the path the file was opened by, and the range of the file the system call needs),
    brings the contents into its host, and calls armu_linux_step again; the system call that needed them is then made again from its start, as if it
@@ -287,7 +287,7 @@ typedef struct armu_host {
   uint32_t reserved;  /* 0, else ARMU_ERR_ARG */
   void *user;  /* passed back as the first argument of every function */
   /* Read or write at most n bytes at the position of fd and advance it. They return the number of bytes moved. A read returns 0 at the end of the file.
-     ARMU_ERRNO_EAGAIN from a standard stream is "not now" (above). ARMU_HOST_FETCH_FIRST from a file opened by its path is "fetch first" (above): nothing moved. */
+     ARMU_ERRNO_EAGAIN from an inherited stream is "not now" (above). ARMU_HOST_FETCH_FIRST from a file opened by its path is "fetch first" (above): nothing moved. */
   int32_t (*read)(void *user, int32_t fd, void *buf, size_t n);
   /* ARMU_ERRNO_EPIPE from write means the read end is closed. The writing guest thread gets SIGPIPE. If the call returns, it reports
      the bytes already written by this system call, or EPIPE if none were written. */
@@ -390,7 +390,7 @@ typedef struct armu_host {
      18), and return its whole length, which may be more than n: the bytes beyond n are dropped with the datagram. ARMU_ERRNO_EAGAIN when none has
      arrived. The layer takes a length above 65535 as 65535. It does not wait. */
   int32_t (*recvfrom)(void *user, int32_t fd, void *name, size_t name_len, void *buf, size_t n);
-  /* Optional, and called only with armu_linux_config.host_devices 1 ("Devices of the host" in linux.h). The ioctl of a guest on fd, a standard stream
+  /* Optional, and called only with armu_linux_config.host_devices 1 ("Devices of the host" in linux.h). The ioctl of a guest on fd, an inherited stream
      or a character device that the host opened by path. Returns the result of the ioctl (>= 0), a negated errno (ARMU_ERRNO_ENOTTY for a request the
      device does not know), ARMU_HOST_NOT_NOW (above), or ARMU_HOST_FETCH_FIRST exactly as armu_linux_ioctl_read or _write returned it, having changed
      nothing: the host reads its inputs and touches its output range before it acts, and the call is made again after the fetch (linux.h, "Devices of the

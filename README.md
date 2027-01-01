@@ -70,6 +70,11 @@ In JavaScript, `withDevices` and `terminal` of `@armuser/linux/devices` lay them
 
 [Devices](packages/linux/README.md#devices)
 
+## Record and replay
+
+[`@armuser/linux`](packages/linux/README.md#record-and-replay) can record a run and replay it with any engine.
+Seek to a step, a tape entry or an instruction count, optionally from a checkpoint.
+
 ## Small memory
 
 A restored guest loads each page from its snapshot on demand.

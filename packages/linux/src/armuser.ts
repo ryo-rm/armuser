@@ -167,9 +167,7 @@ export interface HostcallEvent {
 
 export interface DriveOptions {
   /**
-   * Stop the run once the charges of its steps reach this many. A step charges the instructions the guest ran and 1024 for each system call and
-   * each turn of a waiting thread (armu_linux_step in linux.h), so the limit ends a guest that computes, one that makes a system call in every turn of a
-   * loop, and one that sleeps on a host with a virtual clock. Default: no limit.
+   * Stop the run once the charges of its steps reach this many (see `Session.step`). By default there is no limit.
    */
   budget?: number;
   /** Rejects the run with `signal.reason` when it aborts. It is checked between the steps of the run, each of which returns within its budget, and it ends a wait for the host. */
@@ -518,9 +516,9 @@ export interface Session extends Disposable {
   /** The fingerprint of the build, or null for a module that could not be hashed. */
   readonly fingerprint: string | null;
   /**
-   * One step: runs the guest until its charges reach `budget` (default 0: no limit) and returns the outcome. It returns within the budget whatever the
-   * guest does: instructions are charged, and 1024 for each system call and each turn of a waiting thread. After an exit, a signal or a stop every later
-   * step returns the same outcome. This includes a stop from `drive`, even after restore.
+   * Run the guest until an event or until charges reach `budget` (default 0 for no limit). Each instruction costs one unit and adds one nanosecond
+   * to thread and process CPU time. Each system call, host call, fault, signal acted on or turn spent waiting costs 1024 units of budget only.
+   * After an exit, a signal or a stop every later step returns the same outcome. This includes a stop from `drive`, even after restore.
    * Throws an ArmuserError (ERR_ARMUSER_STATE) if the session is not running, one (ERR_ARMUSER_INTERNAL) when an attached
    * worker overflowed its stack (`attachWorkers`), which fails the session, and a RangeError unless `budget` is a whole number from 0 to 4294967295.
    * A later release may take an options object in place of the number.
