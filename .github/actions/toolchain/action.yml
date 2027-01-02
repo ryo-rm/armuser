@@ -3,7 +3,7 @@ description: The tools of mise.toml (the one mise-action of the repository), the
 
 inputs:
   preset:
-    description: "native, wasm32, wasm64 or wasi32; 'none' installs the tools of mise.toml only (and the nightly Rust toolchain if `nightly` says so)."
+    description: "Choose native, wasm32, wasm64 or wasi32 for CMake, rust or javascript for one language, or none for mise tools alone."
     default: 'none'
   tools:
     description: "The tools of mise.toml to install, separated by spaces; empty installs every tool of the file."
@@ -12,7 +12,7 @@ inputs:
     description: "'true' installs the nightly Rust toolchain that the Emscripten presets name, with rust-src (the presets wasm32 and wasm64 always do), and sets RUST_NIGHTLY to its name."
     default: 'false'
   emscripten:
-    description: "'true' installs Emscripten and the AArch64 guest tools for the native preset too (the wasm presets always have them)."
+    description: "'true' installs the SDK even without a WebAssembly preset."
     default: 'false'
   build:
     description: "CMake build preset for the Cargo cache. Empty disables it."
@@ -21,16 +21,18 @@ inputs:
     description: "'true' enables the shared TLC jar cache."
     default: 'false'
   cache:
-    description: "'false' disables the caches managed by this action."
+    description: "'false' disables tool and build caches. CMake verifies downloaded inputs on every use."
     default: 'true'
 
 runs:
   using: composite
   steps:
-    - name: Name the Emscripten version
+    - name: Identify the pinned toolchains
       shell: bash
       run: |
         {
+          sed -n 's/^channel = "\(.*\)"$/RUST_STABLE=\1/p' rust-toolchain.toml
+          jq -er '.configurePresets[] | select(.name == "emscripten") | "RUST_NIGHTLY=" + .cacheVariables.ARMU_NIGHTLY' CMakePresets.json
           echo "EMSCRIPTEN_VERSION=7.0.3"
           # Commit of the tag 7.0.3 of github.com/emscripten-core/emsdk.
           echo "EMSCRIPTEN_SDK_COMMIT=6f5f24bb9f054458008a460357f4c012f5808513"
@@ -41,10 +43,11 @@ runs:
       uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
       with:
         install_args: ${{ inputs.tools }}
+        cache: ${{ inputs.cache }}
         version: 2026.12.3
 
     - name: Install bsdtar for the Debian example tests
-      if: runner.os == 'Linux' && inputs.preset == 'wasm32'
+      if: runner.os == 'Linux' && github.job == 'javascript'
       shell: bash
       run: |
         sudo apt-get update
@@ -56,38 +59,59 @@ runs:
       working-directory: cmake/guest-clang
       run: mise install --locked conda:clang-23
 
-    # rust-toolchain.toml pins the stable toolchain; the nightly of wasm64 and of the plain module over a shared memory of wasm32 is the cache variable
-    # ARMU_NIGHTLY of the hidden preset emscripten in CMakePresets.json.
-    - name: Rust toolchains
-      if: inputs.preset != 'none' || inputs.nightly == 'true'
-      shell: bash
-      env:
-        PRESET: ${{ inputs.preset }}
-        NIGHTLY: ${{ inputs.nightly }}
-      run: |
-        set -euo pipefail
-        if [ "$PRESET" != none ]; then rustup toolchain install --profile minimal; fi
-        if [ "$PRESET" = wasm32 ] || [ "$PRESET" = wasm64 ] || [ "$NIGHTLY" = true ]; then
-          nightly=$(jq -er '.configurePresets[] | select(.name == "emscripten") | .cacheVariables.ARMU_NIGHTLY' CMakePresets.json)
-          rustup toolchain install "$nightly" --profile minimal --component rust-src
-          echo "RUST_NIGHTLY=$nightly" >> "$GITHUB_ENV"
-        fi
+    # Cache only pinned rustup toolchains, never the runner's Cargo home.
+    - name: Cache stable Rust
+      if: inputs.cache == 'true' && inputs.preset != 'none' && inputs.preset != 'javascript'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.rustup/toolchains/${{ env.RUST_STABLE }}-*
+        key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
 
-    # The downloads of the fixtures (cmake/fetch.cmake); the key changes with the files that name them.
-    - name: Cache the downloads
-      if: inputs.preset != 'none' && (inputs.preset != 'native' || inputs.emscripten == 'true') && inputs.cache == 'true'
+    - name: Cache nightly Rust
+      if: inputs.cache == 'true' && (inputs.preset == 'wasm32' || inputs.preset == 'wasm64' || inputs.nightly == 'true')
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.rustup/toolchains/${{ env.RUST_NIGHTLY }}-*
+        key: rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_NIGHTLY }}-${{ inputs.nightly }}
+
+    - name: Install stable Rust
+      if: inputs.preset != 'none' && inputs.preset != 'javascript'
+      shell: bash
+      run: rustup toolchain install --profile minimal
+
+    - name: Install nightly Rust
+      if: inputs.preset == 'wasm32' || inputs.preset == 'wasm64' || inputs.nightly == 'true'
+      shell: bash
+      run: rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rust-src
+
+    # A key is immutable. A build that only fetches musl must not fill the key
+    # for the whole preset. The plain wasm32 job supplies the JavaScript inputs.
+    - name: Cache verified downloads
+      if: inputs.preset != 'none' && (inputs.emscripten == 'true' || startsWith(inputs.preset, 'was'))
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          build/ext
+          build/ext/*
           !build/ext/suites
-        # The preset is in the key: the presets fetch different files, and a key is saved once, so one shared key would freeze on whatever the first job to finish fetched.
-        key: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/tests.cmake', 'cmake/wasmtime.cmake', 'cmake/generated.cmake', 'tests/difftest/CMakeLists.txt', 'tests/e2e/inputs.cmake') }}
-        # An older cache is safe to restore: cmake/fetch.cmake checks every file by its hash and fetches the rest.
-        restore-keys: ext-${{ inputs.preset }}-${{ runner.os }}-${{ runner.arch }}-
+          !build/ext/*.lock
+          !build/ext/tla2tools.jar
+        key: ext-${{ inputs.preset }}-${{ runner.arch }}-${{ github.job }}-${{ inputs.build }}-${{ hashFiles('cmake/tests.cmake', 'cmake/wasmtime.cmake', 'cmake/generated.cmake', 'tests/difftest/CMakeLists.txt', 'tests/e2e/inputs.cmake') }}
+        restore-keys: |
+          ext-${{ inputs.preset }}-${{ runner.arch }}-${{ github.job == 'javascript' && 'wasm32-wasm32' || github.job }}-
+          ext-${{ inputs.preset }}-${{ runner.arch }}-
+
+    # FetchContent verifies the archive before extracting it into the build tree.
+    - name: Cache doctest
+      if: inputs.preset != 'none' && (inputs.emscripten == 'true' || startsWith(inputs.preset, 'was'))
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          build/*/_deps/doctest-subbuild/doctest-populate-prefix/src/*.tar.gz
+          build/*/_deps/doctest-tmp/*.tar.gz
+        key: doctest-${{ (inputs.tlc == 'true' && inputs.preset == 'native') && 'proofs' || inputs.preset }}-${{ hashFiles('cmake/tests.cmake') }}
 
     - name: Cache Emscripten
-      if: inputs.preset != 'none' && (inputs.preset != 'native' || inputs.emscripten == 'true') && inputs.cache == 'true'
+      if: (inputs.emscripten == 'true' || startsWith(inputs.preset, 'was')) && inputs.cache == 'true'
       id: emsdk-cache
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -96,7 +120,7 @@ runs:
 
     # emsdk at the pinned commit installs the SDK and its Node.
     - name: Install Emscripten
-      if: inputs.preset != 'none' && (inputs.preset != 'native' || inputs.emscripten == 'true') && steps.emsdk-cache.outputs.cache-hit != 'true'
+      if: (inputs.emscripten == 'true' || startsWith(inputs.preset, 'was')) && steps.emsdk-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         git init -q emsdk
@@ -110,7 +134,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: build/ext/tla2tools.jar
-        key: tla2tools-${{ hashFiles('proofs/CMakeLists.txt') }}
+        key: tla2tools-${{ hashFiles('proofs/CMakeLists.txt', 'cmake/compiled_modules.cmake') }}
         restore-keys: tla2tools-
 
     - name: Identify the Cargo build
@@ -136,7 +160,7 @@ runs:
         restore-keys: ${{ steps.cargo.outputs.prefix }}
 
     - name: Locate the pnpm store
-      if: inputs.cache == 'true' && github.workflow == 'ci' && inputs.preset != 'none'
+      if: inputs.cache == 'true' && github.workflow != 'release' && inputs.preset != 'none' && inputs.preset != 'rust'
       id: pnpm
       shell: bash
       run: |
@@ -144,14 +168,14 @@ runs:
         echo "store=$store" >> "$GITHUB_OUTPUT"
 
     - name: Cache the pnpm store
-      if: inputs.cache == 'true' && github.workflow == 'ci' && inputs.preset != 'none'
+      if: inputs.cache == 'true' && github.workflow != 'release' && inputs.preset != 'none' && inputs.preset != 'rust'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm.outputs.store }}
         key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml') }}
 
     - name: pnpm, and the packages of the workspace
-      if: inputs.preset != 'none'
+      if: inputs.preset != 'none' && inputs.preset != 'rust'
       shell: bash
       run: |
         set -euo pipefail

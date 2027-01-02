@@ -20,8 +20,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The signer tags the squash commit on main with the tree tested by the release PR.
   check:
-    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     outputs:
       tag: ${{ steps.source.outputs.tag }}
       commit: ${{ steps.check.outputs.commit }}

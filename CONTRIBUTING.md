@@ -125,11 +125,11 @@ This compares every form the host can run and replays the recorded vectors throu
 
 ### Release comparison
 
-Open the release pull request from a `release/*` branch of this repository against `main`. Keep it up to date with `main`. Wait for all jobs to pass.
+Open the release pull request from a `release/*` branch of this repository against `main`. Branch protection requires the branch to be up to date before merging. If `main` advances, update the branch and wait for all checks on the new revision.
 
-CI runs the full push matrix, the complete `proofs` preset, the Rust proofs, syscall suites and the AArch64 hardware comparison. Four shards check the standalone TLC models. The debug assertions job runs the trace checks. A manual dispatch also runs the hardware comparison.
+[CI](.github/workflows/ci.yml) tests the pull request merge tree. Release checks cover the native, WebAssembly and WASI presets, both Node versions, compiled code on both hosts, the complete `proofs` preset, Rust proofs, syscall suites and the AArch64 hardware comparison. Two shards check the standalone TLC models. The debug assertions job checks the traces. Kani runs on x86-64 for pull requests and on both Linux architectures in weekly and manual runs. A manual CI run also runs the hardware comparison and syscall suites.
 
-The AArch64 jobs enable `ARMUSER_DIFFTEST_FULL`. CTest generates one seed-1 corpus from the revision and SHA-256 pins in [CMake](tests/difftest/CMakeLists.txt) and [the instruction data](cmake/generated.cmake). The 16 shards compare disjoint sets of forms. CI replays the merged vectors on native and wasm32.
+The AArch64 jobs enable `ARMUSER_DIFFTEST_FULL`. CTest generates one seed-1 corpus from the revision and SHA-256 pins in [CMake](tests/difftest/CMakeLists.txt) and [the instruction data](cmake/generated.cmake). Four jobs each run four of the 16 shards, which compare disjoint sets of forms. CI replays the merged vectors on native and wasm32.
 
 The harness treats CLRBHB as a comparable hint and probes LOR, and on macOS XS, where no OS flag exists. On Linux it always reports XS absent because runners may differ in it, so the recorded trials cover the XS form.
 
@@ -147,7 +147,7 @@ With `ARMUSER_DIFFTEST_RECORDED` enabled, CTest verifies the [SHA-256 pin](tests
 
 To refresh these vectors on a macOS host with all the features, take the distinct words of each form from the full corpus in corpus order. Group forms by the number of distinct words (1, 4 or 12). For each group, run `armuser_difftest` with seed 1, 12 cases per form and 240 divided by the word count for both single trials and vectors per case. Merge the groups in that order with `merge_vectors.ts` and clear the unused thread pointer at bytes 32 through 39. Pack the result as `recorded.bin` in `recorded.tar.xz` and update the SHA-256 pin.
 
-Once all checks pass, squash merge and put an annotated version tag on the resulting commit on `main`. GitHub must verify its signature except for `v1.0.0`, which may also be unsigned. Push CI on `main` runs independently.
+Once all release checks pass, squash merge. Tag only the resulting commit on `main` with the same Git tree as the tested pull request head. Compare the tree IDs with `git rev-parse "$tested_head^{tree}" "$squash_commit^{tree}"` using the two commit IDs. A different tree requires a new release pull request. CI runs once on the pull request. The [release workflow](.github/workflows/release.yml) verifies that the annotated version tag points directly to the release commit and that GitHub verifies its signature. Only `v1.0.0` may also be unsigned.
 
 ## Language
 

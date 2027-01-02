@@ -1,0 +1,86 @@
+name: kani
+
+on:
+  pull_request:
+    paths:
+      - 'crates/core/**'
+      - 'crates/elf/**'
+      - 'crates/linux/**'
+      - 'crates/linux_logic/**'
+      - 'crates/*/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain.toml'
+      - 'examples/core-rust/Cargo.toml'
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Both Linux hosts give the Kani harnesses the same 64-bit little-endian data model.
+  kani:
+    name: kani on ${{ matrix.os }} (shard ${{ matrix.shard }})
+    if: inputs.full || (!startsWith(github.head_ref, 'release/') && github.event.pull_request.changed_files <= 3000)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
+        shard: [1, 2, 3, 4, 5]
+    env:
+      KANI_SHA256: ${{ matrix.os == 'ubuntu-24.04' && '32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3' || '0042d2688bf1550270def4a79c96aaeea138631818cb4ab5480120f2d51a942c' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          tools: cmake
+          preset: rust
+
+      - name: Cache the Kani bundle, drivers and Rust toolchain
+        id: kani-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/ext/kani-*.tar.gz
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.rustup/toolchains/nightly-*-unknown-linux-gnu
+          key: kani-${{ env.KANI_SHA256 }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Install the Kani drivers
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked kani-verifier --version 0.68.0
+
+      - name: Set up the pinned Kani bundle
+        run: |
+          bundle=kani-0.68.0-$(uname -m)-unknown-linux-gnu.tar.gz
+          cmake -DFILE="build/ext/$bundle" -DSHA256="$KANI_SHA256" -DURL="https://github.com/model-checking/kani/releases/download/kani-0.68.0/$bundle" -P cmake/fetch.cmake
+          cargo kani setup --use-local-bundle "build/ext/$bundle"
+
+      # Sort by function name to spread expensive proofs from the same module
+      # across shards. The full path breaks ties in the same order on every runner.
+      # Two guest-memory solvers together exceed the memory of a standard runner.
+      - name: Verify the shard
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          packages=(-p armuser-core -p armuser-linux -p armuser-elf -p armuser-linux-logic --features aarch32)
+          cargo kani "${packages[@]}" list -Z stubbing --format json
+          jq -er --argjson shard "$SHARD" '
+            [.["standard-harnesses","contract-harnesses"][][]] | sort_by(split("::")[-1], .) |
+            range($shard - 1; length; 5) as $i | "--harness=" + .[$i]
+          ' kani-list.json | xargs -r cargo kani "${packages[@]}" -Z stubbing -j 1 --output-format terse --exact

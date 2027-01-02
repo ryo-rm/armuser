@@ -1,0 +1,163 @@
+name: compiled code
+
+on:
+  workflow_call:
+    inputs:
+      preset:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PRESET: ${{ inputs.preset }}
+
+jobs:
+  jit:
+    name: build ${{ inputs.preset }} ${{ matrix.part }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both hosts test the same portable modules on PRs. Weekly builds also exercise the Arm SDK.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
+        part: [modules, workers]
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: ${{ inputs.preset }}
+          emscripten: 'true'
+          build: ${{ matrix.part == 'modules' && inputs.preset || '' }}
+
+      # Ninja builds common prerequisites once for the selected targets. Each
+      # runner has its own Emscripten cache and the preset keeps emcc serial.
+      - name: Build the inputs for the compiled-code tests
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
+          emcmake cmake --preset "$PRESET" -G Ninja -DARMUSER_COMPILED_MODULES=ON
+          if [[ "$PART" == workers ]]; then
+            targets=(armuser_threads_jit armuser_wasm_workers_jit)
+            if [[ "$PRESET" == wasm32 ]]; then
+              targets+=(armuser_threads_jit_w1 armuser_threads_jit_w40 armuser_threads_jit_trace)
+            fi
+            cmake --build --preset "$PRESET" --target "${targets[@]}"
+            tar -cf "$RUNNER_TEMP/workers.tar" build/"$PRESET"/armuser_*_jit*.{js,wasm}
+          else
+            if [[ "$PRESET" == wasm32 ]]; then
+              cmake --build --preset wasm32 --target armuser_package_compiled armuser_jit_guests
+              extra=(build/guests/threads packages/*/LICENSE packages/*/THIRD-PARTY-NOTICES)
+            else
+              cmake --build --preset wasm64 --target armuser_jit armuser_js armuser_guests armuser_jit_guests
+              extra=()
+            fi
+            tar -cf "$RUNNER_TEMP/modules.tar" build/"$PRESET"/{jit,e2e-guests,*.wasm} packages/*/dist "${extra[@]}"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jit-${{ inputs.preset }}-${{ matrix.os }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/${{ matrix.part }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  jit-test:
+    name: compiled code ${{ inputs.preset }} on ${{ matrix.os }} (${{ matrix.part }})
+    needs: jit
+    env:
+      ARTIFACT: jit-${{ inputs.preset }}-${{ github.event_name == 'schedule' && matrix.os || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, float, other, consume]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - *checkout
+
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: ${{ inputs.preset }}
+          # The consume tests also build with Cargo.
+          build: ${{ matrix.part == 'consume' && inputs.preset || '' }}
+          tlc: ${{ matrix.part == 'other' && inputs.preset == 'wasm32' }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARTIFACT }}-modules
+          path: ${{ runner.temp }}
+      - run: tar -xf "$RUNNER_TEMP/modules.tar"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.part == 'other'
+        with:
+          name: ${{ env.ARTIFACT }}-workers
+          path: ${{ runner.temp }}
+      - if: matrix.part == 'other'
+        run: tar -xf "$RUNNER_TEMP/workers.tar"
+
+      - name: Install the Playwright browsers
+        if: matrix.part == 'other'
+        uses: ./.github/actions/playwright
+
+      - name: Configure for this runner's tool paths
+        id: configure
+        run: |
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
+          emcmake cmake --preset "$PRESET" -DARMUSER_COMPILED_MODULES=ON
+
+      - name: Test
+        id: test
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
+          # Keep the Cargo builds on one runner, separate from the browser and worker tests.
+          consume='^consume_|^a32_(wasi_build|aot_pages|linux_wasi)$'
+          case "$PART" in
+            core|float) ctest --preset "$PRESET-$PART" --no-tests=error ;;
+            consume) ctest --preset "$PRESET" -L jit -R "$consume" -FS '^built$' --no-tests=error ;;
+            other)
+              ctest --preset "$PRESET" -L jit -LE browser -E "^jit_core(_float)?$|$consume" -FS '^built$' --no-tests=error
+              ctest --preset "$PRESET-browser" --no-tests=error -V
+              ;;
+          esac
+
+      - name: Keep the traces of the trace check
+        if: failure() && steps.test.outcome == 'failure' && matrix.part == 'other' && inputs.preset == 'wasm32'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jit-trace-${{ matrix.os }}
+          path: |
+            build/wasm32/jit-trace/*/JitLog.tla
+            build/wasm32/jit-trace/*/CoreJitTrace.cfg
+            build/wasm32/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Lint and test the packed compiled modules
+        if: "!cancelled() && steps.configure.outcome == 'success' && inputs.preset == 'wasm32' && matrix.part == 'core'"
+        shell: bash
+        env:
+          ARMUSER_COMPILED_MODULES: 'ON'
+          ARMUSER_JIT_DIR: ${{ github.workspace }}/build/wasm32/jit
+        run: |
+          set -euo pipefail
+          source emsdk/emsdk_env.sh
+          PATH="$(mise where node)/bin:$PATH"
+          ctest --preset wasm32 -L release -FS '^built$' --no-tests=error
+          pnpm --filter @armuser/node-api exec vitest run test/packed.test.ts

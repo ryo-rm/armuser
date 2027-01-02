@@ -1,11 +1,10 @@
 name: proofs
 
-# The TLA+ models run when a pull request or a push to main changes proofs/ or a file of the code they model (the files their headers
-# name). Do not make this a required check: a pull request that leaves those alone never starts it.
+# Release CI covers all models and traces. Other pull requests run TLC on changes
+# to the models or the code they describe. This path-filtered check is optional.
 on:
-  push:
-    branches: [main]
-    paths: &proof_paths
+  pull_request:
+    paths:
       - 'proofs/**'
       - '.github/workflows/proofs.yml'
       - 'crates/core/src/jit/**'
@@ -41,8 +40,6 @@ on:
       - 'crates/linux/src/mm.rs'
       - 'crates/linux/src/share_log.rs'
       - 'crates/linux/src/shared_file.rs'
-  pull_request:
-    paths: *proof_paths
   workflow_dispatch:
 
 permissions:
@@ -54,8 +51,13 @@ concurrency:
 
 jobs:
   tlc:
-    name: TLC
-    runs-on: ubuntu-24.04
+    name: TLC shard ${{ matrix.shard }}
+    if: "!startsWith(github.head_ref, 'release/')"
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,8 +73,15 @@ jobs:
 
       - name: Models
         shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           source emsdk/emsdk_env.sh
           PATH="$(mise where node)/bin:$PATH"
           cmake --preset proofs
-          ctest --preset proofs -L tlc --no-tests=error
+          # The debug assertions job runs the traces on every pull request.
+          filters=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            filters=(-LE 'sched-trace|mm-trace')
+          fi
+          ctest --preset proofs -L tlc "${filters[@]}" -I "$SHARD,,2" --no-tests=error
