@@ -51,9 +51,13 @@ concurrency:
 
 jobs:
   tlc:
-    name: TLC
+    name: TLC shard ${{ matrix.shard }}
     if: "!startsWith(github.head_ref, 'release/')"
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,8 +73,15 @@ jobs:
 
       - name: Models
         shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           source emsdk/emsdk_env.sh
           PATH="$(mise where node)/bin:$PATH"
           cmake --preset proofs
-          ctest --preset proofs -L tlc --no-tests=error
+          # The debug assertions job runs the traces on every pull request.
+          filters=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            filters=(-LE 'sched-trace|mm-trace')
+          fi
+          ctest --preset proofs -L tlc "${filters[@]}" -I "$SHARD,,2" --no-tests=error

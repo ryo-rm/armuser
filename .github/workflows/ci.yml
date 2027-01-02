@@ -39,52 +39,13 @@ jobs:
         shell: bash
         run: hk check --all
 
-  # Both Linux hosts give the Kani harnesses the same 64-bit little-endian data model.
+  # A pull_request paths filter sees at most 3,000 files. Run all shards here
+  # for larger diffs and for every release, weekly run and manual run.
   kani:
-    name: kani on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 300
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
-    env:
-      KANI_SHA256: ${{ matrix.os == 'ubuntu-24.04' && '32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3' || '0042d2688bf1550270def4a79c96aaeea138631818cb4ab5480120f2d51a942c' }}
-    steps:
-      - *checkout
-      - uses: ./.github/actions/toolchain
-        with:
-          tools: cmake
-          preset: rust
-
-      - name: Cache the Kani bundle, drivers and Rust toolchain
-        id: kani-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            build/ext/kani-*.tar.gz
-            ~/.cargo/bin/kani
-            ~/.cargo/bin/cargo-kani
-            ~/.rustup/toolchains/nightly-*-unknown-linux-gnu
-          key: kani-${{ env.KANI_SHA256 }}-${{ hashFiles('rust-toolchain.toml') }}
-
-      - name: Install the Kani drivers
-        if: steps.kani-cache.outputs.cache-hit != 'true'
-        run: cargo install --locked kani-verifier --version 0.68.0
-
-      - name: Kani
-        shell: bash
-        run: |
-          set -euo pipefail
-          bundle=kani-0.68.0-$(uname -m)-unknown-linux-gnu.tar.gz
-          cmake -DFILE="build/ext/$bundle" -DSHA256="$KANI_SHA256" -DURL="https://github.com/model-checking/kani/releases/download/kani-0.68.0/$bundle" -P cmake/fetch.cmake
-          cargo kani setup --use-local-bundle "build/ext/$bundle"
-          for crate in core linux elf linux-logic; do
-            features=(--features aarch32)
-            if [[ "$crate" == linux-logic ]]; then features=(); fi
-            # The two guest-memory solvers together exceed the memory of a standard runner.
-            cargo kani -p "armuser-$crate" "${features[@]}" -Z stubbing -j 1 --output-format terse
-          done
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/') || github.event.pull_request.changed_files > 3000
+    uses: ./.github/workflows/kani.yml
+    with:
+      full: true
 
   rust-proofs:
     name: Miri and decoder on ${{ matrix.os }}
@@ -128,52 +89,16 @@ jobs:
           set -euo pipefail
           cargo test --release -j 2 -p armuser-core --features aarch32 --lib -- --ignored --nocapture exhaustive
 
+  # Each width starts its tests as soon as its own artifacts are ready.
   jit:
-    name: build compiled code ${{ matrix.preset }} on ${{ matrix.os }}
     if: *ordinary
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        # Both hosts test the same portable modules on PRs. Weekly builds also exercise the Arm SDK.
-        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
-        preset: &jit_presets [wasm32, wasm64]
-    steps:
-      - *checkout
-
-      - uses: ./.github/actions/toolchain
-        with:
-          preset: ${{ matrix.preset }}
-          emscripten: 'true'
-          build: ${{ matrix.preset }}
-
-      - name: Configure and build
-        shell: bash
-        env:
-          PRESET: ${{ matrix.preset }}
-        run: |
-          source emsdk/emsdk_env.sh
-          PATH="$(mise where node)/bin:$PATH"
-          emcmake cmake --preset "$PRESET" -DARMUSER_COMPILED_MODULES=ON
-          cmake --build --preset "$PRESET"
-
-      - name: Share the compiled modules, test programs, guests and JavaScript APIs
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: jit-${{ matrix.preset }}-${{ matrix.os }}
-          path: |
-            build/${{ matrix.preset }}/jit/
-            build/${{ matrix.preset }}/e2e-guests/
-            build/${{ matrix.preset }}/*.wasm
-            build/${{ matrix.preset }}/*.js
-            build/${{ matrix.preset }}/*.mjs
-            build/guests/threads
-            packages/*/dist/
-            packages/*/LICENSE
-            packages/*/THIRD-PARTY-NOTICES
-          if-no-files-found: error
-          retention-days: 1
+        preset: [wasm32, wasm64]
+    uses: ./.github/workflows/jit.yml
+    with:
+      preset: ${{ matrix.preset }}
 
   wasm32:
     name: wasm32 on ubuntu-24.04
@@ -196,28 +121,27 @@ jobs:
             cmake --build --preset wasm32
           fi
 
+          # muslRoot copies the packaged interpreter into the guest with its execute bits.
+          tar -cf "$RUNNER_TEMP/packages.tar" packages/*/dist packages/*/LICENSE packages/*/THIRD-PARTY-NOTICES
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wasm32-packages
-          path: |
-            packages/*/dist/
-            packages/*/LICENSE
-            packages/*/THIRD-PARTY-NOTICES
+          path: ${{ runner.temp }}/packages.tar
           if-no-files-found: error
           retention-days: 1
 
-      - name: Share the JavaScript test inputs
+      - name: Pack the JavaScript test inputs without the runner's compiler link
         if: *ordinary
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        run: |
+          tar -cf "$RUNNER_TEMP/tests.tar" --exclude=build/guests/llvm-bin \
+            build/wasm32/*.wasm build/wasm32/*.mjs build/wasm32/e2e-guests build/guests \
+            build/wasm32/cargo/wasm32-unknown-unknown/release/armuser_core.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: *ordinary
         with:
           name: wasm32-tests
-          path: |
-            build/wasm32/*.wasm
-            build/wasm32/*.mjs
-            build/wasm32/cargo/wasm32-unknown-unknown/release/armuser_core.wasm
-            build/wasm32/e2e-guests/
-            build/guests/*
-            !build/guests/llvm-bin/**
+          path: ${{ runner.temp }}/tests.tar
           if-no-files-found: error
           retention-days: 1
 
@@ -308,16 +232,16 @@ jobs:
           source emsdk/emsdk_env.sh
           ctest --preset lldb -FS '^built$' --no-tests=error
 
-      - name: Share the native runner and guest programs
-        if: matrix.preset == 'native' && runner.arch == 'X64'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Pack the native runner and guest programs
+        if: &native-x64 matrix.preset == 'native' && runner.arch == 'X64'
+        run: |
+          tar -cf "$RUNNER_TEMP/native.tar" --exclude=build/native/linux-programs/sysroot \
+            --exclude=build/native/linux-programs/CMakeFiles build/native/run_linux build/native/linux-programs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: *native-x64
         with:
           name: native-across
-          path: |
-            build/native/run_linux
-            build/native/linux-programs/
-            !build/native/linux-programs/sysroot/**
-            !build/native/linux-programs/CMakeFiles/**
+          path: ${{ runner.temp }}/native.tar
           if-no-files-found: error
           retention-days: 1
 
@@ -349,15 +273,13 @@ jobs:
           PATH="$(mise where node)/bin:$PATH"
           cmake --build --preset native --target armuser_difftest armuser_replay armuser_replay_wasm
           ctest --preset native -L difftest-full -R '^difftest_generate$' -FS '^built$' --no-tests=error -j 2 -V
-      - name: Share the corpus and executables
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          tar -cf "$RUNNER_TEMP/hardware.tar" build/native/tests/difftest/armuser_difftest \
+            build/native/tests/difftest/armuser_replay build/native/tests/difftest/replay_wasm.* \
+            build/native/tests/difftest/full/corpus.tsv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hardware-inputs
-          path: |
-            build/native/tests/difftest/armuser_difftest
-            build/native/tests/difftest/armuser_replay
-            build/native/tests/difftest/replay_wasm.*
-            build/native/tests/difftest/full/corpus.tsv
+          path: ${{ runner.temp }}/hardware.tar
           if-no-files-found: error
           retention-days: 1
 
@@ -466,85 +388,6 @@ jobs:
           cmake --preset proofs
           ctest --preset proofs -L tlc -LE 'sched-trace|mm-trace' -I "$SHARD,,2" --no-tests=error
 
-  jit-test:
-    name: compiled code ${{ matrix.preset }} on ${{ matrix.os }} (${{ matrix.part }})
-    needs: jit
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        preset: *jit_presets
-        part: [core, other]
-    steps:
-      - *checkout
-
-      - uses: ./.github/actions/toolchain
-        with:
-          preset: ${{ matrix.preset }}
-          # The consume tests also build with Cargo.
-          build: ${{ matrix.part == 'other' && matrix.preset || '' }}
-          tlc: ${{ matrix.part == 'other' && matrix.preset == 'wasm32' }}
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: jit-${{ matrix.preset }}-${{ github.event_name == 'schedule' && matrix.os || 'ubuntu-24.04' }}
-
-      - name: Install the Playwright browsers
-        if: matrix.part == 'other'
-        uses: ./.github/actions/playwright
-
-      - name: Configure for this runner's tool paths
-        id: configure
-        env:
-          PRESET: ${{ matrix.preset }}
-        run: |
-          source emsdk/emsdk_env.sh
-          PATH="$(mise where node)/bin:$PATH"
-          emcmake cmake --preset "$PRESET" -DARMUSER_COMPILED_MODULES=ON
-
-      - name: Test
-        id: test
-        shell: bash
-        env:
-          PRESET: ${{ matrix.preset }}
-          PART: ${{ matrix.part }}
-        run: |
-          source emsdk/emsdk_env.sh
-          PATH="$(mise where node)/bin:$PATH"
-          if [[ "$PART" == core ]]; then
-            ctest --preset "$PRESET" -L jit -R '^jit_core(_float)?$' -FS '^built$' --no-tests=error
-          else
-            ctest --preset "$PRESET-other" --no-tests=error
-            ctest --preset "$PRESET-browser" --no-tests=error -V
-          fi
-
-      - name: Keep the traces of the trace check
-        if: failure() && steps.test.outcome == 'failure' && matrix.part == 'other' && matrix.preset == 'wasm32'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: jit-trace-${{ matrix.os }}
-          path: |
-            build/wasm32/jit-trace/*/JitLog.tla
-            build/wasm32/jit-trace/*/CoreJitTrace.cfg
-            build/wasm32/Testing/Temporary/LastTest.log
-          if-no-files-found: warn
-          retention-days: 7
-
-      - name: Lint and test the packed compiled modules
-        if: "!cancelled() && steps.configure.outcome == 'success' && matrix.preset == 'wasm32' && matrix.part == 'core'"
-        shell: bash
-        env:
-          ARMUSER_COMPILED_MODULES: 'ON'
-          ARMUSER_JIT_DIR: ${{ github.workspace }}/build/wasm32/jit
-        run: |
-          set -euo pipefail
-          source emsdk/emsdk_env.sh
-          PATH="$(mise where node)/bin:$PATH"
-          ctest --preset wasm32 -L release -FS '^built$' --no-tests=error
-          pnpm --filter @armuser/node-api exec vitest run test/packed.test.ts
-
   across:
     name: Native and wasm32 core-file interchange
     needs: [presets, wasm32]
@@ -558,30 +401,36 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native-across
-          path: build/native
+          path: ${{ runner.temp }}
       - &packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wasm32-packages
-          path: packages
+          path: ${{ runner.temp }}
+      - &unpack-packages
+        run: tar -xf "$RUNNER_TEMP/packages.tar"
       - name: Resume each program in both directions
         shell: bash
         run: |
           source emsdk/emsdk_env.sh
           PATH="$(mise where node)/bin:$PATH"
           cmake --preset native
-          chmod +x build/native/run_linux
+          tar -xf "$RUNNER_TEMP/native.tar"
           ctest --preset across -FS '^(built|linux_programs_built)$' --no-tests=error
 
   javascript:
-    name: wasm32 JavaScript on both Node versions
+    name: wasm32 JavaScript on Node ${{ matrix.node }}
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [repository, '24.19.0']
     if: *ordinary
     needs: wasm32
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       TURBO_CONCURRENCY: '1'
-      NODE_FLOOR: 24.19.0
+      NODE_VERSION: ${{ matrix.node }}
     steps:
       - *checkout
       - uses: ./.github/actions/toolchain
@@ -589,38 +438,32 @@ jobs:
           preset: wasm32
           tools: cmake node pnpm
       - *packages
+      - *unpack-packages
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wasm32-tests
-          path: build
+          path: ${{ runner.temp }}
+      - run: tar -xf "$RUNNER_TEMP/tests.tar"
       - uses: ./.github/actions/playwright
-      - name: Configure the guest compiler
-        id: configure
+      - name: Cache the minimum Node version
+        id: node-cache
+        if: matrix.node != 'repository'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/mise/installs/node/${{ matrix.node }}
+          key: node-${{ runner.os }}-${{ runner.arch }}-${{ matrix.node }}
+      - name: Install the minimum Node version
+        if: matrix.node != 'repository' && steps.node-cache.outputs.cache-hit != 'true'
+        run: mise install "node@$NODE_VERSION"
+      - name: Configure the guest compiler and test
         run: |
           source emsdk/emsdk_env.sh
           PATH="$(mise where node)/bin:$PATH"
           emcmake cmake --preset wasm32
           ln -s "$PWD/build/wasm32/aarch64-llvm" build/guests/llvm-bin
-      - name: Test on the repository Node
-        run: |
-          source emsdk/emsdk_env.sh
-          PATH="$(mise where node)/bin:$PATH"
-          ctest --preset wasm32 -L javascript -FS '^built$' --no-tests=error
-      - name: Cache the minimum Node version
-        id: node-cache
-        if: "!cancelled() && steps.configure.outcome == 'success'"
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.local/share/mise/installs/node/${{ env.NODE_FLOOR }}
-          key: node-${{ runner.os }}-${{ runner.arch }}-${{ env.NODE_FLOOR }}
-      - name: Install the minimum Node version
-        if: "!cancelled() && steps.configure.outcome == 'success' && steps.node-cache.outputs.cache-hit != 'true'"
-        run: mise install "node@$NODE_FLOOR"
-      - name: Test on the minimum Node version
-        if: "!cancelled() && steps.configure.outcome == 'success'"
-        run: |
-          source emsdk/emsdk_env.sh
-          PATH="$(mise where node@"$NODE_FLOOR")/bin:$PATH"
+          if [[ "$NODE_VERSION" != repository ]]; then
+            PATH="$(mise where node@"$NODE_VERSION")/bin:$PATH"
+          fi
           ctest --preset wasm32 -L javascript -FS '^built$' --no-tests=error
 
   hardware:
@@ -645,13 +488,14 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hardware-inputs
-          path: build/native/tests/difftest
+          path: ${{ runner.temp }}
+      - &unpack-hardware
+        run: tar -xf "$RUNNER_TEMP/hardware.tar"
       - name: Compare with hardware
         shell: bash
         env:
           SHARDS: ${{ matrix.shards }}
         run: |
-          chmod +x build/native/tests/difftest/armuser_difftest
           ctest --preset native -L difftest-full -R "^difftest_shard_($SHARDS)$" -FS '^difftest_corpus$' --no-tests=error -j 2 -V
       - name: Share comparison results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -674,6 +518,7 @@ jobs:
       - *comparison-tools
       - *configure-hardware
       - *hardware-inputs
+      - *unpack-hardware
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: comparison-*
@@ -682,8 +527,6 @@ jobs:
       - name: Replay native and wasm32
         shell: bash
         run: |
-          dir=build/native/tests/difftest
-          chmod +x "$dir/armuser_replay"
           ctest --preset native -L 'difftest-full|difftest-wasm' -R '^difftest_(report|full_native|full_wasm|recorded_native|recorded_wasm)$' \
             -FS '^difftest_results$' --no-tests=error -j 2 -V
 
@@ -709,6 +552,7 @@ jobs:
           preset: javascript
           tools: cmake node pnpm
       - *packages
+      - *unpack-packages
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: syscall-tests
