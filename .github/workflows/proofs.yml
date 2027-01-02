@@ -1,11 +1,10 @@
 name: proofs
 
-# The TLA+ models run when a pull request or a push to main changes proofs/ or a file of the code they model (the files their headers
-# name). Do not make this a required check: a pull request that leaves those alone never starts it.
+# Release CI covers all models and traces. Other pull requests run TLC on changes
+# to the models or the code they describe. This path-filtered check is optional.
 on:
-  push:
-    branches: [main]
-    paths: &proof_paths
+  pull_request:
+    paths:
       - 'proofs/**'
       - '.github/workflows/proofs.yml'
       - 'crates/core/src/jit/**'
@@ -41,8 +40,6 @@ on:
       - 'crates/linux/src/mm.rs'
       - 'crates/linux/src/share_log.rs'
       - 'crates/linux/src/shared_file.rs'
-  pull_request:
-    paths: *proof_paths
   workflow_dispatch:
 
 permissions:
@@ -55,6 +52,7 @@ concurrency:
 jobs:
   tlc:
     name: TLC
+    if: "!startsWith(github.head_ref, 'release/')"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

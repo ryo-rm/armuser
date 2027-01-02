@@ -66,7 +66,7 @@ mise exec -- hk check --all
 - Configure and build with `cmake --preset proofs && cmake --build --preset proofs`.
   Use `ctest --preset proofs -L proofs-core`, `-L proofs-mm` or `-L proofs-sched` for the selected family.
 - For a release, align Cargo and npm versions, `include/armuser/version.h`, example ranges and lockfiles.
-  Open a pull request from a `release/*` branch of this repository against `main`. Keep it up to date
-  with `main` and wait for all of [CI](.github/workflows/ci.yml) to pass.
-  Squash merge and tag the resulting commit on `main` with an annotated tag. Push CI on `main` can run alongside the release.
-  GitHub must verify the tag signature for every release except `v1.0.0`, which may also use an unsigned tag.
+  Open a pull request from a `release/*` branch of this repository against `main`. Keep the branch up to date
+  with `main` and wait for all [release checks](CONTRIBUTING.md#release-comparison) to pass on the current revision.
+  Squash merge and put an annotated version tag on the resulting commit on `main` only if its tree matches
+  the tested pull request head. GitHub must verify the tag signature except for `v1.0.0`, which may also be unsigned.
